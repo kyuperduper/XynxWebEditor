@@ -66,8 +66,17 @@ ffmpeg -version            # 없으면 설치 (macOS: brew install ffmpeg)
 cd shorts-editor/local
 python3 server.py          # → http://127.0.0.1:4789
 ```
-웹 앱 상단 배지가 **FFmpeg ●** 로 바뀌면 **내보내기 → ⚡ FFmpeg 고화질 MP4**.
-첫 렌더에서 미디어를 청크로 올리고(진행률 %·속도 표시), 두 번째부터는 캐시를 재사용합니다.
+가장 간단한 길은 서버가 함께 열어 주는 **http://127.0.0.1:4789/app/** 입니다.
+편집기와 엔진이 같은 오리진이라 브라우저의 로컬 네트워크 차단이 없습니다.
+(서버 첫 화면의 **▶ 편집기 열기** 링크)
+
+GitHub Pages 편집기를 그대로 쓰고 싶다면 배지가 **FFmpeg ●** 로 바뀌는지 확인하고
+**내보내기 → ⚡ FFmpeg 고화질 MP4**. 첫 렌더에서 미디어를 청크로 올리고(진행률 %·속도 표시),
+두 번째부터는 캐시를 재사용합니다.
+
+> ⚠️ 최신 Chrome 은 **공개 HTTPS 페이지 → 127.0.0.1** 요청을 '로컬 네트워크 접근' 권한으로 막습니다.
+> 이때는 ① 주소 표시줄의 사이트 설정에서 *로컬 네트워크 접근*을 허용하고 ⚙ 에서 [연결 확인]을 다시 누르거나,
+> ② `/app/` 경로로 열거나, ③ Tailscale 같은 **원격 엔진 주소**(`?engine=https://…ts.net`)를 쓰세요.
 
 ### 원격 엔진 (Jetson TX2 + Tailscale)
 ```bash
@@ -161,8 +170,8 @@ shorts-editor/
 │   ├── js/export.js          FFmpeg 클라이언트(청크 업로드·캐시) / MediaRecorder
 │   ├── sw.js · pwa.js        서비스 워커(Network-First) · 등록
 │   └── icons/ · manifest.webmanifest
-├── local/                    로컬·원격 FFmpeg 렌더러
-│   ├── server.py             /health /upload/check /upload/chunk /render /extract-audio
+├── local/                    로컬·원격 FFmpeg 렌더러 (+ /app/ 로 편집기 동봉 서빙)
+│   ├── server.py             /health /upload/check /upload/chunk /render /extract-audio /app/
 │   ├── render.py             멀티 클립·전환·자유 자막(\pos)·색감·BGM → MP4
 │   └── setup-tx2.sh          Jetson TX2 + Tailscale 원클릭 세팅
 ├── docs/                     PRD · ARCHITECTURE · TECH_STACK

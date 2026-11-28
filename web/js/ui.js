@@ -1256,10 +1256,15 @@
       const raw = info.ffmpegVersion || '';
       const m = raw.match(/(\d+\.\d+(?:\.\d+)?)/);
       const ver = m ? 'ffmpeg ' + m[1] : (raw ? raw.slice(0, 24) : 'ffmpeg');
-      const up = info.upload ? ' · 청크 캐시 지원' : '';
+      const up = info.upload ? ' · 청크 캐시' : '';
       return { text: `연결됨 · ${url} · ${ver}${up}`, kind: 'ok' };
     }
-    return { text: `연결 안 됨 · ${url} · ${(res && res.error) || '응답 없음'}`, kind: 'err' };
+    const why = (res && res.error) || '응답 없음';
+    let hint = '';
+    if (/loopback|address space|Failed to fetch|NetworkError/i.test(why) && /^https:/i.test(global.location.protocol)) {
+      hint = ' — 공개 페이지에서 127.0.0.1 접근이 차단되었습니다. 서버가 함께 여는 http://127.0.0.1:4789/app/ 로 열거나, ⚙ 에 원격 엔진 주소를 넣으세요.';
+    }
+    return { text: `연결 안 됨 · ${url} · ${why}${hint}`, kind: 'err' };
   }
 
   function setEngineStatus(text, kind) {

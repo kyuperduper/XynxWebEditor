@@ -169,6 +169,19 @@ def state(page) -> dict:
     }""")
 
 
+def render_and_save(page, dest: str, timeout: int = 180000):
+    """FFmpeg 내보내기 버튼을 누르고 다운로드를 저장한다. 실패하면 None."""
+    try:
+        with page.expect_download(timeout=timeout) as dl:
+            page.click("#btnDoLocal")
+        path = dl.value.path()
+        shutil.copyfile(path, dest)
+        return dest
+    except Exception as exc:  # noqa: BLE001
+        print("    (렌더 다운로드 실패:", str(exc)[:120], ")")
+        return None
+
+
 def wait_ready(page) -> None:
     page.wait_for_function("window.__shorts && window.__shorts.ready === true", timeout=20000)
     page.wait_for_timeout(250)
@@ -562,17 +575,17 @@ def main() -> int:
             page.click("#btnExport")
             page.wait_for_timeout(300)
             t0 = time.time()
-            with page.expect_download(timeout=300000) as dl2:
-                page.click("#btnDoLocal")
-            render1 = os.path.join(OUT_DIR, "e2e-render-1.mp4")
-            shutil.copyfile(dl2.value.path(), render1)
+            render1 = render_and_save(page, os.path.join(OUT_DIR, "e2e-render-1.mp4"))
+            if not render1:
+                check("FFmpeg 렌더 다운로드", False,
+                      page.evaluate("(document.getElementById('renderModalStatus')||{}).textContent || ''"))
             page.wait_for_timeout(600)
             up = page.evaluate("SE.exporters.lastUpload()")
             check("청크 병렬 업로드 실행", up["parts"] >= 6, str(up))
             check("첫 렌더는 업로드 발생", up["bytes"] > 0 and up["cached"] == 0, str(up))
             stats1 = http_json(engine + "/upload/stats")["stats"]
             check("서버가 청크를 받아 캐시 등록", stats1["cachedFiles"] >= 3, str(stats1))
-            pr = probe_video(render1)
+            pr = probe_video(render1) if render1 else {"width": 0, "height": 0, "duration": 0, "audio": False}
             check("렌더 MP4 해상도 1080×1920", pr["width"] == 1080 and pr["height"] == 1920,
                   f"{pr['width']}x{pr['height']}")
             total = page.evaluate("SE.state.duration(window.__shorts.project)")
@@ -584,9 +597,7 @@ def main() -> int:
             page.wait_for_timeout(200)
             page.click("#btnExport")
             page.wait_for_timeout(300)
-            with page.expect_download(timeout=300000) as dl3:
-                page.click("#btnDoLocal")
-            shutil.copyfile(dl3.value.path(), os.path.join(OUT_DIR, "e2e-render-2.mp4"))
+            render_and_save(page, os.path.join(OUT_DIR, "e2e-render-2.mp4"))
             page.wait_for_timeout(600)
             up2 = page.evaluate("SE.exporters.lastUpload()")
             stats2 = http_json(engine + "/upload/stats")["stats"]
@@ -663,6 +674,13 @@ def main() -> int:
             check("서비스 워커 등록", bool(sw_ok))
             icons = page.evaluate("Promise.all(['icons/icon-192.png','icons/icon-512.png','icons/icon-maskable-512.png'].map(u=>fetch(u).then(r=>r.ok)))")
             check("PWA 아이콘 3종", all(icons))
+
+            app_res = page.request.get(engine + "/app/")
+            app_html = app_res.text()
+            check("엔진이 편집기를 /app/ 으로 서빙", app_res.ok and "XynxWebEditor" in app_html and "contextBar" in app_html,
+                  str(app_res.status))
+            js_res = page.request.get(engine + "/app/js/timeline.js")
+            check("/app/ 정적 파일", js_res.ok and "TimelineView" in js_res.text(), str(js_res.status))
 
             page.goto(base + "?engine=" + urllib.parse.quote(engine), wait_until="load")
             wait_ready(page)

@@ -59,9 +59,24 @@ from render import (  # noqa: E402
 )
 
 SERVICE = "xynx-editor-renderer"
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 HOST_DEFAULT = "127.0.0.1"
 PORT_DEFAULT = 4789
+
+# 웹 편집기 정적 파일 (엔진과 같은 오리진에서 열기 위한 /app/ 경로)
+WEB_DIR = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "web"))
+MIME_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".webmanifest": "application/manifest+json; charset=utf-8",
+    ".png": "image/png",
+    ".svg": "image/svg+xml",
+    ".ico": "image/x-icon",
+    ".jpg": "image/jpeg",
+    ".webp": "image/webp",
+}
 MAX_UPLOAD_BYTES = 8 * 1024 * 1024 * 1024   # 8GB
 MAX_JSON_BYTES = 16 * 1024 * 1024
 JOB_TTL_SECONDS = 60 * 60
@@ -515,6 +530,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._upload_check(query)
         if parsed.path == "/upload/stats":
             return self._send_json({"ok": True, "stats": self._upload_stats()})
+        if parsed.path == "/app":
+            return self._redirect("/app/")
+        if parsed.path.startswith("/app/"):
+            return self._serve_app(parsed.path)
         if parsed.path == "/render":
             job_id = (query.get("job") or [""])[0]
             if not job_id:
@@ -599,6 +618,28 @@ class Handler(BaseHTTPRequestHandler):
             "uptimeSeconds": round(time.time() - STATE["started_at"], 1),
         }
         self._send_json(payload)
+
+    def _redirect(self, location: str) -> None:
+        self.send_response(HTTPStatus.FOUND)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self._cors()
+        self.end_headers()
+
+    def _serve_app(self, path: str) -> None:
+        """웹 편집기를 엔진과 같은 오리진(/app/)으로도 제공한다.
+        공개 HTTPS 페이지에서 127.0.0.1 로 호출할 때 생기는 브라우저 차단을 피하는 길."""
+        rel = unquote(path[len("/app"):]).lstrip("/") or "index.html"
+        if rel.endswith("/"):
+            rel += "index.html"
+        target = os.path.abspath(os.path.join(WEB_DIR, rel))
+        if not (target == WEB_DIR or target.startswith(WEB_DIR + os.sep)) or not os.path.isfile(target):
+            return self._send_json({"ok": False, "error": "not found", "path": path}, status=404)
+        ext = os.path.splitext(target)[1].lower()
+        ctype = MIME_TYPES.get(ext, "application/octet-stream")
+        with open(target, "rb") as fh:
+            data = fh.read()
+        self._send_bytes(data, ctype, extra={"Cache-Control": "no-cache" if ext in (".html", ".js", ".css") else "max-age=3600"})
 
     # --- 업로드 -----------------------------------------------------------
     def _upload_check(self, query: dict) -> None:
@@ -895,6 +936,7 @@ color:#e7e9ee;margin:0;padding:48px;line-height:1.7}code{background:#1b1e26;padd
 border-radius:6px}a{color:#7cd8ff}h1{font-size:22px}li{margin:4px 0}</style>
 <h1>XynxWebEditor 로컬 렌더러가 실행 중입니다</h1>
 <p>이 서버는 이 컴퓨터(127.0.0.1)에서만 열려 있습니다.</p>
+<p><b><a href="/app/">▶ 편집기 열기 (/app/)</a></b> — 엔진과 같은 오리진이라 브라우저의 로컬 네트워크 차단 없이 바로 렌더할 수 있습니다.</p>
 <ul>
 <li><code>GET /health</code> — 상태 확인 (업로드 캐시 통계 포함)</li>
 <li><code>GET /upload/check?key=…</code> — 이미 올린 미디어인지 확인</li>

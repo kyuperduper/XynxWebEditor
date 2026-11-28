@@ -64,7 +64,16 @@ XynxWebEditor 로컬 렌더러 v1.3.0
   미디어 캐시: /…/local/.media_cache (0개)
 ```
 
-<http://127.0.0.1:4789/health> 에서 `"status": "ok"` 확인. 웹 편집기 배지가 **FFmpeg ●** 로 바뀝니다.
+<http://127.0.0.1:4789/health> 에서 `"status": "ok"` 확인.
+
+**편집기까지 같은 오리진에서 열기** — 브라우저의 로컬 네트워크 차단을 피하는 가장 확실한 길:
+
+```
+http://127.0.0.1:4789/app/
+```
+
+공개(GitHub Pages) 편집기에서 127.0.0.1 엔진을 부르면 최신 Chrome 은 '로컬 네트워크 접근'
+권한을 요구합니다. 사이트 설정에서 허용하거나, 위 `/app/` 경로 또는 원격(Tailscale) 엔진을 쓰세요.
 
 | 옵션 | 설명 |
 |---|---|
@@ -123,6 +132,7 @@ python3 render.py --clip clip.mp4 --extract-audio --audio-format mp3 --start 2.5
 | `GET` | `/render?job=<id>&download=1` | 완성 MP4 |
 | `POST` | `/extract-audio` | multipart `video` + `start`/`end`(선택) + `format` |
 | `GET` | `/upload/stats` | 업로드 횟수·바이트·캐시 히트 |
+| `GET` | `/app/` | 웹 편집기 정적 파일 (엔진과 같은 오리진) |
 
 `Access-Control-Allow-Origin` 을 요청한 페이지로 돌려주고, `X-Upload-*` 헤더와
 Private Network Access 프리플라이트를 허용합니다.
