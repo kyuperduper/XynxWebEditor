@@ -5,10 +5,11 @@
 ```
 ┌────────────────────────── 브라우저 (정적 호스팅 / PWA) ─────────────────────┐
 │  web/index.html  (manifest.webmanifest · theme-color · apple-touch-icon)    │
-│    ├─ state.js         프로젝트 상태(project.json)와 파생 계산 · 비율 프리셋 │
-│    ├─ storage.js       IndexedDB(xynx_studio_db): 엔진 주소·편집 상태·원본 영상│
-│    ├─ render-core.js   비율별 크롭 계산 · 캔버스 그리기 · 자막 · 안전영역 │
-│    ├─ player.js        컷 구간 + 배속 재생 엔진(원본 ↔ 결과 시간 변환)      │
+│    ├─ state.js         프로젝트 상태(project.json)와 파생 계산 · 비율 프리셋 · 타임라인(트랜지션) │
+│    ├─ storage.js       IndexedDB(xynx_studio_db): 엔진 주소·편집 상태·원본 영상·BGM│
+│    ├─ audio.js         WAV 인코딩/구간 추출 · BGM 재생 · 내보내기용 WebAudio 믹싱 │
+│    ├─ render-core.js   비율별 크롭 계산 · 캔버스 그리기 · 자막 · 안전영역 · 전환 합성 │
+│    ├─ player.js        컷 구간 + 배속 + 전환 재생 엔진(원본 ↔ 결과 시간 변환) │
 │    ├─ export.js        MediaRecorder 내보내기 / FFmpeg 엔진 클라이언트       │
 │    ├─ ui.js            패널 · 타임라인 · 자막 편집 · 내보내기 흐름 · 자동 저장│
 │    ├─ pwa.js           서비스 워커 등록                                    │
@@ -25,6 +26,7 @@
                                                     │ 127.0.0.1:4789          │
                                                     │ (또는 원격 ts.net)      │
                                                     │  /health  /render       │
+│  /extract-audio         │
                                                     └───────────┬─────────────┘
                                                                 │ subprocess
                                                                 ▼
@@ -107,13 +109,47 @@
 | `output` | object | `width`·`height`(비율 해상도) `fps` `crf` `preset` |
 | `crop` | object | `zoom` 1~3, `panX`/`panY` −1~1 |
 | `segments[]` | array | `start`,`end`(원본 초), `speed`(0.5~2.0) |
+| `transitions[]` | array | `type`(none/fade/dissolve/wipeleft), `duration`(0.1~1.0초). 길이 = `segments` − 1 |
 | `audio` | object | `volume` 0~1, `muted` |
+| `bgm` | object | `volume` 0~1, `loop`, `muted`, `name` (파일 자체는 포함하지 않음) |
 | `subtitles[]` | array | `start`,`end`(결과 초), `text`, `position`(top/middle/bottom), `fontSize`(24~140), `color`, `bold`, `background`(box/outline/none), `bgColor`, `bgOpacity` |
 
 검증은 양쪽 모두 "느슨하게 받아 안전하게 정규화"합니다.
 - 웹: `state.fromJSON()` — 범위 밖 값은 clamp, 구간이 비면 전체 구간 1개로 복구,
   `aspect` → `outputWidth/outputHeight` → `output.width/height` 순으로 읽고 없으면 9:16
 - 로컬: `render.normalize_project()` / `resolve_output()` — 같은 규칙으로 clamp, 0.05초 미만 구간/빈 자막 제거
+
+## 3-1. 트랜지션 시간 모델 (웹 = FFmpeg)
+
+전환은 **두 구간이 겹치는** 방식입니다(크로스페이드).
+
+```
+segDur[i]  = (end − start) / speed
+td[i]      = type==none ? 0 : min(duration, 1.0, segDur[i]/2, segDur[i+1]/2)   # 0.1 미만이면 0
+outStart[0] = 0
+outStart[i] = outEnd[i-1] − td[i-1]
+outEnd[i]   = outStart[i] + segDur[i]
+total      = outEnd[last]                                                    # = Σ segDur − Σ td
+```
+
+- 결과 시각 `t` 가 `outEnd[i] − td[i] … outEnd[i]` 안에 있으면 **나가는 컷 i** 와 **들어오는 컷 i+1** 이 동시에 보입니다.
+  `mapOutputTime()` 이 `transition = { type, duration, progress, nextIndex, nextSrcTime }` 를 돌려줍니다.
+- 웹 프리뷰: `<video>` 하나로는 두 프레임을 동시에 못 그리므로, `player.js` 가 두 번째 `<video>`(overlay)를
+  같은 시각에 맞춰 재생하고 `render-core.drawTransitionFrame()` 이 합성합니다.
+  `fade` = 검정 경유(앞 절반 나가는 컷 ↓, 뒤 절반 들어오는 컷 ↑), `dissolve` = 알파 블렌드,
+  `wipeleft` = 오른쪽에서 왼쪽으로 드러남.
+- FFmpeg: 효과가 이어진 구간을 그룹으로 묶어 그룹 안은 `xfade`+`acrossfade`,
+  효과가 없는 경계는 `concat` 으로 이어 붙입니다(`fade` → xfade `fadeblack`).
+
+## 3-2. 오디오 추출 · BGM 믹싱
+
+| 경로 | 오디오 추출 | BGM 믹싱 |
+|---|---|---|
+| 웹 단독 | `SE.audio.extractRangeToWav()` — `decodeAudioData` → 16bit PCM WAV | 프리뷰는 `<audio>` 재생, 내보내기는 `createExportMix()` 가 원본·BGM 을 `MediaStreamDestination` 으로 합쳐 MediaRecorder 에 한 트랙으로 넣음 |
+| FFmpeg 엔진 | `POST /extract-audio`(multipart) → `render.extract_audio()` → M4A(AAC 192k)/MP3 | `render.py` 가 bgm 을 추가 입력(`-stream_loop -1`)으로 받아 `volume` → `amix(normalize=0)` → `alimiter` |
+
+추출 범위는 **첫 구간 시작 ~ 마지막 구간 끝**의 원본 소리입니다(배속·컷 미적용).
+BGM 설정(볼륨·반복)은 `project.bgm` 에 있고 파일은 IndexedDB(`media.current-bgm`)에 따로 저장합니다.
 
 ## 4. 크롭 수식 (공통)
 
@@ -133,14 +169,22 @@ cy    = even((dh − 출력H)/2 − panY × (dh − 출력H)/2)
 구간 N개일 때:
 
 ```
-[0:v]trim=start=A:end=B,setpts=(PTS-STARTPTS)/SPEED,fps=30[v0]
+[0:v]trim=start=A:end=B,setpts=(PTS-STARTPTS)/SPEED,fps=30,settb=AVTB[v0]
 [0:a]atrim=start=A:end=B,asetpts=PTS-STARTPTS,aresample=48000,
      aformat=sample_fmts=fltp:channel_layouts=stereo,atempo=SPEED[a0]
 … (구간 수만큼 반복)
-[v0][a0][v1][a1]…concat=n=N:v=1:a=1[vcat][acat]
+# 전환이 있으면: 그룹 안에서 xfade/acrossfade
+[v0][v1]xfade=transition=dissolve:duration=0.5:offset=2.5[vx0_1]
+[a0][a1]acrossfade=d=0.5:c1=tri:c2=tri[ax0_1]
+# 효과 없는 경계는 concat 으로 그룹을 이어 붙인다
+[vx0_1][ax0_1][v2][a2]concat=n=2:v=1:a=1[vcat][acat]
 [vcat]scale=dw:dh:flags=lanczos,setsar=1,crop=W:H:cx:cy,
       subtitles=subs.ass:fontsdir=fonts,format=yuv420p[vout]
-[acat]volume=V,alimiter=limit=0.98,aresample=48000[aout]
+[acat]volume=V[amain]
+[1:a]atrim=0:TOTAL,asetpts=PTS-STARTPTS,aresample=48000,
+     aformat=sample_fmts=fltp:channel_layouts=stereo,volume=B[bgm]
+[amain][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[amixed]
+[amixed]alimiter=limit=0.98,aresample=48000[aout]
 ```
 
 - 원본에 **오디오 스트림이 없으면** `anullsrc` 를 두 번째 입력으로 만들어 무음 트랙을 붙입니다
@@ -155,6 +199,9 @@ cy    = even((dh − 출력H)/2 − panY × (dh − 출력H)/2)
 - 폰트는 자동 탐색(`fc-list :lang=ko` → 플랫폼별 후보 → 파일명 패턴) 후
   **작업 폴더로 하드링크/복사**해 `fontsdir` 로 넘깁니다. 시스템 fontconfig 설정과 무관하게 동작.
 - 진행률은 `-progress pipe:1` 의 `out_time=` 을 파싱해 0~1로 변환합니다.
+- `xfade` 는 두 입력의 크기·픽셀 포맷·fps 가 같아야 하므로 구간 체인에 `fps`·`settb=AVTB` 를 고정합니다.
+  `offset` 은 "지금까지 이어 붙인 길이 − 전환 길이"입니다(마지막 프레임이 겹치는 지점).
+- BGM 은 원본 오디오가 없는 영상에서도 섞이도록 `anullsrc`(무음) 뒤에 입력 인덱스를 잡습니다.
 
 ## 6. 서버 구조
 
@@ -167,6 +214,8 @@ cy    = even((dh − 출력H)/2 − panY × (dh − 출력H)/2)
   - `Access-Control-Allow-Origin: <요청 Origin>` (+ `Vary: Origin`)
   - `Access-Control-Expose-Headers: Content-Disposition, Content-Length, X-Render-Info`
   - `X-Render-Info`: 완료 결과 요약 JSON(해상도·길이·바이트·소요시간)
+  - `X-Audio-Info`: `/extract-audio` 결과 요약 JSON(포맷·구간·길이·바이트)
+- `POST /extract-audio` 는 동기 응답입니다(추출은 보통 수 초). `format` 은 `m4a`(기본)/`mp3`/`wav`.
 
 ## 7. 시간 축 정리
 
@@ -182,5 +231,6 @@ cy    = even((dh − 출력H)/2 − panY × (dh − 출력H)/2)
 |---|---|
 | 출력 비율 추가·변경 | `state.js` 의 `ASPECTS`, `render.py` 의 `ASPECTS`, `render-core.js` 의 `SAFE_ZONES`, `web/index.html` 비율 칩 |
 | 새 자막 스타일 | `render-core.drawSubtitle()` + `render.build_ass()` (같은 규칙으로) |
-| BGM/오디오 교체 | `render.py` 필터 그래프에 추가 입력·`amix` |
+| BGM/오디오 교체 | `render.py` 필터 그래프에 추가 입력·`amix`, `web/js/audio.js` 의 `createExportMix` |
+| 전환 효과 추가 | `state.js` 의 `TRANSITION_TYPES`·`render-core.drawTransitionFrame()`, `render.py` 의 `XFADE_NAMES` |
 | 템플릿(자주 쓰는 자막 세트) | `project.subtitles` 를 JSON으로 저장/불러오기로 처리 |

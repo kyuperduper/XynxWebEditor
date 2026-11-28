@@ -14,7 +14,17 @@ project.json(편집 내역)과 원본 영상을 받아 선택한 비율의 H.264
 사용 예:
   python3 render.py --video clip.mp4 --project project.json --out out.mp4
   python3 render.py --video clip.mp4 --project project.json --out out.mp4 --crf 16 --preset slow
+  python3 render.py --video clip.mp4 --project project.json --out out.mp4 --bgm bgm.mp3
+  python3 render.py --video clip.mp4 --extract-audio --audio-format m4a --out audio.m4a
   python3 render.py --check                     # ffmpeg/폰트 감지 결과만 출력
+
+컷 사이 전환(트랜지션)
+  project.json 의 transitions[i] = {type: none|fade|dissolve|wipeleft, duration: 초}
+  효과가 있는 구간은 xfade + acrossfade 로 이어 붙이고, 없으면 concat 을 쓴다.
+  트랜지션 길이만큼 두 구간이 겹치므로 결과 길이가 그만큼 짧아진다(웹과 같은 규칙).
+
+BGM(배경음)
+  bgm 파일을 추가 입력으로 받고 amix 로 원본 오디오와 섞는다. 볼륨·반복은 project.json 의 bgm.
 """
 
 from __future__ import annotations
@@ -46,6 +56,17 @@ ASPECTS = {
     "16:9": (1920, 1080),
 }
 DEFAULT_ASPECT = "9:16"
+
+# 컷 사이 전환 효과. 웹(web/js/state.js)과 같은 규칙·같은 기본값을 쓴다.
+TRANSITION_TYPES = ("none", "fade", "dissolve", "wipeleft")
+TRANSITION_MIN = 0.1
+TRANSITION_MAX = 1.0
+DEFAULT_TRANSITION_DURATION = 0.5
+# 우리 타입 -> FFmpeg xfade 전환 이름 (fade 는 검정을 거치는 페이드)
+XFADE_NAMES = {"fade": "fadeblack", "dissolve": "dissolve", "wipeleft": "wipeleft"}
+
+# BGM 기본값 (project.json 의 bgm)
+DEFAULT_BGM = {"volume": 0.35, "loop": True, "muted": False}
 
 # 자막 세로 위치별 여백 (1080px 짧은 변 기준 px). 실제 값은 출력 비율에 맞게 비례 축소한다.
 MARGIN_V = {"top": 220, "middle": 0, "bottom": 260}
@@ -337,8 +358,33 @@ def normalize_project(project: dict, meta: dict | None = None) -> dict:
     if not segments:
         segments = [{"start": 0.0, "end": round(src_dur, 3), "speed": 1.0}]
 
+    # 트랜지션: 구간 사이(길이 = 구간 수 - 1) 목록. 실제 길이는 구간 길이의 절반으로 제한한다.
+    raw_trs = project.get("transitions") or []
+    transitions: list[dict] = []
+    for i in range(len(segments) - 1):
+        raw = raw_trs[i] if i < len(raw_trs) and isinstance(raw_trs[i], dict) else {}
+        ttype = str(raw.get("type") or "none").strip().lower()
+        if ttype not in TRANSITION_TYPES:
+            ttype = "none"
+        want = _num(raw.get("duration"), DEFAULT_TRANSITION_DURATION,
+                    TRANSITION_MIN, TRANSITION_MAX)
+        seg_a, seg_b = segments[i], segments[i + 1]
+        dur_a = max(0.0, seg_a["end"] - seg_a["start"]) / max(0.001, seg_a["speed"])
+        dur_b = max(0.0, seg_b["end"] - seg_b["start"]) / max(0.001, seg_b["speed"])
+        limit = min(TRANSITION_MAX, dur_a * 0.5, dur_b * 0.5)
+        eff = 0.0 if (ttype == "none" or limit < TRANSITION_MIN) else min(want, limit)
+        transitions.append({"type": ttype, "duration": round(eff, 3)})
+
     audio = project.get("audio") or {}
     volume = 0.0 if audio.get("muted") else _num(audio.get("volume"), 1.0, 0.0, 3.0)
+
+    bgm_raw = project.get("bgm") or {}
+    bgm = {
+        "volume": _num(bgm_raw.get("volume"), DEFAULT_BGM["volume"], 0.0, 1.0),
+        "loop": bool(bgm_raw.get("loop", DEFAULT_BGM["loop"])),
+        "muted": bool(bgm_raw.get("muted", False)),
+        "name": str(bgm_raw.get("name") or "")[:120],
+    }
 
     subs: list[dict] = []
     for idx, s in enumerate(project.get("subtitles") or []):
@@ -376,7 +422,9 @@ def normalize_project(project: dict, meta: dict | None = None) -> dict:
         "output": {"width": ow, "height": oh, "fps": fps, "crf": crf, "preset": preset},
         "crop": {"zoom": zoom, "panX": pan_x, "panY": pan_y},
         "segments": segments,
+        "transitions": transitions,
         "audio": {"volume": volume, "muted": bool(audio.get("muted", False))},
+        "bgm": bgm,
         "subtitles": subs,
         "source": {"duration": src_dur},
     }
@@ -392,10 +440,14 @@ def _hex_color(value, default: str) -> str:
 
 
 def timeline_duration(project: dict) -> float:
+    """결과 길이 = Σ 구간 길이 - Σ 트랜지션 길이 (겹치는 만큼 짧아진다)."""
     total = 0.0
-    for seg in project["segments"]:
+    trs = project.get("transitions") or []
+    for i, seg in enumerate(project["segments"]):
         total += max(0.0, seg["end"] - seg["start"]) / max(0.001, seg["speed"])
-    return total
+        if i > 0:
+            total -= trs[i - 1]["duration"] if i - 1 < len(trs) else 0.0
+    return max(0.0, total)
 
 
 # ---------------------------------------------------------------------------
@@ -638,30 +690,61 @@ def _escape_filter_path(path: str) -> str:
     return p
 
 
+def _transition_groups(transitions: list[dict], count: int) -> list[list[int]]:
+    """전환 효과로 이어진 구간끼리 묶는다. 효과가 없는 경계는 concat 으로 이어 붙인다."""
+    groups: list[list[int]] = [[0]]
+    for i in range(1, count):
+        td = transitions[i - 1]["duration"] if i - 1 < len(transitions) else 0.0
+        if td > 0:
+            groups[-1].append(i)
+        else:
+            groups.append([i])
+    return groups
+
+
+def _segment_durations(project: dict) -> list[float]:
+    return [max(0.0, s["end"] - s["start"]) / max(0.001, s["speed"])
+            for s in project["segments"]]
+
+
 def build_command(ffmpeg: str, video: str, project: dict, probe: dict,
                   out_path: str, ass_name: str | None,
-                  font_dir: str | None) -> list[str]:
+                  font_dir: str | None, bgm_path: str | None = None) -> list[str]:
     ow = project["output"]["width"]
     oh = project["output"]["height"]
     fps = project["output"]["fps"]
     crop = compute_crop(probe["width"], probe["height"], ow, oh,
                         project["crop"]["zoom"], project["crop"]["panX"], project["crop"]["panY"])
     total = timeline_duration(project)
+    durations = _segment_durations(project)
+    transitions = project.get("transitions") or []
 
     parts: list[str] = []
-    v_labels, a_labels = [], []
+    inputs: list[str] = ["-i", video]
+    next_input = 1
     has_audio = bool(probe.get("has_audio"))
-    # 원본 오디오가 없으면 무음 소스를 입력 1번으로 추가한다
-    extra_inputs: list[str] = []
+    silence_input = None
     if not has_audio:
-        extra_inputs = ["-f", "lavfi", "-t", f"{total:.3f}", "-i",
-                        "anullsrc=channel_layout=stereo:sample_rate=48000"]
+        silence_input = next_input
+        inputs += ["-f", "lavfi", "-t", f"{total:.3f}", "-i",
+                   "anullsrc=channel_layout=stereo:sample_rate=48000"]
+        next_input += 1
 
+    bgm_input = None
+    if bgm_path:
+        if project["bgm"]["loop"]:
+            inputs += ["-stream_loop", "-1", "-i", bgm_path]
+        else:
+            inputs += ["-i", bgm_path]
+        bgm_input = next_input
+        next_input += 1
+
+    audio_src_index = 0 if has_audio else silence_input
     for i, seg in enumerate(project["segments"]):
         start, end, speed = seg["start"], seg["end"], seg["speed"]
-        parts.append(f"[0:v]trim=start={start:.3f}:end={end:.3f},setpts=(PTS-STARTPTS)/{speed:.4f},"
-                     f"fps={fps}[v{i}]")
-        v_labels.append(f"[v{i}]")
+        parts.append(
+            f"[0:v]trim=start={start:.3f}:end={end:.3f},setpts=(PTS-STARTPTS)/{speed:.4f},"
+            f"fps={fps},settb=AVTB[v{i}]")
         if has_audio:
             parts.append(
                 f"[0:a]atrim=start={start:.3f}:end={end:.3f},asetpts=PTS-STARTPTS,"
@@ -670,19 +753,40 @@ def build_command(ffmpeg: str, video: str, project: dict, probe: dict,
             )
         else:
             parts.append(
-                f"[1:a]atrim=start=0:end={(end - start) / speed:.3f},asetpts=PTS-STARTPTS,"
+                f"[{silence_input}:a]atrim=start=0:end={(end - start) / speed:.3f},"
+                f"asetpts=PTS-STARTPTS,"
                 f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}]"
             )
-        a_labels.append(f"[a{i}]")
 
-    if len(project["segments"]) > 1:
-        pairs = "".join(f"{v}{a}" for v, a in zip(v_labels, a_labels))
-        parts.append(f"{pairs}concat=n={len(v_labels)}:v=1:a=1[vcat][acat]")
-        vsrc, asrc = "[vcat]", "[acat]"
+    # 전환으로 이어진 구간 묶음: 묶음 안은 xfade/acrossfade, 묶음 사이는 concat
+    groups = _transition_groups(transitions, len(project["segments"]))
+    group_v: list[str] = []
+    group_a: list[str] = []
+    for gi, group in enumerate(groups):
+        cur_v, cur_a = f"v{group[0]}", f"a{group[0]}"
+        acc = durations[group[0]]
+        for k in range(1, len(group)):
+            idx = group[k]
+            td = transitions[idx - 1]["duration"]
+            xname = XFADE_NAMES.get(transitions[idx - 1]["type"], "fadeblack")
+            offset = max(0.0, acc - td)
+            nv, na = f"vx{gi}_{k}", f"ax{gi}_{k}"
+            parts.append(
+                f"[{cur_v}][v{idx}]xfade=transition={xname}:duration={td:.3f}:offset={offset:.3f}[{nv}]")
+            parts.append(f"[{cur_a}][a{idx}]acrossfade=d={td:.3f}:c1=tri:c2=tri[{na}]")
+            cur_v, cur_a = nv, na
+            acc = acc + durations[idx] - td
+        group_v.append(cur_v)
+        group_a.append(cur_a)
+
+    if len(groups) > 1:
+        pairs = "".join(f"[{v}][{a}]" for v, a in zip(group_v, group_a))
+        parts.append(f"{pairs}concat=n={len(groups)}:v=1:a=1[vcat][acat]")
+        vsrc, asrc = "vcat", "acat"
     else:
-        vsrc, asrc = v_labels[0], a_labels[0]
+        vsrc, asrc = group_v[0], group_a[0]
 
-    vf = (f"{vsrc}scale={crop['dw']}:{crop['dh']}:flags=lanczos,setsar=1,"
+    vf = (f"[{vsrc}]scale={crop['dw']}:{crop['dh']}:flags=lanczos,setsar=1,"
           f"crop={ow}:{oh}:{crop['cx']}:{crop['cy']}")
     if ass_name:
         sub_filter = f"subtitles={ass_name}"
@@ -693,10 +797,21 @@ def build_command(ffmpeg: str, video: str, project: dict, probe: dict,
     parts.append(vf)
 
     vol = project["audio"]["volume"]
-    parts.append(f"{asrc}volume={vol:.3f},alimiter=limit=0.98,aresample=48000[aout]")
+    parts.append(f"[{asrc}]volume={vol:.3f}[amain]")
 
-    cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y",
-           "-i", video, *extra_inputs,
+    # BGM 믹싱: 원본 오디오와 amix (볼륨은 각자 적용, normalize=0 으로 합산)
+    bgm = project["bgm"]
+    if bgm_input is not None and not bgm["muted"] and bgm["volume"] > 0:
+        parts.append(
+            f"[{bgm_input}:a]atrim=start=0:end={total:.3f},asetpts=PTS-STARTPTS,"
+            f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"volume={bgm['volume']:.3f}[bgm]")
+        parts.append("[amain][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[amixed]")
+        parts.append("[amixed]alimiter=limit=0.98,aresample=48000[aout]")
+    else:
+        parts.append("[amain]alimiter=limit=0.98,aresample=48000[aout]")
+
+    cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", *inputs,
            "-filter_complex", ";".join(parts),
            "-map", "[vout]", "-map", "[aout]",
            "-c:v", "libx264", "-preset", project["output"]["preset"],
@@ -753,10 +868,16 @@ def _prepare_fonts(workdir: str, font_family: str | None, font_dir: str | None,
 def render(video: str, project: dict, out_path: str | None = None,
            ffmpeg: str | None = None, font_family: str | None = None,
            font_dir: str | None = None, font_file: str | None = None,
-           progress_cb=None, keep_workdir: bool = False) -> dict:
-    """원본 영상 + 프로젝트를 선택한 비율(9:16·4:5·1:1·16:9)의 MP4로 렌더링한다."""
+           progress_cb=None, keep_workdir: bool = False,
+           bgm: str | None = None) -> dict:
+    """원본 영상 + 프로젝트를 선택한 비율(9:16·4:5·1:1·16:9)의 MP4로 렌더링한다.
+
+    bgm: 배경음 파일 경로(선택). project['bgm'] 의 볼륨·반복 설정으로 원본 오디오와 섞는다.
+    """
     ffmpeg = ffmpeg or find_ffmpeg()
     video = os.path.abspath(video)
+    if bgm:
+        bgm = os.path.abspath(bgm)
     probe = probe_video(video, ffmpeg)
     norm = normalize_project(project, probe)
     total = timeline_duration(norm)
@@ -779,7 +900,8 @@ def render(video: str, project: dict, out_path: str | None = None,
                 fh.write(build_ass(norm["subtitles"], norm["output"]["width"],
                                    norm["output"]["height"], family))
 
-        cmd = build_command(ffmpeg, video, norm, probe, out_path, ass_name, fontsdir_arg)
+        cmd = build_command(ffmpeg, video, norm, probe, out_path, ass_name, fontsdir_arg,
+                            bgm_path=bgm if (bgm and os.path.isfile(bgm)) else None)
         started = time.time()
         proc = subprocess.Popen(cmd, cwd=workdir, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, bufsize=1)
@@ -806,6 +928,8 @@ def render(video: str, project: dict, out_path: str | None = None,
             "fps": norm["output"]["fps"],
             "duration": round(total, 3),
             "segments": len(norm["segments"]),
+            "transitions": sum(1 for t in norm.get("transitions", []) if t["duration"] > 0),
+            "bgm": bool(bgm and os.path.isfile(bgm)),
             "subtitles": len(norm["subtitles"]),
             "font": family,
             "elapsed": round(time.time() - started, 2),
@@ -825,6 +949,70 @@ def load_project(path_or_obj) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# 오디오 추출 (음성 분리)
+# ---------------------------------------------------------------------------
+
+AUDIO_FORMATS = ("m4a", "mp3", "wav")
+
+
+def extract_audio(video: str, out_path: str | None = None, start: float = 0.0,
+                  end: float | None = None, fmt: str = "m4a",
+                  ffmpeg: str | None = None) -> dict:
+    """원본 영상에서 소리만 뽑아 오디오 파일로 저장한다.
+
+    start/end 는 원본 시간(초) 기준 선택 구간이다. end 가 없으면 영상 끝까지.
+    m4a(AAC 192k) · mp3(192k VBR) · wav(PCM 16bit) 를 지원한다.
+    """
+    ffmpeg = ffmpeg or find_ffmpeg()
+    video = os.path.abspath(video)
+    probe = probe_video(video, ffmpeg)
+    if not probe.get("has_audio"):
+        raise RenderError("원본 영상에 오디오 트랙이 없습니다.")
+
+    src_dur = float(probe.get("duration") or 0.0)
+    begin = max(0.0, _num(start, 0.0))
+    finish = src_dur if end is None else min(_num(end, src_dur), src_dur)
+    if finish - begin < 0.05:
+        raise RenderError(f"추출 구간이 올바르지 않습니다 ({begin:.2f}~{finish:.2f}초).")
+
+    fmt = str(fmt or "m4a").lower().lstrip(".")
+    if fmt not in AUDIO_FORMATS:
+        fmt = "m4a"
+    if out_path is None:
+        base = os.path.splitext(os.path.basename(video))[0] or "audio"
+        out_path = os.path.join(os.path.dirname(video), f"{base}_audio.{fmt}")
+    out_path = os.path.abspath(out_path)
+    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+
+    if fmt == "mp3":
+        codec = ["-c:a", "libmp3lame", "-q:a", "2"]
+    elif fmt == "wav":
+        codec = ["-c:a", "pcm_s16le"]
+    else:
+        codec = ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
+
+    cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y",
+           "-ss", f"{begin:.3f}", "-i", video,
+           "-vn", "-sn", "-dn", "-t", f"{finish - begin:.3f}",
+           *codec, "-nostats", "-loglevel", "error", out_path]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0 or not os.path.isfile(out_path):
+        raise RenderError("ffmpeg 오디오 추출 실패 (exit {c})\n{e}".format(
+            c=proc.returncode, e=(proc.stderr or "").strip()[-1200:]))
+
+    return {
+        "ok": True,
+        "out": out_path,
+        "format": fmt,
+        "bytes": os.path.getsize(out_path),
+        "start": round(begin, 3),
+        "end": round(finish, 3),
+        "duration": round(finish - begin, 3),
+        "source": os.path.basename(video),
+    }
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -841,6 +1029,12 @@ def main(argv=None) -> int:
     ap.add_argument("--crf", type=int, help="화질(낮을수록 고화질, 기본 18)")
     ap.add_argument("--preset", help="x264 프리셋 (기본 medium)")
     ap.add_argument("--check", action="store_true", help="ffmpeg/폰트 감지만 수행")
+    ap.add_argument("--bgm", help="BGM(배경음) 파일 경로 (project.json 의 bgm 설정으로 믹싱)")
+    ap.add_argument("--extract-audio", action="store_true", help="오디오만 추출 (렌더 대신)")
+    ap.add_argument("--audio-format", default="m4a", choices=list(AUDIO_FORMATS),
+                    help="추출 오디오 포맷 (기본 m4a)")
+    ap.add_argument("--start", type=float, default=0.0, help="추출 시작 초 (기본 0)")
+    ap.add_argument("--end", type=float, default=None, help="추출 끝 초 (기본 영상 끝)")
     ap.add_argument("--json", action="store_true", help="결과를 JSON으로 출력")
     args = ap.parse_args(argv)
 
@@ -858,9 +1052,24 @@ def main(argv=None) -> int:
         print(json.dumps(info, ensure_ascii=False, indent=2))
         return 0
 
-    if not args.video or not args.project:
+    if not args.video or (not args.project and not args.extract_audio):
         ap.print_help()
         return 2
+
+    if args.extract_audio:
+        try:
+            result = extract_audio(args.video, args.out, args.start, args.end,
+                                   args.audio_format, ffmpeg=ffmpeg)
+        except RenderError as exc:
+            print(f"\n오류: {exc}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print(f"완료: {result['out']}")
+            print(f"  {result['format']} · {result['start']}~{result['end']}초 "
+                  f"({result['duration']}초) · {result['bytes'] / 1024:.0f}KB")
+        return 0
 
     try:
         project = load_project(args.project)
@@ -878,7 +1087,8 @@ def main(argv=None) -> int:
 
         result = render(args.video, project, args.out, ffmpeg=ffmpeg,
                         font_family=args.font_family, font_dir=args.font_dir,
-                        font_file=args.font_file, progress_cb=on_progress)
+                        font_file=args.font_file, progress_cb=on_progress,
+                        bgm=args.bgm)
         sys.stdout.write("\n")
         if args.json:
             print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -887,7 +1097,9 @@ def main(argv=None) -> int:
             print(f"  해상도 {result['width']}x{result['height']}" +
                   (f" ({result['aspect']})" if result.get("aspect") else "") +
                   f" · {result['duration']}초 · {result['bytes'] / 1_048_576:.2f}MB · {result['elapsed']}초 소요")
-            print(f"  구간 {result['segments']}개 · 자막 {result['subtitles']}개 · 폰트 {result['font']}")
+            print(f"  구간 {result['segments']}개 · 자막 {result['subtitles']}개 · 폰트 {result['font']}"
+                  + (f" · 전환 {result['transitions']}개" if result.get("transitions") else "")
+                  + (" · BGM 믹싱" if result.get("bgm") else ""))
         return 0
     except RenderError as exc:
         print(f"\n오류: {exc}", file=sys.stderr)

@@ -6,11 +6,12 @@
 fetch 로 호출할 수 있도록 CORS 를 허용한다.
 
 엔드포인트
-  GET  /health                      상태/ffmpeg/폰트 정보
+  GET  /health                      상태/ffmpeg/폰트/기능 정보
   POST /render                      렌더링
-       - multipart/form-data: video(파일) + project(JSON 문자열)
+       - multipart/form-data: video(파일) + project(JSON 문자열) [+ bgm(파일)]
        - application/json : {"videoPath": "...", "project": {...}}
        - ?async=1 : 즉시 {"job": "..."} 반환 후 진행률 조회
+  POST /extract-audio               오디오만 추출 (multipart: video + project + format)
   GET  /render?job=<id>             진행률/결과 상태
   GET  /render?job=<id>&download=1  완성된 MP4 다운로드
   GET  /                            간단한 사용 안내 페이지
@@ -41,9 +42,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from render import (  # noqa: E402  (같은 폴더 모듈)
     ASPECTS,
+    AUDIO_FORMATS,
     DEFAULT_ASPECT,
     RenderError,
     detect_font,
+    extract_audio,
     ffmpeg_version,
     find_ffmpeg,
     find_ffprobe,
@@ -52,7 +55,7 @@ from render import (  # noqa: E402  (같은 폴더 모듈)
 )
 
 SERVICE = "shorts-editor-renderer"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 HOST_DEFAULT = "127.0.0.1"
 PORT_DEFAULT = 4789
 MAX_UPLOAD_BYTES = 4 * 1024 * 1024 * 1024  # 4GB
@@ -65,6 +68,7 @@ STATE = {
     "font_file": None,
     "started_at": time.time(),
     "renders": 0,
+    "extracts": 0,
 }
 JOBS: dict[str, dict] = {}
 JOBS_LOCK = threading.Lock()
@@ -213,7 +217,8 @@ def _set_job(job_id: str, **kwargs) -> None:
 
 
 def _run_job(job_id: str, video_path: str, project: dict, out_path: str,
-             font_family: str | None, font_dir: str | None, font_file: str | None) -> None:
+             font_family: str | None, font_dir: str | None, font_file: str | None,
+             bgm_path: str | None = None) -> None:
     with RENDER_SLOTS:
         _set_job(job_id, state="running", message="렌더링 중", progress=0.01)
 
@@ -223,7 +228,8 @@ def _run_job(job_id: str, video_path: str, project: dict, out_path: str,
         try:
             result = render(video_path, project, out_path, ffmpeg=STATE["ffmpeg"],
                             font_family=font_family, font_dir=font_dir,
-                            font_file=font_file, progress_cb=on_progress)
+                            font_file=font_file, progress_cb=on_progress,
+                            bgm=bgm_path)
             _set_job(job_id, state="done", progress=1.0, message="완료",
                      result=result, out=out_path)
             with JOBS_LOCK:
@@ -324,10 +330,19 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802
         parsed = urlparse(self.path)
         query = parse_qs(parsed.query)
-        if parsed.path not in ("/render", "/api/render"):
+        route = parsed.path
+        if route in ("/api/render", "/api/extract-audio"):
+            route = route[4:]
+        if route not in ("/render", "/extract-audio"):
             return self._send_json({"ok": False, "error": "not found"}, status=404)
         try:
             ctype = (self.headers.get("Content-Type") or "").lower()
+            if route == "/extract-audio":
+                if not ctype.startswith("multipart/form-data"):
+                    return self._send_json(
+                        {"ok": False, "error": "extract-audio 는 multipart/form-data 만 지원합니다 (video, project, format)."},
+                        status=415)
+                return self._extract_audio_multipart(query)
             if ctype.startswith("application/json"):
                 return self._render_json(query)
             if ctype.startswith("multipart/form-data"):
@@ -355,6 +370,11 @@ class Handler(BaseHTTPRequestHandler):
             "ffmpegVersion": STATE["ffmpeg_version"],
             "ffprobe": STATE.get("ffprobe"),
             "font": {"family": STATE["font_family"], "file": STATE["font_file"]},
+            "features": {
+                "transitions": ["none", "fade", "dissolve", "wipeleft"],
+                "bgm": True,
+                "extractAudio": list(AUDIO_FORMATS),
+            },
             "output": {"width": ASPECTS[DEFAULT_ASPECT][0], "height": ASPECTS[DEFAULT_ASPECT][1],
                        "aspect": DEFAULT_ASPECT, "fps": 30,
                        "aspects": [{"id": k, "width": v[0], "height": v[1]} for k, v in ASPECTS.items()],
@@ -442,17 +462,85 @@ class Handler(BaseHTTPRequestHandler):
             except json.JSONDecodeError as exc:
                 raise RenderError(f"project JSON 해석 실패: {exc}") from exc
             os.remove(body_path)
-            self._start_render(query, video_path, project, original_name, workdir=workdir)
+            bgm_file = files.get("bgm")
+            bgm_path = bgm_file[1] if bgm_file else None
+            self._start_render(query, video_path, project, original_name, workdir=workdir,
+                               bgm_path=bgm_path)
         except Exception:
             shutil.rmtree(workdir, ignore_errors=True)
             raise
+
+    def _extract_audio_multipart(self, query: dict) -> None:
+        """원본 영상에서 오디오만 추출해 바로 돌려준다 (동기).
+        project 가 있으면 첫 구간 시작~마지막 구간 끝을 잘라낸다."""
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
+            raise RenderError("본문이 비었습니다.")
+        if length > MAX_UPLOAD_BYTES:
+            raise RenderError("업로드가 너무 큽니다 (최대 4GB).")
+        ctype = self.headers.get("Content-Type") or ""
+        m = re.search(r'boundary="?([^";]+)"?', ctype)
+        if not m:
+            raise RenderError("multipart boundary 를 찾지 못했습니다.")
+        boundary = m.group(1).encode("latin-1")
+
+        workdir = tempfile.mkdtemp(prefix="shorts_audio_")
+        try:
+            body_path = os.path.join(workdir, "_body.bin")
+            remaining = length
+            with open(body_path, "wb") as fh:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    remaining -= len(chunk)
+            if remaining > 0:
+                raise RenderError("업로드가 중간에 끊겼습니다. 다시 시도해 주세요.")
+            parsed = parse_multipart_file(body_path, boundary, workdir)
+            files, fields = parsed["files"], parsed["fields"]
+            if "video" not in files:
+                raise RenderError("video 파일 필드가 필요합니다.")
+            original_name, video_path = files["video"]
+            os.remove(body_path)
+
+            fmt = str(fields.get("format") or (query.get("format") or ["m4a"])[0]).lower()
+            start, end = 0.0, None
+            project_raw = fields.get("project") or fields.get("projectJson")
+            if project_raw:
+                try:
+                    project = json.loads(project_raw)
+                except json.JSONDecodeError as exc:
+                    raise RenderError(f"project JSON 해석 실패: {exc}") from exc
+                segs = [s for s in (project.get("segments") or []) if isinstance(s, dict)]
+                if segs:
+                    start = min(float(s.get("start") or 0) for s in segs)
+                    last = max(float(s.get("end") or 0) for s in segs)
+                    end = last if last > start else None
+
+            out_path = os.path.join(workdir, f"audio.{'mp3' if fmt == 'mp3' else 'm4a'}")
+            result = extract_audio(video_path, out_path, start, end, fmt, ffmpeg=STATE["ffmpeg"])
+            with JOBS_LOCK:
+                STATE["extracts"] = STATE.get("extracts", 0) + 1
+            ctype_out = "audio/mpeg" if result["format"] == "mp3" else "audio/mp4"
+            with open(out_path, "rb") as fh:
+                data = fh.read()
+            name = f"{os.path.splitext(os.path.basename(original_name))[0] or 'audio'}_audio.{result['format']}"
+            self._send_bytes(data, ctype_out, filename=name, extra={
+                "X-Audio-Info": json.dumps({k: result.get(k) for k in
+                                            ("format", "start", "end", "duration", "bytes")},
+                                           ensure_ascii=False),
+            })
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
 
     def _read_body(self):
         return self.rfile
 
 
     def _start_render(self, query: dict, video_path: str, project: dict,
-                      original_name: str, workdir: str | None = None) -> None:
+                      original_name: str, workdir: str | None = None,
+                      bgm_path: str | None = None) -> None:
         base = os.path.splitext(os.path.basename(original_name))[0] or "shorts"
         out_dir = workdir or tempfile.mkdtemp(prefix="shorts_out_")
         out_path = os.path.join(out_dir, f"{base}_shorts.mp4")
@@ -467,7 +555,8 @@ class Handler(BaseHTTPRequestHandler):
                 JOBS[job_id].update({"out": out_path, "workdir": out_dir})
             thread = threading.Thread(
                 target=_run_job,
-                args=(job_id, video_path, project, out_path, font_family, font_dir, font_file),
+                args=(job_id, video_path, project, out_path, font_family, font_dir, font_file,
+                      bgm_path),
                 daemon=True)
             thread.start()
             return self._send_json({"ok": True, "job": job_id, "state": "queued",
@@ -477,7 +566,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 result = render(video_path, project, out_path, ffmpeg=STATE["ffmpeg"],
                                 font_family=font_family, font_dir=font_dir,
-                                font_file=font_file)
+                                font_file=font_file, bgm=bgm_path)
                 with JOBS_LOCK:
                     STATE["renders"] += 1
             finally:
@@ -499,8 +588,9 @@ border-radius:6px}a{color:#7cd8ff}h1{font-size:22px}li{margin:4px 0}</style>
 <p>이 서버는 이 컴퓨터(127.0.0.1)에서만 열려 있습니다.</p>
 <ul>
 <li><code>GET /health</code> — 상태 확인</li>
-<li><code>POST /render</code> — multipart(video, project) 또는 JSON(videoPath, project)<br>
-project.json 의 <code>aspect</code>(9:16·4:5·1:1·16:9)에 맞는 해상도로 렌더링합니다.</li>
+<li><code>POST /render</code> — multipart(video, project[, bgm]) 또는 JSON(videoPath, project)<br>
+project.json 의 <code>aspect</code>(9:16·4:5·1:1·16:9)·<code>transitions</code>·<code>bgm</code> 대로 렌더링합니다.</li>
+<li><code>POST /extract-audio</code> — multipart(video, project, format=m4a|mp3) → 오디오만 추출</li>
 <li><code>GET /render?job=ID</code> — 진행률, <code>&amp;download=1</code> — 결과 다운로드</li>
 </ul>
 <p>웹 편집기를 열고 상단 배지가 <b>FFmpeg 연결됨</b>으로 바뀌는지 확인하세요.</p>

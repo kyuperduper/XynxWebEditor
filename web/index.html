@@ -119,16 +119,40 @@
         <button id="btnAddCut" class="btn ghost small" type="button">＋ 컷 구간 추가</button>
         <button id="btnResetCuts" class="btn ghost small" type="button">구간 초기화</button>
       </div>
-      <p class="hint">구간은 <b>원본 시간</b> 기준, 배속을 바꾸면 결과 길이가 달라집니다.</p>
+      <p class="hint">구간은 <b>원본 시간</b> 기준, 배속을 바꾸면 결과 길이가 달라집니다. 구간 사이 <b>전환 효과</b>는 결과 타임라인에서 두 구간이 겹치며 재생됩니다.</p>
     </section>
 
     <section class="card">
       <h2>오디오</h2>
       <div class="field">
-        <div class="field-head"><label for="volume">볼륨</label><output id="volVal">100%</output></div>
+        <div class="field-head"><label for="volume">원본 볼륨</label><output id="volVal">100%</output></div>
         <input type="range" id="volume" min="0" max="100" step="1" value="100">
       </div>
-      <label class="switch"><input type="checkbox" id="mute"><span>음소거</span></label>
+      <label class="switch"><input type="checkbox" id="mute"><span>원본 음소거</span></label>
+
+      <div class="sub-block">
+        <div class="sub-head">🎵 오디오만 추출</div>
+        <div class="row gap6">
+          <button id="btnExtractWeb" class="btn ghost small" type="button" title="이 브라우저에서 선택 구간을 WAV 로 추출">WAV (웹)</button>
+          <button id="btnExtractLocal" class="btn ghost small" type="button" title="FFmpeg 엔진에서 고음질 M4A 로 추출">M4A (FFmpeg)</button>
+        </div>
+        <p class="hint">첫 구간 시작 ~ 마지막 구간 끝 범위를 추출합니다.</p>
+      </div>
+
+      <div class="sub-block">
+        <div class="sub-head">🎚 BGM (배경음)</div>
+        <div class="bgm-info" id="bgmInfo">BGM 없음 — 🎵 BGM 선택으로 추가</div>
+        <div class="row gap6">
+          <button id="btnPickBgm" class="btn ghost small" type="button">🎵 BGM 선택</button>
+          <button id="btnClearBgm" class="btn ghost small" type="button" disabled>제거</button>
+        </div>
+        <div class="field">
+          <div class="field-head"><label for="bgmVolume">BGM 볼륨</label><output id="bgmVolVal">35%</output></div>
+          <input type="range" id="bgmVolume" min="0" max="100" step="1" value="35">
+        </div>
+        <label class="switch"><input type="checkbox" id="bgmLoop" checked><span>BGM 반복</span></label>
+        <p class="hint">BGM 은 원본 소리와 <b>섞여서</b> 프리뷰·내보내기에 반영되고, 이 기기에 자동 저장됩니다.</p>
+      </div>
     </section>
   </aside>
 
@@ -252,6 +276,7 @@
 
 <input type="file" id="fileVideo" accept="video/*,.mp4,.mov,.webm,.mkv,.m4v" hidden>
 <input type="file" id="fileProject" accept="application/json,.json" hidden>
+<input type="file" id="fileBgm" accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg,.flac" hidden>
 
 <div class="toast-wrap" id="toastWrap"></div>
 
@@ -289,6 +314,7 @@
 
 <script src="js/state.js"></script>
 <script src="js/storage.js"></script>
+<script src="js/audio.js"></script>
 <script src="js/render-core.js"></script>
 <script src="js/player.js"></script>
 <script src="js/export.js"></script>

@@ -9,7 +9,7 @@
    ============================================================ */
 'use strict';
 
-const CACHE_NAME = 'xynx-studio-shell-v1';
+const CACHE_NAME = 'xynx-studio-shell-v2';
 const SHELL = [
   './',
   './index.html',
@@ -17,6 +17,7 @@ const SHELL = [
   './css/style.css',
   './js/state.js',
   './js/storage.js',
+  './js/audio.js',
   './js/render-core.js',
   './js/player.js',
   './js/export.js',
@@ -32,7 +33,7 @@ const SHELL = [
 ];
 
 /* 이 경로들은 API 이므로 절대 캐시하지 않는다 */
-const API_PATHS = [/\/health(\/|$|\?)/, /\/render(\/|$|\?)/, /\/jobs?(\/|$|\?)/];
+const API_PATHS = [/\/health(\/|$|\?)/, /\/render(\/|$|\?)/, /\/extract-audio(\/|$|\?)/, /\/jobs?(\/|$|\?)/];
 
 self.addEventListener('install', (event) => {
   event.waitUntil((async () => {

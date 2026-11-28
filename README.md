@@ -13,9 +13,9 @@ shorts-editor/
 │   ├── sw.js                 서비스 워커 (정적 셸 Network-First)
 │   ├── icons/                아이콘 192·512·maskable·apple-touch·SVG
 │   ├── css/style.css
-│   └── js/ state · storage · render-core · player · export · ui · main · pwa
+│   └── js/ state · storage · audio · render-core · player · export · ui · main · pwa
 ├── local/               로컬·원격 FFmpeg 렌더러
-│   ├── server.py        127.0.0.1:4789 HTTP 서버 (/health, /render)
+│   ├── server.py        127.0.0.1:4789 HTTP 서버 (/health, /render, /extract-audio)
 │   ├── render.py        CLI 렌더러 (python3 render.py --video … )
 │   ├── setup-tx2.sh     Jetson TX2 + Tailscale 원클릭 세팅 스크립트
 │   └── README.md        Mac / Windows / TX2 실행법
@@ -95,15 +95,40 @@ systemd 서비스 등록 + `tailscale serve --bg 4789` + `/health` 확인까지 
 | 프리뷰 | 선택 비율 캔버스(1080×1920 / 1080×1350 / 1080×1080 / 1920×1080), 커버 크롭, 줌 1.0~3.0×, X/Y 위치 |
 | 안전영역 | 비율별 여백 가이드 토글 (9:16은 쇼츠 UI: 상단 150 · 하단 420 · 우측 180 · 좌측 48px, 4:5·1:1·16:9는 그 비율에 맞는 여백) |
 | 구간 | 트림 시작/끝, 멀티 컷 구간 추가·삭제, 구간별 배속 0.5~2.0× |
-| 오디오 | 볼륨 0~100%, 음소거 |
+| 트랜지션 | 구간 사이 전환 효과 — 없음 / 페이드(검정 경유) / 디졸브 / 와이프←, 길이 0.2~1.0초. 짧은 구간은 자동 클램프. 결과 타임라인에서 두 구간이 그 길이만큼 **겹쳐** 재생 |
+| 오디오 | 원본 볼륨 0~100%, 음소거 |
+| 음성 분리 | **오디오만 추출** — 선택 구간(첫 구간 시작~마지막 구간 끝)을 웹에서 WAV, FFmpeg 엔진에서 M4A(192k) 로 저장 |
+| BGM | MP3/WAV/M4A 선택 → 원본과 **믹싱**, 볼륨 0~100%, 반복 토글, 이 기기에 자동 저장(IndexedDB) |
 | 자막 | 시작/끝 시간, 텍스트(여러 줄), 위치(상/중/하), 크기 24~140px, 글자색, 굵게, 배경(반투명 박스 / 외곽선 / 없음), 실시간 프리뷰 |
-| 타임라인 | 결과 타임라인 기준 눈금·구간 블록·자막 블록·재생헤드, 클릭/드래그 이동 |
-| 내보내기 ① | **브라우저 내보내기** — Canvas + MediaRecorder (MP4 지원 시 MP4, 아니면 WebM), 진행률 표시 후 다운로드 |
+| 타임라인 | 결과 타임라인 기준 눈금·구간 블록·자막 블록·**전환 구간 표시**·재생헤드, 클릭/드래그 이동 |
+| 내보내기 ① | **브라우저 내보내기** — Canvas + MediaRecorder (MP4 지원 시 MP4, 아니면 WebM), 진행률 표시 후 다운로드. 원본+BGM 은 WebAudio 로 믹싱 |
 | 내보내기 ② | **FFmpeg 엔진** — 엔진 자동 감지 배지, 주소 설정(로컬/원격 Tailscale), 진행률 폴링, 선택 비율 H.264/AAC MP4 |
 | 내보내기 ③ | **project.json 저장/불러오기** — 편집 내역을 파일로 보관, CLI 렌더에 그대로 사용 |
-| 상태 보존 | IndexedDB 자동 저장 — 원본 영상(Blob) · 비율 · 크롭 · 트림/배속 · 오디오 · 자막 · 엔진 주소 → 새로고침/재실행 시 프리뷰까지 복원, 초기화 버튼 |
+| 상태 보존 | IndexedDB 자동 저장 — 원본 영상(Blob) · BGM 파일(Blob) · 비율 · 크롭 · 트림/배속 · 트랜지션 · 오디오 · 자막 · 엔진 주소 → 새로고침/재실행 시 프리뷰까지 복원, 초기화 버튼 |
 | PWA | 설치 가능(standalone) · 다크 테마 매니페스트 · 192/512/maskable 아이콘 · 서비스 워커 오프라인 셸 캐시 |
 | UI | 다크 테마, 한국어, 3단(편집/프리뷰/자막) 레이아웃 → 760px 이하 모바일 단일 컬럼 |
+
+### 트랜지션 · BGM · 오디오 추출
+
+**전환 효과** — 구간 카드 사이의 `↕ 전환 효과` 에서 고릅니다(없음/페이드/디졸브/와이프←).
+길이는 0.2~1.0초이고, 두 구간 중 짧은 쪽의 절반을 넘으면 자동으로 줄어듭니다.
+전환 길이만큼 두 구간이 겹치므로 **결과 길이가 그만큼 짧아집니다**(예: 3초+3초, 디졸브 0.5초 → 5.5초).
+
+- 프리뷰: 두 번째 `<video>` 가 들어오는 컷을 동시에 재생하고 Canvas 가 두 프레임을 섞습니다.
+- FFmpeg: `xfade`(디졸브/와이프left/페이드=fadeblack) + `acrossfade` 로 같은 결과를 렌더합니다.
+
+**BGM** — `오디오 → BGM → 🎵 BGM 선택` 으로 MP3/WAV/M4A 를 고르면 바로 원본 소리와 섞입니다.
+볼륨 슬라이더·반복 토글로 조절하고, 파일은 이 기기(IndexedDB)에 자동 저장됩니다.
+브라우저 내보내기는 WebAudio 로 원본+BGM 을 믹싱하고, FFmpeg 렌더는 `amix` 로 섞습니다.
+
+**오디오만 추출(음성 분리)** — `🎵 오디오만 추출` 에서
+`WAV (웹)` 은 브라우저에서 바로(WebAudio), `M4A (FFmpeg)` 는 엔진에서 192k AAC 로 뽑습니다.
+범위는 첫 구간 시작 ~ 마지막 구간 끝입니다(원본 그대로, 배속·컷 미적용).
+
+```bash
+# 엔진이 없어도 CLI 로 오디오만 추출할 수 있습니다
+python3 local/render.py --video clip.mp4 --extract-audio --audio-format m4a --out voice.m4a
+```
 
 ### 내보내기 방식 비교
 
@@ -135,7 +160,9 @@ systemd 서비스 등록 + `tailscale serve --bg 4789` + `/health` 확인까지 
     { "start": 0.5, "end": 3.0, "speed": 1 },
     { "start": 4.0, "end": 5.5, "speed": 0.5 }
   ],
+  "transitions": [ { "type": "dissolve", "duration": 0.5 } ],
   "audio":   { "volume": 0.8, "muted": false },
+  "bgm":     { "volume": 0.35, "loop": true, "muted": false, "name": "bgm.mp3" },
   "subtitles": [
     { "start": 0.3, "end": 2.2, "text": "첫 번째 자막", "position": "bottom",
       "fontSize": 72, "color": "#FFFFFF", "bold": true,
@@ -145,7 +172,13 @@ systemd 서비스 등록 + `tailscale serve --bg 4789` + `/health` 확인까지 
 ```
 
 - `segments[].start/end` 는 **원본 영상 시간(초)**, `speed` 는 배속입니다.
-  결과 길이 = Σ `(end − start) / speed`.
+  결과 길이 = Σ `(end − start) / speed` − Σ `transitions[].duration`.
+- `transitions[i]` 는 **구간 i 와 i+1 사이**의 전환입니다(길이 = 구간 수 − 1).
+  `type` 은 `none · fade · dissolve · wipeleft`, `duration` 은 0.1~1.0초이며
+  두 구간 중 짧은 쪽의 절반을 넘지 않게 자동으로 줄어듭니다.
+  전환 길이만큼 두 구간이 겹치므로 **결과 길이가 그만큼 짧아집니다**(웹·FFmpeg 동일 규칙).
+- `bgm` 은 BGM 파일 자체가 아니라 **설정**입니다. 파일은 웹에서만(IndexedDB/메모리) 다루고,
+  FFmpeg 렌더에서는 `bgm` 파일을 따로 업로드해 `project.bgm` 의 볼륨·반복으로 믹싱합니다.
 - `subtitles[].start/end` 는 **결과(출력) 시간** 입니다. 컷으로 잘린 구간은 결과에서 빠지므로
   자막은 항상 "완성된 영상에서 보이는 시간" 기준입니다.
 - `crop.panX/panY` 는 −1~1 (0 = 중앙, ±1 = 끝까지 이동), `zoom` 은 1 이상.
@@ -157,7 +190,7 @@ systemd 서비스 등록 + `tailscale serve --bg 4789` + `/health` 확인까지 
 `tests/e2e_web.py` 로 실제 Chromium을 띄워 확인했고, 터미널에서도 CLI/서버를 직접 실행했습니다.
 
 ```
-통과 105 / 실패 0
+통과 138 / 실패 0
 ```
 
 | 검증 | 결과 |
@@ -176,7 +209,16 @@ systemd 서비스 등록 + `tailscale serve --bg 4789` + `/health` 확인까지 
 | 웹: project.json 저장 → 구조 검증 → 다시 불러오기 | 구간/자막/길이/비율(`aspect` 9:16) 복원 |
 | 웹: FFmpeg 엔진 자동 감지 → 렌더 → 다운로드 | `FFmpeg 연결됨`, 1080×1920 · 9.0초 · 2.74MB |
 | 웹: 16:9로 바꿔 FFmpeg 렌더 | `clip_landscape_16x9.mp4` · 1920×1080 |
-| 웹: 브라우저 내보내기(MediaRecorder) | MP4 2.9MB, 비디오 트랙 확인 |
+| 웹: 브라우저 내보내기(MediaRecorder) | MP4 3.8MB, 비디오 트랙 확인 |
+| 웹: 전환 효과 (페이드) | 전환 0.5초 → 결과 길이 6.0 → 5.5초, 전환 중간 캔버스 평균 밝기 1 (검정 경유 확인) |
+| 웹: 전환 효과 (디졸브·와이프) | 디졸브 중간 프레임이 들어오는 컷과 섞임(픽셀 5.7% 변화), 와이프 좌/우 영역이 다른 컷 |
+| 웹: BGM 추가·볼륨·반복 | `bgm_loop.m4a` 표시, 볼륨 70%, 반복 토글, IndexedDB 자동 저장(25KB) |
+| 웹: 오디오만 추출 (WAV) | `clip_landscape_audio.wav` 0.50MB · 6.00초 · 1ch · 44100Hz |
+| 웹: 오디오만 추출 (FFmpeg M4A) | `clip_landscape_audio.m4a` 94KB · 6.0초 · AAC |
+| 웹: FFmpeg 렌더 (와이프 + BGM) | 1080×1920 · 5.5초 · BGM 660Hz 성분이 440Hz 대비 0.70 (설정 0.7) |
+| 웹: FFmpeg 렌더 (페이드) | 1080×1920 · 5.5초 · 오디오 트랙 확인 |
+| 웹: 브라우저 내보내기 (BGM 믹싱) | 오디오 트랙 + 660Hz 성분 확인 (WebAudio amix) |
+| 웹: 새로고침 복원 (전환 · BGM) | 전환 `fade 0.5`, BGM 이름·볼륨 0.7·파일까지 복원, 결과 길이 5.5초 |
 | 웹: 모바일 390×844 | 가로 스크롤 없음, 프리뷰 정상 |
 | 웹: project.json 먼저 열고 영상을 나중에 선택 | 편집 내용 유지(구간 2개·자막 2개·9초) |
 | 웹: PWA 자산 | `manifest.webmanifest` 200 (name/short_name `XynxWebEditor`, standalone, 다크 테마), 아이콘 192·512 PNG 실측, `sw.js` 200, 서비스 워커 등록·활성(scope `/`) |
@@ -211,6 +253,9 @@ systemd 서비스 등록 + `tailscale serve --bg 4789` + `/health` 확인까지 
 | `19-모바일-엔진-설정.png` | 모바일 엔진 설정 팝오버 |
 | `20-engine-쿼리-적용.png` | `?engine=` 주소 적용 |
 | `21-오프라인-실행.png` | 서비스 워커 캐시로 오프라인 실행 |
+| `22-전환-설정.png` | 구간 사이 전환 효과(디졸브 0.5초) + 타임라인 전환 표시 |
+| `23-디졸브-미리보기.png` | 디졸브 중간 — 두 컷이 겹쳐 그려진 프리뷰 |
+| `24-BGM-믹싱설정.png` | BGM 선택·볼륨·반복 + 오디오만 추출 버튼 |
 
 ---
 
@@ -227,6 +272,15 @@ python3 local/render.py --video tests/media/clip_landscape.mp4 \
                         --project tests/sample-project.json \
                         --out tests/out/render_cli.mp4
 
+# CLI 렌더 (전환 + BGM)
+python3 local/render.py --video tests/media/clip_landscape.mp4 \
+                        --project tests/out/project-trans-bgm.json \
+                        --out tests/out/render_trans_bgm.mp4 --bgm tests/media/bgm_loop.m4a
+
+# CLI 오디오만 추출 (음성 분리)
+python3 local/render.py --video tests/media/clip_landscape.mp4 \
+                        --extract-audio --audio-format m4a --out tests/out/audio.m4a
+
 # 브라우저 E2E (playwright + chromium 설치 필요)
 pip install playwright pillow && python3 -m playwright install chromium
 python3 tests/e2e_web.py
@@ -242,6 +296,12 @@ python3 tests/make_icons.py
 - **브라우저 재생 가능한 형식만** 불러올 수 있습니다(H.264 MP4 / WebM 권장). HEVC·ProRes 등은
   로컬 엔진의 `render.py`(영상 경로 직접 입력)로만 렌더할 수 있습니다.
 - 브라우저 내보내기는 **실시간 녹화**라 길이만큼 시간이 걸리고, 백그라운드 탭에서는 느려질 수 있습니다.
+- 트랜지션 프리뷰는 두 번째 `<video>` 로 들어오는 컷을 동시에 재생해 합성합니다. 그래서 프리뷰는
+  실시간 재생이 기준이고, 프레임 단위로 정확한 결과는 **FFmpeg 렌더**(`xfade`/`acrossfade`)를 쓰세요.
+- 브라우저 내보내기의 오디오는 원본 + BGM 을 WebAudio 로 섞습니다(전환 중 들어오는 컷의 소리는
+  원본 트랙에서 그대로 이어집니다). 정확한 오디오 크로스페이드는 FFmpeg 렌더가 담당합니다.
+- BGM 은 파일 자체를 IndexedDB 에 저장하므로 아주 긴 음원은 저장 공간을 많이 씁니다.
+- 오디오 추출은 **첫 구간 시작 ~ 마지막 구간 끝** 범위의 원본 소리를 그대로 뽑습니다(배속·컷 편집 미적용).
 - 로컬 엔진은 `127.0.0.1` 에만 열립니다. 같은 컴퓨터의 다른 페이지도 호출할 수 있으므로
   공용 PC에서는 쓰지 않을 때 서버를 종료하세요.
 - 자막 폰트는 시스템의 한글 폰트를 자동 선택합니다. 원하는 폰트가 없으면

@@ -13,6 +13,9 @@
   const app = {
     project: S.createProject(),
     video: null,
+    overlayVideo: null,        /* 트랜지션: 들어오는 컷을 미리 재생하는 두 번째 video */
+    bgm: null,                 /* SE.audio.BgmController */
+    bgmFile: null,
     file: null,
     objectUrl: null,
     player: null,
@@ -145,7 +148,10 @@
     const canvas = $('preview');
     const ctx = canvas.getContext('2d', { alpha: false });
     const t = app.player ? app.player.currentTime() : 0;
-    R.drawFrame(ctx, app.video, app.project, t, { guides: $('safeZone').checked });
+    R.drawFrame(ctx, app.video, app.project, t, {
+      guides: $('safeZone').checked,
+      overlayVideo: app.overlayVideo,
+    });
   }
 
   /* ---------------------------------------------------------------- 영상 */
@@ -166,6 +172,11 @@
     app.objectUrl = URL.createObjectURL(file);
     app.video.src = app.objectUrl;
     app.video.load();
+    /* 트랜지션용 두 번째 요소도 같은 원본을 연다 */
+    if (app.overlayVideo) {
+      app.overlayVideo.src = app.objectUrl;
+      app.overlayVideo.load();
+    }
 
     /* 원본을 이 기기에 보존: 새로고침하면 프리뷰까지 그대로 돌아온다.
        다른 영상을 고르면 같은 키를 덮어써 자동으로 교체된다. */
@@ -191,6 +202,7 @@
         app.project.subtitles = [];
         app.selectedSub = null;
       }
+      S.syncTransitions(app.project);
       app.player.segIndex = 0;
       app.player.seek(0);
       app.player.pause();
@@ -257,6 +269,10 @@
            ${app.project.segments.length > 1 ? `<button class="btn danger tiny" data-act="del" data-i="${i}">삭제</button>` : ''}
          </div>`;
       list.appendChild(item);
+
+      /* 구간 사이 전환(트랜지션) — 마지막 구간 뒤에는 없음 */
+      const nextSeg = app.project.segments[i + 1];
+      if (nextSeg) list.appendChild(renderTransitionRow(i, seg, nextSeg));
     });
 
     const first = app.project.segments[0];
@@ -265,6 +281,72 @@
     if (last) $('trimEnd').value = last.end.toFixed(1);
     syncMediaInfo();
     renderTimeline();
+  }
+
+  /* 구간 i 와 i+1 사이의 전환 효과 UI */
+  function renderTransitionRow(i, segA, segB) {
+    const tr = (app.project.transitions || [])[i] || S.DEFAULT_TRANSITION;
+    const eff = S.transitionDuration(segA, segB, tr);
+    const on = tr.type !== 'none';
+    const row = document.createElement('div');
+    row.className = 'cut-trans' + (on ? ' on' : '');
+    row.dataset.gap = String(i);
+    row.innerHTML =
+      `<div class="cut-trans-head">
+         <span class="cut-trans-label">↕ 전환 효과</span>
+         <select data-tr="type" data-i="${i}" aria-label="전환 효과">
+           ${S.TRANSITION_TYPES.map(t =>
+             `<option value="${t}"${tr.type === t ? ' selected' : ''}>${S.transitionLabel(t)}</option>`).join('')}
+         </select>
+       </div>
+       <div class="cut-trans-dur" ${on ? '' : 'hidden'}>
+         <input type="range" min="0.2" max="1" step="0.1" value="${Number(tr.duration).toFixed(1)}"
+                data-tr="duration" data-i="${i}" aria-label="전환 길이">
+         <output class="tr-dur" title="${eff > 0 && Math.abs(eff - tr.duration) > 0.001 ? '구간이 짧아 ' + eff + '초로 줄였습니다' : '전환 길이'}">${(eff > 0 ? eff : tr.duration).toFixed(2)}초</output>
+       </div>`;
+    return row;
+  }
+
+  /* 전환 효과 변경 */
+  function updateTransition(i, key, value) {
+    const segs = app.project.segments;
+    if (!segs[i] || !segs[i + 1]) return;
+    const tr = (app.project.transitions || [])[i] || { ...S.DEFAULT_TRANSITION };
+    if (key === 'type') {
+      tr.type = S.TRANSITION_TYPES.includes(value) ? value : 'none';
+    } else if (key === 'duration') {
+      tr.duration = S.clamp(S.num(value, 0.5), S.TRANSITION_MIN, S.TRANSITION_MAX);
+    }
+    app.project.transitions[i] = S.normalizeTransition(tr, segs[i], segs[i + 1]);
+    if (Math.abs(app.player.currentTime() - S.duration(app.project)) < 0.06) {
+      app.player.seek(Math.max(0, S.duration(app.project) - 0.02));
+    }
+    /* 목록을 다시 그리면 드래그 중인 슬라이더가 사라지므로 해당 행만 갱신한다 */
+    updateTransitionUI(i);
+    syncMediaInfo();
+    renderTimeline();
+    requestDraw();
+    markDirty();
+  }
+
+  function updateTransitionUI(i) {
+    const row = document.querySelector(`.cut-trans[data-gap="${i}"]`);
+    if (!row) return;
+    const segA = app.project.segments[i];
+    const segB = app.project.segments[i + 1];
+    const tr = (app.project.transitions || [])[i];
+    if (!segA || !segB || !tr) return;
+    const eff = S.transitionDuration(segA, segB, tr);
+    const on = tr.type !== 'none';
+    row.classList.toggle('on', on);
+    const durBox = row.querySelector('.cut-trans-dur');
+    if (durBox) durBox.hidden = !on;
+    const out = row.querySelector('.tr-dur');
+    if (out) {
+      out.textContent = (eff > 0 ? eff : Number(tr.duration)).toFixed(2) + '초';
+      out.title = eff > 0 && Math.abs(eff - tr.duration) > 0.001
+        ? `구간이 짧아 ${eff}초로 줄였습니다` : '전환 길이';
+    }
   }
 
   function updateSegment(i, key, value) {
@@ -470,6 +552,7 @@
 
     /* 구간 블록 */
     let acc = 0;
+    const tl = S.timeline(app.project);
     app.project.segments.forEach((seg, i) => {
       const d = S.segmentDuration(seg);
       const block = document.createElement('div');
@@ -480,6 +563,18 @@
       block.title = `구간 ${i + 1}: ${seg.start.toFixed(2)}s → ${seg.end.toFixed(2)}s (${seg.speed}×)`;
       segLane.appendChild(block);
       acc += d;
+    });
+
+    /* 전환 효과 구간 (두 구간이 겹치는 자리) */
+    tl.items.forEach((it, i) => {
+      if (i === 0 || !it.tdIn) return;
+      const tr = (app.project.transitions || [])[i - 1] || S.DEFAULT_TRANSITION;
+      const mark = document.createElement('div');
+      mark.className = 'tl-trans';
+      mark.style.left = ((it.outStart) / total * 100) + '%';
+      mark.style.width = Math.max(0.5, it.tdIn / total * 100) + '%';
+      mark.title = `전환 ${S.transitionLabel(tr.type)} ${it.tdIn.toFixed(2)}초`;
+      segLane.appendChild(mark);
     });
 
     /* 자막 블록 */
@@ -524,6 +619,8 @@
 
   /* ---------------------------------------------------------------- 동기화 */
   function syncAll() {
+    /* 구간이 늘거나 줄면 트랜지션 배열 길이도 맞춘다 (인덱스 순서 유지) */
+    S.syncTransitions(app.project);
     syncMediaInfo();
     renderSegments();
     renderSubtitles();
@@ -542,7 +639,59 @@
     $('volume').value = Math.round(app.project.audio.volume * 100);
     $('volVal').textContent = Math.round(app.project.audio.volume * 100) + '%';
     $('mute').checked = app.project.audio.muted;
+    if ($('bgmVolume')) {
+      $('bgmVolume').value = Math.round(app.project.bgm.volume * 100);
+      $('bgmVolVal').textContent = Math.round(app.project.bgm.volume * 100) + '%';
+      $('bgmLoop').checked = app.project.bgm.loop !== false;
+    }
+    if (app.bgm) app.bgm.apply(app.project);
+    renderBgmInfo();
     markDirty();
+  }
+
+  /* ---------------------------------------------------------------- BGM */
+  function renderBgmInfo() {
+    const el = $('bgmInfo');
+    if (!el) return;
+    const on = !!(app.bgm && app.bgm.active);
+    const dur = app.bgm && app.bgm.duration ? ' · ' + S.fmtTime(app.bgm.duration) : '';
+    el.textContent = on
+      ? `${app.bgm.name || 'BGM'}${dur}`
+      : (app.project.bgm.name ? `${app.project.bgm.name} (파일 다시 선택 필요)` : 'BGM 없음 — 🎵 BGM 선택으로 추가');
+    el.classList.toggle('on', on);
+    const btn = $('btnClearBgm');
+    if (btn) btn.disabled = !on;
+  }
+
+  function setBgmFile(file, opts) {
+    opts = opts || {};
+    if (!file) return;
+    const fname = file.name || 'bgm.mp3';
+    const okType = /^audio\//.test(file.type || '') || /\.(mp3|wav|m4a|aac|ogg|flac|opus|weba)$/i.test(fname);
+    if (!okType) {
+      toast('오디오 파일이 아닙니다: ' + fname, 'err');
+      return;
+    }
+    app.bgmFile = file;
+    app.bgm.load(file);
+    app.project.bgm.name = fname;
+    app.bgm.apply(app.project);
+    if (SE.storage) SE.storage.saveBgm(file).catch(() => {});
+    renderBgmInfo();
+    if (app.player && app.player.playing) app.bgm.syncTo(app.player.currentTime(), true);
+    markDirty();
+    if (!opts.silent) toast('BGM 을 추가했습니다: ' + fname, 'ok');
+  }
+
+  function clearBgmFile(opts) {
+    opts = opts || {};
+    app.bgmFile = null;
+    if (app.bgm) app.bgm.clear();
+    app.project.bgm.name = '';
+    if (SE.storage) SE.storage.clearBgm();
+    renderBgmInfo();
+    markDirty();
+    if (!opts.silent) toast('BGM 을 뺐습니다.');
   }
 
   /* ---------------------------------------------------------------- 엔진 상태 */
@@ -679,7 +828,10 @@
       if (isLocal) {
         const eng = app.engine.ok ? app.engine : await refreshEngine(true);
         if (!eng.ok) throw new Error('FFmpeg 렌더 엔진에 연결할 수 없습니다. 상단 배지를 눌러 주소를 확인하세요.');
-        result = await X.renderLocal({ file: app.file, project: app.project, onProgress, signal: app.abortCtrl.signal });
+        result = await X.renderLocal({
+          file: app.file, project: app.project, onProgress,
+          signal: app.abortCtrl.signal, bgmFile: app.bgmFile,
+        });
       } else {
         app.player.pause();
         result = await X.exportBrowser({ video: app.video, project: app.project, player: app.player, onProgress, signal: app.abortCtrl.signal });
@@ -698,6 +850,62 @@
       toast(aborted ? '내보내기를 취소했습니다.' : '오류: ' + err.message, aborted ? '' : 'err', 5000);
       closeModal();
       if (!aborted && kind === 'local') refreshEngine(false);
+    } finally {
+      setBusy(false);
+      app.abortCtrl = null;
+    }
+  }
+
+  /* ---------------------------------------------------------------- 오디오 추출 */
+  /* 선택 구간 = 첫 구간 시작 ~ 마지막 구간 끝 (멀티 컷이면 그 전체 범위) */
+  function selectedRange() {
+    const segs = app.project.segments;
+    if (!segs.length) return null;
+    let start = Infinity, end = 0;
+    segs.forEach(s => { start = Math.min(start, s.start); end = Math.max(end, s.end); });
+    if (!(end > start)) return null;
+    return { start, end, duration: end - start };
+  }
+
+  async function runExtractAudio(kind) {
+    if (app.exporting) return;
+    if (!app.file) { toast('먼저 영상을 불러오세요.', 'err'); return; }
+    const range = selectedRange();
+    if (!range) { toast('추출할 구간이 없습니다.', 'err'); return; }
+
+    const isLocal = kind === 'local';
+    app.abortCtrl = new AbortController();
+    setBusy(true);
+    openModal(isLocal ? 'FFmpeg 오디오 추출' : '브라우저 오디오 추출',
+      isLocal ? '원본에서 오디오를 M4A 로 추출합니다…'
+              : `브라우저에서 ${range.start.toFixed(1)}~${range.end.toFixed(1)}초를 WAV 로 디코딩합니다…`);
+    setStatus(isLocal ? '오디오 추출 중…' : '오디오 디코딩 중…');
+    setProgress(0.15);
+
+    try {
+      let result;
+      if (isLocal) {
+        const eng = app.engine.ok ? app.engine : await refreshEngine(true);
+        if (!eng.ok) throw new Error('FFmpeg 엔진에 연결할 수 없습니다. 상단 배지를 눌러 주소를 확인하세요.');
+        result = await X.extractAudioLocal({
+          file: app.file, project: app.project, format: 'm4a', signal: app.abortCtrl.signal,
+        });
+      } else {
+        const out = await SE.audio.extractRangeToWav(app.file, range.start, range.end);
+        result = { blob: out.blob, filename: `${X.baseName(app.project)}_audio.wav` };
+      }
+
+      setProgress(1);
+      X.downloadBlob(result.blob, result.filename);
+      setStatus(`오디오 추출 완료 · ${result.filename} (${(result.blob.size / 1048576).toFixed(2)}MB)`, 'ok');
+      toast(`오디오만 추출했습니다: ${result.filename}`, 'ok', 4000);
+      $('renderModalStatus').textContent = '다운로드 폴더를 확인하세요.';
+      setTimeout(closeModal, 900);
+    } catch (err) {
+      const aborted = err && err.name === 'AbortError';
+      setStatus(aborted ? '오디오 추출을 취소했습니다.' : '오디오 추출 실패: ' + err.message, aborted ? '' : 'err');
+      toast(aborted ? '오디오 추출을 취소했습니다.' : '오류: ' + err.message, aborted ? '' : 'err', 5200);
+      closeModal();
     } finally {
       setBusy(false);
       app.abortCtrl = null;
@@ -771,6 +979,19 @@
           out.media = true;
         }
       } catch (e) { /* ignore */ }
+
+      /* 4) BGM 파일 (설정은 프로젝트에, 파일은 IndexedDB 에) */
+      try {
+        const bgm = await SE.storage.loadBgm();
+        if (bgm && bgm.file) {
+          app.bgmFile = bgm.file;
+          app.bgm.load(bgm.file);
+          app.bgm.apply(app.project);
+          if (!app.project.bgm.name) app.project.bgm.name = bgm.name || '';
+          out.bgm = true;
+          renderBgmInfo();
+        }
+      } catch (e) { /* ignore */ }
     } finally {
       app.restoring = false;
     }
@@ -794,9 +1015,17 @@
       if (app.objectUrl) URL.revokeObjectURL(app.objectUrl);
       app.objectUrl = null;
       app.file = null;
+      app.bgmFile = null;
+      if (app.bgm) app.bgm.clear();
+      app.project.bgm.name = '';
       try { app.video.pause(); } catch (e) { /* ignore */ }
       app.video.removeAttribute('src');
       try { app.video.load(); } catch (e) { /* ignore */ }
+      if (app.overlayVideo) {
+        try { app.overlayVideo.pause(); } catch (e) { /* ignore */ }
+        app.overlayVideo.removeAttribute('src');
+        try { app.overlayVideo.load(); } catch (e) { /* ignore */ }
+      }
       app.player.segIndex = 0;
       $('dropzone').classList.remove('hidden');
       $('fileChip').textContent = '영상 없음';
@@ -838,15 +1067,28 @@
     app.video.style.cssText = 'position:fixed;left:-4px;top:-4px;width:1px;height:1px;opacity:0;pointer-events:none;z-index:-1';
     document.body.appendChild(app.video);
 
+    /* 트랜지션용 두 번째 요소: 들어오는 컷을 같은 시각에 맞춰 재생한다 */
+    app.overlayVideo = document.createElement('video');
+    app.overlayVideo.playsInline = true;
+    app.overlayVideo.preload = 'auto';
+    app.overlayVideo.style.cssText = app.video.style.cssText;
+    document.body.appendChild(app.overlayVideo);
+
+    app.bgm = new SE.audio.BgmController();
+
     app.player = new SE.Player(app.video, () => app.project, () => {
       updateTransport();
       drawPreview();
       $('btnPlay').textContent = app.player.playing ? '⏸' : '▶';
     });
+    app.player.setOverlay(app.overlayVideo);
+    app.player.setBgm(app.bgm);
 
     /* seek/디코딩 완료 시 프리뷰를 다시 그린다 */
     ['seeked', 'loadeddata', 'loadedmetadata', 'timeupdate', 'canplay'].forEach(ev =>
       app.video.addEventListener(ev, requestDraw));
+    ['seeked', 'loadeddata', 'loadedmetadata', 'canplay'].forEach(ev =>
+      app.overlayVideo.addEventListener(ev, requestDraw));
 
     /* 파일 선택 */
     $('btnPickVideo').addEventListener('click', () => $('fileVideo').click());
@@ -940,6 +1182,31 @@
       markDirty();
     });
 
+    /* BGM */
+    $('btnPickBgm').addEventListener('click', () => $('fileBgm').click());
+    $('fileBgm').addEventListener('change', e => {
+      const f = e.target.files && e.target.files[0];
+      e.target.value = '';
+      if (f) setBgmFile(f);
+    });
+    $('btnClearBgm').addEventListener('click', () => clearBgmFile());
+    $('bgmVolume').addEventListener('input', e => {
+      app.project.bgm.volume = S.clamp(S.num(e.target.value, 35) / 100, 0, 1);
+      $('bgmVolVal').textContent = Math.round(app.project.bgm.volume * 100) + '%';
+      app.bgm.apply(app.project);
+      markDirty();
+    });
+    $('bgmLoop').addEventListener('change', e => {
+      app.project.bgm.loop = e.target.checked;
+      app.bgm.apply(app.project);
+      if (app.player.playing) app.bgm.syncTo(app.player.currentTime(), true);
+      markDirty();
+    });
+
+    /* 오디오 추출 */
+    $('btnExtractWeb').addEventListener('click', () => runExtractAudio('web'));
+    $('btnExtractLocal').addEventListener('click', () => runExtractAudio('local'));
+
     /* 구간 */
     $('trimStart').addEventListener('change', e => {
       if (!app.project.segments.length) return;
@@ -963,9 +1230,20 @@
     });
     $('segmentList').addEventListener('change', e => {
       const t = e.target;
+      if (t.dataset && t.dataset.tr) {
+        updateTransition(Number(t.dataset.i), t.dataset.tr, t.value);
+        return;
+      }
       if (t.tagName !== 'SELECT') return;
       if (!t.dataset || t.dataset.i === undefined) return;
       updateSegment(Number(t.dataset.i), t.dataset.k, t.value);
+    });
+    /* 전환 길이 슬라이더 (input) */
+    $('segmentList').addEventListener('input', e => {
+      const t = e.target;
+      if (t.dataset && t.dataset.tr === 'duration') {
+        updateTransition(Number(t.dataset.i), 'duration', t.value);
+      }
     });
     $('segmentList').addEventListener('click', e => {
       const btn = e.target.closest('button[data-act]');
@@ -1135,6 +1413,7 @@
 
   SE.ui = {
     app, init, toast, syncAll, loadVideoFile, addSubtitle, updateSegment, applyProject, addCut, setAspect,
+    updateTransition, updateTransitionUI, setBgmFile, clearBgmFile, renderBgmInfo, runExtractAudio, selectedRange,
     openEngineSettings, closeEngineSettings, probeEngineInput, saveEngineInput, resetEngineInput, refreshEngine,
     markDirty, flushSave, restoreSession, clearSavedState,
   };

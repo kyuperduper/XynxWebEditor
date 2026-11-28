@@ -13,15 +13,16 @@
   8. 로컬 FFmpeg 엔진 자동 감지 → 9:16 MP4 렌더 → 다운로드 검증
   9. 브라우저 내보내기(MediaRecorder) → 파일 생성 검증
  10. 16:9 로 바꾼 뒤 FFmpeg 렌더 → 1920×1080 확인
- 11. 모바일 뷰포트 레이아웃 (+ 모바일 엔진 설정 팝오버)
- 12. 프로젝트만 먼저 열고 영상을 나중에 고르기
- 13. 비율 필드가 없는 예전 project.json → 9:16 폴백
- 14. 엔진 주소 설정: 배지 클릭 → 연결 확인 → 저장 → 기본값 복원
- 15. ?engine= 쿼리 파라미터: 저장 + 주소창 정리 + 연결 (연결 안 되는 주소 포함)
- 16. PWA: manifest.webmanifest 내용 / sw.js 로드 / 아이콘 192·512 / 서비스 워커 등록
- 17. 상태 자동 보존: 영상·비율·자막·엔진 URL 저장 → page.reload() → 전부 자동 복원
+ 11. 트랜지션(페이드·디졸브·와이프) · BGM 믹싱 · 오디오 추출(WAV/M4A) · 새로고침 복원
+ 12. 모바일 뷰포트 레이아웃 (+ 모바일 엔진 설정 팝오버)
+ 13. 프로젝트만 먼저 열고 영상을 나중에 고르기
+ 14. 비율 필드가 없는 예전 project.json → 9:16 폴백
+ 15. 엔진 주소 설정: 배지 클릭 → 연결 확인 → 저장 → 기본값 복원
+ 16. ?engine= 쿼리 파라미터: 저장 + 주소창 정리 + 연결 (연결 안 되는 주소 포함)
+ 17. PWA: manifest.webmanifest 내용 / sw.js 로드 / 아이콘 192·512 / 서비스 워커 등록
+ 18. 상태 자동 보존: 영상·비율·자막·엔진 URL 저장 → page.reload() → 전부 자동 복원
      (+ IndexedDB 단독 복원, 저장 초기화, 오프라인 재실행)
- 18. 콘솔 오류 0
+ 19. 콘솔 오류 0
 
 사용:
   python3 tests/e2e_web.py [--keep] [--skip-browser-export]
@@ -47,6 +48,7 @@ WEB_DIR = os.path.join(ROOT, "web")
 OUT_DIR = os.path.join(ROOT, "tests", "out")
 SHOT_DIR = os.path.join(ROOT, "screenshots")
 MEDIA = os.path.join(ROOT, "tests", "media", "clip_landscape.mp4")
+BGM = os.path.join(ROOT, "tests", "media", "bgm_loop.m4a")
 STATIC_PORT = 8123
 RENDER_PORT = 4789
 RENDER_PORT_ALT = 4790   # "원격 엔진" 시뮬레이션용 두 번째 인스턴스
@@ -109,6 +111,49 @@ def ffmpeg_bin() -> str:
         raise SystemExit("ffmpeg 를 찾을 수 없습니다. 설치하거나 FFMPEG_BIN 환경변수로 경로를 지정하세요.")
 
 
+def make_bgm() -> str:
+    """BGM 검증용 파일(2초 660Hz 사인, M4A)을 없으면 만든다 (원본 음성은 440Hz 사인)."""
+    if os.path.isfile(BGM) and os.path.getsize(BGM) > 2000:
+        return BGM
+    os.makedirs(os.path.dirname(BGM), exist_ok=True)
+    subprocess.run([ffmpeg_bin(), "-hide_banner", "-y", "-f", "lavfi",
+                    "-i", "sine=frequency=660:sample_rate=48000:duration=2",
+                    "-c:a", "aac", "-b:a", "96k", "-t", "2", BGM],
+                   capture_output=True, check=True)
+    return BGM
+
+
+def probe_wav(path: str) -> dict:
+    """WAV 헤더를 직접 읽어 채널·샘플레이트·길이를 구한다."""
+    import wave
+    with wave.open(path, "rb") as w:
+        frames = w.getnframes()
+        rate = w.getframerate()
+        ch = w.getnchannels()
+        width = w.getsampwidth()
+    return {"channels": ch, "sample_rate": rate, "sample_width": width,
+            "duration": frames / float(rate or 1), "bytes": os.path.getsize(path)}
+
+
+def tone_level(path: str, freq: float, seconds: float = 3.0) -> float:
+    """출력 오디오에서 특정 주파수 성분의 세기 (BGM 이 실제로 섞였는지 확인용)."""
+    import numpy as np
+    wav = os.path.join(OUT_DIR, f"_tone_{freq:.0f}.wav")
+    subprocess.run([ffmpeg_bin(), "-hide_banner", "-y", "-i", path, "-vn",
+                    "-ac", "1", "-ar", "48000", "-f", "wav", wav],
+                   capture_output=True, check=True)
+    import wave
+    with wave.open(wav, "rb") as w:
+        n = min(w.getnframes(), int(48000 * seconds))
+        data = np.frombuffer(w.readframes(n), dtype=np.int16).astype(float) / 32768.0
+    if not len(data):
+        return 0.0
+    spec = np.abs(np.fft.rfft(data))
+    freqs = np.fft.rfftfreq(len(data), 1 / 48000)
+    i = int(np.argmin(np.abs(freqs - freq)))
+    return float(spec[max(0, i - 6):i + 6].max())
+
+
 def probe_video(path: str) -> dict:
     out = subprocess.run([ffmpeg_bin(), "-hide_banner", "-i", path],
                          capture_output=True, text=True).stderr
@@ -137,6 +182,7 @@ def main() -> int:
 
     os.makedirs(OUT_DIR, exist_ok=True)
     os.makedirs(SHOT_DIR, exist_ok=True)
+    make_bgm()
 
     from playwright.sync_api import sync_playwright
 
@@ -242,7 +288,7 @@ def main() -> int:
             page.wait_for_timeout(250)
             page.click("#btnAddCut")
             page.wait_for_timeout(250)
-            page.select_option('.cut-item:nth-child(2) select[data-k="speed"]', "0.5")
+            page.locator('.cut-item').nth(1).locator('select[data-k="speed"]').select_option("0.5")
             page.wait_for_timeout(350)
             segs = page.evaluate("window.__shorts.project.segments")
             total = page.evaluate("SE.state.duration(window.__shorts.project)")
@@ -374,7 +420,249 @@ def main() -> int:
             page.click('[data-aspect="9:16"]')
             page.wait_for_timeout(300)
 
-            print("\n[11] 모바일 레이아웃")
+            print("\n[11] 트랜지션 · BGM · 오디오 추출")
+            clear_workspace(page, STATIC_PORT)
+            page.set_input_files("#fileVideo", MEDIA)
+            page.wait_for_function("window.__shorts.project.source.duration > 0", timeout=15000)
+            page.fill("#trimEnd", "3")
+            page.dispatch_event("#trimEnd", "change")
+            page.wait_for_timeout(250)
+            page.click("#btnAddCut")
+            page.wait_for_timeout(350)
+
+            check("전환: 구간 2개당 행 1개", page.locator(".cut-trans").count() == 1,
+                  str(page.locator(".cut-trans").count()))
+            check("전환: 기본값 없음",
+                  page.evaluate("window.__shorts.project.transitions") == [{"type": "none", "duration": 0.5}],
+                  json.dumps(page.evaluate("window.__shorts.project.transitions")))
+            dur_none = page.evaluate("SE.state.duration(window.__shorts.project)")
+            check("전환 없음: 길이 6초", abs(dur_none - 6.0) < 0.05, f"{dur_none:.2f}s")
+
+            page.select_option('.cut-trans select[data-tr="type"]', "fade")
+            page.wait_for_timeout(350)
+            tr = page.evaluate("window.__shorts.project.transitions")
+            check("전환: fade 선택 저장", tr == [{"type": "fade", "duration": 0.5}], json.dumps(tr))
+            dur_fade = page.evaluate("SE.state.duration(window.__shorts.project)")
+            check("전환: 길이 0.5초 줄어듦", abs(dur_fade - 5.5) < 0.05, f"{dur_fade:.2f}s")
+            check("전환: 길이 라벨", "0.50" in page.inner_text(".cut-trans .tr-dur"),
+                  page.inner_text(".cut-trans .tr-dur"))
+            check("전환: 타임라인 표시", page.locator(".tl-trans").count() == 1,
+                  str(page.locator(".tl-trans").count()))
+
+            # 페이드는 전환 중간이 검정을 거친다 → 캔버스 평균 밝기로 확인
+            def canvas_lum() -> float:
+                return page.evaluate("""() => {
+                  const c = document.getElementById('preview');
+                  const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+                  let s = 0, n = 0;
+                  for (let i = 0; i < d.length; i += 4 * 101) { s += (d[i]+d[i+1]+d[i+2])/3; n++; }
+                  return s / n;
+                }""")
+
+            page.evaluate("window.__shorts.player.seek(2.2)")
+            page.wait_for_timeout(450)
+            lum_before = canvas_lum()
+            page.evaluate("window.__shorts.player.seek(2.75)")
+            page.wait_for_timeout(800)
+            lum_mid = canvas_lum()
+            page.evaluate("window.__shorts.player.seek(3.3)")
+            page.wait_for_timeout(450)
+            lum_after = canvas_lum()
+            check("페이드: 전환 전/후는 밝고 중간은 검정",
+                  lum_before > 40 and lum_after > 40 and lum_mid < 25,
+                  f"{lum_before:.0f} / {lum_mid:.0f} / {lum_after:.0f}")
+
+            # 디졸브는 두 프레임을 섞는다 → overlay 유무로 그린 결과가 달라야 한다
+            page.select_option('.cut-trans select[data-tr="type"]', "dissolve")
+            page.wait_for_timeout(300)
+            page.locator(".cut-trans").scroll_into_view_if_needed()
+            page.wait_for_timeout(250)
+            shot(page, "22-전환-설정")
+            page.evaluate("window.__shorts.player.seek(2.75)")
+            page.wait_for_timeout(900)
+            blend = page.evaluate("""() => {
+              const p = window.__shorts;
+              const t = p.player.currentTime();
+              const a = document.createElement('canvas'); a.width = 270; a.height = 480;
+              const b = document.createElement('canvas'); b.width = 270; b.height = 480;
+              const ca = a.getContext('2d'), cb = b.getContext('2d');
+              SE.render.drawFrame(ca, p.video, p.project, t, { hideSubtitles: true });
+              SE.render.drawFrame(cb, p.video, p.project, t, { hideSubtitles: true, overlayVideo: p.overlayVideo });
+              const da = ca.getImageData(0, 0, 270, 480).data;
+              const db = cb.getImageData(0, 0, 270, 480).data;
+              let n = 0;
+              for (let i = 0; i < da.length; i += 4) {
+                const d = Math.abs(da[i]-db[i]) + Math.abs(da[i+1]-db[i+1]) + Math.abs(da[i+2]-db[i+2]);
+                if (d > 24) n++;
+              }
+              return { changed: n / (da.length / 4), t: t };
+            }""")
+            check("디졸브: 들어오는 컷이 섞여 그려짐", blend["changed"] > 0.01,
+                  f"{blend['changed']*100:.1f}% 픽셀 변화 · t={blend['t']:.2f}")
+            shot(page, "23-디졸브-미리보기", "#canvasShell")
+
+            page.select_option('.cut-trans select[data-tr="type"]', "wipeleft")
+            page.wait_for_timeout(300)
+            page.evaluate("window.__shorts.player.seek(2.75)")
+            page.wait_for_timeout(700)
+            wipe = page.evaluate("""() => {
+              const p = window.__shorts;
+              const c = document.createElement('canvas'); c.width = 270; c.height = 480;
+              SE.render.drawFrame(c.getContext('2d'), p.video, p.project, p.player.currentTime(),
+                                  { hideSubtitles: true, overlayVideo: p.overlayVideo });
+              const d = c.getContext('2d').getImageData(0, 0, 270, 480).data;
+              const col = (x) => {
+                let s = 0;
+                for (let y = 0; y < 480; y++) { const i = (y * 270 + x) * 4; s += (d[i]+d[i+1]+d[i+2]) / 3; }
+                return s / 480;
+              };
+              return { left: col(20), right: col(250) };
+            }""")
+            check("와이프: 좌/우 영역이 다른 컷", abs(wipe["left"] - wipe["right"]) > 2,
+                  f"left {wipe['left']:.0f} / right {wipe['right']:.0f}")
+
+            # --- BGM ---
+            check("BGM: 시작 상태 없음", page.evaluate("!window.__shorts.bgm.active"))
+            page.set_input_files("#fileBgm", BGM)
+            page.wait_for_timeout(1000)
+            bgm_state = page.evaluate("window.__shorts.project.bgm")
+            check("BGM: 파일 등록", bgm_state.get("name") == "bgm_loop.m4a" and page.evaluate("!!window.__shorts.bgm.active"),
+                  json.dumps(bgm_state, ensure_ascii=False))
+            check("BGM: 안내 문구", "bgm_loop" in page.inner_text("#bgmInfo"), page.inner_text("#bgmInfo"))
+            page.evaluate("""() => {
+              const s = document.getElementById('bgmVolume');
+              s.value = '70';
+              s.dispatchEvent(new Event('input', { bubbles: true }));
+            }""")
+            page.wait_for_timeout(250)
+            check("BGM: 볼륨 슬라이더 반영",
+                  abs(page.evaluate("window.__shorts.project.bgm.volume") - 0.7) < 0.01,
+                  str(page.evaluate("window.__shorts.project.bgm.volume")))
+            page.uncheck("#bgmLoop")
+            page.wait_for_timeout(250)
+            check("BGM: 반복 토글", page.evaluate("window.__shorts.project.bgm.loop") is False)
+            page.check("#bgmLoop")
+            page.wait_for_timeout(300)
+            shot(page, "24-BGM-믹싱설정")
+
+            saved_bgm = page.evaluate("""async () => {
+              const b = await SE.storage.loadBgm();
+              return b ? { name: b.name, size: b.size } : null;
+            }""")
+            check("BGM: IndexedDB 자동 저장", bool(saved_bgm) and saved_bgm["size"] > 5000,
+                  json.dumps(saved_bgm, ensure_ascii=False))
+
+            # project.json 에 transitions · bgm 이 들어가는지
+            with page.expect_download() as djp:
+                page.click("#btnSaveProject")
+            jpath = os.path.join(OUT_DIR, "project-trans-bgm.json")
+            djp.value.save_as(jpath)
+            with open(jpath, encoding="utf-8") as fh:
+                pj = json.load(fh)
+            check("project.json: transitions", pj.get("transitions") == [{"type": "wipeleft", "duration": 0.5}],
+                  json.dumps(pj.get("transitions"), ensure_ascii=False))
+            check("project.json: bgm", pj.get("bgm") == {"volume": 0.7, "loop": True, "muted": False, "name": "bgm_loop.m4a"},
+                  json.dumps(pj.get("bgm"), ensure_ascii=False))
+
+            # --- 오디오 추출 (웹 WAV) ---
+            with page.expect_download(timeout=90000) as dwav:
+                page.click("#btnExtractWeb")
+            wav_path = os.path.join(OUT_DIR, "web-extract.wav")
+            dwav.value.save_as(wav_path)
+            wav_info = probe_wav(wav_path)
+            check("오디오 추출(웹): WAV 파일", os.path.getsize(wav_path) > 200_000,
+                  f"{dwav.value.suggested_filename} · {os.path.getsize(wav_path)/1048576:.2f}MB")
+            check("오디오 추출(웹): 길이 6초", abs(wav_info["duration"] - 6.0) < 0.2,
+                  f"{wav_info['duration']:.2f}s · {wav_info['channels']}ch · {wav_info['sample_rate']}Hz")
+            page.wait_for_timeout(600)
+
+            # --- 오디오 추출 (로컬 FFmpeg M4A) ---
+            page.wait_for_function(
+                "document.getElementById('engineText').textContent.includes('연결됨')", timeout=15000)
+            with page.expect_download(timeout=120000) as dm4a:
+                page.click("#btnExtractLocal")
+            m4a_path = os.path.join(OUT_DIR, "local-extract.m4a")
+            dm4a.value.save_as(m4a_path)
+            m4a_info = probe_video(m4a_path)
+            check("오디오 추출(FFmpeg): M4A 파일", os.path.getsize(m4a_path) > 20_000,
+                  f"{dm4a.value.suggested_filename} · {os.path.getsize(m4a_path)/1024:.0f}KB")
+            check("오디오 추출(FFmpeg): 오디오 트랙·6초",
+                  m4a_info["audio"] and abs(m4a_info["duration"] - 6.0) < 0.2,
+                  f"{m4a_info['duration']}s · audio={m4a_info['audio']}")
+
+            # --- FFmpeg 렌더: 전환 + BGM ---
+            dur_before = page.evaluate("SE.state.duration(window.__shorts.project)")
+            with page.expect_download(timeout=180000) as dltr:
+                page.click("#btnExportLocal")
+                page.wait_for_function(
+                    "parseFloat(document.getElementById('modalBar').style.width) > 20", timeout=90000)
+            tr_path = os.path.join(OUT_DIR, "ffmpeg-transition-bgm.mp4")
+            dltr.value.save_as(tr_path)
+            tr_info = probe_video(tr_path)
+            check("렌더(전환+BGM): 파일", os.path.getsize(tr_path) > 100_000,
+                  f"{dltr.value.suggested_filename} · {os.path.getsize(tr_path)/1048576:.2f}MB")
+            check("렌더(전환+BGM): 해상도 1080x1920",
+                  tr_info["width"] == 1080 and tr_info["height"] == 1920,
+                  f"{tr_info['width']}x{tr_info['height']}")
+            check("렌더(전환+BGM): 길이 = 전환 반영 5.5초", abs(tr_info["duration"] - dur_before) < 0.25,
+                  f"{tr_info['duration']}s (기대 {dur_before:.2f}s)")
+
+            # BGM 이 실제로 섞였는지: 660Hz 성분 (원본은 440Hz 사인)
+            page.select_option('.cut-trans select[data-tr="type"]', "fade")
+            page.wait_for_timeout(350)
+            with page.expect_download(timeout=180000) as dlfb:
+                page.click("#btnExportLocal")
+                page.wait_for_function(
+                    "parseFloat(document.getElementById('modalBar').style.width) > 20", timeout=90000)
+            fade_path = os.path.join(OUT_DIR, "ffmpeg-fade-bgm.mp4")
+            dlfb.value.save_as(fade_path)
+            check("렌더(fade): 파일", os.path.getsize(fade_path) > 100_000,
+                  f"{os.path.getsize(fade_path)/1048576:.2f}MB")
+            tone_440 = tone_level(tr_path, 440)
+            tone_660 = tone_level(tr_path, 660)
+            ratio = tone_660 / max(tone_440, 1.0)
+            check("렌더: BGM(660Hz) 믹싱됨", tone_660 > 100 and ratio > 0.2,
+                  f"440Hz {tone_440:.0f} / 660Hz {tone_660:.0f} (비율 {ratio:.2f} · 설정 볼륨 0.7)")
+
+            # --- 브라우저 내보내기 (WebAudio 로 원본+BGM 믹싱) ---
+            with page.expect_download(timeout=180000) as dlbe:
+                page.click("#btnExportBrowser")
+                page.wait_for_function(
+                    "parseFloat(document.getElementById('modalBar').style.width) > 20", timeout=90000)
+            bex_path = os.path.join(OUT_DIR, "browser-export-bgm-" + (dlbe.value.suggested_filename or "out.webm"))
+            dlbe.value.save_as(bex_path)
+            bex = probe_video(bex_path)
+            check("브라우저 내보내기(BGM): 파일·오디오 트랙",
+                  os.path.getsize(bex_path) > 30_000 and bex["audio"],
+                  f"{os.path.basename(bex_path)} · {os.path.getsize(bex_path)/1048576:.2f}MB · audio={bex['audio']}")
+            tone_bex = tone_level(bex_path, 660, seconds=4.0)
+            check("브라우저 내보내기(BGM): 660Hz 믹싱", tone_bex > 100, f"660Hz {tone_bex:.0f}")
+            page.wait_for_timeout(500)
+
+            # 새로고침 복원: 전환 + BGM
+            page.reload(wait_until="load")
+            page.wait_for_function("window.__shorts && window.__shorts.ready === true", timeout=15000)
+            page.wait_for_timeout(1800)
+            restored2 = page.evaluate("""() => ({
+              trans: window.__shorts.project.transitions,
+              bgm: window.__shorts.project.bgm,
+              bgmActive: !!(window.__shorts.bgm && window.__shorts.bgm.active),
+              segs: window.__shorts.project.segments.length,
+              dur: SE.state.duration(window.__shorts.project),
+              rows: document.querySelectorAll('.cut-trans').length,
+            })""")
+            check("복원: 전환 설정", restored2["trans"] == [{"type": "fade", "duration": 0.5}],
+                  json.dumps(restored2["trans"], ensure_ascii=False))
+            check("복원: BGM 파일·설정", restored2["bgmActive"] and restored2["bgm"]["volume"] == 0.7
+                  and restored2["bgm"]["name"] == "bgm_loop.m4a",
+                  json.dumps(restored2["bgm"], ensure_ascii=False))
+            check("복원: 결과 길이 5.5초", abs(restored2["dur"] - 5.5) < 0.1, f"{restored2['dur']:.2f}s")
+            check("복원: 전환 UI", restored2["rows"] == 1, str(restored2["rows"]))
+
+            page.click('[data-aspect="9:16"]')
+            page.wait_for_timeout(300)
+
+            print("\n[12] 모바일 레이아웃")
             page.set_viewport_size({"width": 390, "height": 844})
             page.wait_for_timeout(600)
             check("모바일: 가로 스크롤 없음",
@@ -404,7 +692,7 @@ def main() -> int:
             page.set_viewport_size({"width": 1440, "height": 900})
             page.wait_for_timeout(400)
 
-            print("\n[12] 프로젝트 → 영상 순서로 열기")
+            print("\n[13] 프로젝트 → 영상 순서로 열기")
             clear_workspace(page, STATIC_PORT)
             page.set_input_files("#fileProject", proj_path)
             page.wait_for_timeout(600)
@@ -418,7 +706,7 @@ def main() -> int:
                   json.dumps(post))
             shot(page, "14-프로젝트-불러오기")
 
-            print("\n[13] 비율 없는 예전 project.json 폴백")
+            print("\n[14] 비율 없는 예전 project.json 폴백")
             page.goto(f"http://127.0.0.1:{STATIC_PORT}/", wait_until="networkidle")
             page.set_input_files("#fileProject", os.path.join(ROOT, "tests", "sample-project.json"))
             page.wait_for_timeout(700)
@@ -426,7 +714,7 @@ def main() -> int:
             check("aspect 없는 파일 → 9:16 폴백", legacy["a"] == "9:16" and legacy["w"] == 1080 and legacy["h"] == 1920
                   and legacy["cw"] == 1080 and legacy["ch"] == 1920 and legacy["sel"] == "9:16", json.dumps(legacy))
 
-            print("\n[14] 엔진 주소 설정 (배지 클릭 → 모달)")
+            print("\n[15] 엔진 주소 설정 (배지 클릭 → 모달)")
             page.goto(f"http://127.0.0.1:{STATIC_PORT}/", wait_until="networkidle")
             page.wait_for_function(
                 "document.getElementById('engineText').textContent.includes('연결됨')", timeout=15000)
@@ -488,7 +776,7 @@ def main() -> int:
                   page.evaluate("SE.exporters.engineBase()") == f"http://127.0.0.1:{RENDER_PORT}",
                   page.evaluate("SE.exporters.engineBase()"))
 
-            print("\n[15] ?engine= 쿼리 파라미터")
+            print("\n[16] ?engine= 쿼리 파라미터")
             page.goto(f"http://127.0.0.1:{STATIC_PORT}/", wait_until="networkidle")
             page.evaluate("localStorage.removeItem('xynx_engine_url')")
             q_url = f"http://127.0.0.1:{STATIC_PORT}/?engine=" + urllib.parse.quote(f"  {alt_url}/  ", safe="")
@@ -514,7 +802,7 @@ def main() -> int:
                   page.inner_text("#engineText"))
             page.evaluate("localStorage.removeItem('xynx_engine_url')")
 
-            print("\n[16] PWA 자산 (manifest · sw · 아이콘)")
+            print("\n[17] PWA 자산 (manifest · sw · 아이콘)")
             page.goto(f"http://127.0.0.1:{STATIC_PORT}/", wait_until="networkidle")
             page.wait_for_function("window.__shorts && window.__shorts.ready === true", timeout=15000)
 
@@ -601,7 +889,7 @@ def main() -> int:
                   json.dumps(sw_state, ensure_ascii=False))
             check("서비스 워커 scope", str(sw_state.get("scope", "")).endswith("/"), sw_state.get("scope", ""))
 
-            print("\n[17] 상태 자동 보존 (새로고침 복원)")
+            print("\n[18] 상태 자동 보존 (새로고침 복원)")
             clear_workspace(page, STATIC_PORT)
             blank = page.evaluate("({d: window.__shorts.project.source.duration, s: window.__shorts.project.subtitles.length, a: window.__shorts.project.aspect, f: !!window.__shorts.file})")
             check("초기화 후 빈 편집기", blank == {"d": 0, "s": 0, "a": "9:16", "f": False}, json.dumps(blank))
@@ -746,7 +1034,7 @@ def main() -> int:
             page.goto(f"http://127.0.0.1:{STATIC_PORT}/", wait_until="networkidle")
             page.wait_for_function("window.__shorts && window.__shorts.ready === true", timeout=15000)
 
-            print("\n[18] 콘솔 오류")
+            print("\n[19] 콘솔 오류")
             real_errors = [e for e in console_errors
                            if "favicon" not in e.lower()
                            and "ERR_CONNECTION_REFUSED" not in e

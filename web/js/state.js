@@ -22,6 +22,23 @@
   const OUT_W = DEFAULT_OUTPUT.width;
   const OUT_H = DEFAULT_OUTPUT.height;
 
+  /* ---------- 트랜지션 (컷 사이 전환) ----------
+     type     none · fade(검정 경유) · dissolve · wipeleft
+     duration 초 (0.1~1.0). 두 구간 중 짧은 쪽의 절반을 넘지 않게 자동 클램프한다.
+     트랜지션이 있으면 결과 타임라인에서 앞 구간의 꼬리와 다음 구간의 머리가
+     duration 만큼 겹친다 (FFmpeg xfade/acrossfade 와 같은 규칙). */
+  const TRANSITION_TYPES = ['none', 'fade', 'dissolve', 'wipeleft'];
+  const TRANSITION_LABELS = {
+    none: '없음', fade: '페이드(검정)', dissolve: '디졸브', wipeleft: '와이프 ←',
+  };
+  const DEFAULT_TRANSITION = { type: 'none', duration: 0.5 };
+  const TRANSITION_MIN = 0.1;
+  const TRANSITION_MAX = 1.0;
+
+  /* ---------- BGM(배경음) ----------
+     파일 자체는 IndexedDB(current-bgm)에, 설정은 프로젝트에 저장한다. */
+  const DEFAULT_BGM = { volume: 0.35, loop: true, muted: false, name: '' };
+
   const DEFAULT_SUBTITLE = {
     text: '',
     position: 'bottom',
@@ -46,7 +63,9 @@
       output: { width: OUT_W, height: OUT_H, fps: 30, crf: 18, preset: 'medium' },
       crop: { zoom: 1, panX: 0, panY: 0 },
       segments: [],
+      transitions: [],
       audio: { volume: 1, muted: false },
+      bgm: { ...DEFAULT_BGM },
       subtitles: [],
     };
   }
@@ -97,30 +116,87 @@
     return Math.max(0, (seg.end - seg.start) / Math.max(0.01, seg.speed || 1));
   }
 
-  function duration(project) {
-    return project.segments.reduce((sum, s) => sum + segmentDuration(s), 0);
+  /* 한 트랜지션의 실제 길이(초). 안전 클램프 결과가 0.1초보다 짧으면 효과를 쓰지 않는다. */
+  function transitionDuration(segA, segB, tr) {
+    if (!segA || !segB || !tr) return 0;
+    const type = TRANSITION_TYPES.includes(tr.type) ? tr.type : 'none';
+    if (type === 'none') return 0;
+    const max = Math.min(TRANSITION_MAX, segmentDuration(segA) * 0.5, segmentDuration(segB) * 0.5);
+    if (max < TRANSITION_MIN) return 0;            /* 너무 짧은 구간: 그냥 붙인다 */
+    const want = clamp(num(tr.duration, DEFAULT_TRANSITION.duration), TRANSITION_MIN, max);
+    return round(want, 3);
   }
 
-  /* 결과 타임라인 시각(out) -> 원본 타임라인 매핑 */
-  function mapOutputTime(project, tOut) {
-    let acc = 0;
-    for (let i = 0; i < project.segments.length; i++) {
-      const seg = project.segments[i];
-      const d = segmentDuration(seg);
-      if (tOut <= acc + d || i === project.segments.length - 1) {
-        const local = clamp(tOut - acc, 0, d);
-        return { index: i, seg, local, srcTime: seg.start + local * (seg.speed || 1) };
-      }
-      acc += d;
+  function transitionLabel(type) {
+    return TRANSITION_LABELS[type] || TRANSITION_LABELS.none;
+  }
+
+  /* 결과 타임라인 배치.
+     트랜지션이 있으면 outStart(i+1) = outEnd(i) - td 이고,
+     전체 길이 = Σ 구간 길이 - Σ 트랜지션 길이. */
+  function timeline(project) {
+    const segs = (project && project.segments) || [];
+    const trs = (project && project.transitions) || [];
+    const items = [];
+    let total = 0;
+    for (let i = 0; i < segs.length; i++) {
+      const dur = segmentDuration(segs[i]);
+      const tdIn = i > 0 ? transitionDuration(segs[i - 1], segs[i], trs[i - 1]) : 0;
+      const outStart = i === 0 ? 0 : Math.max(0, total - tdIn);
+      const outEnd = outStart + dur;
+      items.push({ index: i, seg: segs[i], dur, tdIn, outStart, outEnd });
+      total = outEnd;
     }
-    return { index: 0, seg: project.segments[0], local: 0, srcTime: 0 };
+    return { items, total };
+  }
+
+  function duration(project) {
+    return timeline(project).total;
+  }
+
+  /* 결과 타임라인 시각(out) -> 원본 타임라인 매핑.
+     겹치는 구간(트랜지션)에서는 나가는 컷을 기준으로 하고,
+     transition = { type, duration, progress(0~1), nextIndex, nextLocal, nextSrcTime } 을 함께 준다. */
+  function mapOutputTime(project, tOut) {
+    const tl = timeline(project);
+    if (!tl.items.length) return { index: 0, seg: null, local: 0, srcTime: 0, transition: null };
+    const t = clamp(tOut, 0, tl.total);
+    let item = tl.items[tl.items.length - 1];
+    for (const it of tl.items) {
+      if (t < it.outEnd - 1e-6) { item = it; break; }
+    }
+    const local = clamp(t - item.outStart, 0, item.dur);
+    const speed = item.seg.speed || 1;
+    const map = {
+      index: item.index, seg: item.seg, local,
+      srcTime: item.seg.start + local * speed,
+      outStart: item.outStart, transition: null,
+    };
+    const next = tl.items[item.index + 1];
+    if (next && next.tdIn > 0) {
+      const td = next.tdIn;
+      const startTrans = item.dur - td;
+      if (local >= startTrans - 1e-6) {
+        const nextLocal = clamp(t - next.outStart, 0, next.dur);
+        map.transition = {
+          type: ((project.transitions || [])[item.index] || DEFAULT_TRANSITION).type || 'none',
+          duration: td,
+          progress: clamp((local - startTrans) / td, 0, 1),
+          nextIndex: next.index,
+          nextSeg: next.seg,
+          nextLocal,
+          nextSrcTime: next.seg.start + nextLocal * (next.seg.speed || 1),
+        };
+      }
+    }
+    return map;
   }
 
   /* 원본 시각 -> 결과 타임라인 시각 (자막 '현재 위치' 버튼 등) */
   function outputTimeOfSegment(project, index, offsetInSeg) {
-    let acc = 0;
-    for (let i = 0; i < project.segments.length && i < index; i++) acc += segmentDuration(project.segments[i]);
-    return acc + Math.max(0, offsetInSeg || 0);
+    const it = timeline(project).items[index];
+    if (!it) return 0;
+    return it.outStart + Math.max(0, offsetInSeg || 0);
   }
 
   /* ---------- 정규화 ---------- */
@@ -130,6 +206,36 @@
     if (end <= start) end = Math.min(sourceDuration, start + 0.5);
     const speed = clamp(num(raw.speed, 1), 0.5, 2);
     return { id: raw.id || uid('seg'), start: round(start, 3), end: round(end, 3), speed: round(speed, 2) };
+  }
+
+  function normalizeTransition(raw, segA, segB) {
+    const type = raw && TRANSITION_TYPES.includes(raw.type) ? raw.type : DEFAULT_TRANSITION.type;
+    let d = clamp(num(raw && raw.duration, DEFAULT_TRANSITION.duration), TRANSITION_MIN, TRANSITION_MAX);
+    if (segA && segB) {
+      const max = Math.min(TRANSITION_MAX, segmentDuration(segA) * 0.5, segmentDuration(segB) * 0.5);
+      d = Math.min(d, Math.max(TRANSITION_MIN, max));
+    }
+    return { type, duration: round(d, 3) };
+  }
+
+  /* 구간 수(segments-1)에 맞춰 트랜지션 배열을 정리한다. 기존 값은 순서대로 유지. */
+  function syncTransitions(project) {
+    const n = Math.max(0, (project.segments || []).length - 1);
+    const list = Array.isArray(project.transitions) ? project.transitions.slice(0, n) : [];
+    for (let i = list.length; i < n; i++) list.push({ ...DEFAULT_TRANSITION });
+    project.transitions = list.map((tr, i) =>
+      normalizeTransition(tr, project.segments[i], project.segments[i + 1]));
+    return project.transitions;
+  }
+
+  function normalizeBgm(raw) {
+    const b = raw && typeof raw === 'object' ? raw : {};
+    return {
+      volume: clamp(num(b.volume, DEFAULT_BGM.volume), 0, 1),
+      loop: b.loop !== false,
+      muted: !!b.muted,
+      name: String(b.name || '').slice(0, 120),
+    };
   }
 
   function normalizeSubtitle(raw, project) {
@@ -217,6 +323,12 @@
       muted: !!audio.muted,
     };
 
+    /* 트랜지션: 구간 사이 전환 (없는 예전 project.json 은 '없음'으로 채운다) */
+    base.transitions = Array.isArray(raw.transitions) ? raw.transitions.map(t => t && typeof t === 'object' ? t : null) : [];
+    syncTransitions(base);
+
+    base.bgm = normalizeBgm(raw.bgm);
+
     base.subtitles = (Array.isArray(raw.subtitles) ? raw.subtitles : [])
       .filter(s => s && String(s.text || '').trim())
       .map(s => normalizeSubtitle(s, base));
@@ -240,7 +352,13 @@
       output: { ...project.output },
       crop: { ...project.crop },
       segments: project.segments.map(s => ({ start: s.start, end: s.end, speed: s.speed })),
+      /* 트랜지션 i = 구간 i 와 구간 i+1 사이 (길이 = 구간 수 - 1) */
+      transitions: project.segments.slice(1).map((seg, i) => {
+        const tr = normalizeTransition((project.transitions || [])[i], project.segments[i], seg);
+        return { type: tr.type, duration: tr.duration };
+      }),
       audio: { ...project.audio },
+      bgm: normalizeBgm(project.bgm),
       subtitles: project.subtitles.map(s => ({
         id: s.id, start: s.start, end: s.end, text: s.text,
         position: s.position, fontSize: s.fontSize, color: s.color, bold: s.bold,
@@ -262,9 +380,12 @@
   SE.state = {
     OUT_W, OUT_H, DEFAULT_SUBTITLE,
     ASPECTS, DEFAULT_ASPECT,
+    TRANSITION_TYPES, TRANSITION_LABELS, DEFAULT_TRANSITION, TRANSITION_MIN, TRANSITION_MAX,
+    DEFAULT_BGM,
     createProject, fromJSON, toJSON,
     aspectById, aspectByRatio, applyAspect,
-    duration, segmentDuration, mapOutputTime, outputTimeOfSegment,
+    duration, segmentDuration, mapOutputTime, outputTimeOfSegment, timeline,
+    transitionDuration, transitionLabel, normalizeTransition, syncTransitions, normalizeBgm,
     normalizeSegment, normalizeSubtitle,
     clamp, num, round, uid, fmtTime,
   };

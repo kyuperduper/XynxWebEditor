@@ -72,7 +72,7 @@ py server.py                 # Windows (또는 python server.py)
 ```
 
 ```
-쇼츠·릴스 로컬 렌더러 v1.0.0
+쇼츠·릴스 로컬 렌더러 v1.2.0
   주소: http://127.0.0.1:4789/   (health: /health)
   ffmpeg: /opt/homebrew/bin/ffmpeg
   자막 폰트: Apple SD Gothic Neo
@@ -123,8 +123,24 @@ python3 render.py --video ~/Videos/clip.mp4 --project ~/Downloads/clip-project.j
 | `--video`, `--project`, `--out` | 입력 영상 / 편집 내역 / 출력 파일 (필수) |
 | `--crf 16` | 화질 (낮을수록 고화질·큰 파일, 기본 18) |
 | `--preset slow` | x264 프리셋 (기본 medium) |
+| `--bgm bgm.mp3` | BGM(배경음) 파일 — `project.json` 의 `bgm` 볼륨·반복으로 원본과 믹싱 |
 | `--check` | ffmpeg·폰트 감지 결과만 출력 |
 | `--json` | 결과를 JSON으로 출력 (스크립트용) |
+
+### 오디오만 추출 (음성 분리)
+```bash
+# 영상 전체의 소리를 M4A(AAC 192k)로
+python3 render.py --video ~/Videos/clip.mp4 --extract-audio --out voice.m4a
+
+# 2.5~7.0초 구간만 MP3 로
+python3 render.py --video ~/Videos/clip.mp4 --extract-audio \
+                  --audio-format mp3 --start 2.5 --end 7.0 --out voice.mp3
+```
+| 옵션 | 설명 |
+|---|---|
+| `--extract-audio` | 렌더 대신 오디오만 추출 |
+| `--audio-format m4a\|mp3\|wav` | 출력 포맷 (기본 m4a) |
+| `--start 0` / `--end 6` | 원본 시간(초) 기준 구간 (기본: 처음~끝) |
 
 ## 4. HTTP API
 
@@ -136,6 +152,8 @@ python3 render.py --video ~/Videos/clip.mp4 --project ~/Downloads/clip-project.j
 | `POST` | `/render?async=1` | 즉시 `{"job": "..."}` 반환 → 아래로 진행률 조회 |
 | `GET` | `/render?job=<id>` | `{"state":"running","progress":0.42}` |
 | `GET` | `/render?job=<id>&download=1` | 완성된 MP4 다운로드 |
+| `POST` | `/extract-audio` | `multipart/form-data`: `video` + `project`(선택) + `format`(`m4a`/`mp3`) → 오디오 파일 응답 |
+| `POST` | `/render` + `bgm` 파일 | multipart 에 `bgm`(오디오 파일)을 함께 보내면 원본과 믹싱 |
 
 `Access-Control-Allow-Origin` 을 요청한 페이지로 돌려주므로 GitHub Pages(HTTPS)에서도 호출됩니다.
 (공개 페이지 → `127.0.0.1` 요청을 위한 `Access-Control-Allow-Private-Network` 도 함께 응답)
@@ -151,7 +169,14 @@ curl -X POST \
   -F "project=$(cat project.json)" \
   http://127.0.0.1:4789/render -o out.mp4
 
-# 3) 로컬 경로 직접 렌더 (대용량 원본을 복사하지 않음)
+# 3) 오디오만 추출 (M4A)
+curl -X POST \
+  -F "video=@clip.mp4" \
+  -F "project=$(cat project.json)" \
+  -F "format=m4a" \
+  http://127.0.0.1:4789/extract-audio -o voice.m4a
+
+# 4) 로컬 경로 직접 렌더 (대용량 원본을 복사하지 않음)
 curl -X POST -H 'Content-Type: application/json' \
   -d "{\"videoPath\":\"/Users/me/clip.mp4\",\"project\":$(cat project.json)}" \
   http://127.0.0.1:4789/render -o out.mp4
@@ -165,7 +190,9 @@ curl -X POST -H 'Content-Type: application/json' \
 | 영상 | H.264 High@4.1, yuv420p, CRF 18, 30fps, `+faststart` |
 | 오디오 | AAC 192kbps, 48kHz, stereo |
 | 크롭 | 원본을 출력 비율로 채운 뒤(cover) `zoom`·`panX/panY` 적용 |
-| 컷 | 구간별 `trim` → `setpts`(배속) → `concat` |
+| 컷 | 구간별 `trim` → `setpts`(배속) → `concat` (전환이 있으면 `xfade`+`acrossfade`) |
+| 전환 | `none`(concat) · `fade`(xfade `fadeblack`) · `dissolve` · `wipeleft`, 길이 0.1~1.0초(짧은 구간 자동 클램프). 두 구간이 그만큼 겹치므로 결과 길이가 줄어듭니다 |
+| BGM | 추가 입력(`-stream_loop -1`) → `volume` → `amix(normalize=0)` → `alimiter` |
 | 배속 | `atempo` (0.5~2.0×), 영상은 `setpts` |
 | 자막 | ASS 생성 후 libass로 합성 (위치·크기·색·박스/외곽선). 크기·여백은 짧은 변 1080px 기준으로 비율에 맞춰 축소 |
 

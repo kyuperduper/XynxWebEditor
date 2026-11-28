@@ -4,10 +4,12 @@
    저장하는 것
      1) 원격 엔진 URL   : localStorage['xynx_engine_url'] + IndexedDB(state.engineUrl)
                           (한쪽만 남아 있어도 복원되고, 빠진 쪽은 자동으로 다시 채운다)
-     2) 편집 프로젝트    : 비율·크롭·트림·배속·오디오·자막 (state.project)
+     2) 편집 프로젝트    : 비율·크롭·트림·배속·오디오·트랜지션·BGM 설정·자막 (state.project)
                           → 디바운스 300ms 자동 저장, 새로고침/재실행 시 복원
      3) 불러온 영상 원본 : File/Blob { name, type, blob } (media.current-video)
                           → 새로고침 시 프리뷰까지 즉시 복원, 다른 영상을 올리면 교체
+     4) BGM 파일        : File/Blob (media.current-bgm)
+                          → 설정(볼륨·반복)은 프로젝트에, 파일은 여기에 보관
 
    설계 원칙
      · 저장 실패(QuotaExceededError, 사파리 사생활 모드 등)로 편집이 멈추면 안 된다.
@@ -30,6 +32,7 @@
   const PROJECT_MIRROR_KEY = 'xynx_studio_project';
   const ENGINE_MIRROR_KEY = 'xynx_studio_engine_url';
   const MEDIA_ID = 'current-video';
+  const BGM_ID = 'current-bgm';
   const PROJECT_ID = 'project';
 
   const SAVE_DELAY = 300;      /* 디바운스 (ms) */
@@ -326,18 +329,65 @@
     return idbDelete(STORE_MEDIA, MEDIA_ID).catch((err) => reportError(err, '영상 삭제'));
   }
 
+  /* ---------------------------------------------------------------- 4) BGM 파일 */
+  async function saveBgm(file) {
+    if (!file) return false;
+    try {
+      await idbPut(STORE_MEDIA, BGM_ID, {
+        name: file.name || 'bgm.mp3',
+        type: file.type || 'audio/mpeg',
+        size: file.size || 0,
+        blob: file,
+        savedAt: Date.now(),
+      });
+      return true;
+    } catch (err) {
+      reportError(err, 'BGM 저장');
+      try { await idbDelete(STORE_MEDIA, BGM_ID); } catch (e) { /* ignore */ }
+      return false;
+    }
+  }
+
+  async function loadBgm() {
+    try {
+      const rec = await idbGet(STORE_MEDIA, BGM_ID);
+      if (!rec || !rec.blob) return null;
+      const blob = rec.blob;
+      let file = null;
+      try {
+        file = new File([blob], rec.name || 'bgm.mp3', {
+          type: rec.type || blob.type || 'audio/mpeg',
+          lastModified: rec.savedAt || Date.now(),
+        });
+      } catch (e) {
+        file = blob;
+        try { Object.defineProperty(file, 'name', { value: rec.name || 'bgm.mp3' }); } catch (e2) { /* ignore */ }
+      }
+      return { file, name: rec.name || 'bgm.mp3', size: rec.size || (blob.size || 0), savedAt: rec.savedAt || 0 };
+    } catch (err) {
+      reportError(err, 'BGM 복원');
+      return null;
+    }
+  }
+
+  function clearBgm() {
+    return idbDelete(STORE_MEDIA, BGM_ID).catch((err) => reportError(err, 'BGM 삭제'));
+  }
+
   /* ---------------------------------------------------------------- 초기화 */
   /* 저장된 작업(프로젝트 + 영상)을 지운다. 엔진 주소 같은 설정은 남긴다. */
   async function clearWorkspace() {
     await clearProject();
     await clearMedia();
+    await clearBgm();
     return true;
   }
 
-  /* 저장된 모든 것(프로젝트·영상·엔진 주소)을 지운다. */
+  /* 저장된 모든 것(프로젝트·영상·BGM·엔진 주소)을 지운다. */
   async function clearAll() {
     await clearProject();
     await clearMedia();
+    await clearBgm();
     await clearEngineUrl();
     try { await idbClear(STORE_STATE); } catch (e) { /* ignore */ }
     try { await idbClear(STORE_MEDIA); } catch (e) { /* ignore */ }
@@ -346,11 +396,12 @@
 
   SE.storage = {
     DB_NAME, DB_VERSION, STORE_STATE, STORE_MEDIA,
-    ENGINE_KEY, PROJECT_MIRROR_KEY, MEDIA_ID, SAVE_DELAY,
+    ENGINE_KEY, PROJECT_MIRROR_KEY, MEDIA_ID, BGM_ID, SAVE_DELAY,
     ready, isAvailable: () => !dbFailed,
     saveEngineUrl, loadEngineUrl, clearEngineUrl,
     saveProjectNow, saveProjectSoon, flushProject, loadProject, clearProject,
     saveMedia, loadMedia, clearMedia,
+    saveBgm, loadBgm, clearBgm,
     clearWorkspace, clearAll,
     lastError: () => lastError,
     lastSavedAt: () => lastSaveAt,

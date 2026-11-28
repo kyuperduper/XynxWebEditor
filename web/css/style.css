@@ -276,6 +276,33 @@ select{appearance:none;background-image:linear-gradient(45deg,transparent 50%,va
 .cut-actions{display:flex;gap:5px;margin-top:6px}
 .cut-actions .btn{flex:1}
 
+/* ── 구간 사이 전환(트랜지션) ──────────────────────────── */
+.cut-trans{
+  background:rgba(255,255,255,.015);border:1px dashed var(--line);border-radius:9px;
+  padding:6px 8px;margin:-2px 0;
+}
+.cut-trans.on{border-style:solid;border-color:rgba(255,200,87,.45);background:rgba(255,200,87,.06)}
+.cut-trans-head{display:flex;align-items:center;gap:6px}
+.cut-trans-label{font-size:10.5px;color:var(--muted-2);white-space:nowrap}
+.cut-trans-head select{
+  flex:1;min-width:0;padding:4px 6px;font-size:11.5px;border-radius:7px;
+}
+.cut-trans-dur{display:flex;align-items:center;gap:6px;margin-top:5px}
+.cut-trans-dur input[type=range]{flex:1;margin:0}
+.cut-trans-dur .tr-dur{font-size:10.5px;color:var(--amber);font-variant-numeric:tabular-nums;white-space:nowrap}
+
+/* ── 오디오 안의 하위 블록 (추출 · BGM) ───────────────── */
+.sub-block{
+  margin-top:12px;padding-top:11px;border-top:1px solid var(--line-soft);
+}
+.sub-head{font-size:11.5px;font-weight:700;color:#c3cde3;margin-bottom:8px;letter-spacing:.02em}
+.bgm-info{
+  font-size:11px;color:var(--muted-2);background:rgba(255,255,255,.02);
+  border:1px solid var(--line-soft);border-radius:8px;padding:6px 8px;margin-bottom:7px;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+.bgm-info.on{color:#c9f5e3;border-color:rgba(61,220,151,.35);background:rgba(61,220,151,.08)}
+
 /* ── 스테이지 ───────────────────────────────────────────── */
 .stage{display:flex;flex-direction:column;gap:10px;min-height:0;min-width:0}
 .canvas-shell{
@@ -354,6 +381,12 @@ select{appearance:none;background-image:linear-gradient(45deg,transparent 50%,va
 }
 .tl-block.alt{background:linear-gradient(180deg,rgba(61,220,151,.30),rgba(91,140,255,.28));
   border-color:rgba(61,220,151,.5)}
+/* 전환이 겹치는 구간 표시 */
+.tl-trans{
+  position:absolute;top:0;height:100%;border-radius:4px;pointer-events:none;
+  background:repeating-linear-gradient(45deg,rgba(255,200,87,.85) 0 3px,rgba(255,200,87,.25) 3px 7px);
+  box-shadow:inset 0 0 0 1px rgba(255,200,87,.9);
+}
 .tl-sub{
   position:absolute;top:2px;height:14px;border-radius:4px;background:var(--pink);
   opacity:.8;overflow:hidden;

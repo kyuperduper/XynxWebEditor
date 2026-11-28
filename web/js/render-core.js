@@ -250,6 +250,75 @@
   }
 
   /* ---------- 프레임 ---------- */
+  /* 한 비디오 요소의 현재 프레임을 출력 캔버스에 꽉 차게 그린다 (크롭 동일 규칙) */
+  function drawVideoFrame(ctx, video, project, W, H) {
+    if (!video || !video.videoWidth || video.readyState < 1) return false;
+    const vw = video.videoWidth, vh = video.videoHeight;
+    const crop = computeCrop(vw, vh, W, H, project.crop.zoom, project.crop.panX, project.crop.panY);
+    const r = sourceRect(vw, vh, W, H, crop);
+    try {
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(video, r.sx, r.sy, r.sw, r.sh, 0, 0, W, H);
+      return true;
+    } catch (e) {
+      if (!drawVideoFrame._warned) { drawVideoFrame._warned = true; console.warn('frame draw skipped:', e.message); }
+      return false;
+    }
+  }
+
+  function fillBlack(ctx, W, H, alpha) {
+    if (alpha <= 0) return;
+    ctx.save();
+    ctx.globalAlpha = clamp(alpha, 0, 1);
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+  }
+
+  /* 트랜지션 프레임: 나가는 컷(a)과 들어오는 컷(b)을 progress 만큼 섞는다.
+     fade     = 검정을 거치는 페이드 (앞 절반 나가는 컷 ↓, 뒤 절반 들어오는 컷 ↑)
+     dissolve = 들어오는 컷을 progress 알파로 겹친다
+     wipeleft = 오른쪽에서 왼쪽으로 들어오는 컷이 드러난다 */
+  function drawTransitionFrame(ctx, videoA, videoB, project, map) {
+    const W = ctx.canvas.width, H = ctx.canvas.height;
+    const tr = map.transition;
+    const p = clamp(tr.progress, 0, 1);
+    const hasB = !!(videoB && videoB.videoWidth && videoB.readyState >= 1);
+
+    if (tr.type === 'fade') {
+      if (p < 0.5 || !hasB) {
+        drawVideoFrame(ctx, videoA, project, W, H);
+        fillBlack(ctx, W, H, p * 2);
+      } else {
+        drawVideoFrame(ctx, videoB, project, W, H);
+        fillBlack(ctx, W, H, (1 - p) * 2);
+      }
+      return;
+    }
+
+    drawVideoFrame(ctx, videoA, project, W, H);
+    if (!hasB) return;
+
+    if (tr.type === 'wipeleft') {
+      const w = Math.round(W * p);
+      if (w <= 0) return;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(W - w, 0, w, H);
+      ctx.clip();
+      drawVideoFrame(ctx, videoB, project, W, H);
+      ctx.restore();
+      return;
+    }
+
+    /* dissolve (기본) */
+    ctx.save();
+    ctx.globalAlpha = p;
+    drawVideoFrame(ctx, videoB, project, W, H);
+    ctx.restore();
+  }
+
   function drawFrame(ctx, video, project, tOut, opts) {
     opts = opts || {};
     const W = ctx.canvas.width;
@@ -261,21 +330,18 @@
     ctx.fillRect(0, 0, W, H);
     ctx.restore();
 
+    const map = SE.state && SE.state.mapOutputTime
+      ? SE.state.mapOutputTime(project, tOut)
+      : { transition: null };
+    const overlay = opts.overlayVideo;
+
     /* display:none 인 비디오는 브라우저에 따라 프레임을 그리지 못하므로
        화면 밖으로 옮겨 두고 여기서는 readyState 1 이상이면 시도한다. */
     const ready = video && video.videoWidth > 0 && video.readyState >= 1;
-    if (ready) {
-      const vw = video.videoWidth, vh = video.videoHeight;
-      const crop = computeCrop(vw, vh, W, H, project.crop.zoom, project.crop.panX, project.crop.panY);
-      const r = sourceRect(vw, vh, W, H, crop);
-      try {
-        ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = 'high';
-        ctx.drawImage(video, r.sx, r.sy, r.sw, r.sh, 0, 0, W, H);
-      } catch (e) {
-        /* 디코딩 준비 전 프레임은 건너뛰고 다음 프레임에서 다시 시도한다 */
-        if (!drawFrame._warned) { drawFrame._warned = true; console.warn('frame draw skipped:', e.message); }
-      }
+    if (map.transition && map.transition.type !== 'none') {
+      drawTransitionFrame(ctx, ready ? video : null, overlay, project, map);
+    } else if (ready) {
+      drawVideoFrame(ctx, video, project, W, H);
     } else {
       const g = ctx.createLinearGradient(0, 0, W, H);
       g.addColorStop(0, '#111827');
@@ -293,11 +359,13 @@
       for (const sub of activeSubtitles(project, tOut)) drawSubtitle(ctx, sub, W, H);
     }
     if (opts.guides) drawSafeZone(ctx, W, H);
+    return map;
   }
 
   SE.render = {
     SAFE_ZONE, SAFE_ZONES, safeZoneFor, designScale,
-    computeCrop, sourceRect, drawFrame, drawSubtitle, drawSafeZone,
+    computeCrop, sourceRect, drawFrame, drawVideoFrame, drawTransitionFrame,
+    drawSubtitle, drawSafeZone,
     activeSubtitles, wrapLines, hexToRgba,
   };
 })(window);

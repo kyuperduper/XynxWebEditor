@@ -127,12 +127,14 @@
     }
   }
 
-  async function renderLocal({ file, project, onProgress, signal }) {
+  async function renderLocal({ file, project, onProgress, signal, bgmFile }) {
     if (!file) throw new Error('원본 영상 파일이 필요합니다. 영상을 다시 선택해 주세요.');
     const form = new FormData();
     form.append('video', file, file.name || 'source.mp4');
     form.append('project', JSON.stringify(S.toJSON(project)));
     form.append('name', baseName(project));
+    /* BGM 은 파일 자체를 함께 보낸다 (볼륨·반복은 project.bgm 에 들어 있음) */
+    if (bgmFile) form.append('bgm', bgmFile, bgmFile.name || 'bgm.mp3');
 
     const base = engineBase();
     let jobId = null;
@@ -168,6 +170,27 @@
     const dl = await fetch(`${base}/render?job=${jobId}&download=1`, { signal });
     if (!dl.ok) throw new Error(`결과 다운로드 실패 (HTTP ${dl.status})`);
     return { blob: await dl.blob(), filename: `${baseName(project)}_${aspectTag(project)}.mp4` };
+  }
+
+  /* ---------- 오디오 추출 (로컬 FFmpeg) ---------- */
+  async function extractAudioLocal({ file, project, format, signal }) {
+    if (!file) throw new Error('원본 영상 파일이 필요합니다.');
+    const fmt = (format === 'mp3') ? 'mp3' : 'm4a';
+    const form = new FormData();
+    form.append('video', file, file.name || 'source.mp4');
+    form.append('project', JSON.stringify(S.toJSON(project)));
+    form.append('format', fmt);
+
+    const base = engineBase();
+    const res = await fetch(`${base}/extract-audio`, { method: 'POST', body: form, signal });
+    if (!res.ok) {
+      let msg = `오디오 추출 실패 (HTTP ${res.status})`;
+      try { const j = await res.json(); if (j.error) msg = j.error; } catch (e) { /* ignore */ }
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    if (!blob || !blob.size) throw new Error('추출된 오디오가 비어 있습니다.');
+    return { blob, filename: `${baseName(project)}_audio.${fmt}` };
   }
 
   /* ---------- 1) 브라우저 내보내기 ---------- */
@@ -213,7 +236,28 @@
     const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
 
     const stream = canvas.captureStream(30);
-    for (const t of audioTracks(video)) stream.addTrack(t);
+
+    /* 오디오: 원본 + BGM 을 WebAudio 로 섞어 단일 트랙으로 넣는다 */
+    let mix = null;
+    const bgmCfg = project.bgm || S.DEFAULT_BGM;
+    const bgmEl = player && player.bgm ? player.bgm.el : null;
+    const bgmActive = !!(bgmEl && bgmEl.src && !bgmCfg.muted && bgmCfg.volume > 0);
+    try {
+      mix = await SE.audio.createExportMix({
+        video,
+        bgmEl,
+        originalVolume: project.audio.muted ? 0 : project.audio.volume,
+        bgmVolume: bgmCfg.volume,
+        bgmActive,
+      });
+    } catch (e) {
+      mix = null;
+    }
+    if (mix && mix.hasAudio) {
+      for (const t of mix.stream.getAudioTracks()) stream.addTrack(t);
+    } else {
+      for (const t of audioTracks(video)) stream.addTrack(t);
+    }
 
     const rec = new MediaRecorder(stream, {
       mimeType: mime,
@@ -233,7 +277,7 @@
     const drawLoop = () => {
       if (stopped) return;
       const t = player.currentTime();
-      SE.render.drawFrame(ctx, video, project, t, { guides: false });
+      SE.render.drawFrame(ctx, video, project, t, { guides: false, overlayVideo: player.overlay });
       onProgress && onProgress(Math.min(0.98, t / total));
       if (t >= total - 0.03) { stopAll(); return; }
       raf = requestAnimationFrame(drawLoop);
@@ -253,7 +297,7 @@
     /* 녹화 시작 → 처음부터 실시간 재생 */
     player.pause();
     player.seek(0);
-    SE.render.drawFrame(ctx, video, project, 0, { guides: false });
+    SE.render.drawFrame(ctx, video, project, 0, { guides: false, overlayVideo: player.overlay });
     rec.start(250);
     player.play();
     raf = requestAnimationFrame(drawLoop);
@@ -270,6 +314,7 @@
       cancelAnimationFrame(raf);
       if (signal) signal.removeEventListener('abort', onAbort);
       stream.getTracks().forEach(t => t.stop());
+      if (mix) { try { mix.stop(); } catch (e) { /* ignore */ } }
     }
     if (signal && signal.aborted) throw new DOMException('canceled', 'AbortError');
     if (!blob || !blob.size) throw new Error('녹화된 데이터가 없습니다. 다시 시도해 주세요.');
@@ -281,6 +326,6 @@
   SE.exporters = {
     ENGINE_KEY, LOCAL_BASE, baseName, aspectTag, downloadBlob, saveProject, readProjectFile,
     normalizeEngineUrl, engineBase, setEngineBase, resetEngineBase, applyEngineQueryParam,
-    checkEngine, renderLocal, exportBrowser, pickMime,
+    checkEngine, renderLocal, extractAudioLocal, exportBrowser, pickMime, audioTracks,
   };
 })(window);
