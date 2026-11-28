@@ -76,7 +76,9 @@ function isApiRequest(url) {
 async function networkFirst(request, cacheKey) {
   const cache = await caches.open(CACHE_NAME);
   try {
-    const res = await fetch(request);
+    /* 같은 오리진 셸은 HTTP 캐시를 쓰지 않고 조건부 재검증(no-cache)한다:
+       GitHub Pages 가 에셋을 10분간 캐시해도 새 배포가 바로 반영되게(변경 없으면 304). */
+    const res = await fetch(request, { cache: 'no-cache' });
     if (res && (res.ok || res.type === 'opaque')) {
       /* 성공한 정적 응답만 캐시에 갱신한다 */
       try { await cache.put(cacheKey || request, res.clone()); } catch (e) { /* ignore */ }
