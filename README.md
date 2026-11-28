@@ -13,6 +13,10 @@
 
 ![멀티트랙 편집기](screenshots/02-멀티클립-타임라인.png)
 
+<sub>더 보기: `screenshots/` — 자막 드래그 스냅(03) · 색감 시트(04) · BGM 파형(05) · 전환(06) ·
+16:9(07) · 내보내기(08) · 렌더 진행(09) · 모바일(11·12) · 렌더 결과 프레임(13) ·
+GitHub Pages 라이브(14·15) · 엔진 동봉 앱(16)</sub>
+
 ---
 
 ## 1. 기능
@@ -185,11 +189,13 @@ shorts-editor/
 
 ```bash
 cd shorts-editor
-python3 tests/e2e_web.py            # Chromium + FFmpeg 엔진 전체 검증 (~3분)
+python3 tests/e2e_web.py            # Chromium + FFmpeg 엔진 전체 검증 (82 체크, ~3분)
+python3 tests/render_check.py       # CLI 멀티클립 렌더 규격 검증 (영상2+사진1+전환+자막+BGM)
 python3 local/render.py --check     # ffmpeg/폰트/기능 확인
+python3 tests/make_screenshots.py   # screenshots/ 16장 재생성
 ```
 
-E2E 가 확인하는 것(77개 체크):
+E2E 가 확인하는 것(82개 체크):
 - 100dvh 한 화면(데스크톱 1440×900 · 모바일 390×844) 가로/세로 넘침 없음
 - 멀티 클립(영상2+사진1) · 필름스트립 · 전환 버튼 · 분할 · 핸들 트림 · 실행취소/다시실행
 - 프리뷰 자막 직접 드래그(중앙 스냅) · 클립 팬 · 휠 줌
@@ -197,7 +203,8 @@ E2E 가 확인하는 것(77개 체크):
 - BGM 파형 Canvas · BGM 이동/트림
 - project.json 저장 → 재불러오기 · v1 프로젝트 호환
 - **병렬 청크 업로드 → 캐시 히트 시 업로드 0바이트** · 렌더 MP4 해상도/길이/오디오
-- 새로고침 IndexedDB 복원 · PWA · `?engine=` · 콘솔 오류 0
+- 영상→영상 전환에서 두 클립이 동시에 재생되는지
+- 새로고침 IndexedDB 복원 · PWA · `/app/` 서빙 · `?engine=` · 콘솔 오류 0
 
 ### CLI 렌더 (엔진 없이)
 ```bash
