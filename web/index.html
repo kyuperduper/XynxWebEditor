@@ -5,8 +5,21 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark">
 <meta name="description" content="쇼츠·릴스·피드·정사각·가로 영상 편집기 — 브라우저에서 비율 선택·트림·자막·크롭 후 로컬 FFmpeg로 고화질 MP4 렌더링">
-<title>쇼츠 스튜디오 · 화면 비율 편집기 (9:16 · 4:5 · 1:1 · 16:9)</title>
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎬</text></svg>">
+<title>XynxWebEditor · 화면 비율 편집기 (9:16 · 4:5 · 1:1 · 16:9)</title>
+
+<!-- PWA -->
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#0a0c12">
+<meta name="application-name" content="XynxWebEditor">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="XynxWebEditor">
+<link rel="apple-touch-icon" sizes="180x180" href="icons/apple-touch-icon.png">
+<link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
+<link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png">
+<link rel="icon" type="image/svg+xml" href="icons/icon.svg">
+
 <link rel="stylesheet" href="css/style.css">
 </head>
 <body>
@@ -15,7 +28,7 @@
   <div class="brand">
     <span class="logo">🎬</span>
     <div class="brand-text">
-      <strong>쇼츠 스튜디오</strong>
+      <strong>XynxWebEditor</strong>
       <span class="brand-sub">9:16 · 4:5 · 1:1 · 16:9 화면 비율 편집기</span>
     </div>
   </div>
@@ -43,7 +56,9 @@
       <h2>미디어</h2>
       <div class="media-info" id="mediaInfo">아직 영상이 없습니다.</div>
       <button id="btnPickVideo" class="btn primary block" type="button">🎞 영상 선택</button>
-      <p class="hint">원본 영상은 <b>업로드되지 않고</b> 이 브라우저 안에서만 처리됩니다.</p>
+      <button id="btnClearSaved" class="btn ghost tiny block" type="button"
+              title="이 브라우저에 자동 저장된 편집 내용과 영상을 지웁니다">저장된 작업 초기화</button>
+      <p class="hint">원본 영상은 <b>업로드되지 않고</b> 이 브라우저 안에서만 처리됩니다. 영상·편집 내용은 이 기기에 <b>자동 저장</b>되어 새로고침해도 그대로 이어집니다.</p>
     </section>
 
     <section class="card">
@@ -273,10 +288,12 @@
 </div>
 
 <script src="js/state.js"></script>
+<script src="js/storage.js"></script>
 <script src="js/render-core.js"></script>
 <script src="js/player.js"></script>
 <script src="js/export.js"></script>
 <script src="js/ui.js"></script>
 <script src="js/main.js"></script>
+<script src="js/pwa.js"></script>
 </body>
 </html>

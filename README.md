@@ -1,4 +1,4 @@
-# 🎬 쇼츠 스튜디오 — 쇼츠·릴스 편집기
+# 🎬 XynxWebEditor — 쇼츠·릴스 편집기
 
 가로·세로 영상을 **9:16(쇼츠·릴스) · 4:5(인스타 피드) · 1:1(정사각) · 16:9(가로)** 중 원하는 비율로 잘라 편집하고 내보내는 웹 편집기입니다.
 웹 앱은 **순수 HTML5/CSS3/Vanilla JS** 라서 GitHub Pages 같은 정적 호스팅에 그대로 올릴 수 있고,
@@ -7,10 +7,13 @@
 
 ```
 shorts-editor/
-├── web/                 웹 편집기 (정적 파일, 빌드 없음)
+├── web/                 웹 편집기 (정적 파일, 빌드 없음 · PWA)
 │   ├── index.html
+│   ├── manifest.webmanifest  PWA 매니페스트 (standalone · 다크 테마)
+│   ├── sw.js                 서비스 워커 (정적 셸 Network-First)
+│   ├── icons/                아이콘 192·512·maskable·apple-touch·SVG
 │   ├── css/style.css
-│   └── js/ state · render-core · player · export · ui · main
+│   └── js/ state · storage · render-core · player · export · ui · main · pwa
 ├── local/               로컬·원격 FFmpeg 렌더러
 │   ├── server.py        127.0.0.1:4789 HTTP 서버 (/health, /render)
 │   ├── render.py        CLI 렌더러 (python3 render.py --video … )
@@ -59,6 +62,22 @@ systemd 서비스 등록 + `tailscale serve --bg 4789` + `/health` 확인까지 
 `[연결 확인]` → `[저장]` 하거나, `web/?engine=https://<기기>.<tailnet>.ts.net` 링크를 열면 자동 저장됩니다.
 자세한 사용법은 [`local/README.md`](local/README.md) 참고.
 
+### 앱으로 설치 (PWA) · 오프라인
+- Chrome·Edge 주소창의 **설치** 아이콘, 또는 iOS Safari **공유 → 홈 화면에 추가**로 앱처럼 설치됩니다.
+  (`manifest.webmanifest` · 192/512/maskable 아이콘 · `display: standalone`)
+- `sw.js` 서비스 워커가 정적 셸을 **Network-First** 로 캐시합니다.
+  새 배포가 있으면 항상 최신 파일을 먼저 받고, 네트워크가 없으면 캐시로 실행됩니다.
+  `/health` · `/render` 같은 렌더 엔진 API 와 영상 업로드(POST)·Range 요청은 캐시하지 않고 그대로 통과합니다.
+
+### 편집 상태 자동 보존
+- **원본 영상 · 비율 · 크롭 · 트림/배속 · 오디오 · 자막 · 엔진 주소** 가 이 기기의
+  IndexedDB(`xynx_studio_db`) 에 자동 저장됩니다(변경 후 300ms 디바운스).
+- 새로고침·앱 재실행 시 **프리뷰까지 그대로 복원**됩니다. 프롬프트도, 재업로드도 없습니다.
+- 엔진 주소는 `localStorage` 와 IndexedDB 양쪽에 저장해 **한쪽만 남아 있어도** 복원됩니다.
+- 다른 영상을 고르면 저장본이 교체되고, **미디어 → 저장된 작업 초기화**(두 번 클릭) 또는
+  `?new=1` 로 지울 수 있습니다.
+- 저장 공간이 부족하면(`QuotaExceededError`) 편집을 멈추지 않고 토스트로만 알립니다.
+
 ### GitHub Pages 배포
 - 저장소 → Settings → Pages → **Deploy from a branch** → 브랜치 `main`, 폴더 **`/ (root)`**
 - 배포 주소 `https://<계정>.github.io/<저장소>/` 는 자동으로 `web/` 으로 이동합니다.
@@ -82,6 +101,8 @@ systemd 서비스 등록 + `tailscale serve --bg 4789` + `/health` 확인까지 
 | 내보내기 ① | **브라우저 내보내기** — Canvas + MediaRecorder (MP4 지원 시 MP4, 아니면 WebM), 진행률 표시 후 다운로드 |
 | 내보내기 ② | **FFmpeg 엔진** — 엔진 자동 감지 배지, 주소 설정(로컬/원격 Tailscale), 진행률 폴링, 선택 비율 H.264/AAC MP4 |
 | 내보내기 ③ | **project.json 저장/불러오기** — 편집 내역을 파일로 보관, CLI 렌더에 그대로 사용 |
+| 상태 보존 | IndexedDB 자동 저장 — 원본 영상(Blob) · 비율 · 크롭 · 트림/배속 · 오디오 · 자막 · 엔진 주소 → 새로고침/재실행 시 프리뷰까지 복원, 초기화 버튼 |
+| PWA | 설치 가능(standalone) · 다크 테마 매니페스트 · 192/512/maskable 아이콘 · 서비스 워커 오프라인 셸 캐시 |
 | UI | 다크 테마, 한국어, 3단(편집/프리뷰/자막) 레이아웃 → 760px 이하 모바일 단일 컬럼 |
 
 ### 내보내기 방식 비교
@@ -136,7 +157,7 @@ systemd 서비스 등록 + `tailscale serve --bg 4789` + `/health` 확인까지 
 `tests/e2e_web.py` 로 실제 Chromium을 띄워 확인했고, 터미널에서도 CLI/서버를 직접 실행했습니다.
 
 ```
-통과 48 / 실패 0
+통과 105 / 실패 0
 ```
 
 | 검증 | 결과 |
@@ -158,6 +179,11 @@ systemd 서비스 등록 + `tailscale serve --bg 4789` + `/health` 확인까지 
 | 웹: 브라우저 내보내기(MediaRecorder) | MP4 2.9MB, 비디오 트랙 확인 |
 | 웹: 모바일 390×844 | 가로 스크롤 없음, 프리뷰 정상 |
 | 웹: project.json 먼저 열고 영상을 나중에 선택 | 편집 내용 유지(구간 2개·자막 2개·9초) |
+| 웹: PWA 자산 | `manifest.webmanifest` 200 (name/short_name `XynxWebEditor`, standalone, 다크 테마), 아이콘 192·512 PNG 실측, `sw.js` 200, 서비스 워커 등록·활성(scope `/`) |
+| 웹: 상태 자동 보존 | 영상 로드 + 4:5 + 크롭 1.42 + 자막 + 엔진 주소 저장 → `page.reload()` → 영상·비율(1080×1350)·자막·줌·엔진 URL 전부 자동 복원 |
+| 웹: IndexedDB 단독 복원 | `localStorage` 의 엔진 주소를 지우고 새로고침해도 IDB 에서 복구되고 localStorage 가 다시 채워짐 |
+| 웹: 저장 초기화 | 초기화(두 번 클릭) → IDB 프로젝트·영상 삭제, 새로고침해도 빈 편집기 |
+| 웹: 오프라인 재실행 | 네트워크 끓고 새로고침 → 서비스 워커 캐시로 에디터 실행 |
 | 콘솔 오류 | 0건 |
 
 ### 스크린샷 (`screenshots/`)
@@ -181,6 +207,10 @@ systemd 서비스 등록 + `tailscale serve --bg 4789` + `/health` 확인까지 
 | `15-비율-1x1-가이드.png` | 1:1 정사각 프리뷰 + 안전영역 가이드 |
 | `16-비율-16x9-가이드.png` | 16:9 가로 프리뷰 + 안전영역 가이드 |
 | `17-16x9-렌더-완료.png` | 16:9 FFmpeg 렌더 완료 |
+| `18-엔진-설정-팝오버.png` | 렌더 엔진 주소 설정 팝오버 |
+| `19-모바일-엔진-설정.png` | 모바일 엔진 설정 팝오버 |
+| `20-engine-쿼리-적용.png` | `?engine=` 주소 적용 |
+| `21-오프라인-실행.png` | 서비스 워커 캐시로 오프라인 실행 |
 
 ---
 
@@ -198,8 +228,11 @@ python3 local/render.py --video tests/media/clip_landscape.mp4 \
                         --out tests/out/render_cli.mp4
 
 # 브라우저 E2E (playwright + chromium 설치 필요)
-pip install playwright && python3 -m playwright install chromium
+pip install playwright pillow && python3 -m playwright install chromium
 python3 tests/e2e_web.py
+
+# PWA 아이콘 재생성 (design 바꿀 때만)
+python3 tests/make_icons.py
 ```
 
 ---
@@ -213,3 +246,9 @@ python3 tests/e2e_web.py
   공용 PC에서는 쓰지 않을 때 서버를 종료하세요.
 - 자막 폰트는 시스템의 한글 폰트를 자동 선택합니다. 원하는 폰트가 없으면
   `python3 local/render.py --font-file /경로/폰트.ttf` 또는 `server.py --font-file …` 로 지정하세요.
+- 자동 저장은 **그 브라우저·그 기기**에만 남습니다(동기화 아님). 브라우저 사이트 데이터를 지우면 함께 사라지고,
+  백업이 필요하면 `project.json` 으로 내려받아 두세요.
+- 저장한 영상은 IndexedDB 용량(브라우저별 수GB)을 씁니다. 매우 큰 영상은 저장이 거부될 수 있고,
+  이때는 토스트만 띄우고 편집·내보내기는 정상 동작합니다.
+- 서비스 워커는 정적 셸만 캐시합니다. **캐시가 있는 상태에서도 항상 네트워크를 먼저** 시도하므로
+  배포 직후 최신 코드가 바로 반영됩니다(오프라인일 때만 캐시 사용).

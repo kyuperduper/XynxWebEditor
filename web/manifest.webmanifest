@@ -1,0 +1,51 @@
+{
+  "name": "XynxWebEditor",
+  "short_name": "XynxWebEditor",
+  "description": "쇼츠·릴스·피드·정사각·가로 영상 편집기 — 브라우저에서 비율 선택·트림·자막·크롭 후 로컬 FFmpeg로 고화질 MP4 렌더링",
+  "lang": "ko",
+  "dir": "ltr",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "display_override": ["standalone", "minimal-ui", "browser"],
+  "orientation": "any",
+  "theme_color": "#0a0c12",
+  "background_color": "#0a0c12",
+  "categories": ["video", "productivity", "photo"],
+  "prefer_related_applications": false,
+  "icons": [
+    {
+      "src": "icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "새 편집 시작",
+      "short_name": "새 편집",
+      "description": "저장된 영상·편집 내용을 지우고 빈 편집기로 시작",
+      "url": "./?new=1",
+      "icons": [{ "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    }
+  ]
+}

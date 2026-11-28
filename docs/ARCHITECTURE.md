@@ -3,14 +3,17 @@
 ## 1. 한눈에 보기
 
 ```
-┌────────────────────────── 브라우저 (정적 호스팅) ──────────────────────────┐
-│  web/index.html                                                            │
+┌────────────────────────── 브라우저 (정적 호스팅 / PWA) ─────────────────────┐
+│  web/index.html  (manifest.webmanifest · theme-color · apple-touch-icon)    │
 │    ├─ state.js         프로젝트 상태(project.json)와 파생 계산 · 비율 프리셋 │
+│    ├─ storage.js       IndexedDB(xynx_studio_db): 엔진 주소·편집 상태·원본 영상│
 │    ├─ render-core.js   비율별 크롭 계산 · 캔버스 그리기 · 자막 · 안전영역 │
 │    ├─ player.js        컷 구간 + 배속 재생 엔진(원본 ↔ 결과 시간 변환)      │
 │    ├─ export.js        MediaRecorder 내보내기 / FFmpeg 엔진 클라이언트       │
-│    ├─ ui.js            패널 · 타임라인 · 자막 편집 · 내보내기 흐름          │
+│    ├─ ui.js            패널 · 타임라인 · 자막 편집 · 내보내기 흐름 · 자동 저장│
+│    ├─ pwa.js           서비스 워커 등록                                    │
 │    └─ main.js          부트스트랩                                          │
+│  sw.js                 정적 셸 Network-First 캐시 (API 는 통과)              │
 │                                                                            │
 │  원본 영상: File → URL.createObjectURL  (서버 업로드 없음)                  │
 └───────────────┬────────────────────────────────────────────┬──────────────┘
@@ -71,6 +74,28 @@
      오디오는 `<video>.captureStream()` 의 오디오 트랙을 그대로 합칩니다.
    - ② 로컬: `FormData(video, project)` → `POST /render?async=1` → `job` 폴링 → `GET …&download=1`.
    - ③ 파일: `state.toJSON()` 결과를 `.json` 으로 저장/불러오기.
+
+## 2-1. 상태 보존 (storage.js) · PWA (sw.js)
+
+앱을 닫았다 다시 열어도 작업이 이어지도록 IndexedDB `xynx_studio_db` 에 세 가지를 둡니다.
+
+| 저장소 | 키 | 내용 | 복원 시점 |
+|---|---|---|---|
+| IDB `state` | `engineUrl` | 렌더 엔진 주소 (`localStorage['xynx_engine_url']` 와 이중 저장) | 부팅 직후 |
+| IDB `state` | `project` | `state.toJSON()` 결과 (비율·크롭·트림·배속·오디오·자막) | 부팅 직후 |
+| IDB `media` | `current-video` | `{ name, type, size, blob }` — 원본 영상 파일 | 부팅 직후 (프리뷰까지) |
+
+- **자동 저장**: `ui.js` 의 `markDirty()` 가 편집 변경마다 불리고, 300ms 디바운스 뒤 한 번만 씁니다.
+  `pagehide`/`beforeunload`/`visibilitychange(hidden)` 에서 `flushProject()` 로 밀린 저장을 밀어 넣습니다.
+- **복원 순서**: 엔진 URL → 프로젝트(비율·자막 등) → 영상(편집 유지한 채 연결).
+  프로젝트가 먼저 놓이므로 영상 메타데이터가 도착할 때 구간·자막이 유지됩니다(`keepEdits`).
+- **덮어쓰기 방지**: 저장본을 다 읽기 전(`sessionReady`)과 복원 중(`app.restoring`)에는 쓰지 않습니다.
+  빈 프로젝트(구간 0개)는 "저장된 작업 없음"으로 보고 저장본을 삭제합니다.
+- **용량 초과**: `QuotaExceededError` 는 토스트만 띄우고 편집을 계속합니다(영상 저장만 건너뜀).
+- **초기화**: `저장된 작업 초기화`(두 번 클릭) · 매니페스트 단축아이콘 `?new=1`.
+- **PWA**: `manifest.webmanifest`(standalone·다크 테마·192/512/maskable 아이콘) + `sw.js`.
+  서비스 워커는 정적 셸만 Network-First 로 캐시하고(새 배포 즉시 반영 + 오프라인 폴백),
+  `/health` · `/render` · 다른 오리진 · POST · Range 요청은 가로채지 않고 통과시킵니다.
 
 ## 3. project.json 스키마
 

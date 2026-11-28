@@ -18,6 +18,10 @@
  13. 비율 필드가 없는 예전 project.json → 9:16 폴백
  14. 엔진 주소 설정: 배지 클릭 → 연결 확인 → 저장 → 기본값 복원
  15. ?engine= 쿼리 파라미터: 저장 + 주소창 정리 + 연결 (연결 안 되는 주소 포함)
+ 16. PWA: manifest.webmanifest 내용 / sw.js 로드 / 아이콘 192·512 / 서비스 워커 등록
+ 17. 상태 자동 보존: 영상·비율·자막·엔진 URL 저장 → page.reload() → 전부 자동 복원
+     (+ IndexedDB 단독 복원, 저장 초기화, 오프라인 재실행)
+ 18. 콘솔 오류 0
 
 사용:
   python3 tests/e2e_web.py [--keep] [--skip-browser-export]
@@ -59,6 +63,23 @@ def check(name: str, cond: bool, detail: str = "") -> bool:
         FAIL.append(f"{name}{(' — ' + detail) if detail else ''}")
         print(f"  ❌ {name}{(' — ' + detail) if detail else ''}")
     return cond
+
+
+def clear_workspace(page, port: int) -> None:
+    """이전 섹션의 자동 저장 내용을 지워 '빈 편집기' 상태로 만든다.
+
+    저장소만 비우면 pagehide 때 메모리의 프로젝트가 다시 저장되므로,
+    앱의 초기화 경로(clearSavedState)를 그대로 쓴다.
+    """
+    page.goto(f"http://127.0.0.1:{port}/", wait_until="networkidle")
+    page.wait_for_function("window.__shorts && window.__shorts.ready === true", timeout=15000)
+    page.evaluate("async () => { await SE.ui.clearSavedState({ silent: true }); }")
+    page.evaluate("""async () => {
+      try { await SE.storage.clearAll(); } catch (e) {}
+      try { localStorage.clear(); } catch (e) {}
+    }""")
+    page.reload(wait_until="networkidle")
+    page.wait_for_function("window.__shorts && window.__shorts.ready === true", timeout=15000)
 
 
 def free_port(port: int) -> bool:
@@ -164,7 +185,7 @@ def main() -> int:
 
             print("\n[1] 페이지 로드")
             page.goto(f"http://127.0.0.1:{STATIC_PORT}/", wait_until="networkidle")
-            check("페이지 타이틀", "쇼츠" in page.title(), page.title())
+            check("페이지 타이틀", "XynxWebEditor" in page.title(), page.title())
             check("에디터 초기화", page.evaluate("!!window.__shorts && !!window.__shorts.player"))
             shot(page, "01-에디터-초기화면")
 
@@ -384,7 +405,7 @@ def main() -> int:
             page.wait_for_timeout(400)
 
             print("\n[12] 프로젝트 → 영상 순서로 열기")
-            page.goto(f"http://127.0.0.1:{STATIC_PORT}/", wait_until="networkidle")
+            clear_workspace(page, STATIC_PORT)
             page.set_input_files("#fileProject", proj_path)
             page.wait_for_timeout(600)
             pre = page.evaluate("({s: window.__shorts.project.segments.length, t: window.__shorts.project.subtitles.length})")
@@ -493,7 +514,239 @@ def main() -> int:
                   page.inner_text("#engineText"))
             page.evaluate("localStorage.removeItem('xynx_engine_url')")
 
-            print("\n[16] 콘솔 오류")
+            print("\n[16] PWA 자산 (manifest · sw · 아이콘)")
+            page.goto(f"http://127.0.0.1:{STATIC_PORT}/", wait_until="networkidle")
+            page.wait_for_function("window.__shorts && window.__shorts.ready === true", timeout=15000)
+
+            head = page.evaluate("""() => ({
+              manifest: (document.querySelector('link[rel=manifest]') || {}).href || '',
+              theme: (document.querySelector('meta[name=theme-color]') || {}).content || '',
+              apple: (document.querySelector('link[rel=apple-touch-icon]') || {}).href || '',
+              appleTitle: (document.querySelector('meta[name=apple-mobile-web-app-title]') || {}).content || '',
+              display: (document.querySelector('meta[name=mobile-web-app-capable]') || {}).content || '',
+              themeColor: getComputedStyle(document.documentElement).getPropertyValue('--bg').trim(),
+            })""")
+            check("index.html: manifest 링크", head["manifest"].endswith("/manifest.webmanifest"), head["manifest"])
+            check("index.html: theme-color", head["theme"].lower() == "#0a0c12", head["theme"])
+            check("index.html: apple-touch-icon", head["apple"].endswith("/icons/apple-touch-icon.png"), head["apple"])
+            check("index.html: apple 제목", head["appleTitle"] == "XynxWebEditor", head["appleTitle"])
+
+            mf_res = page.evaluate("""async () => {
+              const res = await fetch('manifest.webmanifest', { cache: 'no-store' });
+              const text = await res.text();
+              let json = null;
+              try { json = JSON.parse(text); } catch (e) {}
+              return { status: res.status, type: res.headers.get('Content-Type') || '', json,
+                       bytes: text.length };
+            }""")
+            mf = mf_res["json"] or {}
+            check("manifest.webmanifest 로드", mf_res["status"] == 200 and bool(mf), f"HTTP {mf_res['status']} · {mf_res['bytes']}B")
+            check("manifest name·short_name", mf.get("name") == "XynxWebEditor" and mf.get("short_name") == "XynxWebEditor",
+                  f"{mf.get('name')} / {mf.get('short_name')}")
+            check("manifest start_url·scope", mf.get("start_url") == "./" and mf.get("scope") == "./",
+                  f"{mf.get('start_url')} · {mf.get('scope')}")
+            check("manifest display standalone", mf.get("display") == "standalone", str(mf.get("display")))
+            check("manifest 다크 테마 색", str(mf.get("theme_color", "")).lower() == "#0a0c12"
+                  and str(mf.get("background_color", "")).lower() == "#0a0c12",
+                  f"{mf.get('theme_color')} / {mf.get('background_color')}")
+            icons = {i.get("sizes"): i for i in (mf.get("icons") or []) if isinstance(i, dict)}
+            check("manifest 아이콘 192·512 PNG",
+                  all(icons.get(s, {}).get("type") == "image/png" for s in ("192x192", "512x512")),
+                  ", ".join(icons.keys()))
+            check("manifest SVG 아이콘", any((i.get("type") == "image/svg+xml") for i in (mf.get("icons") or [])),
+                  ", ".join(i.get("src", "") for i in (mf.get("icons") or [])))
+            check("manifest maskable 아이콘",
+                  any("maskable" in str(i.get("purpose", "")) for i in (mf.get("icons") or [])))
+
+            icon_http = page.evaluate("""async () => {
+              const out = {};
+              for (const src of ['icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png']) {
+                const r = await fetch(src, { cache: 'no-store' });
+                out[src] = { status: r.status, type: r.headers.get('Content-Type') || '', size: (await r.blob()).size };
+              }
+              return out;
+            }""")
+            check("아이콘 PNG 3종 응답", all(v["status"] == 200 and v["size"] > 500 for v in icon_http.values()),
+                  json.dumps(icon_http))
+
+            from PIL import Image as _Image  # 아이콘 실제 픽셀 크기 확인
+            icon_sizes = {}
+            for name, want in (("icon-192.png", (192, 192)), ("icon-512.png", (512, 512))):
+                with _Image.open(os.path.join(WEB_DIR, "icons", name)) as im:
+                    icon_sizes[name] = im.size
+                    check(f"{name} 크기 {want[0]}×{want[1]}", im.size == want, str(im.size))
+
+            sw_res = page.evaluate("""async () => {
+              const res = await fetch('sw.js', { cache: 'no-store' });
+              const text = await res.text();
+              return { status: res.status, bytes: text.length,
+                       network: /networkFirst/.test(text), bypass: /API_PATHS/.test(text) };
+            }""")
+            check("sw.js 로드", sw_res["status"] == 200 and sw_res["bytes"] > 800,
+                  f"HTTP {sw_res['status']} · {sw_res['bytes']}B")
+            check("sw.js: Network-First + API 제외", sw_res["network"] and sw_res["bypass"])
+
+            sw_state = page.evaluate("""async () => {
+              if (!('serviceWorker' in navigator)) return { supported: false };
+              const reg = await navigator.serviceWorker.getRegistration();
+              const ready = await Promise.race([
+                navigator.serviceWorker.ready,
+                new Promise((r) => setTimeout(() => r(null), 8000)),
+              ]);
+              return { supported: true, scope: reg ? reg.scope : '',
+                       active: !!(reg && reg.active), ready: !!ready,
+                       controlled: !!navigator.serviceWorker.controller };
+            }""")
+            check("서비스 워커 등록·활성화", sw_state.get("supported") and sw_state.get("active") and sw_state.get("ready"),
+                  json.dumps(sw_state, ensure_ascii=False))
+            check("서비스 워커 scope", str(sw_state.get("scope", "")).endswith("/"), sw_state.get("scope", ""))
+
+            print("\n[17] 상태 자동 보존 (새로고침 복원)")
+            clear_workspace(page, STATIC_PORT)
+            blank = page.evaluate("({d: window.__shorts.project.source.duration, s: window.__shorts.project.subtitles.length, a: window.__shorts.project.aspect, f: !!window.__shorts.file})")
+            check("초기화 후 빈 편집기", blank == {"d": 0, "s": 0, "a": "9:16", "f": False}, json.dumps(blank))
+
+            # ① 영상 로드 + 비율 + 크롭 + 자막
+            page.set_input_files("#fileVideo", MEDIA)
+            page.wait_for_function("window.__shorts.project.source.duration > 0", timeout=15000)
+            page.click('[data-aspect="4:5"]')
+            page.wait_for_timeout(350)
+            page.evaluate("""() => {
+              const z = document.getElementById('zoom');
+              z.value = '1.42';
+              z.dispatchEvent(new Event('input', { bubbles: true }));
+            }""")
+            page.wait_for_timeout(200)
+            page.evaluate("window.__shorts.player.seek(1.0)")
+            page.click("#btnAddSub")
+            page.fill("#subText", "자동 저장 테스트 자막")
+            page.dispatch_event("#subText", "input")
+            page.wait_for_timeout(250)
+
+            # ② 엔진 주소 저장 (localStorage + IndexedDB)
+            page.click("#engineBadge")
+            page.wait_for_timeout(300)
+            page.fill("#engineUrl", alt_url)
+            page.click("#btnEngineSave")
+            page.wait_for_timeout(900)
+
+            stored = page.evaluate("""async () => {
+              const p = await SE.storage.loadProject();
+              const m = await SE.storage.loadMedia();
+              return {
+                lsEngine: localStorage.getItem('xynx_engine_url'),
+                idbEngine: await new Promise((res) => {
+                  try {
+                    const req = indexedDB.open('xynx_studio_db');
+                    req.onsuccess = () => {
+                      const tx = req.result.transaction('state', 'readonly');
+                      const g = tx.objectStore('state').get('engineUrl');
+                      g.onsuccess = () => res(g.result && g.result.url || null);
+                      g.onerror = () => res(null);
+                    };
+                    req.onerror = () => res(null);
+                  } catch (e) { res(null); }
+                }),
+                project: p ? { src: p.source, aspect: p.project.aspect, subs: p.project.subtitles.length,
+                               w: p.project.output.width, h: p.project.output.height } : null,
+                media: m ? { name: m.name, size: m.size } : null,
+                mirror: !!localStorage.getItem('xynx_studio_project'),
+              };
+            }""")
+            check("저장: 프로젝트가 IndexedDB 에 있음", stored["project"] and stored["project"]["src"] == "indexedDB",
+                  json.dumps(stored["project"], ensure_ascii=False))
+            check("저장: 영상 Blob 이 IndexedDB 에 있음",
+                  bool(stored["media"]) and stored["media"]["size"] > 100_000,
+                  json.dumps(stored["media"], ensure_ascii=False))
+            check("저장: 엔진 주소 양쪽 저장", stored["lsEngine"] == alt_url and stored["idbEngine"] == alt_url,
+                  f"ls={stored['lsEngine']} idb={stored['idbEngine']}")
+
+            # ③ 새로고침 → 영상·비율·자막·엔진 URL 자동 복원
+            page.reload(wait_until="load")
+            page.wait_for_function("window.__shorts && window.__shorts.ready === true", timeout=15000)
+            page.wait_for_function("window.__shorts.project.source.duration > 0", timeout=20000)
+            page.wait_for_timeout(600)
+            after = page.evaluate("""() => ({
+              dur: window.__shorts.project.source.duration,
+              name: window.__shorts.project.source.name,
+              hasFile: !!window.__shorts.file,
+              aspect: window.__shorts.project.aspect,
+              cw: document.getElementById('preview').width, ch: document.getElementById('preview').height,
+              subs: window.__shorts.project.subtitles.map((s) => s.text),
+              zoom: window.__shorts.project.crop.zoom,
+              segs: window.__shorts.project.segments.length,
+              engine: SE.exporters.engineBase(),
+              lsEngine: localStorage.getItem('xynx_engine_url'),
+              chip: document.getElementById('fileChip').textContent,
+              dropHidden: document.getElementById('dropzone').classList.contains('hidden'),
+              sel: (document.querySelector('[data-aspect].sel') || {}).dataset
+                    ? document.querySelector('[data-aspect].sel').dataset.aspect : '',
+            })""")
+            check("복원: 영상 원본", after["hasFile"] and abs((after["dur"] or 0) - 6.0) < 0.3,
+                  f"{after['name']} · {after['dur']}s")
+            check("복원: 프리뷰 즉시 표시", after["dropHidden"] and "mp4" in after["chip"], after["chip"])
+            check("복원: 비율 4:5", after["aspect"] == "4:5" and after["cw"] == 1080 and after["ch"] == 1350
+                  and after["sel"] == "4:5",
+                  f"{after['aspect']} · {after['cw']}×{after['ch']} · 칩 {after['sel']}")
+            check("복원: 자막 텍스트", "자동 저장 테스트 자막" in after["subs"], json.dumps(after["subs"], ensure_ascii=False))
+            check("복원: 크롭 줌", abs((after["zoom"] or 0) - 1.42) < 0.01, str(after["zoom"]))
+            check("복원: 엔진 URL", after["engine"] == alt_url and after["lsEngine"] == alt_url,
+                  f"{after['engine']} (ls {after['lsEngine']})")
+
+            # ④ IndexedDB 만 남아 있어도 엔진 URL 복원 (localStorage 삭제 후 새로고침)
+            page.evaluate("""() => {
+              localStorage.removeItem('xynx_engine_url');
+              localStorage.removeItem('xynx_studio_engine_url');
+            }""")
+            page.reload(wait_until="load")
+            page.wait_for_function("window.__shorts && window.__shorts.ready === true", timeout=15000)
+            page.wait_for_timeout(400)
+            healed = page.evaluate("({engine: SE.exporters.engineBase(), ls: localStorage.getItem('xynx_engine_url')})")
+            check("IndexedDB 단독 엔진 URL 복원", healed["engine"] == alt_url and healed["ls"] == alt_url,
+                  json.dumps(healed))
+
+            # ⑤ 명시적 초기화 → 저장된 작업 삭제 → 새로고침해도 빈 편집기
+            page.click("#btnClearSaved")
+            page.wait_for_timeout(200)
+            still = page.evaluate("({file: !!window.__shorts.file, subs: window.__shorts.project.subtitles.length})")
+            check("초기화: 첫 클릭은 확인만", still["file"] and still["subs"] == 1, json.dumps(still))
+            page.click("#btnClearSaved")
+            page.wait_for_timeout(700)
+            cleared = page.evaluate("""async () => {
+              const p = await SE.storage.loadProject();
+              const m = await SE.storage.loadMedia();
+              return { p: !!p, m: !!m, file: !!window.__shorts.file,
+                       dur: window.__shorts.project.source.duration,
+                       dropHidden: document.getElementById('dropzone').classList.contains('hidden') };
+            }""")
+            check("초기화: 프로젝트·영상 삭제",
+                  not cleared["p"] and not cleared["m"] and not cleared["file"] and cleared["dur"] == 0,
+                  json.dumps(cleared))
+            check("초기화: 드롭존 다시 표시", cleared["dropHidden"] is False, json.dumps(cleared))
+            page.reload(wait_until="load")
+            page.wait_for_function("window.__shorts && window.__shorts.ready === true", timeout=15000)
+            page.wait_for_timeout(700)
+            fresh = page.evaluate("({dur: window.__shorts.project.source.duration, subs: window.__shorts.project.subtitles.length, file: !!window.__shorts.file})")
+            check("초기화 후 새로고침: 빈 편집기", fresh == {"dur": 0, "subs": 0, "file": False}, json.dumps(fresh))
+
+            # ⑥ 오프라인 재실행 (서비스 워커 캐시 폴백)
+            page.evaluate("""async () => {
+              const reg = await navigator.serviceWorker.ready;
+              return !!reg.active;
+            }""")
+            ctx.set_offline(True)
+            try:
+                page.reload(wait_until="domcontentloaded", timeout=20000)
+                page.wait_for_function("window.__shorts && window.__shorts.ready === true", timeout=15000)
+                off = page.evaluate("({title: document.title, init: !!window.__shorts.player})")
+                check("오프라인: 캐시로 에디터 실행", "XynxWebEditor" in off["title"] and off["init"], json.dumps(off))
+                shot(page, "21-오프라인-실행")
+            finally:
+                ctx.set_offline(False)
+            page.goto(f"http://127.0.0.1:{STATIC_PORT}/", wait_until="networkidle")
+            page.wait_for_function("window.__shorts && window.__shorts.ready === true", timeout=15000)
+
+            print("\n[18] 콘솔 오류")
             real_errors = [e for e in console_errors
                            if "favicon" not in e.lower()
                            and "ERR_CONNECTION_REFUSED" not in e

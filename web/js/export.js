@@ -30,14 +30,18 @@
     }
   }
 
+  /* 저장은 localStorage + IndexedDB 두 곳에 한다(한쪽만 남아도 복원되도록).
+     IndexedDB 쓰기는 실패해도 편집을 막지 않는다. */
   function setEngineBase(url) {
     const v = normalizeEngineUrl(url);
     try { global.localStorage.setItem(ENGINE_KEY, v); } catch (e) { /* 저장 불가(사생활 모드 등) */ }
+    try { if (SE.storage) SE.storage.saveEngineUrl(v); } catch (e) { /* ignore */ }
     return v;
   }
 
   function resetEngineBase() {
     try { global.localStorage.removeItem(ENGINE_KEY); } catch (e) { /* ignore */ }
+    try { if (SE.storage) SE.storage.clearEngineUrl(); } catch (e) { /* ignore */ }
     return LOCAL_BASE;
   }
 

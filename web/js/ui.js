@@ -21,9 +21,15 @@
     exporting: false,
     abortCtrl: null,
     duration: 0,
+    restoring: false,
+    restoredProject: false,
+    ready: false,
   };
 
   let drawPending = false;
+  let saveSuspended = false;
+  /* 저장된 상태를 다 읽기 전에는 쓰지 않는다(복원 전 초기 상태로 덮어쓰지 않도록) */
+  let sessionReady = false;
 
   /* ---------------------------------------------------------------- 공통 */
   function toast(message, kind, ms) {
@@ -54,6 +60,27 @@
   function sourceTime() {
     if (!app.player || !app.video) return 0;
     return app.video.currentTime || 0;
+  }
+
+  /* ---------------------------------------------------------------- 자동 저장 */
+  /* 편집 값이 바뀔 때마다 호출한다. 300ms 디바운스로 한 번만 쓴다. */
+  function markDirty() {
+    if (!sessionReady || saveSuspended || app.restoring || !SE.storage) return;
+    SE.storage.saveProjectSoon(() => app.project);
+  }
+
+  /* 새로고침·탭 닫기 직전에 밀린 저장을 즉시 반영 */
+  function flushSave() {
+    if (!sessionReady || saveSuspended || app.restoring || !SE.storage) return;
+    SE.storage.flushProject(() => app.project);
+  }
+
+  function saveMediaFile(file) {
+    if (!SE.storage || !file) return;
+    try {
+      /* 실패(용량 초과)는 storage 쪽에서 토스트로만 알리고 편집은 계속된다 */
+      Promise.resolve(SE.storage.saveMedia(file)).catch(() => {});
+    } catch (e) { /* ignore */ }
   }
 
   /* ---------------------------------------------------------------- 그리기 */
@@ -101,6 +128,7 @@
     syncMediaInfo();
     fitCanvas();
     requestDraw();
+    markDirty();
     return a;
   }
 
@@ -121,23 +149,33 @@
   }
 
   /* ---------------------------------------------------------------- 영상 */
-  function loadVideoFile(file) {
+  /* opts.keepEdits : 지금 편집 내용을 유지한 채 원본만 다시 연결 (복원·교체용)
+     opts.silent    : 상태 문구를 복원용으로 (자동 복원 시) */
+  function loadVideoFile(file, opts) {
+    opts = opts || {};
     if (!file) return;
-    if (!file.type.startsWith('video/') && !/\.(mp4|mov|webm|mkv|m4v)$/i.test(file.name)) {
-      toast('영상 파일이 아닙니다: ' + file.name, 'err');
+    const fname = file.name || 'source.mp4';
+    const ftype = file.type || '';
+    if (!ftype.startsWith('video/') && !/\.(mp4|mov|webm|mkv|m4v)$/i.test(fname)) {
+      toast('영상 파일이 아닙니다: ' + fname, 'err');
       return;
     }
+    if (opts.keepEdits) app.pendingImported = true;
     if (app.objectUrl) URL.revokeObjectURL(app.objectUrl);
     app.file = file;
     app.objectUrl = URL.createObjectURL(file);
     app.video.src = app.objectUrl;
     app.video.load();
 
+    /* 원본을 이 기기에 보존: 새로고침하면 프리뷰까지 그대로 돌아온다.
+       다른 영상을 고르면 같은 키를 덮어써 자동으로 교체된다. */
+    saveMediaFile(file);
+
     app.video.onloadedmetadata = () => {
       const dur = Number.isFinite(app.video.duration) ? app.video.duration : 0;
       const keepEdits = app.pendingImported && app.project.segments.length > 0;
       app.project.source = {
-        name: file.name,
+        name: fname,
         width: app.video.videoWidth,
         height: app.video.videoHeight,
         duration: S.round(dur, 3),
@@ -157,10 +195,15 @@
       app.player.seek(0);
       app.player.pause();
       $('dropzone').classList.add('hidden');
-      $('fileChip').textContent = `${file.name} · ${app.video.videoWidth}×${app.video.videoHeight} · ${S.fmtTime(dur)}`;
+      $('fileChip').textContent = `${fname} · ${app.video.videoWidth}×${app.video.videoHeight} · ${S.fmtTime(dur)}`;
       syncAll();
       fitCanvas();
-      setStatus('영상을 불러왔습니다. 자막과 구간을 편집한 뒤 내보내세요.', 'ok');
+      if (opts.silent) {
+        setStatus('이전 작업을 복원했습니다 · 영상·비율·자막·구간이 그대로 이어집니다.', 'ok');
+      } else {
+        setStatus('영상을 불러왔습니다. 자막과 구간을 편집한 뒤 내보내세요.', 'ok');
+      }
+      markDirty();
       requestDraw();
     };
     app.video.onerror = () => {
@@ -324,6 +367,7 @@
       });
     renderSubEditor();
     renderTimeline();
+    markDirty();
   }
 
   function renderSubEditor() {
@@ -485,6 +529,7 @@
     renderSubtitles();
     updateTransport();
     requestDraw();
+    markDirty();
   }
 
   function syncCropControls() {
@@ -497,6 +542,7 @@
     $('volume').value = Math.round(app.project.audio.volume * 100);
     $('volVal').textContent = Math.round(app.project.audio.volume * 100) + '%';
     $('mute').checked = app.project.audio.muted;
+    markDirty();
   }
 
   /* ---------------------------------------------------------------- 엔진 상태 */
@@ -676,6 +722,110 @@
     }
   }
 
+  /* ---------------------------------------------------------------- 복원 · 초기화 */
+  /* 저장된 엔진 주소·편집 내용·영상을 되살린다. 실패해도 빈 편집기로 정상 동작. */
+  async function restoreSession(opts) {
+    opts = opts || {};
+    const out = { project: false, media: false, engine: false, engineFrom: '', skipped: false };
+    if (!SE.storage) { out.skipped = true; return out; }
+
+    app.restoring = true;
+    try {
+      if (opts.fresh) {
+        await SE.storage.clearWorkspace();
+        out.skipped = true;
+        return out;
+      }
+
+      /* 1) 엔진 주소: IndexedDB 에만 남아 있어도 복원하고 localStorage 를 다시 채운다 */
+      try {
+        const eng = await SE.storage.loadEngineUrl();
+        if (eng && eng.restored && eng.url) {
+          out.engine = true;
+          out.engineFrom = eng.source;
+        }
+      } catch (e) { /* ignore */ }
+
+      /* 사용자가 이미 영상·프로젝트를 골랐으면 그쪽이 우선 */
+      if (app.file || app.pendingImported) { out.skipped = true; return out; }
+
+      /* 2) 편집 프로젝트 (비율·크롭·트림·배속·오디오·자막) */
+      try {
+        const saved = await SE.storage.loadProject();
+        if (saved && saved.project && !app.file) {
+          app.project = saved.project;
+          app.selectedSub = null;
+          app.restoredProject = true;
+          applyAspectToPreview();
+          syncCropControls();
+          syncAll();
+          out.project = true;
+        }
+      } catch (e) { /* ignore */ }
+
+      /* 3) 영상 원본 (프로젝트를 먼저 놓고, 편집 내용을 유지한 채 연결) */
+      try {
+        const media = await SE.storage.loadMedia();
+        if (media && media.file && !app.file) {
+          loadVideoFile(media.file, { keepEdits: true, silent: true });
+          out.media = true;
+        }
+      } catch (e) { /* ignore */ }
+    } finally {
+      app.restoring = false;
+    }
+
+    if (out.project && !out.media) {
+      setStatus('이전 편집 내용을 복원했습니다. 원본 영상을 다시 선택하면 그대로 이어집니다.', 'ok');
+    }
+    return out;
+  }
+
+  /* 저장된 작업을 지우고 빈 편집기로 되돌린다 (엔진 주소 설정은 유지) */
+  async function clearSavedState(opts) {
+    opts = opts || {};
+    saveSuspended = true;
+    try {
+      if (SE.storage) await SE.storage.clearWorkspace();
+      app.project = S.createProject();
+      app.selectedSub = null;
+      app.restoredProject = false;
+      app.pendingImported = false;
+      if (app.objectUrl) URL.revokeObjectURL(app.objectUrl);
+      app.objectUrl = null;
+      app.file = null;
+      try { app.video.pause(); } catch (e) { /* ignore */ }
+      app.video.removeAttribute('src');
+      try { app.video.load(); } catch (e) { /* ignore */ }
+      app.player.segIndex = 0;
+      $('dropzone').classList.remove('hidden');
+      $('fileChip').textContent = '영상 없음';
+      applyAspectToPreview();
+      syncCropControls();
+      syncAll();
+      requestDraw();
+      setStatus('저장된 작업을 지웠습니다. 새 영상을 선택하세요.');
+    } finally {
+      saveSuspended = false;
+    }
+    if (!opts.silent) toast('저장된 영상과 편집 내용을 지웠습니다.', 'ok', 3600);
+  }
+
+  /* ?new=1 — 매니페스트 단축아이콘: 저장된 작업을 지우고 새로 시작 */
+  function takeNewQueryParam() {
+    try {
+      const params = new URLSearchParams(global.location.search || '');
+      if (!params.has('new')) return false;
+      params.delete('new');
+      const qs = params.toString();
+      const clean = global.location.pathname + (qs ? '?' + qs : '') + global.location.hash;
+      if (global.history && global.history.replaceState) global.history.replaceState(null, '', clean);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
   /* ---------------------------------------------------------------- 초기화 */
   function init() {
     /* ?engine=https://...ts.net → 주소를 저장하고 파라미터는 주소창에서 지운다 */
@@ -707,6 +857,19 @@
       e.target.value = '';
     });
 
+    /* 저장된 작업 초기화: 실수 방지를 위해 두 번 눌러야 실행 */
+    let clearArmedAt = 0;
+    $('btnClearSaved').addEventListener('click', () => {
+      const now = Date.now();
+      if (now - clearArmedAt < 3500) {
+        clearArmedAt = 0;
+        clearSavedState();
+      } else {
+        clearArmedAt = now;
+        toast('한 번 더 누르면 이 기기에 저장된 영상·편집 내용을 지웁니다.', '', 3200);
+      }
+    });
+
     /* 드래그 앤 드롭 */
     const shell = $('canvasShell');
     ['dragenter', 'dragover'].forEach(ev =>
@@ -728,22 +891,26 @@
       app.project.crop.zoom = S.num(e.target.value, 1);
       $('zoomVal').textContent = app.project.crop.zoom.toFixed(2) + '×';
       requestDraw();
+      markDirty();
     });
     $('panX').addEventListener('input', e => {
       app.project.crop.panX = S.num(e.target.value, 0);
       $('panXVal').textContent = app.project.crop.panX.toFixed(2);
       requestDraw();
+      markDirty();
     });
     $('panY').addEventListener('input', e => {
       app.project.crop.panY = S.num(e.target.value, 0);
       $('panYVal').textContent = app.project.crop.panY.toFixed(2);
       requestDraw();
+      markDirty();
     });
     $('safeZone').addEventListener('change', requestDraw);
     $('btnResetCrop').addEventListener('click', () => {
       app.project.crop = { zoom: 1, panX: 0, panY: 0 };
       syncCropControls();
       requestDraw();
+      markDirty();
     });
 
     /* 오디오 */
@@ -751,10 +918,12 @@
       app.project.audio.volume = S.clamp(S.num(e.target.value, 100) / 100, 0, 1);
       $('volVal').textContent = Math.round(app.project.audio.volume * 100) + '%';
       app.player._applyAudio();
+      markDirty();
     });
     $('mute').addEventListener('change', e => {
       app.project.audio.muted = e.target.checked;
       app.player._applyAudio();
+      markDirty();
     });
 
     /* 구간 */
@@ -921,10 +1090,29 @@
     syncCropControls();
     syncAll();
     setStatus('영상을 불러오거나 프로젝트를 열어 시작하세요.');
-    refreshEngine(false);
     if (qEngine.changed) {
       toast(`?engine= 주소를 저장했습니다: ${qEngine.url}`, 'ok', 4200);
     }
+
+    /* 자동 저장된 상태(엔진 주소·편집 내용·영상) 복원:
+       IndexedDB 는 비동기라 화면은 먼저 뜨고, 준비되는 대로 채운다. */
+    const freshStart = takeNewQueryParam();
+    restoreSession({ fresh: freshStart }).then((res) => {
+      sessionReady = true;
+      app.ready = true;
+      markDirty();                       /* 복원 결과를 그대로 한 번 저장해 둔다 */
+      if (res.engine) {
+        toast(`저장된 렌더 엔진 주소를 복원했습니다: ${X.engineBase()}`, '', 3800);
+      }
+      refreshEngine(false);
+      if (freshStart) toast('새 편집을 시작합니다.', '', 2600);
+    }).catch(() => { sessionReady = true; app.ready = true; refreshEngine(false); });
+
+    /* 탭을 닫거나 새로고침할 때 밀린 저장을 즉시 반영 */
+    global.addEventListener('pagehide', flushSave);
+    global.addEventListener('beforeunload', flushSave);
+    document.addEventListener('visibilitychange', () => { if (document.hidden) flushSave(); });
+
     engineTimer = setInterval(() => { if (!document.hidden && !app.exporting) refreshEngine(false); }, 20000);
 
     /* 테스트/디버그용 */
@@ -934,5 +1122,6 @@
   SE.ui = {
     app, init, toast, syncAll, loadVideoFile, addSubtitle, updateSegment, applyProject, addCut, setAspect,
     openEngineSettings, closeEngineSettings, probeEngineInput, saveEngineInput, resetEngineInput, refreshEngine,
+    markDirty, flushSave, restoreSession, clearSavedState,
   };
 })(window);

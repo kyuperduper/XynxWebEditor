@@ -1,0 +1,117 @@
+/* ============================================================
+   sw.js — XynxWebEditor 서비스 워커
+   전략
+     · 정적 셸(HTML·CSS·JS·아이콘·매니페스트): Network-First
+       → 새 배포가 있으면 항상 최신 파일을 쓰고(즉시 반영), 네트워크가 없으면 캐시로 폴백
+     · 외부 API(/health · /render 등 렌더 엔진) 및 다른 오리진: 가로채지 않고 그대로 통과
+       → 영상 업로드·진행률 폴링·다운로드가 캐시에 끼어들지 않는다
+     · GET 이외(POST 등), Range 요청(영상 시킹), chrome-extension 등: 통과
+   ============================================================ */
+'use strict';
+
+const CACHE_NAME = 'xynx-studio-shell-v1';
+const SHELL = [
+  './',
+  './index.html',
+  './manifest.webmanifest',
+  './css/style.css',
+  './js/state.js',
+  './js/storage.js',
+  './js/render-core.js',
+  './js/player.js',
+  './js/export.js',
+  './js/ui.js',
+  './js/main.js',
+  './js/pwa.js',
+  './icons/icon.svg',
+  './icons/icon-192.png',
+  './icons/icon-512.png',
+  './icons/icon-maskable-512.png',
+  './icons/apple-touch-icon.png',
+  './icons/favicon-32.png',
+];
+
+/* 이 경로들은 API 이므로 절대 캐시하지 않는다 */
+const API_PATHS = [/\/health(\/|$|\?)/, /\/render(\/|$|\?)/, /\/jobs?(\/|$|\?)/];
+
+self.addEventListener('install', (event) => {
+  event.waitUntil((async () => {
+    const cache = await caches.open(CACHE_NAME);
+    /* 하나가 실패해도 설치 자체는 진행한다(404 아이콘 등으로 전체가 막히지 않게) */
+    await Promise.all(SHELL.map(async (url) => {
+      try {
+        const res = await fetch(new Request(url, { cache: 'reload' }));
+        if (res && (res.ok || res.type === 'opaque')) await cache.put(url, res.clone());
+      } catch (e) {
+        /* 오프라인 설치 등: 다음 요청 때 채워진다 */
+      }
+    }));
+    await self.skipWaiting();
+  })());
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)));
+    if (self.registration.navigationPreload) {
+      try { await self.registration.navigationPreload.disable(); } catch (e) { /* ignore */ }
+    }
+    await self.clients.claim();
+  })());
+});
+
+self.addEventListener('message', (event) => {
+  const data = event.data || {};
+  if (data.type === 'SKIP_WAITING') self.skipWaiting();
+  if (data.type === 'CLEAR_CACHE') {
+    event.waitUntil(caches.keys().then((keys) => Promise.all(keys.map((k) => caches.delete(k)))));
+  }
+});
+
+function isApiRequest(url) {
+  return API_PATHS.some((re) => re.test(url.pathname + url.search));
+}
+
+async function networkFirst(request, cacheKey) {
+  const cache = await caches.open(CACHE_NAME);
+  try {
+    const res = await fetch(request);
+    if (res && (res.ok || res.type === 'opaque')) {
+      /* 성공한 정적 응답만 캐시에 갱신한다 */
+      try { await cache.put(cacheKey || request, res.clone()); } catch (e) { /* ignore */ }
+    }
+    return res;
+  } catch (err) {
+    const cached = (await cache.match(cacheKey || request, { ignoreSearch: true }))
+      || (await cache.match(request, { ignoreSearch: true }))
+      || (await cache.match('./index.html'))
+      || (await cache.match('./'));
+    if (cached) return cached;
+    if (request.mode === 'navigate') {
+      return new Response(
+        '<!doctype html><meta charset="utf-8"><title>오프라인</title>' +
+        '<body style="background:#0a0c12;color:#e9edf7;font-family:system-ui;padding:40px">' +
+        '<h1>오프라인 상태입니다</h1><p>한 번 이상 접속한 뒤에는 편집기가 캐시에서 열립니다. ' +
+        '네트워크에 연결한 뒤 다시 시도해 주세요.</p></body>',
+        { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+    }
+    return new Response('', { status: 504, statusText: 'offline' });
+  }
+}
+
+self.addEventListener('fetch', (event) => {
+  const request = event.request;
+  if (request.method !== 'GET') return;                 /* 업로드(POST /render) */
+  if (request.headers.get('range')) return;             /* 영상 시킹 */
+  const url = new URL(request.url);
+  if (url.origin !== self.location.origin) return;      /* 렌더 엔진 등 다른 오리진 */
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
+  if (isApiRequest(url)) return;                        /* API 는 항상 그대로 통과 */
+
+  if (request.mode === 'navigate') {
+    event.respondWith(networkFirst(request, './index.html'));
+    return;
+  }
+  event.respondWith(networkFirst(request));
+});
