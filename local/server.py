@@ -15,6 +15,7 @@ fetch 로 호출할 수 있도록 CORS 를 허용한다.
        - multipart/form-data: project + clip_0..clip_N [+ bgm] (업로드 API 없는 클라이언트)
        - ?async=1 : 즉시 {"job": "..."} 반환 후 진행률 조회
   POST /extract-audio               오디오만 추출 (multipart: video + start + end + format)
+  POST /mcp                         MCP(JSON-RPC 2.0) — 원격 AI 클라이언트 연결
   GET  /render?job=<id>             진행률/결과 상태
   GET  /render?job=<id>&download=1  완성된 MP4 다운로드
   GET  /                            사용 안내
@@ -44,6 +45,8 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from mcp_server import handle_payload as mcp_handle_payload  # noqa: E402
+from mcp_server import TOOLS as MCP_TOOLS, VERSION as MCP_VERSION  # noqa: E402
 from render import (  # noqa: E402
     ASPECTS,
     AUDIO_FORMATS,
@@ -59,7 +62,7 @@ from render import (  # noqa: E402
 )
 
 SERVICE = "xynx-editor-renderer"
-VERSION = "1.3.1"
+VERSION = "1.4.0"
 HOST_DEFAULT = "127.0.0.1"
 PORT_DEFAULT = 4789
 
@@ -79,6 +82,7 @@ MIME_TYPES = {
 }
 MAX_UPLOAD_BYTES = 8 * 1024 * 1024 * 1024   # 8GB
 MAX_JSON_BYTES = 16 * 1024 * 1024
+MAX_MCP_BYTES = 8 * 1024 * 1024
 JOB_TTL_SECONDS = 60 * 60
 CHUNK_MAX_BYTES = 64 * 1024 * 1024          # 청크 한 개 상한
 
@@ -468,10 +472,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header(
             "Access-Control-Allow-Headers",
             "Content-Type, Accept, Range, Origin, X-Requested-With, "
-            "X-Upload-Key, X-Upload-Name, X-Upload-Index, X-Upload-Total, X-Upload-Size",
+            "X-Upload-Key, X-Upload-Name, X-Upload-Index, X-Upload-Total, X-Upload-Size, "
+            "Mcp-Protocol-Version, Mcp-Session-Id",
         )
         self.send_header("Access-Control-Expose-Headers",
-                         "Content-Disposition, Content-Length, Content-Type, X-Render-Info")
+                         "Content-Disposition, Content-Length, Content-Type, X-Render-Info, "
+                         "Mcp-Session-Id")
         self.send_header("Access-Control-Max-Age", "86400")
         if (self.headers.get("Access-Control-Request-Private-Network") or "").lower() == "true":
             self.send_header("Access-Control-Allow-Private-Network", "true")
@@ -534,6 +540,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._redirect("/app/")
         if parsed.path.startswith("/app/"):
             return self._serve_app(parsed.path)
+        if parsed.path == "/mcp":
+            return self._send_json(
+                {"ok": False, "error": "MCP 는 POST 로만 받습니다 (Streamable HTTP, SSE 스트림 없음).",
+                 "hint": "POST /mcp  Content-Type: application/json"},
+                status=405)
         if parsed.path == "/render":
             job_id = (query.get("job") or [""])[0]
             if not job_id:
@@ -553,6 +564,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if route == "/upload/chunk":
                 return self._upload_chunk()
+            if route == "/mcp":
+                return self._mcp_http()
             if route not in ("/render", "/extract-audio"):
                 return self._send_json({"ok": False, "error": "not found"}, status=404)
             ctype = (self.headers.get("Content-Type") or "").lower()
@@ -608,6 +621,9 @@ class Handler(BaseHTTPRequestHandler):
                 "extractAudio": list(AUDIO_FORMATS),
                 "chunkedUpload": True,
                 "chunkSizeHint": 4 * 1024 * 1024,
+                "mcp": {"path": "/mcp", "transport": "streamable-http (POST, JSON 응답)",
+                        "server": SERVICE, "version": MCP_VERSION,
+                        "tools": [t["name"] for t in MCP_TOOLS]},
             },
             "upload": self._upload_stats(),
             "output": {"width": ASPECTS[DEFAULT_ASPECT][0], "height": ASPECTS[DEFAULT_ASPECT][1],
@@ -618,6 +634,51 @@ class Handler(BaseHTTPRequestHandler):
             "uptimeSeconds": round(time.time() - STATE["started_at"], 1),
         }
         self._send_json(payload)
+
+    # --- MCP (Streamable HTTP) --------------------------------------------
+    def _mcp_http(self) -> None:
+        """POST /mcp — JSON-RPC 2.0 한 덩어리를 처리한다.
+
+        · 요청(id 있음)  → 200 application/json (단일 또는 배치 응답)
+        · 알림(id 없음)  → 202 Accepted, 본문 없음
+        · 파싱 실패     → 400 + JSON-RPC -32700
+        세션을 두지 않는 stateless 서버라 Mcp-Session-Id 를 요구하지 않는다.
+        """
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length > MAX_MCP_BYTES:
+            return self._send_json({"ok": False, "error": "MCP 요청이 너무 큽니다."}, status=413)
+        raw = self.rfile.read(length) if length > 0 else b""
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            body = json.dumps({"jsonrpc": "2.0", "id": None,
+                               "error": {"code": -32700, "message": f"Parse error: {exc}"}},
+                              ensure_ascii=False).encode("utf-8")
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self._cors()
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        response = mcp_handle_payload(payload)
+        if response is None:
+            self.send_response(HTTPStatus.ACCEPTED)
+            self.send_header("Content-Length", "0")
+            self._cors()
+            self.end_headers()
+            return
+        body = json.dumps(response, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self._cors()
+        self.end_headers()
+        self.wfile.write(body)
 
     def _redirect(self, location: str) -> None:
         self.send_response(HTTPStatus.FOUND)
@@ -943,6 +1004,7 @@ border-radius:6px}a{color:#7cd8ff}h1{font-size:22px}li{margin:4px 0}</style>
 <li><code>POST /upload/chunk</code> — 4MB 청크 업로드 (헤더 X-Upload-*)</li>
 <li><code>POST /render</code> — JSON(media 매핑) 또는 multipart(clip_0…)</li>
 <li><code>POST /extract-audio</code> — 오디오만 추출</li>
+<li><code>POST /mcp</code> — MCP 서버 (Claude·Cursor 원격 연결, 툴 9종)</li>
 <li><code>GET /render?job=ID</code> — 진행률, <code>&amp;download=1</code> — 결과 다운로드</li>
 </ul>
 <p>웹 편집기를 열고 상단 배지가 <b>FFmpeg 연결됨</b>으로 바뀌는지 확인하세요.</p>

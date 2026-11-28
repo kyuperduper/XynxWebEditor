@@ -1,4 +1,4 @@
-# 로컬 FFmpeg 렌더러 (v1.3)
+# 로컬 FFmpeg 렌더러 (v1.4)
 
 편집 내역(`project.json`)과 미디어(영상·사진)를 받아 **선택한 비율(9:16·4:5·1:1·16:9)의
 H.264/AAC MP4** 를 만드는 로컬 도구입니다. 외부 패키지 없이
@@ -6,6 +6,10 @@ H.264/AAC MP4** 를 만드는 로컬 도구입니다. 외부 패키지 없이
 
 v2 부터는 **여러 클립(영상+사진)·클립별 전환·자유 좌표 자막·색감(eq)·BGM 트랙**을 렌더하고,
 원격 엔진을 위해 **4MB 병렬 청크 업로드 + 해시 미디어 캐시**를 제공합니다.
+
+`mcp_server.py` 는 같은 엔진을 **MCP(Model Context Protocol) 서버**로 노출합니다 —
+Claude Desktop·Claude Code·Cursor 가 영상 편집 툴 9종을 직접 호출할 수 있습니다(로컬 stdio / 원격 `/mcp`).
+→ [§8 MCP 서버](#8-mcp-서버-claude--cursor)
 
 ## 🚀 TX2(Jetson) + Tailscale — 한 줄 세팅
 
@@ -57,7 +61,7 @@ python3 server.py --cache-dir ~/.cache/xynx-media
 ```
 
 ```
-XynxWebEditor 로컬 렌더러 v1.3.0
+XynxWebEditor 로컬 렌더러 v1.4.0
   주소: http://127.0.0.1:4789/   (health: /health)
   ffmpeg: /usr/bin/ffmpeg
   자막 폰트: Noto Sans CJK KR
@@ -131,6 +135,7 @@ python3 render.py --clip clip.mp4 --extract-audio --audio-format mp3 --start 2.5
 | `GET` | `/render?job=<id>` | `{state, progress, result}` |
 | `GET` | `/render?job=<id>&download=1` | 완성 MP4 |
 | `POST` | `/extract-audio` | multipart `video` + `start`/`end`(선택) + `format` |
+| `POST` | `/mcp` | MCP(JSON-RPC 2.0) — 원격 AI 클라이언트. `initialize`·`tools/list`·`tools/call` |
 | `GET` | `/upload/stats` | 업로드 횟수·바이트·캐시 히트 |
 | `GET` | `/app/` | 웹 편집기 정적 파일 (엔진과 같은 오리진) |
 
@@ -198,3 +203,97 @@ multipart 로 한 번에 보내는 예전 방식도 그대로 지원합니다(�
 | 청크 업로드 실패 | 서버가 v1.3 인지 `/health` 의 `features.chunkedUpload` 확인 (없으면 multipart 로 자동 폴백) |
 | 렌더가 느림 | `--preset veryfast`, 짧은 클립, 낮은 `--crf` 숫자(고화질) 주의 |
 | 디스크가 참 | `--cache-dir` 를 바꾸거나 `media/`·`parts/` 정리 |
+
+## 8. MCP 서버 (Claude · Cursor)
+
+`mcp_server.py` 하나가 **stdio**(로컬 프로세스)와 **HTTP `/mcp`**(원격 · Streamable HTTP)를
+같은 JSON-RPC 핸들러로 처리합니다. 외부 패키지 없이 Python 3.8+ 표준 라이브러리만 씁니다.
+
+| 툴 | 파라미터 | 하는 일 |
+|---|---|---|
+| `inspect_media` | `path` | 영상·사진·오디오 메타데이터(해상도·길이·fps·오디오 유무) |
+| `create_project` | `project_path`, `aspect="9:16"`, `fps=30` | 빈 v2 프로젝트 생성 (덮어쓰지 않음) |
+| `get_project` | `project_path` | 클립·전환·자막·BGM·총 길이 요약 (읽기 전용) |
+| `add_clip` | `project_path`, `media_path`, `src_start=0`, `src_end`, `speed=1.0`, `color_preset="none"`, `zoom=1.0`, `pan_x=0.0`, `pan_y=0.0` | 영상/사진 클립 추가 (사진은 `src_end`=표시 초) |
+| `set_transition` | `project_path`, `clip_index`, `type="dissolve"`, `duration=0.5` | clip_index → 다음 클립 전환 (none/fade/dissolve/wipeleft) |
+| `add_subtitle` | `project_path`, `text`, `start`, `end`, `x=0.5`, `y=0.78`, `font_size=64`, `color="#FFFFFF"` | 자유 좌표 자막 |
+| `set_bgm` | `project_path`, `audio_path`, `volume=0.35`, `loop=True`, `track_start=0` | BGM 설정 |
+| `render_video` | `project_path`, `output_mp4` | 실제 FFmpeg 렌더 → 해상도·길이 재검증 |
+| `extract_audio` | `media_path`, `output_path`, `format="m4a"`, `start`, `end` | 오디오 추출 (m4a/mp3/wav) |
+
+- 클립 파일 경로는 project.json 의 `clips[].path` 에 저장됩니다(웹의 `mediaId` 옆에 추가되는 필드).
+  그래서 `render_video` / `render.py` 가 업로드 없이 로컬 파일을 그대로 읽습니다.
+- `start`/`end`(자막)는 **결과 타임라인 초**, `src_start`/`src_end`(클립)는 **원본 초**입니다.
+- 렌더 진행률은 stdio 에서는 `notifications/progress`(요청에 `_meta.progressToken` 이 있을 때),
+  HTTP 에서는 서버 로그로만 나가며 stdout 은 프로토콜 전용입니다.
+
+### 준비
+```bash
+python3 local/mcp_server.py --check     # 툴 9종 · ffmpeg · 프로토콜 버전 확인
+python3 tests/test_mcp.py               # stdio + /mcp 전체 시나리오 (실제 MP4/M4A 생성)
+```
+
+### Claude Desktop (`claude_desktop_config.json`)
+경로: macOS `~/Library/Application Support/Claude/claude_desktop_config.json`,
+Windows `%APPDATA%\Claude\claude_desktop_config.json`.
+```json
+{
+  "mcpServers": {
+    "xynx-editor": {
+      "command": "python3",
+      "args": ["/ABSOLUTE/PATH/shorts-editor/local/mcp_server.py"],
+      "env": { "FFMPEG_BIN": "/usr/local/bin/ffmpeg" }
+    }
+  }
+}
+```
+(`env` 는 ffmpeg 가 PATH 에 없을 때만. 앱을 완전히 종료했다 다시 열면 툴 9종이 보입니다.)
+
+### Claude Code
+```bash
+# 로컬 stdio
+claude mcp add xynx-editor -- python3 /ABSOLUTE/PATH/shorts-editor/local/mcp_server.py
+
+# 원격 (Tailscale HTTPS 로 감싼 엔진)
+claude mcp add --transport http xynx-editor https://<기기>.<tailnet>.ts.net/mcp
+
+claude mcp list          # 연결 확인
+```
+
+### Cursor (`~/.cursor/mcp.json` 또는 프로젝트 `.cursor/mcp.json`)
+```json
+{
+  "mcpServers": {
+    "xynx-editor": {
+      "command": "python3",
+      "args": ["/ABSOLUTE/PATH/shorts-editor/local/mcp_server.py"]
+    },
+    "xynx-editor-remote": {
+      "url": "https://<기기>.<tailnet>.ts.net/mcp"
+    }
+  }
+}
+```
+
+### 원격 `/mcp` (Tailscale)
+```bash
+python3 local/server.py                          # 127.0.0.1:4789
+curl -fsSL https://raw.githubusercontent.com/kyuperduper/XynxWebEditor/main/local/setup-tx2.sh | bash
+tailscale serve --bg 4789                        # → https://<기기>.<tailnet>.ts.net
+```
+```bash
+curl -s -X POST https://<기기>.<tailnet>.ts.net/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+- stateless 라서 세션 id 가 필요 없고, `POST /mcp` 는 `application/json` 으로 답합니다.
+- 알림(id 없는 메시지)은 `202 Accepted`, 파싱 오류는 `400` + JSON-RPC `-32700`.
+- `GET /mcp`(SSE 스트림)는 쓰지 않습니다 → `405`. `OPTIONS` 는 CORS 프리플라이트.
+
+### 예시 대화
+> **사용자**: `tests/media/clip_portrait.mp4` 앞 2초랑 `photo_portrait.png` 2초로 9:16 쇼츠 만들어서
+> 디졸브 전환, 아래쪽 자막 "오늘의 한 컷", BGM 은 `bgm_loop.m4a` 30%로 넣고 `out/shorts.mp4` 로 렌더해줘.
+>
+> **모델**: `inspect_media` → `create_project(aspect="9:16")` → `add_clip`×2 → `set_transition(0, "dissolve", 0.5)`
+> → `add_subtitle(y=0.8)` → `set_bgm(volume=0.3)` → `render_video` (1080×1920 · 3.5초).
+

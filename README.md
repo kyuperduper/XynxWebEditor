@@ -10,6 +10,8 @@
 - 고화질 MP4 는 **로컬/원격 FFmpeg 엔진**이 편집 내역만 받아 렌더링합니다.
   원격 엔진에는 **바뀐 미디어만 4MB 청크로 병렬 업로드**하고, 이미 올린 파일은
   해시로 확인해 **다시 보내지 않습니다**(Cyberduck 식 캐시).
+- **MCP 서버**(`local/mcp_server.py`) — Claude Desktop · Claude Code · Cursor 가 영상 편집 툴 9종을
+  직접 호출합니다(로컬 stdio · 원격 `POST /mcp`). [→ §8](#8-mcp-서버-claude--claude-code--cursor)
 
 ![멀티트랙 편집기](screenshots/02-멀티클립-타임라인.png)
 
@@ -183,11 +185,12 @@ shorts-editor/
 │   ├── sw.js · pwa.js        서비스 워커(Network-First) · 등록
 │   └── icons/ · manifest.webmanifest
 ├── local/                    로컬·원격 FFmpeg 렌더러 (+ /app/ 로 편집기 동봉 서빙)
-│   ├── server.py             /health /upload/check /upload/chunk /render /extract-audio /app/
+│   ├── server.py             /health /upload/check /upload/chunk /render /extract-audio /mcp /app/
+│   ├── mcp_server.py         MCP 서버 — stdio + HTTP /mcp 공용 JSON-RPC 핸들러 (툴 9종)
 │   ├── render.py             멀티 클립·전환·자유 자막(\pos)·색감·BGM → MP4
 │   └── setup-tx2.sh          Jetson TX2 + Tailscale 원클릭 세팅
 ├── docs/                     PRD · ARCHITECTURE · TECH_STACK
-├── tests/                    e2e_web.py (Playwright) · 미디어 생성
+├── tests/                    e2e_web.py (Playwright) · test_mcp.py (stdio·/mcp) · 미디어 생성
 └── screenshots/              실제 동작 화면
 ```
 
@@ -198,6 +201,7 @@ shorts-editor/
 ```bash
 cd shorts-editor
 python3 tests/e2e_web.py            # Chromium + FFmpeg 엔진 전체 검증 (82 체크, ~3분)
+python3 tests/test_mcp.py           # MCP stdio + /mcp 전체 시나리오 (63 체크, 실제 MP4/M4A)
 python3 tests/render_check.py       # CLI 멀티클립 렌더 규격 검증 (영상2+사진1+전환+자막+BGM)
 python3 local/render.py --check     # ffmpeg/폰트/기능 확인
 python3 tests/make_screenshots.py   # screenshots/ 01~13 재생성
@@ -224,7 +228,79 @@ python3 local/render.py \
 
 ---
 
-## 8. 한계 / 참고
+## 8. MCP 서버 (Claude · Claude Code · Cursor)
+
+`local/mcp_server.py` 가 같은 엔진을 **MCP(Model Context Protocol) 서버**로 노출합니다.
+외부 패키지 없이 Python 3 표준 라이브러리만 쓰고, **stdio**(로컬 프로세스)와
+**HTTP `POST /mcp`**(원격 · Streamable HTTP)를 같은 JSON-RPC 핸들러로 처리합니다.
+
+### 툴 9종 (project.json v2 와 100% 호환)
+| 툴 | 하는 일 |
+|---|---|
+| `inspect_media(path)` | 영상·사진·오디오 메타데이터(해상도 · 길이 · fps · 오디오 유무) |
+| `create_project(project_path, aspect="9:16", fps=30)` | 빈 v2 프로젝트 생성 (기존 파일은 덮어쓰지 않음) |
+| `get_project(project_path)` | 클립·전환·자막·BGM·총 길이 요약 (읽기 전용) |
+| `add_clip(project_path, media_path, src_start=0, src_end=None, speed=1.0, color_preset="none", zoom=1.0, pan_x=0.0, pan_y=0.0)` | 영상/사진 클립 추가 (사진은 `src_end`=표시 초) |
+| `set_transition(project_path, clip_index, type="dissolve", duration=0.5)` | 인접 클립 전환 (none/fade/dissolve/wipeleft, 0.1~1.0초) |
+| `add_subtitle(project_path, text, start, end, x=0.5, y=0.78, font_size=64, color="#FFFFFF")` | 자유 좌표 자막 (결과 타임라인 초) |
+| `set_bgm(project_path, audio_path, volume=0.35, loop=True, track_start=0)` | BGM 트랙 |
+| `render_video(project_path, output_mp4)` | `render.py` 로 실제 MP4 렌더 → 해상도·길이 재검증 |
+| `extract_audio(media_path, output_path, format="m4a", start=None, end=None)` | 오디오 추출 (m4a/mp3/wav) |
+
+- 클립 파일 경로는 `clips[].path` 에 함께 저장됩니다 (웹의 `mediaId` 와 나란히). 그래서 업로드 없이
+  로컬 파일을 그대로 렌더합니다. 같은 project.json 을 웹 편집기에서 열어 이어서 편집할 수도 있습니다.
+- `add_clip` 의 `color_preset` 은 웹과 같은 6종(`none/vivid/cinema/mono/soft/punch`), `zoom`·`pan` 은 크롭입니다.
+
+### 연결하기
+```bash
+python3 local/mcp_server.py --check    # 툴 9종 · ffmpeg 확인
+python3 tests/test_mcp.py              # stdio + /mcp 전체 시나리오
+```
+
+**Claude Desktop** — `claude_desktop_config.json` (macOS `~/Library/Application Support/Claude/`, Windows `%APPDATA%\Claude\`)
+```json
+{
+  "mcpServers": {
+    "xynx-editor": {
+      "command": "python3",
+      "args": ["/ABSOLUTE/PATH/shorts-editor/local/mcp_server.py"],
+      "env": { "FFMPEG_BIN": "/usr/local/bin/ffmpeg" }
+    }
+  }
+}
+```
+
+**Claude Code**
+```bash
+claude mcp add xynx-editor -- python3 /ABSOLUTE/PATH/shorts-editor/local/mcp_server.py
+claude mcp add --transport http xynx-editor https://<기기>.<tailnet>.ts.net/mcp   # 원격
+```
+
+**Cursor** — `~/.cursor/mcp.json` (또는 프로젝트 `.cursor/mcp.json`)
+```json
+{
+  "mcpServers": {
+    "xynx-editor": {
+      "command": "python3",
+      "args": ["/ABSOLUTE/PATH/shorts-editor/local/mcp_server.py"]
+    },
+    "xynx-editor-remote": { "url": "https://<기기>.<tailnet>.ts.net/mcp" }
+  }
+}
+```
+
+**원격 `/mcp`** — `server.py` 가 `127.0.0.1:4789` 에서 열리고 Tailscale serve 가 HTTPS 로 감쌉니다.
+```bash
+python3 local/server.py                 # 또는 setup-tx2.sh 의 systemd 서비스
+tailscale serve --bg 4789               # → https://<기기>.<tailnet>.ts.net
+curl -s -X POST https://<기기>.<tailnet>.ts.net/mcp \
+  -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+stateless 라서 세션 id 가 필요 없고, 알림은 `202`, 파싱 오류는 `400`, `GET /mcp`(SSE)는 `405` 입니다.
+
+---
+
+## 9. 한계 / 참고
 
 - 브라우저가 디코딩할 수 있는 형식만 미리보기·브라우저 내보내기가 됩니다(MP4 H.264 / WebM 권장).
 - 브라우저 내보내기는 실시간 녹화라 **영상 길이만큼** 걸리고, 탭이 백그라운드면 프레임이 줄 수 있습니다.

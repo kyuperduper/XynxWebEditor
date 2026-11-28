@@ -1,0 +1,1177 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""XynxWebEditor — MCP 서버 (stdio · HTTP /mcp 공용)
+
+이 파일 하나로 두 가지 방식으로 AI 클라이언트(Claude Desktop · Claude Code ·
+Cursor · 기타 MCP 호스트)에 연결할 수 있다.
+
+  1) 로컬 stdio  :  python3 local/mcp_server.py
+  2) 원격 HTTP   :  local/server.py 의  POST /mcp  (Tailscale HTTPS 등)
+
+구현 범위 (외부 패키지 없이 Python 3.8+ 표준 라이브러리만)
+  · JSON-RPC 2.0 : initialize · notifications/initialized · ping · tools/list · tools/call
+  · render.py(v2 멀티클립 스키마)와 100% 호환되는 툴 9종
+  · 프로젝트 파일은 웹 편집기의 project.json(v2) 그대로 — 원자적 저장(임시 파일 → replace)
+  · 렌더 진행률은 stderr 로만 출력한다(stdio 의 stdout 은 프로토콜 전용).
+
+툴 목록
+  inspect_media  create_project  get_project   add_clip      set_transition
+  add_subtitle   set_bgm         render_video  extract_audio
+
+문서: local/README.md §8, README.md §9
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from datetime import datetime, timezone
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import render as R  # noqa: E402  (같은 폴더의 렌더 엔진)
+
+SERVICE = "xynx-web-editor"
+VERSION = "1.4.0"
+
+# 지원하는 MCP 프로토콜 버전 (최신이 기본)
+MCP_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+LATEST_PROTOCOL = MCP_VERSIONS[0]
+
+ASPECTS = R.ASPECTS  # {"9:16": (1080, 1920), ...}
+TRANSITION_TYPES = ("none", "fade", "dissolve", "wipeleft")
+AUDIO_EXTS = (".m4a", ".mp3", ".wav", ".aac", ".flac", ".ogg", ".oga", ".opus",
+              ".wma", ".aiff", ".aif", ".m4b", ".caf")
+IMAGE_MAX_SECONDS = 60.0
+CLIP_MIN_SECONDS = 0.1
+SUBTITLE_MAX_CHARS = 240
+
+# 웹 state.js 의 FILTER_PRESETS 와 같은 값 (프리뷰 Canvas = FFmpeg eq)
+FILTER_PRESETS = {
+    "none": {"brightness": 0.0, "contrast": 1.0, "saturation": 1.0},
+    "vivid": {"brightness": 0.02, "contrast": 1.10, "saturation": 1.30},
+    "cinema": {"brightness": -0.03, "contrast": 1.16, "saturation": 0.90},
+    "mono": {"brightness": 0.0, "contrast": 1.08, "saturation": 0.0},
+    "soft": {"brightness": 0.04, "contrast": 0.95, "saturation": 0.92},
+    "punch": {"brightness": 0.0, "contrast": 1.25, "saturation": 1.18},
+}
+
+_FFMPEG: str | None = None
+
+
+class ToolError(Exception):
+    """툴 입력/실행 오류 — JSON-RPC 오류가 아니라 isError 결과로 돌려준다."""
+
+
+# ---------------------------------------------------------------------------
+# 작은 유틸
+# ---------------------------------------------------------------------------
+
+def _ffmpeg() -> str:
+    global _FFMPEG
+    if not _FFMPEG:
+        _FFMPEG = R.find_ffmpeg()
+    return _FFMPEG
+
+
+def _abs(path: str) -> str:
+    return os.path.abspath(os.path.expanduser(str(path)))
+
+
+def _num(value, default: float, lo: float | None = None, hi: float | None = None) -> float:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return default
+    if v != v:  # NaN
+        return default
+    if lo is not None and v < lo:
+        v = lo
+    if hi is not None and v > hi:
+        v = hi
+    return v
+
+
+def _int(value, default: int, lo: int | None = None, hi: int | None = None) -> int:
+    return int(round(_num(value, float(default), lo, hi)))
+
+
+def _bool(value, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return str(value).strip().lower() in ("1", "true", "yes", "y", "on")
+
+
+def _hex(value, default: str = "#FFFFFF") -> str:
+    s = str(value or "").strip()
+    if re.fullmatch(r"#[0-9a-fA-F]{6}", s):
+        return s.upper()
+    if re.fullmatch(r"#[0-9a-fA-F]{3}", s):
+        return ("#" + "".join(c * 2 for c in s[1:])).upper()
+    return default
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _arg(args: dict, name: str, required: bool = True):
+    if name in args and args[name] is not None:
+        return args[name]
+    if required:
+        raise ToolError(f"'{name}' 파라미터가 필요합니다.")
+    return None
+
+
+def _clip_duration(clip: dict) -> float:
+    start = _num(clip.get("start"), 0.0)
+    end = _num(clip.get("end"), 0.0)
+    speed = _num(clip.get("speed"), 1.0, 0.25, 4.0)
+    return max(0.0, (end - start) / max(0.01, speed))
+
+
+def _transition_effective(clips: list[dict], index: int) -> float:
+    """clip[index] → clip[index+1] 전환의 실제 길이 (웹·FFmpeg 과 같은 규칙)."""
+    if index < 0 or index + 1 >= len(clips):
+        return 0.0
+    tr = clips[index].get("transition") or {}
+    if str(tr.get("type") or "none") not in TRANSITION_TYPES or tr.get("type") == "none":
+        return 0.0
+    limit = min(R.TRANSITION_MAX, _clip_duration(clips[index]) * 0.5,
+                _clip_duration(clips[index + 1]) * 0.5)
+    if limit < R.TRANSITION_MIN:
+        return 0.0
+    return round(min(_num(tr.get("duration"), R.DEFAULT_TRANSITION_DURATION,
+                          R.TRANSITION_MIN, R.TRANSITION_MAX), limit), 3)
+
+
+def _timeline_total(project: dict) -> float:
+    clips = [c for c in (project.get("clips") or []) if isinstance(c, dict)]
+    total = 0.0
+    for i, clip in enumerate(clips):
+        total += _clip_duration(clip)
+        if i > 0:
+            total -= _transition_effective(clips, i - 1)
+    return max(0.0, round(total, 3))
+
+
+# ---------------------------------------------------------------------------
+# 프로젝트 파일 입출력 (원자적 저장 · v2 스키마 유지)
+# ---------------------------------------------------------------------------
+
+def _read_project(path: str) -> tuple[dict, str]:
+    full = _abs(path)
+    if not os.path.isfile(full):
+        raise ToolError(f"프로젝트 파일을 찾을 수 없습니다: {full}")
+    try:
+        with open(full, "r", encoding="utf-8") as fh:
+            project = json.load(fh)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ToolError(f"project.json 을 읽지 못했습니다 ({exc}): {full}") from exc
+    except OSError as exc:
+        raise ToolError(f"project.json 을 열지 못했습니다 ({exc}): {full}") from exc
+    if not isinstance(project, dict):
+        raise ToolError("project.json 형식이 올바르지 않습니다 (JSON 객체가 아님).")
+    if not isinstance(project.get("clips"), list):
+        # v1(segments) 프로젝트는 이 서버의 편집 대상이 아니다 — 덮어쓰지 않고 알린다.
+        if project.get("segments"):
+            raise ToolError("v1(segments) 프로젝트입니다. create_project 로 v2 프로젝트를 새로 만드세요.")
+        project["clips"] = []
+    if not isinstance(project.get("subtitles"), list):
+        project["subtitles"] = []
+    if not isinstance(project.get("bgm"), dict):
+        project["bgm"] = _default_bgm()
+    if not isinstance(project.get("audio"), dict):
+        project["audio"] = {"volume": 1, "muted": False}
+    project.setdefault("app", "shorts-editor")
+    project.setdefault("version", 2)
+    return project, full
+
+
+def _write_project(project: dict, path: str) -> None:
+    folder = os.path.dirname(path) or "."
+    os.makedirs(folder, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".project_", suffix=".json", dir=folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(project, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _default_bgm() -> dict:
+    return {"volume": 0.35, "loop": True, "muted": False, "name": "", "mediaId": "",
+            "duration": 0, "trackStart": 0, "trimStart": 0, "trimEnd": 0}
+
+
+def _default_clip(**values) -> dict:
+    clip = {
+        "id": "clip_" + uuid.uuid4().hex[:8],
+        "kind": "video",
+        "mediaId": "",
+        "name": "",
+        "path": "",
+        "width": 0,
+        "height": 0,
+        "sourceDuration": 0,
+        "start": 0,
+        "end": 0,
+        "speed": 1.0,
+        "volume": 1.0,
+        "muted": False,
+        "crop": {"zoom": 1.0, "panX": 0.0, "panY": 0.0},
+        "filter": {"preset": "none", "brightness": 0.0, "contrast": 1.0, "saturation": 1.0},
+        "transition": {"type": "none", "duration": R.DEFAULT_TRANSITION_DURATION},
+    }
+    clip.update(values)
+    return clip
+
+
+# ---------------------------------------------------------------------------
+# 미디어 프로빙 (영상·이미지·오디오)
+# ---------------------------------------------------------------------------
+
+def _probe_audio(path: str) -> dict:
+    """ffprobe 없이 `ffmpeg -i` 출력으로 오디오 메타데이터를 읽는다."""
+    ff = _ffmpeg()
+    proc = subprocess.run([ff, "-hide_banner", "-nostdin", "-i", path],
+                          capture_output=True, text=True, timeout=120)
+    text = proc.stderr or ""
+    if not os.path.isfile(path):
+        raise ToolError(f"미디어 파일을 찾을 수 없습니다: {path}")
+    if "Audio:" not in text:
+        raise ToolError("오디오 스트림을 읽지 못했습니다. 지원되는 오디오 형식인지 확인하세요.")
+    dur_m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", text)
+    seconds = 0.0
+    if dur_m:
+        seconds = int(dur_m.group(1)) * 3600 + int(dur_m.group(2)) * 60 + float(dur_m.group(3))
+    line = next((l for l in text.splitlines() if " Audio:" in l), "")
+    rate_m = re.search(r"(\d+)\s*Hz", line)
+    ch_m = re.search(r"Hz,\s*([a-z0-9(). ]+?),\s*", line)
+    br_m = re.search(r"(\d+)\s*kb/s", line)
+    ch = (ch_m.group(1).strip() if ch_m else "")
+    return {
+        "kind": "audio",
+        "path": path,
+        "name": os.path.basename(path),
+        "width": 0,
+        "height": 0,
+        "duration": round(seconds, 3),
+        "fps": 0.0,
+        "has_audio": True,
+        "rotation": 0,
+        "sampleRate": int(rate_m.group(1)) if rate_m else 0,
+        "channels": ch,
+        "bitrateKbps": int(br_m.group(1)) if br_m else 0,
+        "bytes": os.path.getsize(path),
+    }
+
+
+def _probe_media(path: str) -> dict:
+    full = _abs(path)
+    if not os.path.isfile(full):
+        raise ToolError(f"미디어 파일을 찾을 수 없습니다: {full}")
+    ext = os.path.splitext(full)[1].lower()
+    if ext in AUDIO_EXTS and ext not in R.IMAGE_EXT:
+        return _probe_audio(full)
+    try:
+        meta = R.probe_media(full, _ffmpeg())
+    except R.RenderError as exc:
+        # 확장자가 영상이지만 오디오 전용 파일인 경우(예: .mp4 컨테이너의 오디오) 폴백
+        try:
+            return _probe_audio(full)
+        except ToolError:
+            raise ToolError(str(exc)) from exc
+    meta = dict(meta)
+    if meta.get("kind") == "image":
+        meta["fps"] = 0.0  # 사진에는 프레임레이트가 없다 (ffmpeg 기본값 25 를 그대로 쓰지 않는다)
+    meta["name"] = os.path.basename(full)
+    meta["bytes"] = os.path.getsize(full)
+    meta["aspect"] = ("%.4g:%.4g" % (meta["width"], meta["height"])) if meta.get("width") else ""
+    return meta
+
+
+# ---------------------------------------------------------------------------
+# 툴 1 — inspect_media
+# ---------------------------------------------------------------------------
+
+def tool_inspect_media(args: dict) -> dict:
+    path = _arg(args, "path")
+    meta = _probe_media(str(path))
+    return {"ok": True, **meta}
+
+
+# ---------------------------------------------------------------------------
+# 툴 2 — create_project
+# ---------------------------------------------------------------------------
+
+def tool_create_project(args: dict) -> dict:
+    path = _abs(_arg(args, "project_path"))
+    aspect = str(args.get("aspect") or R.DEFAULT_ASPECT).strip()
+    if aspect not in ASPECTS:
+        raise ToolError(f"aspect 는 {', '.join(ASPECTS)} 중 하나여야 합니다 (받은 값: {aspect!r}).")
+    fps = _num(args.get("fps"), 30, 1, 120)
+    if os.path.exists(path):
+        raise ToolError(f"이미 파일이 있습니다: {path} — 덮어쓰지 않았습니다. "
+                        "새 경로를 쓰거나 기존 파일을 직접 지우세요.")
+    width, height = ASPECTS[aspect]
+    project = {
+        "app": "shorts-editor",
+        "version": 2,
+        "aspect": aspect,
+        "output": {"width": width, "height": height, "fps": round(fps, 3), "crf": 18,
+                   "preset": "medium"},
+        "clips": [],
+        "audio": {"volume": 1, "muted": False},
+        "bgm": _default_bgm(),
+        "subtitles": [],
+        "createdAt": _now(),
+    }
+    _write_project(project, path)
+    return {"ok": True, "project_path": path, "aspect": aspect, "width": width,
+            "height": height, "fps": round(fps, 3), "clips": 0, "duration": 0.0,
+            "createdAt": project["createdAt"]}
+
+
+# ---------------------------------------------------------------------------
+# 툴 3 — get_project
+# ---------------------------------------------------------------------------
+
+def tool_get_project(args: dict) -> dict:
+    project, path = _read_project(_arg(args, "project_path"))
+    clips = [c for c in project.get("clips") or [] if isinstance(c, dict)]
+    subtitles = [s for s in project.get("subtitles") or [] if isinstance(s, dict)]
+    bgm = project.get("bgm") or {}
+    out = project.get("output") or {}
+    summary = []
+    for i, c in enumerate(clips):
+        summary.append({
+            "index": i,
+            "id": c.get("id") or "",
+            "kind": c.get("kind") or "video",
+            "name": c.get("name") or os.path.basename(str(c.get("path") or "")),
+            "path": c.get("path") or "",
+            "width": int(_num(c.get("width"), 0)),
+            "height": int(_num(c.get("height"), 0)),
+            "sourceStart": round(_num(c.get("start"), 0), 3),
+            "sourceEnd": round(_num(c.get("end"), 0), 3),
+            "sourceDuration": round(_num(c.get("sourceDuration"), 0), 3),
+            "speed": round(_num(c.get("speed"), 1, 0.25, 4), 3),
+            "duration": round(_clip_duration(c), 3),
+            "volume": round(_num(c.get("volume"), 1, 0, 1), 3),
+            "muted": bool(c.get("muted")),
+            "crop": c.get("crop") or {"zoom": 1, "panX": 0, "panY": 0},
+            "filter": c.get("filter") or {"preset": "none", "brightness": 0,
+                                          "contrast": 1, "saturation": 1},
+            "transition": c.get("transition") or {"type": "none", "duration": 0},
+            "transitionEffective": _transition_effective(clips, i),
+        })
+    total = _timeline_total(project)
+    warnings = []
+    for i, c in enumerate(clips):
+        if not c.get("path"):
+            warnings.append(f"클립 {i} 에 파일 경로(path)가 없습니다 — render_video 가 이 클립을 찾지 못합니다.")
+        elif not os.path.isfile(str(c["path"])):
+            warnings.append(f"클립 {i} 파일이 없습니다: {c['path']}")
+    if bgm.get("path") and not os.path.isfile(str(bgm["path"])):
+        warnings.append(f"BGM 파일이 없습니다: {bgm['path']}")
+    return {
+        "ok": True,
+        "project_path": path,
+        "app": project.get("app") or "shorts-editor",
+        "version": project.get("version") or 2,
+        "aspect": project.get("aspect") or R.DEFAULT_ASPECT,
+        "output": {"width": int(_num(out.get("width"), 1080)),
+                   "height": int(_num(out.get("height"), 1920)),
+                   "fps": _num(out.get("fps"), 30), "crf": _num(out.get("crf"), 18),
+                   "preset": out.get("preset") or "medium"},
+        "duration": total,
+        "clipCount": len(clips),
+        "subtitleCount": len(subtitles),
+        "hasBgm": bool(bgm.get("path") or bgm.get("name")) and not bool(bgm.get("muted")),
+        "audio": {"volume": _num((project.get("audio") or {}).get("volume"), 1),
+                  "muted": bool((project.get("audio") or {}).get("muted"))},
+        "clips": summary,
+        "subtitles": subtitles,
+        "bgm": {"volume": _num(bgm.get("volume"), 0.35), "loop": bool(bgm.get("loop", True)),
+                "muted": bool(bgm.get("muted")), "name": bgm.get("name") or "",
+                "path": bgm.get("path") or "", "duration": _num(bgm.get("duration"), 0),
+                "trackStart": _num(bgm.get("trackStart"), 0),
+                "trimStart": _num(bgm.get("trimStart"), 0),
+                "trimEnd": _num(bgm.get("trimEnd"), 0)},
+        "warnings": warnings,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 툴 4 — add_clip
+# ---------------------------------------------------------------------------
+
+def tool_add_clip(args: dict) -> dict:
+    project, path = _read_project(_arg(args, "project_path"))
+    media_arg = _arg(args, "media_path")
+    meta = _probe_media(str(media_arg))
+    if meta["kind"] == "audio":
+        raise ToolError("오디오 파일은 클립이 아니라 BGM 으로 넣습니다 — set_bgm(audio_path=...) 을 쓰세요.")
+    kind = "image" if meta["kind"] == "image" else "video"
+    speed = _num(args.get("speed"), 1.0, 0.25, 4.0)
+    preset = str(args.get("color_preset") or "none").strip().lower()
+    if preset not in FILTER_PRESETS:
+        raise ToolError(f"color_preset 은 {', '.join(FILTER_PRESETS)} 중 하나여야 합니다 "
+                        f"(받은 값: {preset!r}).")
+    zoom = _num(args.get("zoom"), 1.0, 1.0, 4.0)
+    pan_x = _num(args.get("pan_x"), 0.0, -1.0, 1.0)
+    pan_y = _num(args.get("pan_y"), 0.0, -1.0, 1.0)
+
+    source_duration = _num(meta.get("duration"), 0.0)
+    warnings: list[str] = []
+    if kind == "video":
+        if source_duration <= 0:
+            raise ToolError("영상 길이를 읽지 못했습니다 — 파일이 손상되지 않았는지 확인하세요.")
+        start = _num(args.get("src_start"), 0.0, 0.0, max(0.0, source_duration - CLIP_MIN_SECONDS))
+        if start >= source_duration - CLIP_MIN_SECONDS:
+            raise ToolError(f"src_start({start:.2f}s) 가 영상 길이({source_duration:.2f}s)보다 뒤입니다.")
+        end_raw = args.get("src_end")
+        end = source_duration if end_raw is None else _num(end_raw, source_duration, 0.0)
+        if end > source_duration:
+            warnings.append(f"src_end({end:.2f}s) 를 영상 길이({source_duration:.2f}s)로 줄였습니다.")
+            end = source_duration
+        if end - start < CLIP_MIN_SECONDS:
+            raise ToolError(f"클립 길이가 너무 짧습니다 ({end - start:.2f}s) — src_start < src_end 여야 합니다.")
+        display = round((end - start) / speed, 3)
+    else:
+        start = 0.0
+        length = _num(args.get("src_end"), 3.0, 0.2, IMAGE_MAX_SECONDS)
+        if args.get("src_start") not in (None, 0, 0.0):
+            warnings.append("사진 클립은 src_start 를 쓰지 않습니다 (start=0).")
+        end = round(length, 3)
+        display = round(length / speed, 3)
+        warnings.append(f"사진 클립은 {end:.2f}초 동안 표시됩니다 (src_end = 표시 길이).")
+
+    f = FILTER_PRESETS[preset]
+    clip = _default_clip(
+        kind=kind,
+        name=os.path.basename(meta["path"]),
+        path=meta["path"],
+        width=int(_num(meta.get("width"), 0)),
+        height=int(_num(meta.get("height"), 0)),
+        sourceDuration=round(source_duration if kind == "video" else 0.0, 3),
+        start=round(start, 3),
+        end=round(end, 3),
+        speed=round(speed, 3),
+        volume=1.0,
+        muted=False,
+        crop={"zoom": round(zoom, 3), "panX": round(pan_x, 3), "panY": round(pan_y, 3)},
+        filter={"preset": preset, **f},
+        transition={"type": "none", "duration": R.DEFAULT_TRANSITION_DURATION},
+    )
+    project["clips"].append(clip)
+    _write_project(project, path)
+    return {
+        "ok": True,
+        "clip_index": len(project["clips"]) - 1,
+        "clip": {"id": clip["id"], "kind": kind, "name": clip["name"], "path": clip["path"],
+                 "start": clip["start"], "end": clip["end"], "speed": clip["speed"],
+                 "duration": display, "color_preset": preset,
+                 "crop": clip["crop"], "width": clip["width"], "height": clip["height"]},
+        "clipCount": len(project["clips"]),
+        "duration": _timeline_total(project),
+        "warnings": warnings,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 툴 5 — set_transition
+# ---------------------------------------------------------------------------
+
+def tool_set_transition(args: dict) -> dict:
+    project, path = _read_project(_arg(args, "project_path"))
+    clips = [c for c in project.get("clips") or [] if isinstance(c, dict)]
+    if not clips:
+        raise ToolError("클립이 없습니다 — add_clip 으로 먼저 미디어를 넣으세요.")
+    index = _int(_arg(args, "clip_index"), 0)
+    if not 0 <= index < len(clips):
+        raise ToolError(f"clip_index 는 0~{len(clips) - 1} 범위여야 합니다 (받은 값: {index}).")
+    if index == len(clips) - 1:
+        raise ToolError(f"클립 {index} 는 마지막이라 뒤에 전환할 클립이 없습니다. "
+                        f"0~{len(clips) - 2} 중에서 고르세요.")
+    ttype = str(args.get("type") or "dissolve").strip().lower()
+    if ttype not in TRANSITION_TYPES:
+        raise ToolError(f"type 은 {', '.join(TRANSITION_TYPES)} 중 하나여야 합니다 (받은 값: {ttype!r}).")
+    duration = _num(args.get("duration"), R.DEFAULT_TRANSITION_DURATION,
+                    R.TRANSITION_MIN, R.TRANSITION_MAX)
+    clips[index]["transition"] = {"type": ttype, "duration": round(duration, 3)}
+    _write_project(project, path)
+    effective = _transition_effective(clips, index)
+    warnings = []
+    if ttype != "none" and effective < R.TRANSITION_MIN:
+        warnings.append("인접 클립이 짧아 전환이 실제로는 적용되지 않습니다(0.1초 미만).")
+    elif ttype != "none" and effective < duration:
+        warnings.append(f"클립 길이의 절반 제한으로 전환 길이가 {effective:.2f}초로 줄었습니다.")
+    return {
+        "ok": True, "clip_index": index,
+        "from": {"index": index, "name": clips[index].get("name") or "",
+                 "duration": round(_clip_duration(clips[index]), 3)},
+        "to": {"index": index + 1, "name": clips[index + 1].get("name") or "",
+               "duration": round(_clip_duration(clips[index + 1]), 3)},
+        "transition": {"type": ttype, "duration": round(duration, 3)},
+        "effectiveDuration": effective,
+        "duration": _timeline_total(project),
+        "warnings": warnings,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 툴 6 — add_subtitle
+# ---------------------------------------------------------------------------
+
+def tool_add_subtitle(args: dict) -> dict:
+    project, path = _read_project(_arg(args, "project_path"))
+    text = str(_arg(args, "text")).strip()
+    if not text:
+        raise ToolError("자막 text 가 비어 있습니다.")
+    warnings = []
+    if len(text) > SUBTITLE_MAX_CHARS:
+        text = text[:SUBTITLE_MAX_CHARS]
+        warnings.append(f"자막은 {SUBTITLE_MAX_CHARS}자까지만 저장됩니다(웹 편집기와 동일).")
+    total = _timeline_total(project)
+    start = _num(_arg(args, "start"), 0.0, 0.0)
+    end = _num(_arg(args, "end"), start + 2.0)
+    if total > 0 and start >= total - 0.05:
+        raise ToolError(f"자막 시작({start:.2f}s)이 타임라인 길이({total:.2f}s)보다 뒤입니다.")
+    if end <= start:
+        raise ToolError(f"end({end:.2f}s) 는 start({start:.2f}s) 보다 커야 합니다.")
+    if total > 0 and end > total:
+        warnings.append(f"자막 끝을 타임라인 길이({total:.2f}s)로 줄였습니다.")
+        end = total
+    if end - start < 0.1:
+        raise ToolError("자막 길이가 0.1초 미만입니다.")
+    x = _num(args.get("x"), 0.5, 0.0, 1.0)
+    y = _num(args.get("y"), 0.78, 0.0, 1.0)
+    font_size = _int(args.get("font_size"), 64, 16, 200)
+    color = _hex(args.get("color"), "#FFFFFF")
+    position = "top" if y < 0.33 else ("middle" if y < 0.66 else "bottom")
+    subtitle = {
+        "id": "sub_" + uuid.uuid4().hex[:8],
+        "start": round(start, 3),
+        "end": round(end, 3),
+        "text": text,
+        "position": position,
+        "x": round(x, 4),
+        "y": round(y, 4),
+        "fontSize": font_size,
+        "color": color,
+        "bold": True,
+        "background": "box",
+        "bgColor": "#000000",
+        "bgOpacity": 0.55,
+    }
+    project["subtitles"].append(subtitle)
+    _write_project(project, path)
+    return {"ok": True, "subtitle": subtitle, "subtitleCount": len(project["subtitles"]),
+            "duration": total, "warnings": warnings}
+
+
+# ---------------------------------------------------------------------------
+# 툴 7 — set_bgm
+# ---------------------------------------------------------------------------
+
+def tool_set_bgm(args: dict) -> dict:
+    project, path = _read_project(_arg(args, "project_path"))
+    media = _abs(_arg(args, "audio_path"))
+    meta = _probe_media(media)
+    if not meta.get("has_audio"):
+        raise ToolError(f"오디오 트랙이 없는 파일입니다: {media}")
+    volume = _num(args.get("volume"), R.DEFAULT_BGM["volume"], 0.0, 1.0)
+    loop = _bool(args.get("loop"), True)
+    track_start = _num(args.get("track_start"), 0.0, 0.0)
+    bgm = _default_bgm()
+    bgm.update({
+        "volume": round(volume, 3),
+        "loop": loop,
+        "muted": False,
+        "name": os.path.basename(media),
+        "path": media,
+        "duration": round(_num(meta.get("duration"), 0.0), 3),
+        "trackStart": round(track_start, 3),
+    })
+    project["bgm"] = bgm
+    _write_project(project, path)
+    result = {"ok": True, "bgm": {k: bgm[k] for k in ("name", "path", "volume", "loop",
+                                                      "duration", "trackStart")},
+              "duration": _timeline_total(project)}
+    total = _timeline_total(project)
+    if not loop and track_start + bgm["duration"] < total - 0.05:
+        result["warnings"] = [f"BGM({bgm['duration']:.2f}s)이 타임라인({total:.2f}s)보다 짧고 loop=false 라 "
+                              "뒷부분은 무음이 됩니다."]
+    return result
+
+
+# ---------------------------------------------------------------------------
+# 툴 8 — render_video
+# ---------------------------------------------------------------------------
+
+def tool_render_video(args: dict, emit=None, progress_token=None) -> dict:
+    project, path = _read_project(_arg(args, "project_path"))
+    clips = [c for c in project.get("clips") or [] if isinstance(c, dict)]
+    if not clips:
+        raise ToolError("클립이 없습니다 — add_clip 으로 미디어를 넣은 뒤 렌더하세요.")
+    paths: list[str] = []
+    missing: list[str] = []
+    for i, clip in enumerate(clips):
+        p = str(clip.get("path") or "").strip()
+        if not p:
+            missing.append(f"{i}번(경로 없음)")
+        elif not os.path.isfile(p):
+            missing.append(f"{i}번({p})")
+        else:
+            paths.append(p)
+    if missing:
+        raise ToolError("다음 클립 파일을 찾지 못했습니다: " + ", ".join(missing))
+    out = _abs(_arg(args, "output_mp4"))
+    if not out.lower().endswith((".mp4", ".mov", ".m4v")):
+        raise ToolError("output_mp4 는 .mp4 경로여야 합니다.")
+    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+
+    bgm_path = None
+    bgm = project.get("bgm") or {}
+    if bgm.get("path") and not bgm.get("muted"):
+        if os.path.isfile(str(bgm["path"])):
+            bgm_path = str(bgm["path"])
+        else:
+            raise ToolError(f"BGM 파일을 찾지 못했습니다: {bgm['path']} (set_bgm 으로 다시 지정하세요)")
+
+    expected = _timeline_total(project)
+    last_report = {"pct": -1.0}
+
+    def on_progress(pct: float) -> None:
+        step = round(pct * 100)
+        if step % 10 and pct < 1.0:
+            return
+        if step == last_report["pct"]:
+            return
+        last_report["pct"] = step
+        sys.stderr.write(f"[mcp] render {step}%\n")
+        sys.stderr.flush()
+        if emit and progress_token is not None:
+            emit({"jsonrpc": "2.0", "method": "notifications/progress",
+                  "params": {"progressToken": progress_token, "progress": round(pct * 100, 1),
+                             "total": 100}})
+
+    started = time.time()
+    try:
+        result = R.render(paths, project, out, ffmpeg=_ffmpeg(), bgm=bgm_path,
+                          progress_cb=on_progress)
+    except R.RenderError as exc:
+        raise ToolError(str(exc)) from exc
+    verify = _probe_media(out)
+    delta = round(_num(verify.get("duration"), 0.0) - _num(expected, 0.0), 3)
+    return {
+        "ok": True,
+        "output": result.get("out") or out,
+        "project_path": path,
+        "bytes": result.get("bytes"),
+        "width": result.get("width"),
+        "height": result.get("height"),
+        "fps": result.get("fps"),
+        "duration": result.get("duration"),
+        "expectedDuration": expected,
+        "durationDelta": delta,
+        "aspect": result.get("aspect"),
+        "clips": result.get("clips"),
+        "images": result.get("images"),
+        "transitions": result.get("transitions"),
+        "subtitles": result.get("subtitles"),
+        "bgm": result.get("bgm"),
+        "font": result.get("font"),
+        "elapsed": result.get("elapsed"),
+        "verified": {"width": verify.get("width"), "height": verify.get("height"),
+                     "duration": verify.get("duration"), "has_audio": verify.get("has_audio"),
+                     "bytes": verify.get("bytes")},
+        "serverElapsed": round(time.time() - started, 2),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 툴 9 — extract_audio
+# ---------------------------------------------------------------------------
+
+def tool_extract_audio(args: dict) -> dict:
+    media = _abs(_arg(args, "media_path"))
+    if not os.path.isfile(media):
+        raise ToolError(f"미디어 파일을 찾을 수 없습니다: {media}")
+    out = _abs(_arg(args, "output_path"))
+    fmt = str(args.get("format") or "m4a").strip().lower().lstrip(".")
+    if fmt not in R.AUDIO_FORMATS:
+        raise ToolError(f"format 은 {', '.join(R.AUDIO_FORMATS)} 중 하나여야 합니다 (받은 값: {fmt!r}).")
+    start = args.get("start")
+    start = 0.0 if start is None else _num(start, 0.0, 0.0)
+    end = args.get("end")
+    end = None if end is None else _num(end, 0.0, 0.0)
+    if end is not None and end <= start:
+        raise ToolError(f"end({end:.2f}s) 는 start({start:.2f}s) 보다 커야 합니다.")
+    try:
+        result = R.extract_audio(media, out, start=start, end=end, fmt=fmt, ffmpeg=_ffmpeg())
+    except R.RenderError as exc:
+        raise ToolError(str(exc)) from exc
+    verify = _probe_audio(out) if os.path.isfile(out) else {}
+    return {"ok": True, **result,
+            "verified": {"format": verify.get("kind") or fmt,
+                         "duration": verify.get("duration"),
+                         "sampleRate": verify.get("sampleRate"),
+                         "channels": verify.get("channels"),
+                         "bytes": verify.get("bytes")}}
+
+
+# ---------------------------------------------------------------------------
+# MCP 툴 정의
+# ---------------------------------------------------------------------------
+
+TOOLS: list[dict] = [
+    {
+        "name": "inspect_media",
+        "title": "미디어 정보 조회",
+        "description": ("영상·이미지·오디오 파일의 메타데이터(해상도 width/height, 길이 duration(초), "
+                        "fps, 오디오 유무 has_audio, 회전, 파일 크기)를 읽습니다. "
+                        "클립을 넣기 전에 원본 길이와 방향을 확인할 때 씁니다. 읽기 전용."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "미디어 파일 경로 (절대/상대 모두 가능)"},
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "create_project",
+        "title": "프로젝트 만들기",
+        "description": ("빈 XynxWebEditor v2 프로젝트(project.json)를 만듭니다. 비율(9:16·4:5·1:1·16:9)과 "
+                        "fps 를 정하고, 이후 add_clip·set_transition·add_subtitle·set_bgm 으로 채웁니다. "
+                        "이미 파일이 있으면 덮어쓰지 않고 오류를 돌려줍니다."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string", "description": "만들 project.json 경로"},
+                "aspect": {"type": "string", "enum": list(ASPECTS), "default": "9:16",
+                           "description": "출력 비율 (기본 9:16 = 1080×1920)"},
+                "fps": {"type": "number", "minimum": 1, "maximum": 120, "default": 30,
+                        "description": "출력 프레임레이트 (기본 30)"},
+            },
+            "required": ["project_path"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    },
+    {
+        "name": "get_project",
+        "title": "프로젝트 상태 조회",
+        "description": ("프로젝트 상태와 타임라인 요약(클립 순서·길이·전환·자막·BGM·총 길이)을 조회합니다. "
+                        "읽기 전용 — 파일을 바꾸지 않습니다."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string", "description": "project.json 경로"},
+            },
+            "required": ["project_path"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "add_clip",
+        "title": "클립 추가",
+        "description": ("영상 또는 사진을 타임라인 끝에 추가합니다. 원본 구간(src_start~src_end), 배속, "
+                        "색감 프리셋, 크롭 줌/팬을 지정할 수 있습니다. 사진은 src_end 가 표시 길이(초)입니다."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string", "description": "project.json 경로"},
+                "media_path": {"type": "string", "description": "영상/사진 파일 경로"},
+                "src_start": {"type": "number", "minimum": 0, "default": 0,
+                              "description": "원본에서 시작할 초 (영상 전용)"},
+                "src_end": {"type": ["number", "null"], "default": None,
+                            "description": "원본에서 끝날 초 (영상: 기본 원본 끝, 사진: 표시 길이 초, 기본 3)"},
+                "speed": {"type": "number", "minimum": 0.25, "maximum": 4, "default": 1.0,
+                          "description": "배속 (0.25~4)"},
+                "color_preset": {"type": "string", "enum": list(FILTER_PRESETS), "default": "none",
+                                 "description": "색감 프리셋 (웹 편집기와 동일한 값)"},
+                "zoom": {"type": "number", "minimum": 1, "maximum": 4, "default": 1.0,
+                         "description": "크롭 줌 (1 = 꽉 채움, 4 = 최대 확대)"},
+                "pan_x": {"type": "number", "minimum": -1, "maximum": 1, "default": 0.0,
+                          "description": "좌우 팬 (-1 왼쪽 ~ 1 오른쪽)"},
+                "pan_y": {"type": "number", "minimum": -1, "maximum": 1, "default": 0.0,
+                          "description": "상하 팬 (-1 위 ~ 1 아래)"},
+            },
+            "required": ["project_path", "media_path"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    },
+    {
+        "name": "set_transition",
+        "title": "클립 전환 설정",
+        "description": ("clip_index 클립과 그 다음 클립 사이의 전환을 설정합니다 "
+                        "(none/fade/dissolve/wipeleft, 0.1~1.0초, 인접 클립 길이의 절반으로 자동 제한). "
+                        "마지막 클립에는 전환이 없습니다."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string", "description": "project.json 경로"},
+                "clip_index": {"type": "integer", "minimum": 0,
+                               "description": "전환을 시작할 클립 번호 (0부터, 마지막 클립 제외)"},
+                "type": {"type": "string", "enum": list(TRANSITION_TYPES), "default": "dissolve",
+                         "description": "전환 종류"},
+                "duration": {"type": "number", "minimum": 0.1, "maximum": 1.0, "default": 0.5,
+                             "description": "전환 길이(초)"},
+            },
+            "required": ["project_path", "clip_index"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+    },
+    {
+        "name": "add_subtitle",
+        "title": "자막 추가",
+        "description": ("결과 타임라인 시간(start~end초)에 자유 위치 자막을 추가합니다. x·y 는 화면 비율 "
+                        "좌표(0~1, 블록 중심, 기본 0.5·0.78)이고 font_size 는 짧은 변 1080 기준 픽셀입니다."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string", "description": "project.json 경로"},
+                "text": {"type": "string", "maxLength": SUBTITLE_MAX_CHARS,
+                         "description": "자막 내용 (줄바꿈 \\n 허용, 최대 240자)"},
+                "start": {"type": "number", "minimum": 0, "description": "시작 초 (결과 타임라인 기준)"},
+                "end": {"type": "number", "minimum": 0, "description": "끝 초 (결과 타임라인 기준)"},
+                "x": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.5,
+                      "description": "가로 위치 0(왼쪽)~1(오른쪽)"},
+                "y": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.78,
+                      "description": "세로 위치 0(위)~1(아래)"},
+                "font_size": {"type": "integer", "minimum": 16, "maximum": 200, "default": 64,
+                              "description": "글자 크기 (짧은 변 1080 기준)"},
+                "color": {"type": "string", "pattern": "^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$",
+                          "default": "#FFFFFF", "description": "글자 색 (#RRGGBB)"},
+            },
+            "required": ["project_path", "text", "start", "end"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    },
+    {
+        "name": "set_bgm",
+        "title": "BGM 설정",
+        "description": ("배경음악을 설정합니다(볼륨, 반복, 타임라인 시작 위치). 영상의 원래 소리와 섞입니다. "
+                        "같은 프로젝트의 BGM 은 하나이며 다시 호출하면 교체됩니다."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string", "description": "project.json 경로"},
+                "audio_path": {"type": "string", "description": "오디오 파일 경로 (m4a/mp3/wav 등)"},
+                "volume": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.35,
+                           "description": "BGM 볼륨 (0~1)"},
+                "loop": {"type": "boolean", "default": True, "description": "타임라인 끝까지 반복"},
+                "track_start": {"type": "number", "minimum": 0, "default": 0,
+                                "description": "BGM 이 시작할 타임라인 시각(초)"},
+            },
+            "required": ["project_path", "audio_path"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+    },
+    {
+        "name": "render_video",
+        "title": "MP4 렌더",
+        "description": ("프로젝트를 실제 FFmpeg 로 렌더해 H.264/AAC MP4 를 만듭니다(클립·전환·자막·색감·BGM). "
+                        "긴 영상은 시간이 걸릴 수 있고, 결과 해상도·길이를 다시 읽어 함께 돌려줍니다."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string", "description": "project.json 경로"},
+                "output_mp4": {"type": "string", "description": "저장할 MP4 경로"},
+            },
+            "required": ["project_path", "output_mp4"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    },
+    {
+        "name": "extract_audio",
+        "title": "오디오 추출",
+        "description": ("영상에서 소리만 뽑아 m4a·mp3·wav 로 저장합니다. 구간(start~end초)을 줄 수 있습니다. "
+                        "음성 분리·BGM 재사용에 씁니다."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "media_path": {"type": "string", "description": "원본 영상/오디오 경로"},
+                "output_path": {"type": "string", "description": "저장할 오디오 파일 경로"},
+                "format": {"type": "string", "enum": list(R.AUDIO_FORMATS), "default": "m4a",
+                           "description": "출력 형식"},
+                "start": {"type": ["number", "null"], "default": None,
+                          "description": "추출 시작 초 (기본 0)"},
+                "end": {"type": ["number", "null"], "default": None,
+                        "description": "추출 끝 초 (기본 원본 끝)"},
+            },
+            "required": ["media_path", "output_path"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    },
+]
+
+TOOL_MAP = {
+    "inspect_media": tool_inspect_media,
+    "create_project": tool_create_project,
+    "get_project": tool_get_project,
+    "add_clip": tool_add_clip,
+    "set_transition": tool_set_transition,
+    "add_subtitle": tool_add_subtitle,
+    "set_bgm": tool_set_bgm,
+    "render_video": tool_render_video,
+    "extract_audio": tool_extract_audio,
+}
+
+INSTRUCTIONS = (
+    "XynxWebEditor 는 세로 쇼츠(9:16) 중심의 멀티클립 영상 편집기다. "
+    "project.json(v2)은 클립 배열·전환·자막·BGM 을 담고, render.py 가 FFmpeg 로 MP4 를 만든다. "
+    "일반 흐름: inspect_media → create_project → add_clip(반복) → set_transition / add_subtitle / set_bgm "
+    "→ render_video. 렌더 전에 get_project 로 총 길이와 클립 순서를 확인하면 좋다. "
+    "자막 start/end 는 클립이 아니라 결과 타임라인 시간(초)이다."
+)
+
+
+# ---------------------------------------------------------------------------
+# JSON-RPC 2.0
+# ---------------------------------------------------------------------------
+
+def _error(mid, code: int, message: str, data=None) -> dict:
+    err = {"code": code, "message": message}
+    if data is not None:
+        err["data"] = data
+    return {"jsonrpc": "2.0", "id": mid, "error": err}
+
+
+def _result(mid, result: dict) -> dict:
+    return {"jsonrpc": "2.0", "id": mid, "result": result}
+
+
+def _tool_result(payload: dict, is_error: bool = False) -> dict:
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    out = {"content": [{"type": "text", "text": text}],
+           "structuredContent": payload,
+           "isError": bool(is_error)}
+    return out
+
+
+def handle_message(msg: dict, emit=None) -> dict | None:
+    """JSON-RPC 메시지 하나 → 응답 dict (알림이면 None)."""
+    if not isinstance(msg, dict):
+        return _error(None, -32600, "Invalid Request: JSON 객체가 아닙니다.")
+    has_id = "id" in msg
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if not isinstance(params, dict):
+        params = {}
+    if not isinstance(method, str):
+        if not has_id:
+            return None
+        return _error(mid, -32600, "Invalid Request: method 가 없습니다.")
+
+    if method == "initialize":
+        requested = str(params.get("protocolVersion") or "")
+        version = requested if requested in MCP_VERSIONS else LATEST_PROTOCOL
+        client = params.get("clientInfo") or {}
+        sys.stderr.write("[mcp] initialize — client %s %s, protocol %s\n" % (
+            client.get("name", "?"), client.get("version", ""), version))
+        sys.stderr.flush()
+        return _result(mid, {
+            "protocolVersion": version,
+            "capabilities": {"tools": {"listChanged": False}, "logging": {}},
+            "serverInfo": {"name": SERVICE, "title": "XynxWebEditor", "version": VERSION},
+            "instructions": INSTRUCTIONS,
+        })
+
+    if method == "notifications/initialized" or method.startswith("notifications/"):
+        return None
+
+    if method == "ping":
+        return _result(mid, {})
+
+    if method == "tools/list":
+        return _result(mid, {"tools": TOOLS})
+
+    if method == "tools/call":
+        name = params.get("name")
+        arguments = params.get("arguments") or {}
+        if not isinstance(arguments, dict):
+            return _result(mid, _tool_result(
+                {"ok": False, "error": "arguments 는 JSON 객체여야 합니다."}, True))
+        fn = TOOL_MAP.get(str(name))
+        if not fn:
+            return _error(mid, -32602, f"알 수 없는 툴입니다: {name}",
+                          {"tools": list(TOOL_MAP)})
+        token = (params.get("_meta") or {}).get("progressToken") if isinstance(params.get("_meta"), dict) else None
+        try:
+            if fn is tool_render_video:
+                payload = fn(arguments, emit=emit, progress_token=token)
+            else:
+                payload = fn(arguments)
+            return _result(mid, _tool_result(payload, False))
+        except ToolError as exc:
+            return _result(mid, _tool_result({"ok": False, "error": str(exc)}, True))
+        except R.RenderError as exc:
+            return _result(mid, _tool_result({"ok": False, "error": str(exc)}, True))
+        except (OSError, subprocess.SubprocessError) as exc:
+            return _result(mid, _tool_result(
+                {"ok": False, "error": f"실행 오류: {exc}"}, True))
+        except Exception as exc:  # noqa: BLE001 — 툴 하나의 실패가 서버를 죽이지 않게
+            import traceback
+            traceback.print_exc(file=sys.stderr)
+            return _result(mid, _tool_result(
+                {"ok": False, "error": f"서버 내부 오류: {exc}"}, True))
+
+    if method in ("resources/list",):
+        return _result(mid, {"resources": []})
+    if method in ("resources/templates/list",):
+        return _result(mid, {"resourceTemplates": []})
+    if method in ("prompts/list",):
+        return _result(mid, {"prompts": []})
+    if method == "logging/setLevel":
+        return _result(mid, {})
+    if method == "completion/complete":
+        return _result(mid, {"completion": {"values": [], "total": 0, "hasMore": False}})
+
+    if not has_id:
+        return None
+    return _error(mid, -32601, f"지원하지 않는 메서드입니다: {method}")
+
+
+def handle_payload(payload, emit=None):
+    """JSON-RPC 한 덩어리(단일 또는 배치) → 응답(없으면 None)."""
+    if isinstance(payload, list):
+        if not payload:
+            return _error(None, -32600, "Invalid Request: 빈 배치입니다.")
+        responses = []
+        for item in payload:
+            try:
+                resp = handle_message(item, emit=emit)
+            except Exception as exc:  # noqa: BLE001
+                resp = _error(item.get("id") if isinstance(item, dict) else None,
+                              -32603, f"내부 오류: {exc}")
+            if resp is not None:
+                responses.append(resp)
+        return responses or None
+    return handle_message(payload, emit=emit)
+
+
+# ---------------------------------------------------------------------------
+# stdio 전송
+# ---------------------------------------------------------------------------
+
+def _read_message(inp) -> bytes | None:
+    """한 줄 JSON 또는 Content-Length 프레임 한 개를 읽는다 (EOF → None)."""
+    while True:
+        line = inp.readline()
+        if not line:
+            return None
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.lower().startswith(b"content-length:"):
+            try:
+                length = int(stripped.split(b":", 1)[1].strip())
+            except ValueError:
+                return stripped
+            # 헤더 나머지 소비
+            while True:
+                header = inp.readline()
+                if not header or not header.strip():
+                    break
+            return inp.read(length)
+        return stripped
+
+
+def serve_stdio(stdin=None, stdout=None) -> int:
+    inp = getattr(stdin, "buffer", stdin) or sys.stdin.buffer
+    out = getattr(stdout, "buffer", stdout) or sys.stdout.buffer
+
+    def send(obj) -> None:
+        out.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n")
+        out.flush()
+
+    sys.stderr.write(f"[mcp] {SERVICE} v{VERSION} — stdio 준비 완료 (툴 {len(TOOLS)}개)\n")
+    sys.stderr.flush()
+    while True:
+        raw = _read_message(inp)
+        if raw is None:
+            return 0
+        if not raw.strip():
+            continue
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            send(_error(None, -32700, f"Parse error: {exc}"))
+            continue
+        try:
+            response = handle_payload(payload, emit=send)
+        except Exception as exc:  # noqa: BLE001
+            import traceback
+            traceback.print_exc(file=sys.stderr)
+            response = _error(None, -32603, f"Internal error: {exc}")
+        if response is not None:
+            send(response)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(
+        description="XynxWebEditor MCP 서버 (stdio) — AI 클라이언트에 영상 편집 툴 9종 제공")
+    ap.add_argument("--check", action="store_true", help="툴 목록·ffmpeg 상태를 JSON 으로 출력하고 종료")
+    ap.add_argument("--version", action="store_true", help="버전 출력")
+    args = ap.parse_args(argv)
+
+    if args.version:
+        print(f"{SERVICE} {VERSION}")
+        return 0
+    if args.check:
+        try:
+            ff = _ffmpeg()
+            ff_info = {"path": ff, "version": R.ffmpeg_version(ff),
+                       "ffprobe": R.find_ffprobe(ff)}
+        except R.RenderError as exc:
+            ff_info = {"path": None, "error": str(exc)}
+        print(json.dumps({"service": SERVICE, "version": VERSION, "protocol": LATEST_PROTOCOL,
+                          "ffmpeg": ff_info, "tools": [t["name"] for t in TOOLS]},
+                         ensure_ascii=False, indent=2))
+        return 0
+    try:
+        return serve_stdio()
+    except KeyboardInterrupt:
+        return 0
+    except BrokenPipeError:
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
