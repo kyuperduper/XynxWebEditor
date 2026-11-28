@@ -230,7 +230,7 @@ shorts-editor/
 cd shorts-editor
 python3 tests/e2e_web.py            # Chromium + FFmpeg 엔진 전체 검증 (118 체크, ~5분)
 python3 tests/test_mcp.py           # MCP stdio + /mcp 전체 시나리오 (63 체크, 실제 MP4/M4A)
-python3 tests/render_check.py       # CLI 렌더 규격 + 1차 확장 픽셀 검증 (20 체크)
+python3 tests/render_check.py       # CLI 렌더 규격 + 1차 확장 픽셀 검증 (21 체크)
 python3 tests/test_setup_pipe.py    # curl … | bash 설치 → 모듈 4개 + /health (파이프 실행)
 python3 local/render.py --check     # ffmpeg/폰트/기능 확인
 python3 tests/make_screenshots.py   # screenshots/ 01~13 · 17~21 재생성

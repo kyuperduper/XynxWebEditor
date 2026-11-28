@@ -26,6 +26,7 @@ CLIP_P = os.path.join(MEDIA, "clip_portrait.mp4")
 PHOTO = os.path.join(MEDIA, "photo_portrait.png")
 GREEN = os.path.join(MEDIA, "clip_green.mp4")
 BGM = os.path.join(MEDIA, "bgm_loop.m4a")
+RAMP = os.path.join(MEDIA, "clip_ramp.mp4")
 
 PASS, FAIL = [], []
 
@@ -91,6 +92,11 @@ def make_media():
                         "-i", "sine=frequency=330:sample_rate=48000:duration=6",
                         "-af", "volume=6,tremolo=f=2:d=0.85",
                         "-c:a", "aac", "-b:a", "128k", BGM], check=True, capture_output=True)
+    if not os.path.isfile(RAMP):
+        subprocess.run([ff, "-hide_banner", "-y", "-f", "lavfi",
+                        "-i", "color=c=black:s=320x240:r=30:d=2",
+                        "-vf", "geq=lum='255*T/2':cb=128:cr=128,format=yuv420p",
+                        "-c:v", "libx264", RAMP], check=True, capture_output=True)
 
 
 def frame_at(path, t, dest):
@@ -308,6 +314,44 @@ def main() -> int:
         check("자막 애니메이션(팝): 시간에 따라 변한다", mean > 1.5, f"mean diff {mean:.2f}")
     else:
         check("자막 애니메이션 프레임 추출", False)
+
+    # 역재생: 밝기 0→255 로 차오르는 클립이 거꾸로면 255→0 이어야 한다
+    rev_src = {"app": "shorts-editor", "version": 3, "aspect": "9:16",
+               "output": {"width": 320, "height": 240, "fps": 30, "crf": 30, "preset": "veryfast"},
+               "audio": {"volume": 0, "muted": True},
+               "bgm": {"volume": 0, "loop": False, "muted": True, "mediaId": "",
+                       "duration": 0, "trackStart": 0, "trimStart": 0, "trimEnd": 0},
+               "pips": [], "sfx": [], "subtitles": []}
+    lums = {}
+    for rev in (False, True):
+        proj = dict(rev_src)
+        proj["clips"] = [{"id": "r1", "kind": "video", "mediaId": "m1", "name": "ramp",
+                          "start": 0.0, "end": 2.0, "speed": 1,
+                          "crop": {"zoom": 1, "panX": 0, "panY": 0},
+                          "filter": {"preset": "none", "brightness": 0, "contrast": 1, "saturation": 1},
+                          "reverse": rev, "transition": {"type": "none", "duration": 0.4}}]
+        pj2 = os.path.join(OUT_DIR, f"render-reverse-{int(rev)}.json")
+        with open(pj2, "w", encoding="utf-8") as fh:
+            json.dump(proj, fh)
+        out3 = os.path.join(OUT_DIR, f"render-reverse-{int(rev)}.mp4")
+        proc = subprocess.run([sys.executable, os.path.join(ROOT, "local", "render.py"),
+                               "--clip", RAMP, "--project", pj2, "--out", out3, "--json"],
+                              capture_output=True, text=True)
+        if proc.returncode != 0:
+            check("역재생 렌더", False, proc.stderr[-400:])
+            break
+        from PIL import Image, ImageStat
+        vals = []
+        for tag, t in (("a", 0.05), ("b", 1.9)):
+            fr = frame_at(out3, t, os.path.join(OUT_DIR, f"rev-{int(rev)}-{tag}.png"))
+            vals.append(ImageStat.Stat(Image.open(fr).convert("L")).mean[0] if fr else 0.0)
+        lums[rev] = vals
+    if len(lums) == 2:
+        f0, f1 = lums[False]
+        r0, r1 = lums[True]
+        check("역재생: 정방향은 밝아지고 역재생은 어두워진다",
+              f0 < 30 and f1 > 200 and r0 > 200 and r1 < 30,
+              f"fwd {f0:.0f}→{f1:.0f} · rev {r0:.0f}→{r1:.0f}")
 
     print(f"\n결과: {len(PASS)} 통과 · {len(FAIL)} 실패 → {out2}")
     if FAIL:

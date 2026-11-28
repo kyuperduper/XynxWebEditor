@@ -145,14 +145,14 @@
         const el = this.getSource(map.clip);
         const g = gains.has(map.clip.mediaId) ? gains.get(map.clip.mediaId) : 0;
         if (map.clip.kind === 'freeze') this._applyFreeze(el, map.clip, g);
-        else this._apply(el, map.clip, map.srcTime, playing, g, scrubbing);
+        else this._apply(el, map.clip, this._sourceAt(map.clip, map.srcTime), playing, g, scrubbing);
       }
       /* 들어오는 클립 (전환) */
       if (nextEl && map.transition) {
         const nc = map.transition.nextClip;
         const g = gains.has(nc.mediaId) ? gains.get(nc.mediaId) : 0;
         if (nc.kind === 'freeze') this._applyFreeze(nextEl, nc, g);
-        else this._apply(nextEl, nc, map.transition.nextSrcTime, playing, g, scrubbing);
+        else this._apply(nextEl, nc, this._sourceAt(nc, map.transition.nextSrcTime), playing, g, scrubbing);
       }
       /* 안 쓰는 요소는 멈춘다 */
       for (const clip of p.clips || []) {
@@ -207,6 +207,13 @@
       if (!el.paused) el.pause();
     }
 
+    /* 역재생 클립: 결과 시간 → 원본 시간을 뒤에서부터 (FFmpeg reverse 와 같은 방향) */
+    _sourceAt(clip, srcTime) {
+      if (!clip || !clip.reverse) return srcTime;
+      const rev = (clip.end || 0) - (srcTime - (clip.start || 0));
+      return clamp(rev, clip.start || 0, clip.end || rev);
+    }
+
     _apply(el, clip, srcTime, playing, gain, scrubbing) {
       if (!el) return;
       this._bind(el);
@@ -224,7 +231,8 @@
       if (!Number.isFinite(el.duration) && el.readyState < 1) return;
       const at = clamp(srcTime, 0, Math.max(0, (el.duration || clip.sourceDuration || srcTime) - 0.02));
       const drift = Math.abs((el.currentTime || 0) - at);
-      const limit = playing ? (scrubbing ? 0.06 : 0.22) : 0.04;
+      /* 역재생은 매 프레임 뒤로 가므로 더 자주 맞춰 준다 (부드럽진 않지만 방향이 맞다) */
+      const limit = clip.reverse ? (playing ? 0.05 : 0.04) : (playing ? (scrubbing ? 0.06 : 0.22) : 0.04);
       if (drift > limit) {
         try { el.currentTime = at; } catch (e) { /* seek 불가 */ }
       }
