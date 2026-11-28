@@ -267,8 +267,9 @@ python3 tests/test_mcp.py           # MCP stdio + /mcp + AI 엔드포인트 (99 
 python3 tests/render_check.py       # CLI 렌더 규격 + 1차 확장 + AI 누끼 픽셀 (32 체크)
 python3 tests/test_setup_pipe.py    # curl … | bash 설치 → 모듈 4개 + /health (파이프 실행)
 python3 local/render.py --check     # ffmpeg/폰트/기능 확인
-python3 tests/make_screenshots.py   # screenshots/ 01~13 · 17~21 재생성
+python3 tests/make_screenshots.py   # screenshots/ 01~13 · 17~24 재생성 (AI 누끼는 인물 사진으로)
 python3 tests/make_live_screenshots.py  # 배포 후 라이브 Pages·/app 화면 (14~16)
+python3 local/ai.py --status        # AI 설치 상태(누끼·자막 엔진) 확인
 ```
 
 E2E 가 확인하는 것(141개 체크):
