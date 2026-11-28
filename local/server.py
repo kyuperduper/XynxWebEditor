@@ -46,6 +46,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from mcp_server import handle_payload as mcp_handle_payload  # noqa: E402
+from mcp_server import SERVICE as MCP_SERVICE  # noqa: E402
 from mcp_server import TOOLS as MCP_TOOLS, VERSION as MCP_VERSION  # noqa: E402
 from render import (  # noqa: E402
     ASPECTS,
@@ -622,7 +623,7 @@ class Handler(BaseHTTPRequestHandler):
                 "chunkedUpload": True,
                 "chunkSizeHint": 4 * 1024 * 1024,
                 "mcp": {"path": "/mcp", "transport": "streamable-http (POST, JSON 응답)",
-                        "server": SERVICE, "version": MCP_VERSION,
+                        "server": MCP_SERVICE, "version": MCP_VERSION,
                         "tools": [t["name"] for t in MCP_TOOLS]},
             },
             "upload": self._upload_stats(),

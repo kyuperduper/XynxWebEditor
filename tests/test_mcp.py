@@ -428,6 +428,7 @@ def run_http() -> dict:
         health = json.loads(urllib.request.urlopen(base + "/health", timeout=10).read())
         mcp_feat = (health.get("features") or {}).get("mcp") or {}
         check("/health 에 mcp 기능 노출", mcp_feat.get("path") == "/mcp"
+              and mcp_feat.get("server") == "xynx-web-editor"
               and len(mcp_feat.get("tools") or []) == 9, json.dumps(mcp_feat, ensure_ascii=False)[:160])
 
         status, headers, body = http_post(base + "/mcp", {
