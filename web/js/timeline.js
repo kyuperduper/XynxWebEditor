@@ -1,7 +1,7 @@
 /* ============================================================
    timeline.js — 캡컷 스타일 멀티트랙 타임라인
    · 눈금자 + 스크럽 플레이헤드 + 줌 슬라이더
-   · 영상/사진 트랙: 클립 블록 · 필름스트립 · 좌우 핸들 트림 · 클립 이동(순서) · ⚡ 전환
+   · 영상/사진 트랙: 클립 블록 · 필름스트립 · 좌우 핸들 트림 · 클립 이동(순서) · 전환
    · 자막 트랙: 블록 이동 + 좌우 핸들로 시작/끝 조절
    · 오디오 트랙: 실제 파형 Canvas · BGM 이동/트림
    ============================================================ */
@@ -299,7 +299,7 @@
         vh += `<div class="clip-block${isSel ? ' sel' : ''}" data-block="clip" data-id="${esc(it.clip.id)}" data-i="${i}"
             style="left:${x.toFixed(1)}px;width:${w.toFixed(1)}px" title="${esc(name)} · ${it.dur.toFixed(2)}초${missing}">
             <div class="clip-strip" style="${strip}"></div>
-            <span class="clip-kind">${it.clip.kind === 'image' ? '🖼' : '🎞'}</span>
+            <span class="clip-kind">${SE.icons.icon(it.clip.kind === 'image' ? 'image' : 'film', '', 11)}</span>
             <div class="clip-meta"><span class="nm">${i + 1}·${esc(name)}</span><span class="badge">${it.dur.toFixed(1)}s${it.clip.speed !== 1 ? ' ' + it.clip.speed + '×' : ''}</span></div>
             <div class="h l" data-h="l"></div><div class="h r" data-h="r"></div>
           </div>`;
@@ -308,10 +308,10 @@
           const on = tr.type !== 'none' && S.transitionDuration(it.clip, tl.items[i + 1].clip, tr) > 0;
           const bx = tl.items[i + 1].outStart * this.pps;
           vh += `<button class="tr-btn${on ? ' on' : ''}" type="button" data-i="${i}"
-            style="left:${bx.toFixed(1)}px" title="전환: ${S.transitionLabel(tr.type)} — 눌러서 변경">⚡</button>`;
+            style="left:${bx.toFixed(1)}px" title="전환: ${S.transitionLabel(tr.type)} — 눌러서 변경">${SE.icons.icon('transition', '', 11)}</button>`;
         }
       });
-      if (!tl.items.length) vh = '<div class="lane-empty">＋ 클립을 추가해 영상·사진을 올려놓으세요</div>';
+      if (!tl.items.length) vh = `<div class="lane-empty">${SE.icons.icon('plus', '', 12)}<span>클립을 추가해 영상·사진을 올려놓으세요</span></div>`;
       this.video.innerHTML = vh;
 
       /* 자막 트랙 */
@@ -326,7 +326,7 @@
           <div class="h l" data-h="l"></div><div class="h r" data-h="r"></div>
         </div>`;
       });
-      if (!sh) sh = '<div class="lane-empty">💬 자막 추가</div>';
+      if (!sh) sh = `<div class="lane-empty">${SE.icons.icon('captions', '', 11)}<span>자막 추가</span></div>`;
       this.subs.innerHTML = sh;
 
       /* 오디오 트랙 */
@@ -339,11 +339,11 @@
         ah += `<div class="audio-block${isSel ? ' sel' : ''}" data-block="bgm" data-id="bgm"
           style="left:${x.toFixed(1)}px;width:${w.toFixed(1)}px" title="${esc(bgm.name || 'BGM')}">
           <canvas></canvas>
-          <span class="lbl">🎵 ${esc(bgm.name || 'BGM')}${bgm.loop ? ' 🔁' : ''}</span>
+          <span class="lbl">${SE.icons.icon('music', '', 9)} ${esc(bgm.name || 'BGM')}${bgm.loop ? ' ' + SE.icons.icon('repeat', '', 9) : ''}</span>
           <div class="h l" data-h="l"></div><div class="h r" data-h="r"></div>
         </div>`;
       } else {
-        ah = '<div class="lane-empty">🎵 오디오 · BGM 추가</div>';
+        ah = `<div class="lane-empty">${SE.icons.icon('music', '', 11)}<span>오디오 · BGM 추가</span></div>`;
       }
       this.audio.innerHTML = ah;
       const cv = this.audio.querySelector('canvas');
@@ -371,7 +371,7 @@
       const dur = item.duration || bgm.duration || 1;
       const from = clamp(bgm.trimStart / dur, 0, 1);
       const to = clamp(bgm.trimEnd / dur, from + 1e-6, 1);
-      ctx.fillStyle = 'rgba(164,255,222,.9)';
+      ctx.fillStyle = 'rgba(150,232,203,.78)';
       for (let x = 0; x < w; x++) {
         const t0 = from + (to - from) * (x / w);
         const t1 = from + (to - from) * ((x + 1) / w);

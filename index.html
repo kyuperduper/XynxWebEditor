@@ -2,22 +2,31 @@
 <html lang="ko">
 <head>
 <meta charset="utf-8">
-<title>XynxWebEditor · 캡컷 스타일 멀티트랙 편집기</title>
+<title>XynxWebEditor · 멀티트랙 영상 편집기</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="refresh" content="0; url=./web/">
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎬</text></svg>">
+<link rel="icon" type="image/svg+xml" href="./web/icons/icon.svg">
 <style>
-  body{margin:0;height:100vh;display:grid;place-items:center;background:#0a0c12;color:#e9edf7;
+  body{margin:0;height:100vh;display:grid;place-items:center;background:#090b10;color:#e9edf5;
        font-family:"Pretendard","Apple SD Gothic Neo","Malgun Gothic",system-ui,sans-serif}
   a{color:#7ca8ff}
   .box{text-align:center;line-height:1.8}
-  .box .t{font-size:20px;font-weight:700;margin-bottom:6px}
-  .box .s{font-size:13px;color:#8d97ad}
+  .mark{width:44px;height:44px;margin:0 auto 12px;border-radius:11px;display:grid;place-items:center;
+        background:linear-gradient(160deg,#5a95ff,#2f63d8);color:#fff;border:1px solid rgba(255,255,255,.16)}
+  .box .t{font-size:19px;font-weight:700;letter-spacing:.01em;margin-bottom:4px}
+  .box .s{font-size:13px;color:#8b94a7}
 </style>
 </head>
 <body>
   <div class="box">
-    <div class="t">🎬 XynxWebEditor</div>
+    <div class="mark" aria-hidden="true">
+      <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"
+           stroke-linecap="round" stroke-linejoin="round">
+        <rect x="3" y="4.4" width="18" height="15.2" rx="4"/>
+        <path d="M10.2 9.1v5.8l4.9-2.9z" fill="currentColor" stroke="none"/>
+      </svg>
+    </div>
+    <div class="t">XynxWebEditor</div>
     <div class="s">편집기로 이동 중… <a href="./web/">바로 열기</a></div>
   </div>
 </body>

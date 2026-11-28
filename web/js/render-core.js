@@ -280,13 +280,13 @@
     ctx.fillRect(0, z.top, z.left, h);
     ctx.fillRect(W - z.right, z.top, z.right, h);
 
-    ctx.strokeStyle = 'rgba(93,255,196,0.9)';
-    ctx.lineWidth = 3 * s;
-    ctx.setLineDash([14 * s, 10 * s]);
+    ctx.strokeStyle = 'rgba(255,255,255,0.55)';
+    ctx.lineWidth = 2 * s;
+    ctx.setLineDash([12 * s, 9 * s]);
     ctx.strokeRect(x, y, w, h);
     ctx.setLineDash([]);
 
-    ctx.fillStyle = 'rgba(93,255,196,0.95)';
+    ctx.fillStyle = 'rgba(255,255,255,0.6)';
     ctx.font = `700 ${20 * s}px "Pretendard","Apple SD Gothic Neo","Malgun Gothic",sans-serif`;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';

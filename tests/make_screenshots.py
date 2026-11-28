@@ -103,6 +103,7 @@ def main() -> int:
             page.wait_for_function("window.__shorts && window.__shorts.ready", timeout=20000)
             page.evaluate("async () => { await SE.ui.clearSavedState(); }")
             page.wait_for_timeout(500)
+            page.wait_for_timeout(4200)   # 초기화 토스트가 사라진 뒤
             shot(page, "01-에디터-초기화면.png")
 
             # 데모 프로젝트

@@ -87,6 +87,7 @@ video/webm
 | `web/js/timeline.js` | 멀티트랙 타임라인 UI·제스처 |
 | `web/js/export.js` | 청크 업로드·캐시·렌더 클라이언트·MediaRecorder |
 | `web/js/ui.js` | 화면 조립·시트·직접 조작·흐름 |
+| `web/js/icons.js` | 커스텀 SVG 아이콘 스프라이트(24 그리드·stroke 1.6) |
 | `local/render.py` | project.json + 미디어 → ffmpeg 명령 생성·실행 |
 | `local/server.py` | HTTP 서버·업로드 캐시·job 관리·CORS |
 | `tests/e2e_web.py` | 브라우저 E2E + 렌더 규격 검증 |

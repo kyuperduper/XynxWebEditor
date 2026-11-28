@@ -9,7 +9,7 @@
 
 <!-- PWA -->
 <link rel="manifest" href="manifest.webmanifest">
-<meta name="theme-color" content="#0a0c12">
+<meta name="theme-color" content="#090b10">
 <meta name="application-name" content="XynxWebEditor">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -26,7 +26,9 @@
 <!-- ── 상단 슬림 바 ─────────────────────────────────────────────── -->
 <header class="topbar">
   <div class="brand">
-    <span class="logo">🎬</span>
+    <span class="logo" aria-hidden="true">
+      <svg class="ico" width="17" height="17" aria-hidden="true" focusable="false"><use href="#i-logo"/></svg>
+    </span>
     <strong class="brand-name">XynxWebEditor</strong>
   </div>
 
@@ -38,13 +40,21 @@
   </div>
 
   <div class="top-actions">
-    <button id="btnUndo" class="icon-btn" type="button" title="실행취소 (Ctrl+Z)" aria-label="실행취소" disabled>↩</button>
-    <button id="btnRedo" class="icon-btn" type="button" title="다시실행 (Ctrl+Shift+Z)" aria-label="다시실행" disabled>↪</button>
+    <button id="btnUndo" class="icon-btn" type="button" title="실행취소 (Ctrl+Z)" aria-label="실행취소" disabled>
+      <svg class="ico" width="17" height="17" aria-hidden="true" focusable="false"><use href="#i-undo"/></svg>
+    </button>
+    <button id="btnRedo" class="icon-btn" type="button" title="다시실행 (Ctrl+Shift+Z)" aria-label="다시실행" disabled>
+      <svg class="ico" width="17" height="17" aria-hidden="true" focusable="false"><use href="#i-redo"/></svg>
+    </button>
     <button id="engineBadge" class="engine-badge" type="button" title="FFmpeg 렌더 엔진 상태 — 눌러서 주소 설정">
       <span class="dot"></span><span id="engineText" class="engine-text">엔진</span>
     </button>
-    <button id="btnEngineSettings" class="icon-btn gear" type="button" title="렌더 엔진 주소 설정" aria-label="렌더 엔진 설정">⚙</button>
-    <button id="btnExport" class="btn primary export-btn" type="button">내보내기</button>
+    <button id="btnEngineSettings" class="icon-btn gear" type="button" title="렌더 엔진 주소 설정" aria-label="렌더 엔진 설정">
+      <svg class="ico" width="17" height="17" aria-hidden="true" focusable="false"><use href="#i-settings"/></svg>
+    </button>
+    <button id="btnExport" class="btn primary export-btn" type="button">
+      <svg class="ico" width="14" height="14" aria-hidden="true" focusable="false"><use href="#i-download"/></svg><span>내보내기</span>
+    </button>
   </div>
 </header>
 
@@ -59,22 +69,30 @@
         <div class="pv-sel" id="pvSel" hidden><span class="pv-tag" id="pvTag">자막</span></div>
         <div class="pv-guide" id="pvGuide" hidden></div>
         <div class="pv-drop" id="dropHint">
-          <div class="dz-icon">🎬</div>
+          <div class="dz-icon">
+            <svg class="ico" width="26" height="26" aria-hidden="true" focusable="false"><use href="#i-media"/></svg>
+          </div>
           <strong>영상·사진을 끌어다 놓으세요</strong>
-          <span>또는 <b>＋ 미디어</b> · 클릭해서 파일 선택</span>
+          <span>또는 <b>미디어</b> 버튼 · 클릭해서 파일 선택</span>
           <small>MP4 · MOV · WebM · 이미지(PNG/JPG) · 브라우저에서 재생 가능한 형식</small>
         </div>
       </div>
     </div>
 
     <div class="transport">
-      <button id="btnPlay" class="play-btn" type="button" aria-label="재생">▶</button>
-      <button id="btnToStart" class="icon-btn small" type="button" aria-label="처음으로">⏮</button>
+      <button id="btnPlay" class="play-btn" type="button" aria-label="재생">
+        <svg class="ico" width="15" height="15" aria-hidden="true" focusable="false"><use href="#i-play"/></svg>
+      </button>
+      <button id="btnToStart" class="icon-btn small" type="button" aria-label="처음으로" title="처음으로">
+        <svg class="ico" width="14" height="14" aria-hidden="true" focusable="false"><use href="#i-skip-start"/></svg>
+      </button>
       <span class="timecode"><span id="timeCur">00:00.0</span><em>/</em><span id="timeTotal">00:00.0</span></span>
       <span class="chip subtle" id="clipChip">클립 0</span>
       <span class="spacer"></span>
       <label class="switch tiny" title="안전영역 가이드"><input type="checkbox" id="safeZone" checked><span>안전영역</span></label>
-      <button id="btnFullscreen" class="icon-btn small" type="button" title="전체화면 미리보기" aria-label="전체화면 미리보기">⛶</button>
+      <button id="btnFullscreen" class="icon-btn small" type="button" title="전체화면 미리보기" aria-label="전체화면 미리보기">
+        <svg class="ico" width="14" height="14" aria-hidden="true" focusable="false"><use href="#i-expand"/></svg>
+      </button>
     </div>
   </section>
 
@@ -85,18 +103,30 @@
       <span class="dock-total" id="dockTotal">00:00.0</span>
       <span class="spacer"></span>
       <span class="zoom-wrap" title="타임라인 줌">
-        <span class="zoom-ico">🔍</span>
+        <span class="zoom-ico">
+          <svg class="ico" width="13" height="13" aria-hidden="true" focusable="false"><use href="#i-zoom-in"/></svg>
+        </span>
         <input type="range" id="tlZoom" min="0.4" max="8" step="0.1" value="1" aria-label="타임라인 줌">
       </span>
-      <button id="btnAddClip" class="btn tiny" type="button">＋ 클립</button>
+      <button id="btnAddClip" class="btn tiny" type="button">
+        <svg class="ico" width="12" height="12" aria-hidden="true" focusable="false"><use href="#i-plus"/></svg><span>클립</span>
+      </button>
     </div>
 
     <div class="dock-body">
       <div class="head-col" aria-hidden="true">
-        <div class="head ruler-head">⏱</div>
-        <div class="head" title="영상/사진 트랙">🎞</div>
-        <div class="head" title="자막 트랙">💬</div>
-        <div class="head" title="오디오/BGM 트랙">🎵</div>
+        <div class="head ruler-head">
+          <svg class="ico" width="13" height="13" aria-hidden="true" focusable="false"><use href="#i-ruler"/></svg>
+        </div>
+        <div class="head" title="영상/사진 트랙">
+          <svg class="ico" width="14" height="14" aria-hidden="true" focusable="false"><use href="#i-film"/></svg>
+        </div>
+        <div class="head" title="자막 트랙">
+          <svg class="ico" width="13" height="13" aria-hidden="true" focusable="false"><use href="#i-captions"/></svg>
+        </div>
+        <div class="head" title="오디오/BGM 트랙">
+          <svg class="ico" width="13" height="13" aria-hidden="true" focusable="false"><use href="#i-music"/></svg>
+        </div>
       </div>
       <div class="tl-scroll" id="tlScroll">
         <div class="tl-content" id="tlContent">
@@ -112,17 +142,39 @@
 
   <!-- ── 맨 아래 컨텍스트 툴바 ────────────────────────────────── -->
   <nav class="context-bar" id="contextBar" aria-label="편집 도구">
-    <button class="ctx-btn" type="button" data-cmd="media"><i>＋</i><span>미디어</span></button>
-    <button class="ctx-btn" type="button" data-cmd="split"><i>✂️</i><span>분할</span></button>
-    <button class="ctx-btn" type="button" data-cmd="speed"><i>⚡</i><span>속도</span></button>
-    <button class="ctx-btn" type="button" data-cmd="filter"><i>🎨</i><span>색감</span></button>
-    <button class="ctx-btn" type="button" data-cmd="subtitle"><i>💬</i><span>자막</span></button>
-    <button class="ctx-btn" type="button" data-cmd="left"><i>◀</i><span>앞으로</span></button>
-    <button class="ctx-btn" type="button" data-cmd="right"><i>▶</i><span>뒤로</span></button>
-    <button class="ctx-btn" type="button" data-cmd="duplicate"><i>⧉</i><span>복제</span></button>
-    <button class="ctx-btn" type="button" data-cmd="audio"><i>🎵</i><span>오디오</span></button>
-    <button class="ctx-btn" type="button" data-cmd="ratio"><i>📐</i><span>비율</span></button>
-    <button class="ctx-btn danger" type="button" data-cmd="delete"><i>🗑</i><span>삭제</span></button>
+    <button class="ctx-btn" type="button" data-cmd="media" aria-label="미디어 추가">
+      <i><svg class="ico" width="20" height="20" aria-hidden="true" focusable="false"><use href="#i-plus"/></svg></i><span>미디어</span>
+    </button>
+    <button class="ctx-btn" type="button" data-cmd="split" aria-label="플레이헤드에서 분할">
+      <i><svg class="ico" width="20" height="20" aria-hidden="true" focusable="false"><use href="#i-cut"/></svg></i><span>분할</span>
+    </button>
+    <button class="ctx-btn" type="button" data-cmd="speed" aria-label="속도">
+      <i><svg class="ico" width="20" height="20" aria-hidden="true" focusable="false"><use href="#i-speed"/></svg></i><span>속도</span>
+    </button>
+    <button class="ctx-btn" type="button" data-cmd="filter" aria-label="색감">
+      <i><svg class="ico" width="20" height="20" aria-hidden="true" focusable="false"><use href="#i-filter"/></svg></i><span>색감</span>
+    </button>
+    <button class="ctx-btn" type="button" data-cmd="subtitle" aria-label="자막 추가">
+      <i><svg class="ico" width="20" height="20" aria-hidden="true" focusable="false"><use href="#i-captions"/></svg></i><span>자막</span>
+    </button>
+    <button class="ctx-btn" type="button" data-cmd="left" aria-label="클립 앞으로">
+      <i><svg class="ico" width="20" height="20" aria-hidden="true" focusable="false"><use href="#i-chevron-left"/></svg></i><span>앞으로</span>
+    </button>
+    <button class="ctx-btn" type="button" data-cmd="right" aria-label="클립 뒤로">
+      <i><svg class="ico" width="20" height="20" aria-hidden="true" focusable="false"><use href="#i-chevron-right"/></svg></i><span>뒤로</span>
+    </button>
+    <button class="ctx-btn" type="button" data-cmd="duplicate" aria-label="클립 복제">
+      <i><svg class="ico" width="20" height="20" aria-hidden="true" focusable="false"><use href="#i-copy"/></svg></i><span>복제</span>
+    </button>
+    <button class="ctx-btn" type="button" data-cmd="audio" aria-label="오디오">
+      <i><svg class="ico" width="20" height="20" aria-hidden="true" focusable="false"><use href="#i-music"/></svg></i><span>오디오</span>
+    </button>
+    <button class="ctx-btn" type="button" data-cmd="ratio" aria-label="화면 비율">
+      <i><svg class="ico" width="20" height="20" aria-hidden="true" focusable="false"><use href="#i-ratio"/></svg></i><span>비율</span>
+    </button>
+    <button class="ctx-btn danger" type="button" data-cmd="delete" aria-label="선택 항목 삭제">
+      <i><svg class="ico" width="20" height="20" aria-hidden="true" focusable="false"><use href="#i-trash"/></svg></i><span>삭제</span>
+    </button>
   </nav>
 </main>
 
@@ -133,7 +185,9 @@
     <div class="sheet-grip"></div>
     <div class="sheet-head">
       <h2 id="sheetTitle">설정</h2>
-      <button id="sheetClose" class="icon-btn small" type="button" aria-label="닫기">✕</button>
+      <button id="sheetClose" class="icon-btn small" type="button" aria-label="닫기">
+        <svg class="ico" width="14" height="14" aria-hidden="true" focusable="false"><use href="#i-close"/></svg>
+      </button>
     </div>
     <div class="sheet-body" id="sheetBody"></div>
   </div>
@@ -144,7 +198,9 @@
   <div class="popover-card" role="dialog" aria-modal="true" aria-labelledby="enginePopTitle">
     <div class="popover-head">
       <h3 id="enginePopTitle">렌더 엔진 주소</h3>
-      <button id="btnEngineClose" class="icon-btn small" type="button" aria-label="닫기">✕</button>
+      <button id="btnEngineClose" class="icon-btn small" type="button" aria-label="닫기">
+        <svg class="ico" width="14" height="14" aria-hidden="true" focusable="false"><use href="#i-close"/></svg>
+      </button>
     </div>
     <p class="popover-desc">FFmpeg 렌더 서버 주소입니다. 이 컴퓨터에서 렌더하려면 기본값, <b>TX2 같은 원격 서버</b>는 Tailscale 주소를 넣으세요. <code>?engine=</code> 링크로도 지정할 수 있습니다.</p>
     <label class="field"><span>엔진 주소</span>
@@ -178,6 +234,7 @@
 <input type="file" id="fileBgm" accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg,.flac" hidden>
 <input type="file" id="fileProject" accept="application/json,.json" hidden>
 
+<script src="js/icons.js"></script>
 <script src="js/state.js"></script>
 <script src="js/storage.js"></script>
 <script src="js/history.js"></script>

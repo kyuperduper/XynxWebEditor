@@ -184,7 +184,11 @@
     const tl = S.timeline(app.project);
     const idx = (S.mapOutputTime(app.project, Math.min(t, Math.max(0, total - 0.001))).index || 0) + 1;
     $('clipChip').textContent = `클립 ${tl.items.length ? Math.min(idx, tl.items.length) : 0}/${tl.items.length}`;
-    $('btnPlay').textContent = app.player.playing ? '⏸' : '▶';
+    const playing = app.player.playing;
+    const playBtn = $('btnPlay');
+    playBtn.innerHTML = SE.icons.icon(playing ? 'pause' : 'play', 'play-ico', 15);
+    playBtn.setAttribute('aria-label', playing ? '일시정지' : '재생');
+    playBtn.setAttribute('aria-pressed', playing ? 'true' : 'false');
     if (app.timeline) app.timeline.updatePlayhead();
   }
 
@@ -589,10 +593,10 @@
       <div class="section">
         <p class="section-title">클립 관리</p>
         <div class="row wrap">
-          <button class="btn small" id="btnClipPrev" type="button">◀ 앞으로</button>
-          <button class="btn small" id="btnClipNext" type="button">뒤로 ▶</button>
-          <button class="btn small" id="btnClipDup" type="button">⧉ 복제</button>
-            <button class="btn danger small" id="btnClipDel" type="button">🗑 삭제</button>
+          <button class="btn small" id="btnClipPrev" type="button">${SE.icons.icon('chevron-left', '', 14)}<span>앞으로</span></button>
+          <button class="btn small" id="btnClipNext" type="button"><span>뒤로</span>${SE.icons.icon('chevron-right', '', 14)}</button>
+          <button class="btn small" id="btnClipDup" type="button">${SE.icons.icon('copy', '', 14)}<span>복제</span></button>
+          <button class="btn danger small" id="btnClipDel" type="button">${SE.icons.icon('trash', '', 14)}<span>삭제</span></button>
         </div>
       </div>`;
 
@@ -691,9 +695,9 @@
       </div>
       <div class="section">
         <div class="row">
-          <button class="btn small" id="btnSubDup" type="button">복제</button>
+          <button class="btn small" id="btnSubDup" type="button">${SE.icons.icon('copy', '', 14)}<span>복제</span></button>
           <span class="spacer"></span>
-          <button class="btn danger small" id="btnSubDel" type="button">🗑 삭제</button>
+          <button class="btn danger small" id="btnSubDel" type="button">${SE.icons.icon('trash', '', 14)}<span>삭제</span></button>
         </div>
       </div>`;
 
@@ -767,7 +771,7 @@
         <p class="section-title">BGM</p>
         <div class="sheet-note" style="margin-bottom:8px">${bgm.mediaId ? `${esc(bgm.name || 'BGM')} · ${S.fmtTime(bgm.trackStart)} 시작 · ${S.bgmLength(bgm).toFixed(1)}초 사용` : 'BGM 없음 — 아래에서 오디오 파일을 고르세요.'}</div>
         <div class="row wrap">
-          <button class="btn small" id="btnBgmPick" type="button">🎵 BGM 선택</button>
+          <button class="btn small" id="btnBgmPick" type="button">${SE.icons.icon('music', '', 14)}<span>BGM 선택</span></button>
           <button class="btn ghost small" id="btnBgmClear" type="button" ${bgm.mediaId ? '' : 'disabled'}>제거</button>
           ${bgm.mediaId ? '<button class="btn ghost small" id="btnBgmStart" type="button">0초로</button>' : ''}
         </div>
@@ -776,7 +780,7 @@
           <input type="range" id="bgmVol" min="0" max="100" step="1" value="${Math.round((bgm.volume || 0) * 100)}">
         </div>
         <label class="switch"><input type="checkbox" id="bgmLoop" ${bgm.loop !== false ? 'checked' : ''}><span>BGM 반복</span></label>
-        <p class="hint">타임라인 🎵 트랙에서 BGM 블록을 끌어 위치를 옮기고, 양끝을 끌어 쓸 구간을 정합니다.</p>
+        <p class="hint">타임라인 오디오 트랙에서 BGM 블록을 끌어 위치를 옮기고, 양끝을 끌어 쓸 구간을 정합니다.</p>
       </div>
 
       <div class="section">
@@ -890,8 +894,8 @@
         엔진: <b>${eng.ok ? '연결됨' : '미연결'}</b> — ${esc(X.engineBase())}
       </div>
       <div class="section">
-        <button class="btn primary block" id="btnDoLocal" type="button" style="margin-bottom:8px">⚡ FFmpeg 고화질 MP4</button>
-        <button class="btn block" id="btnDoBrowser" type="button" style="margin-bottom:8px">🌐 브라우저에서 내보내기 (실시간)</button>
+        <button class="btn primary block" id="btnDoLocal" type="button" style="margin-bottom:8px">${SE.icons.icon('bolt', '', 15)}<span>FFmpeg 고화질 MP4</span></button>
+        <button class="btn block" id="btnDoBrowser" type="button" style="margin-bottom:8px">${SE.icons.icon('globe', '', 15)}<span>브라우저에서 내보내기 (실시간)</span></button>
         <p class="hint">원격 엔진에는 <b>바뀐 미디어만</b> 4MB 청크로 병렬 업로드하고, 이미 올린 파일은 해시로 확인해 건너뜁니다.</p>
       </div>
       <div class="section">
@@ -1151,7 +1155,7 @@
       if (files.some(f => !f.file)) { toast('원본 파일이 없는 클립이 있습니다. 미디어를 다시 추가해 주세요.', 'err', 4800); return; }
       if (!app.engine.ok) {
         const eng = await refreshEngine(true);
-        if (!eng.ok) { toast('FFmpeg 엔진에 연결할 수 없습니다. ⚙ 배지에서 주소를 확인하세요.', 'err', 5000); return; }
+        if (!eng.ok) { toast('FFmpeg 엔진에 연결할 수 없습니다. 엔진 배지에서 주소를 확인하세요.', 'err', 5000); return; }
       }
       if (files.some(f => !f.file)) { toast('업로드할 파일이 없습니다.', 'err'); return; }
     }
@@ -1266,7 +1270,7 @@
     const why = (res && res.error) || '응답 없음';
     let hint = '';
     if (/loopback|address space|Failed to fetch|NetworkError/i.test(why) && /^https:/i.test(global.location.protocol)) {
-      hint = ' — 공개 페이지에서 127.0.0.1 접근이 차단되었습니다. 서버가 함께 여는 http://127.0.0.1:4789/app/ 로 열거나, ⚙ 에 원격 엔진 주소를 넣으세요.';
+      hint = ' — 공개 페이지에서 127.0.0.1 접근이 차단되었습니다. 서버가 함께 여는 http://127.0.0.1:4789/app/ 로 열거나, 엔진 설정에 원격 엔진 주소를 넣으세요.';
     }
     return { text: `연결 안 됨 · ${url} · ${why}${hint}`, kind: 'err' };
   }
@@ -1300,7 +1304,7 @@
       setEngineStatus(s.text, s.kind);
     }
     if (showToast && res.ok) toast('FFmpeg 렌더 엔진에 연결되었습니다.', 'ok');
-    if (showToast && !res.ok) toast('FFmpeg 엔진에 연결하지 못했습니다. ⚙ 에서 주소를 확인하세요.', 'err', 4200);
+    if (showToast && !res.ok) toast('FFmpeg 엔진에 연결하지 못했습니다. 엔진 설정에서 주소를 확인하세요.', 'err', 4200);
     if (app.sheet && app.sheet.kind === 'export') renderExportSheet();
     return res;
   }
@@ -1538,7 +1542,8 @@
     $('safeZone').addEventListener('change', requestDraw);
     $('btnFullscreen').addEventListener('click', () => {
       const stage = $('stage');
-      stage.classList.toggle('fullscreen');
+      const on = stage.classList.toggle('fullscreen');
+      $('btnFullscreen').innerHTML = SE.icons.icon(on ? 'collapse' : 'expand', '', 14);
       requestDraw();
     });
     $('btnAddClip').addEventListener('click', () => $('fileMedia').click());
@@ -1591,7 +1596,12 @@
       if (e.key === 'Escape') {
         if (!$('enginePopover').hidden) { closeEngineSettings(); return; }
         if (app.sheet) { closeSheet(); return; }
-        if ($('stage').classList.contains('fullscreen')) { $('stage').classList.remove('fullscreen'); requestDraw(); return; }
+        if ($('stage').classList.contains('fullscreen')) {
+          $('stage').classList.remove('fullscreen');
+          $('btnFullscreen').innerHTML = SE.icons.icon('expand', '', 14);
+          requestDraw();
+          return;
+        }
       }
       if (typing) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {

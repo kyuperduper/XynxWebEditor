@@ -1,0 +1,116 @@
+/* ============================================================
+   icons.js — XynxWebEditor 커스텀 벡터 아이콘 세트
+   · 24×24 그리드 · stroke 1.6 · round cap/join · currentColor
+   · 이모지 대신 <use href="#i-이름"> 로 어디서나 재사용
+   · SE.icons.icon('cut', 'cls', 20) → <svg …> 문자열
+   ============================================================ */
+(function (global) {
+  'use strict';
+
+  const SE = (global.SE = global.SE || {});
+
+  /* 공통 stroke 아이콘 (fill 없음) */
+  const STROKE = {
+    /* 실행취소 / 다시실행 */
+    undo: '<path d="M9.4 5.4 4.4 10.4l5 5"/><path d="M4.4 10.4h8.9a5.3 5.3 0 0 1 0 10.6h-2.4"/>',
+    redo: '<path d="M14.6 5.4l5 5-5 5"/><path d="M19.6 10.4h-8.9a5.3 5.3 0 0 0 0 10.6h2.4"/>',
+
+    /* 설정 */
+    settings: '<path d="M3.6 7.4h4.6M17.2 7.4h3.2"/><circle cx="12.7" cy="7.4" r="2.1"/>' +
+      '<path d="M3.6 16.6h3.2M14.6 16.6h5.8"/><circle cx="11.3" cy="16.6" r="2.1"/>',
+
+    /* 재생 컨트롤 */
+    play: '<path d="M8.6 5.9c0-.9 1-1.4 1.7-.9l8.1 5.2c.6.4.6 1.3 0 1.7l-8.1 5.2c-.7.5-1.7 0-1.7-.9z" fill="currentColor" stroke="none"/>',
+    pause: '<rect x="7.5" y="5.5" width="3.4" height="13" rx="1.4" fill="currentColor" stroke="none"/>' +
+      '<rect x="13.1" y="5.5" width="3.4" height="13" rx="1.4" fill="currentColor" stroke="none"/>',
+    'skip-start': '<path d="M6.4 5.8v12.4"/><path d="M18.6 6.8 10 12l8.6 5.2z"/>',
+    expand: '<path d="M9.2 4.2H4.2v5"/><path d="M14.8 4.2h5v5"/><path d="M19.8 14.8v5h-5"/><path d="M4.2 14.8v5h5"/>',
+    collapse: '<path d="M4.4 9.2h4.8V4.4"/><path d="M19.6 9.2h-4.8V4.4"/><path d="M19.6 14.8h-4.8v4.8"/><path d="M4.4 14.8h4.8v4.8"/>',
+    'zoom-in': '<circle cx="10.8" cy="10.8" r="6.2"/><path d="M10.8 8.2v5.2M8.2 10.8h5.2"/><path d="m15.4 15.4 4.2 4.2"/>',
+
+    /* 타임라인 트랙 헤더 */
+    ruler: '<rect x="3.2" y="8.4" width="17.6" height="7.2" rx="1.6"/><path d="M7 8.4v3.1M10.4 8.4v4.6M13.8 8.4v3.1M17.2 8.4v4.6"/>',
+    film: '<rect x="3.2" y="4.8" width="17.6" height="14.4" rx="2.6"/><path d="M7.4 4.8v14.4M16.6 4.8v14.4"/>' +
+      '<path d="M3.2 9.4h4.2M3.2 14.6h4.2M16.6 9.4h4.2M16.6 14.6h4.2"/>',
+    captions: '<rect x="3.2" y="5.2" width="17.6" height="13.6" rx="3"/>' +
+      '<path d="M10.4 10.5a2.5 2.5 0 1 0 0 3"/><path d="M16.8 10.5a2.5 2.5 0 1 0 0 3"/>',
+    music: '<path d="M9.6 17.2V7.1l7.8-1.7v10"/><circle cx="7.3" cy="17.4" r="2.3"/><circle cx="15.1" cy="15.5" r="2.3"/>',
+    image: '<rect x="3.4" y="5" width="17.2" height="14" rx="2.8"/><circle cx="8.6" cy="10.1" r="1.5"/>' +
+      '<path d="m4.2 17.6 4.4-4 3 2.7 2.8-2.4 5.4 4.6"/>',
+
+    /* 하단 툴바 */
+    plus: '<rect x="3.6" y="3.6" width="16.8" height="16.8" rx="4.2"/><path d="M12 8.2v7.6M8.2 12h7.6"/>',
+    cut: '<circle cx="6.6" cy="6.4" r="2.3"/><circle cx="6.6" cy="17.6" r="2.3"/><path d="M8.6 7.9 19.4 18M8.6 16.1 19.4 6"/>',
+    speed: '<path d="M4.6 17.6a8.4 8.4 0 1 1 14.8 0"/><path d="M12 13.4 16.2 9.6"/><circle cx="12" cy="13.8" r="1.3" fill="currentColor" stroke="none"/>',
+    filter: '<circle cx="12" cy="12" r="8.1"/><path d="M12 3.9a8.1 8.1 0 0 0 0 16.2z" fill="currentColor" stroke="none"/>',
+    'chevron-left': '<path d="M14.4 5.8 8.2 12l6.2 6.2"/>',
+    'chevron-right': '<path d="M9.6 5.8 15.8 12l-6.2 6.2"/>',
+    copy: '<rect x="8.6" y="8.6" width="11.4" height="11.4" rx="2.6"/>' +
+      '<path d="M15.4 5.9a2.3 2.3 0 0 0-2.3-2.3H6.2a2.6 2.6 0 0 0-2.6 2.6v6.9a2.3 2.3 0 0 0 2.3 2.3"/>',
+    trash: '<path d="M4.4 7.2h15.2"/><path d="M9.4 7.2V5.6a1.6 1.6 0 0 1 1.6-1.6h2a1.6 1.6 0 0 1 1.6 1.6v1.6"/>' +
+      '<path d="m6.3 7.2.9 11.1a1.9 1.9 0 0 0 1.9 1.7h5.8a1.9 1.9 0 0 0 1.9-1.7l.9-11.1"/>' +
+      '<path d="M10.4 11v5.2M13.6 11v5.2"/>',
+    ratio: '<rect x="3" y="6.4" width="7.8" height="11.2" rx="1.8"/><rect x="13.2" y="9" width="7.8" height="6" rx="1.6"/>',
+
+    /* 타임라인 · 시트 */
+    transition: '<path d="M4.6 5.4 13 12l-8.4 6.6z"/><path d="M19.4 5.4 11 12l8.4 6.6z"/>',
+    repeat: '<path d="M17.6 7.6A6.8 6.8 0 0 0 5.9 9.9"/><path d="M6.4 16.4A6.8 6.8 0 0 0 18.1 14.1"/>' +
+      '<path d="M18.6 3.9v3.7h-3.7"/><path d="M5.4 20.1v-3.7h3.7"/>',
+    globe: '<circle cx="12" cy="12" r="8.2"/><path d="M3.8 12h16.4"/>' +
+      '<path d="M12 3.8c2.2 2.3 3.4 5.2 3.4 8.2S14.2 18 12 20.2C9.8 18 8.6 15.1 8.6 12S9.8 6.1 12 3.8z"/>',
+    bolt: '<path d="M13.6 3.4 6.4 13.6h4.6l-1 7 7.2-10.2h-4.6z"/>',
+    close: '<path d="M6.5 6.5 17.5 17.5M17.5 6.5 6.5 17.5"/>',
+    download: '<path d="M12 4.2v10.4"/><path d="m7.8 10.6 4.2 4.2 4.2-4.2"/><path d="M4.6 17.4v1.2a1.8 1.8 0 0 0 1.8 1.8h11.2a1.8 1.8 0 0 0 1.8-1.8v-1.2"/>',
+    folder: '<path d="M3.4 7.8a2.4 2.4 0 0 1 2.4-2.4h3l2 2.4h7.4a2.4 2.4 0 0 1 2.4 2.4v7.4a2.4 2.4 0 0 1-2.4 2.4H5.8a2.4 2.4 0 0 1-2.4-2.4z"/>',
+    reset: '<path d="M4.6 12a7.4 7.4 0 1 0 2.4-5.5"/><path d="M4.2 4.6v4.2h4.2"/>',
+  };
+
+  /* 브랜드 마크 (24 그리드) */
+  const BRAND = {
+    logo: '<rect x="3" y="4.4" width="18" height="15.2" rx="4" fill="none"/>' +
+      '<path d="M10.2 9.1v5.8l4.9-2.9z" fill="currentColor" stroke="none"/>',
+    media: '<rect x="2.8" y="4.8" width="18.4" height="14.4" rx="3.6"/>' +
+      '<path d="M10.3 9v6l5.1-3z" fill="currentColor" stroke="none"/>',
+  };
+
+  const cache = {};
+  const names = Object.keys(STROKE).concat(Object.keys(BRAND));
+
+  function symbol(name) {
+    if (cache[name]) return cache[name];
+    const body = STROKE[name] || BRAND[name] || STROKE.plus;
+    const s = '<symbol id="i-' + name + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+      'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">' + body + '</symbol>';
+    cache[name] = s;
+    return s;
+  }
+
+  function spriteMarkup() {
+    return '<svg id="se-icon-sprite" aria-hidden="true" focusable="false" ' +
+      'style="position:absolute;width:0;height:0;overflow:hidden" xmlns="http://www.w3.org/2000/svg">' +
+      names.map(symbol).join('') + '</svg>';
+  }
+
+  function mount() {
+    if (!document.body || document.getElementById('se-icon-sprite')) return;
+    document.body.insertAdjacentHTML('afterbegin', spriteMarkup());
+  }
+
+  /* <svg class="ico …" width=size height=size><use href="#i-name"/></svg> */
+  function icon(name, cls, size) {
+    const px = size || 20;
+    const klass = 'ico' + (cls ? ' ' + cls : '');
+    return '<svg class="' + klass + '" width="' + px + '" height="' + px + '" viewBox="0 0 24 24" ' +
+      'aria-hidden="true" focusable="false"><use href="#i-' + name + '"/></svg>';
+  }
+
+  function has(name) { return !!STROKE[name] || !!BRAND[name]; }
+
+  SE.icons = { icon, mount, has, names, spriteMarkup };
+
+  /* 스프라이트는 가능한 한 빨리 문서에 넣는다(파싱 중이어도 body 가 있으면 즉시) */
+  if (document.body) mount();
+  document.addEventListener('DOMContentLoaded', mount, { once: true });
+  /* 안전망: bfcache 복원 등으로 다시 그려질 때 */
+  global.addEventListener('pageshow', mount);
+})(window);

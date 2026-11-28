@@ -9,6 +9,7 @@
 │    history.js       실행취소/다시실행 스냅샷 (60단계, 드래그는 1단계로 묶음)          │
 │    storage.js       IndexedDB: 프로젝트 + 여러 미디어(media:{id}) + 엔진 주소         │
 │    media.js         미디어 라이브러리: video/img/audio, 메타·썸네일·필름스트립·파형    │
+│    icons.js         커스텀 벡터 아이콘 세트(24 그리드 · stroke 1.6 · currentColor)     │
 │    render-core.js   프레임 그리기(크롭·색감·전환 블렌딩·자유 좌표 자막·안전영역)       │
 │    player.js        마스터 클록 재생, 요소 동기화, 클립 볼륨/크로스페이드, BGM        │
 │    timeline.js      눈금·플레이헤드·클립/자막/BGM 블록, 핸들 트림·이동·전환·줌        │
@@ -53,6 +54,7 @@
 | `history.js` | 스냅샷 스택. `before()` = 변경 직전 상태 push | state |
 | `storage.js` | IndexedDB CRUD + 디바운스 저장 + 엔진 주소 이중 저장 | state |
 | `media.js` | Blob URL, `<video>`/`<img>`/`<audio>`, 메타, 필름스트립(6프레임), peaks(1600버킷) | state, storage, audio |
+| `icons.js` | SVG 심볼 스프라이트 + `SE.icons.icon()` — 이모지 없는 단일 아이콘 세트 | — |
 | `render-core.js` | 순수 그리기. 프리뷰·내보내기 공용 | state |
 | `player.js` | 재생 클록·요소 동기화·볼륨 계산 | state |
 | `timeline.js` | 타임라인 DOM, 포인터 제스처(트림/이동/스크럽), 줌 | state, history, library |
