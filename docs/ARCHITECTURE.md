@@ -8,7 +8,7 @@
 │    ├─ state.js         프로젝트 상태(project.json)와 파생 계산 · 비율 프리셋 │
 │    ├─ render-core.js   비율별 크롭 계산 · 캔버스 그리기 · 자막 · 안전영역 │
 │    ├─ player.js        컷 구간 + 배속 재생 엔진(원본 ↔ 결과 시간 변환)      │
-│    ├─ export.js        MediaRecorder 내보내기 / 로컬 엔진 클라이언트        │
+│    ├─ export.js        MediaRecorder 내보내기 / FFmpeg 엔진 클라이언트       │
 │    ├─ ui.js            패널 · 타임라인 · 자막 편집 · 내보내기 흐름          │
 │    └─ main.js          부트스트랩                                          │
 │                                                                            │
@@ -20,6 +20,7 @@
         MP4/WebM 파일                              ┌─────────────────────────┐
                                                     │ local/server.py         │
                                                     │ 127.0.0.1:4789          │
+                                                    │ (또는 원격 ts.net)      │
                                                     │  /health  /render       │
                                                     └───────────┬─────────────┘
                                                                 │ subprocess

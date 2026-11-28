@@ -25,9 +25,10 @@
   </div>
 
   <div class="topbar-right">
-    <button id="engineBadge" class="engine-badge" type="button" title="로컬 FFmpeg 엔진 상태 (클릭하면 다시 확인)">
+    <button id="engineBadge" class="engine-badge" type="button" title="FFmpeg 렌더 엔진 상태 (클릭하면 주소 설정)">
       <span class="dot"></span><span id="engineText">엔진 확인 중…</span>
     </button>
+    <button id="btnEngineSettings" class="engine-gear" type="button" aria-label="렌더 엔진 주소 설정" title="렌더 엔진 주소 설정">⚙</button>
     <button id="btnImportProject" class="btn ghost" type="button">프로젝트 열기</button>
     <button id="btnSaveProject" class="btn ghost" type="button">project.json</button>
   </div>
@@ -238,6 +239,27 @@
 <input type="file" id="fileProject" accept="application/json,.json" hidden>
 
 <div class="toast-wrap" id="toastWrap"></div>
+
+<!-- 렌더 엔진 주소 설정 팝오버 -->
+<div class="popover-layer" id="enginePopover" hidden>
+  <div class="popover-card" role="dialog" aria-modal="true" aria-labelledby="enginePopTitle">
+    <div class="popover-head">
+      <h3 id="enginePopTitle">렌더 엔진 주소</h3>
+      <button id="btnEngineClose" class="popover-x" type="button" aria-label="닫기">✕</button>
+    </div>
+    <p class="popover-desc">이 웹 편집기가 FFmpeg 렌더 서버를 호출할 주소입니다. 이 컴퓨터에서 렌더하려면 기본값을, <b>TX2 같은 원격 서버</b>를 쓰려면 Tailscale 주소를 넣으세요.</p>
+    <label class="field small"><span>엔진 주소</span>
+      <input type="text" id="engineUrl" placeholder="https://tx2.tailnet.ts.net" spellcheck="false" autocomplete="off" autocapitalize="off" inputmode="url">
+    </label>
+    <p class="popover-status" id="engineStatus">확인 중…</p>
+    <div class="popover-actions">
+      <button id="btnEngineReset" class="btn ghost tiny" type="button">기본값(127.0.0.1) 복원</button>
+      <span class="spacer"></span>
+      <button id="btnEngineCheck" class="btn small" type="button">연결 확인</button>
+      <button id="btnEngineSave" class="btn primary small" type="button">저장</button>
+    </div>
+  </div>
+</div>
 
 <div class="modal" id="renderModal" hidden>
   <div class="modal-card">

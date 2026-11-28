@@ -4,6 +4,45 @@
 **선택한 비율(9:16·4:5·1:1·16:9)의 H.264/AAC MP4** 를 만드는 로컬 도구입니다.
 외부 패키지 없이 **Python 3.8+ 표준 라이브러리 + ffmpeg 실행 파일**만 사용합니다.
 
+## 🚀 TX2(Jetson) + Tailscale — 한 줄 세팅
+
+집에 두는 렌더 서버(NVIDIA Jetson TX2, Ubuntu ARM64)에서 아래 **한 줄**이면
+서비스 등록부터 Tailscale HTTPS 주소 발급까지 끝납니다.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kyuperduper/XynxWebEditor/main/local/setup-tx2.sh | bash
+```
+
+이 스크립트가 하는 일
+1. `python3`(3.7+) · `ffmpeg` · 한글 폰트(`fonts-nanum`) 확인, 없으면 `apt-get install`
+2. `/etc/systemd/system/xynx-render.service` 생성 → `Restart=always`, `127.0.0.1:4789` 바인딩, `enable --now`
+3. `tailscale serve --bg 4789` → `https://<기기>.<tailnet>.ts.net` 주소 추출
+4. `http://127.0.0.1:4789/health` 와 원격 HTTPS `/health` 확인 후, 웹앱에 넣을 주소를 출력
+
+저장소를 이미 받아 두었다면:
+```bash
+bash local/setup-tx2.sh
+```
+
+| 옵션 | 설명 |
+|---|---|
+| `--port 4789` | 엔진 포트 |
+| `--python /usr/bin/python3.10` | 사용할 파이썬 지정 |
+| `--dir /경로/local` | `server.py` 폴더 직접 지정 |
+| `--no-tailscale` | Tailscale serve 설정 건너뛰기 |
+| `--no-apt` | apt 설치 건너뛰기 |
+| `--print-url` | 세팅 후 URL만 출력 |
+
+세팅이 끝나면 웹앱 상단 **FFmpeg 연결됨 / 미연결 배지를 클릭**해 주소를 넣고 `[연결 확인]` → `[저장]` 하면 됩니다.
+스크립트가 출력하는 아래 형태의 링크를 열면 주소가 자동 저장됩니다.
+
+```
+https://kyuperduper.github.io/XynxWebEditor/web/?engine=https://<기기>.<tailnet>.ts.net
+```
+
+> 엔진은 `127.0.0.1` 에만 열리고 Tailscale serve 가 HTTPS(`https://…ts.net`)로 감싸므로, tailnet 에 들어오지 않은 기기에서는 접근할 수 없습니다.
+> 계정·도메인 이름은 저장소 코드에 하드코딩하지 않습니다. 주소는 각 기기의 브라우저 `localStorage`(`xynx_engine_url`)에만 저장됩니다.
+
 ## 1. 준비
 
 ### ffmpeg 설치
@@ -42,6 +81,19 @@ py server.py                 # Windows (또는 python server.py)
 
 브라우저에서 <http://127.0.0.1:4789/health> 를 열어 `"status": "ok"` 가 보이면 정상입니다.
 웹 편집기 상단 배지가 **FFmpeg 연결됨** 으로 바뀝니다.
+
+### 엔진 주소 바꾸기 (원격 TX2 등)
+
+웹 편집기는 기본적으로 `http://127.0.0.1:4789` 를 호출합니다. 원격 서버를 쓰려면 상단의
+`FFmpeg 연결됨 / 미연결` 배지나 옆의 ⚙ 버튼을 눌러 주소(예: `https://tx2.tailnet.ts.net`)를 넣고
+`[연결 확인]` → `[저장]` 하세요. 주소는 브라우저 `localStorage` 에만 저장되며,
+앞뒤 공백과 끝의 `/` 는 자동으로 정리됩니다. `[기본값(127.0.0.1) 복원]` 으로 되돌릴 수 있습니다.
+
+공유 링크로도 설정할 수 있습니다 — 열면 주소가 저장되고 쿼리 파라미터는 주소창에서 사라집니다.
+
+```
+https://kyuperduper.github.io/XynxWebEditor/web/?engine=https://tx2.tailnet.ts.net
+```
 
 ### 옵션
 | 옵션 | 설명 |
@@ -124,6 +176,6 @@ curl -X POST -H 'Content-Type: application/json' \
 | `ffmpeg를 찾을 수 없습니다` | ffmpeg 설치 후 PATH 등록, 또는 `--ffmpeg` 로 경로 지정 |
 | `포트 4789 가 이미 사용 중` | 이미 실행 중이거나 다른 프로그램이 사용 중 → `--port 4790` |
 | 한글이 네모(□)로 나옴 | 한글 폰트 지정: `--font-file /경로/NotoSansKR-Regular.ttf` |
-| 웹에서 "엔진 미연결" | 서버 실행 여부, 포트(4789), 방화벽 확인. 배지를 클릭해 재확인 |
+| 웹에서 "엔진 미연결" | 서버 실행 여부, 포트(4789), 방화벽 확인. 배지를 눌러 **엔진 주소**가 맞는지 확인 |
 | `ffmpeg 렌더링 실패` | 메시지에 ffmpeg 오류가 그대로 표시됩니다. 원본 형식/코덱을 확인하세요 |
 | 렌더가 너무 느림 | `--preset veryfast` (CLI) 또는 웹에서 영상 길이를 줄이기 |

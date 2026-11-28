@@ -502,26 +502,91 @@
   /* ---------------------------------------------------------------- 엔진 상태 */
   let engineTimer = null;
 
+  function engineSummary(res, url) {
+    if (res && res.ok) {
+      const info = res.info || {};
+      const raw = info.ffmpegVersion || '';
+      const vm = raw.match(/(\d+\.\d+(?:\.\d+)?)/);
+      const ver = vm ? 'ffmpeg ' + vm[1] : (raw ? raw.slice(0, 24) : 'ffmpeg');
+      return { text: `연결됨 · ${url} · ${ver}`, kind: 'ok' };
+    }
+    const why = (res && res.error) || '응답 없음';
+    return { text: `연결 안 됨 · ${url} · ${why}`, kind: 'err' };
+  }
+
+  function setEngineStatus(text, kind) {
+    const el = $('engineStatus');
+    if (!el) return;
+    el.textContent = text;
+    el.className = 'popover-status' + (kind ? ' ' + kind : '');
+  }
+
   async function refreshEngine(showToast) {
     const badge = $('engineBadge');
+    const base = X.engineBase();
     badge.className = 'engine-badge';
     $('engineText').textContent = '엔진 확인 중…';
-    const res = await X.checkEngine();
+    const res = await X.checkEngine(undefined, base);
     app.engine = res;
     if (res.ok) {
       badge.className = 'engine-badge ok';
       $('engineText').textContent = 'FFmpeg 연결됨';
-      badge.title = `${res.info.ffmpegVersion || 'ffmpeg'}\n폰트: ${res.info.font && res.info.font.family}\n출력: ${res.info.output.width}×${res.info.output.height}`;
+      badge.title = `${base}\n${res.info.ffmpegVersion || 'ffmpeg'}\n폰트: ${res.info.font && res.info.font.family}\n출력: ${res.info.output.width}×${res.info.output.height}`;
       $('btnExportLocal').disabled = false;
-      if (showToast) toast('로컬 FFmpeg 엔진에 연결되었습니다.', 'ok');
+      if (showToast) toast('FFmpeg 렌더 엔진에 연결되었습니다.', 'ok');
     } else {
       badge.className = 'engine-badge off';
       $('engineText').textContent = 'FFmpeg 미연결';
-      badge.title = 'local/server.py 를 실행하면 고화질 MP4로 렌더링할 수 있습니다.\n(클릭해서 다시 확인)';
+      badge.title = `${base}\n엔진에 연결되지 않았습니다 (${res.error || '응답 없음'}).\n배지를 눌러 주소를 바꿀 수 있습니다.`;
       $('btnExportLocal').disabled = false;
-      if (showToast) toast('로컬 엔진을 찾지 못했습니다. local/server.py 를 실행해 주세요.', 'err', 4200);
+      if (showToast) toast('FFmpeg 엔진에 연결하지 못했습니다. 배지를 눌러 주소를 확인하세요.', 'err', 4200);
+    }
+    if (!$('enginePopover').hidden) {
+      const s = engineSummary(res, base);
+      setEngineStatus(s.text, s.kind);
     }
     return res;
+  }
+
+  /* ---------- 엔진 주소 설정 팝오버 ---------- */
+  function openEngineSettings() {
+    const base = X.engineBase();
+    $('engineUrl').value = base;
+    const s = engineSummary(app.engine, base);
+    setEngineStatus(app.engine && app.engine.info ? s.text : `현재 주소 · ${base}`, app.engine && app.engine.ok ? 'ok' : '');
+    $('enginePopover').hidden = false;
+    setTimeout(() => { try { $('engineUrl').focus(); $('engineUrl').select(); } catch (e) { /* ignore */ } }, 30);
+  }
+
+  function closeEngineSettings() {
+    $('enginePopover').hidden = true;
+  }
+
+  /* 입력한 주소로 바로 /health 확인 (저장은 하지 않음) */
+  async function probeEngineInput() {
+    const url = X.normalizeEngineUrl($('engineUrl').value);
+    $('engineUrl').value = url;
+    setEngineStatus(`확인 중… ${url}`);
+    const res = await X.checkEngine(2500, url);
+    const s = engineSummary(res, url);
+    setEngineStatus(s.text, s.kind);
+    return res;
+  }
+
+  async function saveEngineInput() {
+    const url = X.setEngineBase($('engineUrl').value);
+    $('engineUrl').value = url;
+    closeEngineSettings();
+    toast(`렌더 엔진 주소를 저장했습니다: ${url}`, 'ok', 3600);
+    return refreshEngine(false);
+  }
+
+  async function resetEngineInput() {
+    const url = X.resetEngineBase();
+    $('engineUrl').value = url;
+    closeEngineSettings();
+    toast(`기본 주소로 되돌렸습니다: ${url}`, 'ok', 3600);
+    return refreshEngine(false);
   }
 
   /* ---------------------------------------------------------------- 내보내기 */
@@ -567,7 +632,7 @@
       let result;
       if (isLocal) {
         const eng = app.engine.ok ? app.engine : await refreshEngine(true);
-        if (!eng.ok) throw new Error('로컬 FFmpeg 엔진에 연결할 수 없습니다. local/server.py 를 실행한 뒤 다시 시도하세요.');
+        if (!eng.ok) throw new Error('FFmpeg 렌더 엔진에 연결할 수 없습니다. 상단 배지를 눌러 주소를 확인하세요.');
         result = await X.renderLocal({ file: app.file, project: app.project, onProgress, signal: app.abortCtrl.signal });
       } else {
         app.player.pause();
@@ -613,6 +678,9 @@
 
   /* ---------------------------------------------------------------- 초기화 */
   function init() {
+    /* ?engine=https://...ts.net → 주소를 저장하고 파라미터는 주소창에서 지운다 */
+    const qEngine = X.applyEngineQueryParam();
+
     app.video = document.createElement('video');
     app.video.playsInline = true;
     app.video.preload = 'auto';
@@ -815,8 +883,22 @@
       }
     });
 
-    /* 엔진 배지 */
-    $('engineBadge').addEventListener('click', () => refreshEngine(true));
+    /* 엔진 배지 · 설정 아이콘 → 주소 설정 팝오버 */
+    $('engineBadge').addEventListener('click', openEngineSettings);
+    $('btnEngineSettings').addEventListener('click', openEngineSettings);
+    $('btnEngineClose').addEventListener('click', closeEngineSettings);
+    $('btnEngineCheck').addEventListener('click', () => { probeEngineInput(); });
+    $('btnEngineSave').addEventListener('click', () => { saveEngineInput(); });
+    $('btnEngineReset').addEventListener('click', () => { resetEngineInput(); });
+    $('engineUrl').addEventListener('keydown', e => {
+      if (e.key === 'Enter') { e.preventDefault(); saveEngineInput(); }
+    });
+    $('enginePopover').addEventListener('click', e => {
+      if (e.target === $('enginePopover')) closeEngineSettings();
+    });
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape' && !$('enginePopover').hidden) closeEngineSettings();
+    });
 
     /* 키보드 */
     document.addEventListener('keydown', e => {
@@ -840,11 +922,17 @@
     syncAll();
     setStatus('영상을 불러오거나 프로젝트를 열어 시작하세요.');
     refreshEngine(false);
+    if (qEngine.changed) {
+      toast(`?engine= 주소를 저장했습니다: ${qEngine.url}`, 'ok', 4200);
+    }
     engineTimer = setInterval(() => { if (!document.hidden && !app.exporting) refreshEngine(false); }, 20000);
 
     /* 테스트/디버그용 */
     window.__shorts = app;
   }
 
-  SE.ui = { app, init, toast, syncAll, loadVideoFile, addSubtitle, updateSegment, applyProject, addCut, setAspect };
+  SE.ui = {
+    app, init, toast, syncAll, loadVideoFile, addSubtitle, updateSegment, applyProject, addCut, setAspect,
+    openEngineSettings, closeEngineSettings, probeEngineInput, saveEngineInput, resetEngineInput, refreshEngine,
+  };
 })(window);

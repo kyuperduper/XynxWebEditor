@@ -1,15 +1,63 @@
 /* ============================================================
    export.js — 내보내기 3가지
    1) 브라우저 내보내기 (Canvas + MediaRecorder)
-   2) 로컬 FFmpeg 엔진 (127.0.0.1:4789)
+   2) FFmpeg 엔진 (기본 127.0.0.1:4789, 주소는 설정에서 변경 가능)
    3) project.json 저장 / 불러오기
    ============================================================ */
 (function (global) {
   'use strict';
 
   const SE = (global.SE = global.SE || {});
+  /* 엔진 주소: localStorage 에 저장, ?engine=... 쿼리로도 지정할 수 있다 */
+  const ENGINE_KEY = 'xynx_engine_url';
   const LOCAL_BASE = 'http://127.0.0.1:4789';
   const S = SE.state;
+
+  /* 앞뒤 공백과 끝의 '/' 를 제거하고, 스킴이 없으면 https:// 를 붙인다 */
+  function normalizeEngineUrl(raw) {
+    let v = String(raw == null ? '' : raw).trim();
+    if (!v) return LOCAL_BASE;
+    v = v.replace(/\/+$/, '');
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(v)) v = 'https://' + v;
+    return v;
+  }
+
+  function engineBase() {
+    try {
+      return normalizeEngineUrl(global.localStorage.getItem(ENGINE_KEY));
+    } catch (e) {
+      return LOCAL_BASE;
+    }
+  }
+
+  function setEngineBase(url) {
+    const v = normalizeEngineUrl(url);
+    try { global.localStorage.setItem(ENGINE_KEY, v); } catch (e) { /* 저장 불가(사생활 모드 등) */ }
+    return v;
+  }
+
+  function resetEngineBase() {
+    try { global.localStorage.removeItem(ENGINE_KEY); } catch (e) { /* ignore */ }
+    return LOCAL_BASE;
+  }
+
+  /* ?engine=https://...ts.net → 저장하고 주소창에서 파라미터를 지운다(공유 링크용) */
+  function applyEngineQueryParam() {
+    let value = null;
+    try {
+      const params = new URLSearchParams(global.location.search || '');
+      value = params.get('engine');
+      if (!value) return { changed: false, url: engineBase() };
+      const url = setEngineBase(value);
+      params.delete('engine');
+      const qs = params.toString();
+      const clean = global.location.pathname + (qs ? '?' + qs : '') + global.location.hash;
+      if (global.history && global.history.replaceState) global.history.replaceState(null, '', clean);
+      return { changed: true, url };
+    } catch (e) {
+      return { changed: false, url: engineBase() };
+    }
+  }
 
   function baseName(project) {
     const n = (project.source && project.source.name) || 'shorts';
@@ -54,19 +102,22 @@
     });
   }
 
-  /* ---------- 2) 로컬 FFmpeg 엔진 ---------- */
-  async function checkEngine(timeoutMs) {
+  /* ---------- 2) FFmpeg 엔진 ---------- */
+  async function checkEngine(timeoutMs, base) {
+    /* 예전 호출 형태 checkEngine(true) 도 허용 */
+    if (typeof timeoutMs === 'object' && timeoutMs) timeoutMs = timeoutMs.timeoutMs;
+    const target = normalizeEngineUrl(base === undefined ? engineBase() : base);
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs || 1800);
     try {
-      const res = await fetch(`${LOCAL_BASE}/health`, {
+      const res = await fetch(`${target}/health`, {
         signal: ctrl.signal, cache: 'no-store', mode: 'cors',
       });
-      if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
+      if (!res.ok) return { ok: false, url: target, error: `HTTP ${res.status}` };
       const info = await res.json();
-      return { ok: info.status === 'ok', info };
+      return { ok: info.status === 'ok', info, url: target };
     } catch (e) {
-      return { ok: false, error: e.name === 'AbortError' ? '응답 없음' : e.message };
+      return { ok: false, url: target, error: e.name === 'AbortError' ? '응답 없음' : e.message };
     } finally {
       clearTimeout(timer);
     }
@@ -79,8 +130,9 @@
     form.append('project', JSON.stringify(S.toJSON(project)));
     form.append('name', baseName(project));
 
+    const base = engineBase();
     let jobId = null;
-    const res = await fetch(`${LOCAL_BASE}/render?async=1`, {
+    const res = await fetch(`${base}/render?async=1`, {
       method: 'POST', body: form, signal,
     });
     const ctype = res.headers.get('Content-Type') || '';
@@ -102,14 +154,14 @@
     while (true) {
       if (signal && signal.aborted) throw new DOMException('canceled', 'AbortError');
       await new Promise(r => setTimeout(r, 700));
-      const st = await fetch(`${LOCAL_BASE}/render?job=${jobId}`, { cache: 'no-store', signal });
+      const st = await fetch(`${base}/render?job=${jobId}`, { cache: 'no-store', signal });
       const data = await st.json();
       if (data.state === 'error') throw new Error(data.message || data.error || '렌더링 실패');
       onProgress && onProgress(Math.max(0.02, Math.min(0.99, data.progress || 0)));
       if (data.state === 'done') break;
     }
     onProgress && onProgress(0.99);
-    const dl = await fetch(`${LOCAL_BASE}/render?job=${jobId}&download=1`, { signal });
+    const dl = await fetch(`${base}/render?job=${jobId}&download=1`, { signal });
     if (!dl.ok) throw new Error(`결과 다운로드 실패 (HTTP ${dl.status})`);
     return { blob: await dl.blob(), filename: `${baseName(project)}_${aspectTag(project)}.mp4` };
   }
@@ -223,7 +275,8 @@
   }
 
   SE.exporters = {
-    LOCAL_BASE, baseName, aspectTag, downloadBlob, saveProject, readProjectFile,
+    ENGINE_KEY, LOCAL_BASE, baseName, aspectTag, downloadBlob, saveProject, readProjectFile,
+    normalizeEngineUrl, engineBase, setEngineBase, resetEngineBase, applyEngineQueryParam,
     checkEngine, renderLocal, exportBrowser, pickMime,
   };
 })(window);

@@ -252,9 +252,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", origin)
         self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Requested-With")
-        self.send_header("Access-Control-Expose-Headers", "Content-Disposition, Content-Length, X-Render-Info")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept, Range, Origin, X-Requested-With")
+        self.send_header("Access-Control-Expose-Headers", "Content-Disposition, Content-Length, Content-Type, X-Render-Info")
         self.send_header("Access-Control-Max-Age", "86400")
+        # 공개 페이지(HTTPS) → 127.0.0.1 요청 시 Chromium 의 프라이빗 네트워크 사전요청 허용
         if (self.headers.get("Access-Control-Request-Private-Network") or "").lower() == "true":
             self.send_header("Access-Control-Allow-Private-Network", "true")
 

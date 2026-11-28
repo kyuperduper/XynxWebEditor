@@ -13,9 +13,11 @@
   8. 로컬 FFmpeg 엔진 자동 감지 → 9:16 MP4 렌더 → 다운로드 검증
   9. 브라우저 내보내기(MediaRecorder) → 파일 생성 검증
  10. 16:9 로 바꾼 뒤 FFmpeg 렌더 → 1920×1080 확인
- 11. 모바일 뷰포트 레이아웃
+ 11. 모바일 뷰포트 레이아웃 (+ 모바일 엔진 설정 팝오버)
  12. 프로젝트만 먼저 열고 영상을 나중에 고르기
  13. 비율 필드가 없는 예전 project.json → 9:16 폴백
+ 14. 엔진 주소 설정: 배지 클릭 → 연결 확인 → 저장 → 기본값 복원
+ 15. ?engine= 쿼리 파라미터: 저장 + 주소창 정리 + 연결 (연결 안 되는 주소 포함)
 
 사용:
   python3 tests/e2e_web.py [--keep] [--skip-browser-export]
@@ -34,6 +36,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEB_DIR = os.path.join(ROOT, "web")
@@ -42,6 +45,7 @@ SHOT_DIR = os.path.join(ROOT, "screenshots")
 MEDIA = os.path.join(ROOT, "tests", "media", "clip_landscape.mp4")
 STATIC_PORT = 8123
 RENDER_PORT = 4789
+RENDER_PORT_ALT = 4790   # "원격 엔진" 시뮬레이션용 두 번째 인스턴스
 
 PASS: list[str] = []
 FAIL: list[str] = []
@@ -115,7 +119,7 @@ def main() -> int:
 
     from playwright.sync_api import sync_playwright
 
-    for port in (STATIC_PORT, RENDER_PORT):
+    for port in (STATIC_PORT, RENDER_PORT, RENDER_PORT_ALT):
         if not free_port(port):
             print(f"포트 {port} 가 이미 사용 중입니다. 종료 후 다시 실행하세요.")
             return 2
@@ -126,6 +130,11 @@ def main() -> int:
     server = subprocess.Popen([sys.executable, os.path.join(ROOT, "local", "server.py"),
                                "--port", str(RENDER_PORT)],
                               stdout=server_log, stderr=subprocess.STDOUT)
+    alt_log_path = os.path.join(OUT_DIR, "server-alt.log")
+    alt_log = open(alt_log_path, "w")
+    server_alt = subprocess.Popen([sys.executable, os.path.join(ROOT, "local", "server.py"),
+                                   "--port", str(RENDER_PORT_ALT)],
+                                  stdout=alt_log, stderr=subprocess.STDOUT)
     time.sleep(2.5)
 
     shots: list[str] = []
@@ -352,6 +361,22 @@ def main() -> int:
             check("모바일: 프리뷰 표시",
                   page.evaluate("document.getElementById('preview').getBoundingClientRect().width > 120"))
             shot(page, "12-모바일-레이아웃")
+
+            # 모바일에서 엔진 설정 팝오버가 화면을 넘지 않는지
+            page.click("#btnEngineSettings")
+            page.wait_for_timeout(400)
+            m = page.evaluate("""() => {
+              const c = document.querySelector('#enginePopover .popover-card').getBoundingClientRect();
+              return {l: c.left, r: c.right, w: c.width, vw: window.innerWidth,
+                      sw: document.documentElement.scrollWidth};
+            }""")
+            check("모바일: 엔진 설정 팝오버 표시", page.is_visible("#engineUrl"))
+            check("모바일: 팝오버 화면 안", m["l"] >= 0 and m["r"] <= m["vw"] + 1 and m["sw"] <= m["vw"] + 1,
+                  json.dumps(m))
+            shot(page, "19-모바일-엔진-설정")
+            page.click("#btnEngineClose")
+            page.wait_for_timeout(250)
+            check("모바일: 팝오버 닫힘", page.is_hidden("#enginePopover"))
             page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
             page.wait_for_timeout(400)
             shot(page, "13-모바일-하단")
@@ -380,7 +405,95 @@ def main() -> int:
             check("aspect 없는 파일 → 9:16 폴백", legacy["a"] == "9:16" and legacy["w"] == 1080 and legacy["h"] == 1920
                   and legacy["cw"] == 1080 and legacy["ch"] == 1920 and legacy["sel"] == "9:16", json.dumps(legacy))
 
-            print("\n[14] 콘솔 오류")
+            print("\n[14] 엔진 주소 설정 (배지 클릭 → 모달)")
+            page.goto(f"http://127.0.0.1:{STATIC_PORT}/", wait_until="networkidle")
+            page.wait_for_function(
+                "document.getElementById('engineText').textContent.includes('연결됨')", timeout=15000)
+            check("설정: 기본 localStorage 비어 있음",
+                  page.evaluate("localStorage.getItem('xynx_engine_url')") is None)
+            check("설정: 기본 엔진 주소",
+                  page.evaluate("SE.exporters.engineBase()") == f"http://127.0.0.1:{RENDER_PORT}",
+                  page.evaluate("SE.exporters.engineBase()"))
+
+            page.click("#engineBadge")
+            page.wait_for_timeout(400)
+            check("설정: 배지 클릭으로 팝오버 열림", page.is_visible("#engineUrl"))
+            check("설정: 현재 주소가 채워짐",
+                  page.input_value("#engineUrl") == f"http://127.0.0.1:{RENDER_PORT}",
+                  page.input_value("#engineUrl"))
+            check("설정: 예시 플레이스홀더",
+                  "ts.net" in (page.get_attribute("#engineUrl", "placeholder") or ""),
+                  page.get_attribute("#engineUrl", "placeholder") or "")
+
+            page.click("#btnEngineCheck")
+            page.wait_for_function(
+                "document.getElementById('engineStatus').textContent.includes('연결됨')", timeout=8000)
+            check("설정: 연결 확인 성공", "연결됨" in page.inner_text("#engineStatus"),
+                  page.inner_text("#engineStatus"))
+            shot(page, "18-엔진-설정-팝오버", "#enginePopover .popover-card")
+
+            alt_url = f"http://127.0.0.1:{RENDER_PORT_ALT}"
+            page.fill("#engineUrl", f"  {alt_url}/  ")
+            page.click("#btnEngineCheck")
+            page.wait_for_function(
+                "document.getElementById('engineStatus').textContent.includes('연결됨')", timeout=8000)
+            check("설정: 다른 주소 연결 확인", "연결됨" in page.inner_text("#engineStatus"),
+                  page.inner_text("#engineStatus"))
+            check("설정: 공백·끝 슬래시 정리", page.input_value("#engineUrl") == alt_url,
+                  page.input_value("#engineUrl"))
+
+            page.click("#btnEngineSave")
+            page.wait_for_function(
+                "document.getElementById('engineText').textContent.includes('연결됨')", timeout=15000)
+            check("설정: localStorage 저장",
+                  page.evaluate("localStorage.getItem('xynx_engine_url')") == alt_url,
+                  str(page.evaluate("localStorage.getItem('xynx_engine_url')")))
+            check("설정: 저장 후 팝오버 닫힘", page.is_hidden("#enginePopover"))
+            check("설정: 저장 후 엔진 주소 반영",
+                  page.evaluate("SE.exporters.engineBase()") == alt_url)
+            with open(alt_log_path, encoding="utf-8", errors="replace") as fh:
+                alt_hits = fh.read().count("/health")
+            check("설정: 새 주소로 실제 /health 호출", alt_hits >= 1, f"{RENDER_PORT_ALT} health {alt_hits}회")
+
+            page.click("#engineBadge")
+            page.wait_for_timeout(300)
+            page.click("#btnEngineReset")
+            page.wait_for_function(
+                "document.getElementById('engineText').textContent.includes('연결됨')", timeout=15000)
+            page.wait_for_timeout(300)
+            check("설정: 기본값 복원(localStorage 삭제)",
+                  page.evaluate("localStorage.getItem('xynx_engine_url')") is None)
+            check("설정: 복원된 주소",
+                  page.evaluate("SE.exporters.engineBase()") == f"http://127.0.0.1:{RENDER_PORT}",
+                  page.evaluate("SE.exporters.engineBase()"))
+
+            print("\n[15] ?engine= 쿼리 파라미터")
+            page.goto(f"http://127.0.0.1:{STATIC_PORT}/", wait_until="networkidle")
+            page.evaluate("localStorage.removeItem('xynx_engine_url')")
+            q_url = f"http://127.0.0.1:{STATIC_PORT}/?engine=" + urllib.parse.quote(f"  {alt_url}/  ", safe="")
+            page.goto(q_url, wait_until="networkidle")
+            page.wait_for_function(
+                "document.getElementById('engineText').textContent.includes('연결됨')", timeout=15000)
+            stored = page.evaluate("localStorage.getItem('xynx_engine_url')")
+            check("?engine=: localStorage 저장", stored == alt_url, str(stored))
+            check("?engine=: 주소창에서 파라미터 제거", "engine=" not in page.url, page.url)
+            check("?engine=: 해당 엔진으로 연결",
+                  page.evaluate("SE.exporters.engineBase()") == alt_url
+                  and "연결됨" in page.inner_text("#engineText"),
+                  page.inner_text("#engineText"))
+            shot(page, "20-engine-쿼리-적용")
+
+            page.goto(f"http://127.0.0.1:{STATIC_PORT}/?engine=" +
+                      urllib.parse.quote("http://127.0.0.1:4999", safe=""), wait_until="networkidle")
+            page.wait_for_function(
+                "document.getElementById('engineText').textContent.includes('미연결')", timeout=15000)
+            check("?engine=: 연결 안 되는 주소도 저장",
+                  page.evaluate("localStorage.getItem('xynx_engine_url')") == "http://127.0.0.1:4999")
+            check("?engine=: 미연결 배지 표시", "미연결" in page.inner_text("#engineText"),
+                  page.inner_text("#engineText"))
+            page.evaluate("localStorage.removeItem('xynx_engine_url')")
+
+            print("\n[16] 콘솔 오류")
             real_errors = [e for e in console_errors
                            if "favicon" not in e.lower()
                            and "ERR_CONNECTION_REFUSED" not in e
@@ -389,12 +502,14 @@ def main() -> int:
 
             browser.close()
     finally:
-        server.terminate()
-        try:
-            server.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            server.kill()
+        for proc in (server, server_alt):
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
         server_log.close()
+        alt_log.close()
         static.shutdown()
 
     print("\n" + "=" * 60)

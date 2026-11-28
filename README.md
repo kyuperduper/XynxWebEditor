@@ -11,10 +11,11 @@ shorts-editor/
 │   ├── index.html
 │   ├── css/style.css
 │   └── js/ state · render-core · player · export · ui · main
-├── local/               로컬 FFmpeg 렌더러
+├── local/               로컬·원격 FFmpeg 렌더러
 │   ├── server.py        127.0.0.1:4789 HTTP 서버 (/health, /render)
 │   ├── render.py        CLI 렌더러 (python3 render.py --video … )
-│   └── README.md        Mac / Windows 실행법
+│   ├── setup-tx2.sh     Jetson TX2 + Tailscale 원클릭 세팅 스크립트
+│   └── README.md        Mac / Windows / TX2 실행법
 ├── docs/                PRD · ARCHITECTURE · TECH_STACK
 ├── tests/               테스트 영상 생성 · CLI/서버/브라우저 검증 스크립트
 └── screenshots/         실제 동작 화면 캡처
@@ -45,6 +46,19 @@ python3 server.py            # → http://127.0.0.1:4789
 웹 앱 상단의 배지가 **● FFmpeg 연결됨** 으로 바뀌면, **⚡ FFmpeg 고화질 렌더** 버튼으로
 원본 영상 + 편집 내역을 보내 선택한 비율(기본 1080×1920)의 H.264/AAC MP4를 받습니다. (진행률 표시)
 
+### 원격 렌더 서버 (Jetson TX2 + Tailscale)
+
+집에 둔 TX2에서 엔진을 돌리려면 한 줄로 세팅합니다.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kyuperduper/XynxWebEditor/main/local/setup-tx2.sh | bash
+```
+
+systemd 서비스 등록 + `tailscale serve --bg 4789` + `/health` 확인까지 자동으로 하고, 마지막에
+`https://<기기>.<tailnet>.ts.net` 주소를 출력합니다. 웹 앱 상단 **배지/⚙** 를 눌러 그 주소를 넣고
+`[연결 확인]` → `[저장]` 하거나, `web/?engine=https://<기기>.<tailnet>.ts.net` 링크를 열면 자동 저장됩니다.
+자세한 사용법은 [`local/README.md`](local/README.md) 참고.
+
 ### GitHub Pages 배포
 - 저장소 → Settings → Pages → **Deploy from a branch** → 브랜치 `main`, 폴더 **`/ (root)`**
 - 배포 주소 `https://<계정>.github.io/<저장소>/` 는 자동으로 `web/` 으로 이동합니다.
@@ -66,7 +80,7 @@ python3 server.py            # → http://127.0.0.1:4789
 | 자막 | 시작/끝 시간, 텍스트(여러 줄), 위치(상/중/하), 크기 24~140px, 글자색, 굵게, 배경(반투명 박스 / 외곽선 / 없음), 실시간 프리뷰 |
 | 타임라인 | 결과 타임라인 기준 눈금·구간 블록·자막 블록·재생헤드, 클릭/드래그 이동 |
 | 내보내기 ① | **브라우저 내보내기** — Canvas + MediaRecorder (MP4 지원 시 MP4, 아니면 WebM), 진행률 표시 후 다운로드 |
-| 내보내기 ② | **로컬 FFmpeg 엔진** — 엔진 자동 감지 배지, 진행률 폴링, 선택 비율 H.264/AAC MP4 |
+| 내보내기 ② | **FFmpeg 엔진** — 엔진 자동 감지 배지, 주소 설정(로컬/원격 Tailscale), 진행률 폴링, 선택 비율 H.264/AAC MP4 |
 | 내보내기 ③ | **project.json 저장/불러오기** — 편집 내역을 파일로 보관, CLI 렌더에 그대로 사용 |
 | UI | 다크 테마, 한국어, 3단(편집/프리뷰/자막) 레이아웃 → 760px 이하 모바일 단일 컬럼 |
 
@@ -78,7 +92,7 @@ python3 server.py            # → http://127.0.0.1:4789
 | 속도 | 실시간(9초 영상 ≈ 9초) | 대개 실시간보다 빠름(테스트: 9초 영상 ≈ 8초) |
 | 화질 | MediaRecorder 실시간 인코딩(≈9Mbps) | libx264 CRF 18 (원본에 가깝게) |
 | 형식 | MP4(브라우저가 지원하면) 또는 WebM | 항상 MP4 (H.264 + AAC) |
-| 원본 전송 | 없음 (브라우저 내부) | `127.0.0.1` 로만 전송 |
+| 원본 전송 | 없음 (브라우저 내부) | 엔진 주소(기본 `127.0.0.1`)로만 전송 |
 
 ---
 
