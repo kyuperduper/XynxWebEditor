@@ -5,8 +5,8 @@
 ```
 ┌────────────────────────── 브라우저 (정적 호스팅) ──────────────────────────┐
 │  web/index.html                                                            │
-│    ├─ state.js         프로젝트 상태(project.json)와 파생 계산             │
-│    ├─ render-core.js   9:16 크롭 계산 · 캔버스 그리기 · 자막 · 안전영역     │
+│    ├─ state.js         프로젝트 상태(project.json)와 파생 계산 · 비율 프리셋 │
+│    ├─ render-core.js   비율별 크롭 계산 · 캔버스 그리기 · 자막 · 안전영역 │
 │    ├─ player.js        컷 구간 + 배속 재생 엔진(원본 ↔ 결과 시간 변환)      │
 │    ├─ export.js        MediaRecorder 내보내기 / 로컬 엔진 클라이언트        │
 │    ├─ ui.js            패널 · 타임라인 · 자막 편집 · 내보내기 흐름          │
@@ -28,15 +28,32 @@
                                                     │ ffmpeg (libx264/libass) │
                                                     └───────────┬─────────────┘
                                                                 ▼
-                                                    1080×1920 H.264/AAC MP4
+                                        선택 비율 H.264/AAC MP4 (9:16·4:5·1:1·16:9)
 ```
 
 같은 렌더 규칙을 두 곳에서 구현합니다.
 - **브라우저**: `render-core.js` 의 캔버스 그리기
 - **로컬**: `render.py` 의 ffmpeg 필터 그래프
 
-두 구현이 어긋나지 않도록 크롭 수식을 동일하게 맞추고(`computeCrop` ↔ `compute_crop`),
-자막 위치·여백 값(`상단 220px / 하단 260px / 중앙`)도 같은 상수를 사용합니다.
+두 구현이 어긋나지 않도록 크롭 수식(`computeCrop` ↔ `compute_crop`), 자막 여백(`상단 220 / 하단 260 / 중앙`),
+글자 크기 기준(짧은 변 1080px)을 같은 상수로 맞춥니다.
+
+## 1-1. 출력 비율 (aspect)
+
+| id | 해상도 | 용도 | 안전영역(1080px 짧은 변 기준) |
+|---|---|---|---|
+| `9:16` (기본) | 1080×1920 | 쇼츠·릴스 | 상 150 · 하 420 · 좌 48 · 우 180 (쇼츠 UI) |
+| `4:5` | 1080×1350 | 인스타 피드 | 상 110 · 하 210 · 좌/우 48 |
+| `1:1` | 1080×1080 | 정사각 | 상 100 · 하 170 · 좌/우 48 |
+| `16:9` | 1920×1080 | 유튜브·가로 | 상 80 · 하 150 · 좌/우 60 |
+
+- `project.aspect` 가 정본입니다. `outputWidth/outputHeight`(없으면 `output.width/height`)도 같은 값으로 맞춥니다.
+  `aspect` 가 없으면 해상도 비율로 프리셋을 찾고, 그것도 없으면 9:16으로 폴백합니다.
+- 프리뷰 캔버스 크기 = 출력 해상도, CSS 크기는 `fitCanvas()` 가 컨테이너에 맞춰 축소합니다(비율 유지).
+- 자막 크기·여백의 기준은 **짧은 변 1080px**: `s = min(W,H)/1080`. 네 비율 모두 짧은 변이 1080이라
+  같은 `fontSize` 가 같은 비율로 보입니다. 자막 상단 여백 `220·s`, 하단 여백 `260·s`.
+- 안전영역은 비율별 표를 쓰고, 표에 없는 임의 해상도는 9:16 값을 비례 축소해 씁니다.
+- 크롭은 cover 방식이라 비율이 바뀌면 같은 `zoom/pan` 값이 새 프레임 기준으로 다시 계산됩니다.
 
 ## 2. 데이터 흐름
 
@@ -49,7 +66,7 @@
 3. **재생** — `Player` 가 `video.currentTime` 을 구간 경계와 비교하며 다음 구간으로 넘깁니다.
    결과 시각 `tOut` ↔ 원본 시각 `srcTime` 변환은 `mapOutputTime()` 하나로 처리.
 4. **내보내기**
-   - ① 브라우저: 1080×1920 오프스크린 캔버스에 매 프레임 그리고 `captureStream(30)` → `MediaRecorder`.
+   - ① 브라우저: 선택 비율 해상도의 오프스크린 캔버스에 매 프레임 그리고 `captureStream(30)` → `MediaRecorder`.
      오디오는 `<video>.captureStream()` 의 오디오 트랙을 그대로 합칩니다.
    - ② 로컬: `FormData(video, project)` → `POST /render?async=1` → `job` 폴링 → `GET …&download=1`.
    - ③ 파일: `state.toJSON()` 결과를 `.json` 으로 저장/불러오기.
@@ -58,16 +75,19 @@
 
 | 필드 | 타입 | 설명 |
 |---|---|---|
+| `aspect` | string | `9:16`(기본) / `4:5` / `1:1` / `16:9` |
+| `outputWidth` / `outputHeight` | number | `aspect` 의 해상도 (외부 도구 편의용, 정본은 `output.*`) |
 | `source` | object | 원본 이름·해상도·길이·fps (참고용, 렌더에는 파일이 필요) |
-| `output` | object | `width`(1080) `height`(1920) `fps` `crf` `preset` |
+| `output` | object | `width`·`height`(비율 해상도) `fps` `crf` `preset` |
 | `crop` | object | `zoom` 1~3, `panX`/`panY` −1~1 |
 | `segments[]` | array | `start`,`end`(원본 초), `speed`(0.5~2.0) |
 | `audio` | object | `volume` 0~1, `muted` |
 | `subtitles[]` | array | `start`,`end`(결과 초), `text`, `position`(top/middle/bottom), `fontSize`(24~140), `color`, `bold`, `background`(box/outline/none), `bgColor`, `bgOpacity` |
 
 검증은 양쪽 모두 "느슨하게 받아 안전하게 정규화"합니다.
-- 웹: `state.fromJSON()` — 범위 밖 값은 clamp, 구간이 비면 전체 구간 1개로 복구
-- 로컬: `render.normalize_project()` — 같은 규칙으로 clamp, 0.05초 미만 구간/빈 자막 제거
+- 웹: `state.fromJSON()` — 범위 밖 값은 clamp, 구간이 비면 전체 구간 1개로 복구,
+  `aspect` → `outputWidth/outputHeight` → `output.width/height` 순으로 읽고 없으면 9:16
+- 로컬: `render.normalize_project()` / `resolve_output()` — 같은 규칙으로 clamp, 0.05초 미만 구간/빈 자막 제거
 
 ## 4. 크롭 수식 (공통)
 
@@ -78,9 +98,9 @@ dw,dh = even(원본W × scale), even(원본H × scale)   # 짝수 픽셀(yuv420)
 cx    = even((dw − 출력W)/2 − panX × (dw − 출력W)/2)
 cy    = even((dh − 출력H)/2 − panY × (dh − 출력H)/2)
 ```
-- 브라우저: `drawImage(video, sx, sy, sw, sh, 0, 0, 1080, 1920)`
+- 브라우저: `drawImage(video, sx, sy, sw, sh, 0, 0, W, H)` (W·H = 선택 비율 해상도)
   (`sx = cx·원본W/dw` 등으로 원본 좌표 변환)
-- ffmpeg: `scale=dw:dh:flags=lanczos,setsar=1,crop=1080:1920:cx:cy`
+- ffmpeg: `scale=dw:dh:flags=lanczos,setsar=1,crop=W:H:cx:cy`
 
 ## 5. ffmpeg 필터 그래프 (로컬 렌더)
 
@@ -104,7 +124,8 @@ cy    = even((dh − 출력H)/2 − panY × (dh − 출력H)/2)
   `PlayResX/Y` 를 출력 해상도와 같게 두어 픽셀 값이 그대로 쓰입니다.
 - **자막 크기 보정**: libass 의 `Fontsize` 단위는 브라우저 Canvas 의 px 와 같지 않습니다.
   같은 문자열(78px)을 그려 보면 Canvas 583px / ASS 398px 이라, 웹 프리뷰와 같은 크기로 보이도록
-  `FONT_SCALE = 1.4645` 를 곱합니다. `PlayRes` 가 출력 해상도를 따라가므로 해상도를 바꿔도 비율은 같습니다.
+  `FONT_SCALE = 1.4645` 를 곱합니다. 여기에 비율 스케일 `s = min(W,H)/1080` 을 함께 곱하고
+  `MarginV` 도 `220·s / 260·s` 로 잡아 모든 비율에서 웹 프리뷰와 같은 비율로 보입니다.
 - 폰트는 자동 탐색(`fc-list :lang=ko` → 플랫폼별 후보 → 파일명 패턴) 후
   **작업 폴더로 하드링크/복사**해 `fontsdir` 로 넘깁니다. 시스템 fontconfig 설정과 무관하게 동작.
 - 진행률은 `-progress pipe:1` 의 `out_time=` 을 파싱해 0~1로 변환합니다.
@@ -133,7 +154,7 @@ cy    = even((dh − 출력H)/2 − panY × (dh − 출력H)/2)
 
 | 하고 싶은 것 | 손볼 곳 |
 |---|---|
-| 출력 해상도 변경 | `state.js` 의 `OUT_W/OUT_H` + UI 캔버스 크기, `render.py` 의 `OUT_W/OUT_H` |
+| 출력 비율 추가·변경 | `state.js` 의 `ASPECTS`, `render.py` 의 `ASPECTS`, `render-core.js` 의 `SAFE_ZONES`, `web/index.html` 비율 칩 |
 | 새 자막 스타일 | `render-core.drawSubtitle()` + `render.build_ass()` (같은 규칙으로) |
 | BGM/오디오 교체 | `render.py` 필터 그래프에 추가 입력·`amix` |
 | 템플릿(자주 쓰는 자막 세트) | `project.subtitles` 를 JSON으로 저장/불러오기로 처리 |

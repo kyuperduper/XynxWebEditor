@@ -2,8 +2,14 @@
 # -*- coding: utf-8 -*-
 """쇼츠·릴스 편집기 - 로컬 FFmpeg 렌더러 (CLI)
 
-project.json(편집 내역)과 원본 영상을 받아 1080x1920 H.264/AAC MP4를 만든다.
+project.json(편집 내역)과 원본 영상을 받아 선택한 비율의 H.264/AAC MP4를 만든다.
 외부 패키지 없이 표준 라이브러리 + ffmpeg 실행 파일만 사용한다.
+
+지원 비율 (project.json 의 aspect / outputWidth / outputHeight)
+  9:16  1080×1920  (기본)
+  4:5   1080×1350  (인스타 피드)
+  1:1   1080×1080  (정사각)
+  16:9  1920×1080  (가로)
 
 사용 예:
   python3 render.py --video clip.mp4 --project project.json --out out.mp4
@@ -32,7 +38,16 @@ DEFAULT_FPS = 30
 DEFAULT_CRF = 18
 DEFAULT_PRESET = "medium"
 
-# 자막 세로 위치별 여백 (PlayRes 기준 px)
+# 지원 비율 -> 출력 해상도. project.json 의 aspect 가 이 중 하나면 해상도를 이 값으로 맞춘다.
+ASPECTS = {
+    "9:16": (OUT_W, OUT_H),
+    "4:5": (1080, 1350),
+    "1:1": (1080, 1080),
+    "16:9": (1920, 1080),
+}
+DEFAULT_ASPECT = "9:16"
+
+# 자막 세로 위치별 여백 (1080px 짧은 변 기준 px). 실제 값은 출력 비율에 맞게 비례 축소한다.
 MARGIN_V = {"top": 220, "middle": 0, "bottom": 260}
 
 # libass 의 Fontsize 단위를 브라우저 Canvas 의 px 폰트 크기에 맞추는 보정 계수.
@@ -233,6 +248,54 @@ def _even(n: float) -> int:
     return n if n % 2 == 0 else n + 1
 
 
+def aspect_by_ratio(width: int, height: int) -> str:
+    """해상도가 프리셋과 같은 비율이면 그 id, 아니면 빈 문자열."""
+    if width <= 0 or height <= 0:
+        return ""
+    r = width / height
+    for key, (aw, ah) in ASPECTS.items():
+        if abs(aw / ah - r) < 0.005:
+            return key
+    return ""
+
+
+def resolve_output(project: dict) -> tuple[str, int, int]:
+    """project.json 에서 (비율 id, 출력 폭, 출력 높이)를 정한다.
+
+    - `aspect` 가 프리셋이면 그 해상도를 그대로 쓴다 (비율이 정본)
+    - 없으면 `outputWidth`/`outputHeight` → `output.width`/`output.height` 순으로 읽고,
+      그 해상도가 프리셋과 같은 비율이면 해당 id 를 붙인다(임의 해상도는 그대로 유지)
+    - 아무 크기 정보도 없으면 9:16(1080×1920)으로 폴백한다
+    """
+    out = project.get("output") or {}
+    raw_aspect = str(project.get("aspect") or out.get("aspect") or "").strip()
+    width = project.get("outputWidth", out.get("width"))
+    height = project.get("outputHeight", out.get("height"))
+    if raw_aspect in ASPECTS:
+        ow, oh = ASPECTS[raw_aspect]
+        return raw_aspect, ow, oh
+    has_size = width is not None or height is not None
+    ow = _even(_num(width, ASPECTS[DEFAULT_ASPECT][0], 16, 7680))
+    oh = _even(_num(height, ASPECTS[DEFAULT_ASPECT][1], 16, 7680))
+    aspect = aspect_by_ratio(ow, oh)
+    if not aspect and not has_size:
+        aspect = DEFAULT_ASPECT
+        ow, oh = ASPECTS[DEFAULT_ASPECT]
+    return aspect, ow, oh
+
+
+def design_scale(ow: int, oh: int) -> float:
+    """1080px 짧은 변 기준 스케일. 자막 크기·여백을 모든 비율에서 같게 보이게 한다."""
+    short = min(int(ow), int(oh))
+    return short / 1080.0 if short > 0 else 1.0
+
+
+def margins(ow: int, oh: int) -> dict[str, int]:
+    """출력 비율에 맞춘 자막 세로 여백 (PlayRes px)."""
+    s = design_scale(ow, oh)
+    return {k: (0 if not v else int(round(v * s))) for k, v in MARGIN_V.items()}
+
+
 def normalize_project(project: dict, meta: dict | None = None) -> dict:
     """project.json을 안전한 값으로 정규화한다. 누락 필드는 기본값을 채운다."""
     if not isinstance(project, dict):
@@ -243,8 +306,7 @@ def normalize_project(project: dict, meta: dict | None = None) -> dict:
                    _num(meta.get("duration"), 0.0), 0.0)
 
     out = project.get("output") or {}
-    ow = _even(_num(out.get("width"), OUT_W, 16, 7680))
-    oh = _even(_num(out.get("height"), OUT_H, 16, 7680))
+    aspect, ow, oh = resolve_output(project)
     fps = _num(out.get("fps"), DEFAULT_FPS, 1, 120)
     crf = int(_num(out.get("crf"), DEFAULT_CRF, 0, 51))
     preset = str(out.get("preset") or DEFAULT_PRESET)
@@ -310,6 +372,7 @@ def normalize_project(project: dict, meta: dict | None = None) -> dict:
         })
 
     return {
+        "aspect": aspect,
         "output": {"width": ow, "height": oh, "fps": fps, "crf": crf, "preset": preset},
         "crop": {"zoom": zoom, "panX": pan_x, "panY": pan_y},
         "segments": segments,
@@ -503,7 +566,11 @@ def _ass_escape(text: str) -> str:
 
 
 def build_ass(subtitles: list[dict], ow: int, oh: int, font_family: str) -> str:
-    """자막 목록을 ASS 문서로 만든다 (libass가 렌더링)."""
+    """자막 목록을 ASS 문서로 만든다 (libass가 렌더링).
+    PlayRes 를 출력 해상도와 같게 두고, 글자 크기·여백은 짧은 변 기준으로 비례시켜
+    웹 프리뷰(render-core.js)와 같은 비율로 보이게 한다."""
+    scale = design_scale(ow, oh)
+    mv = margins(ow, oh)
     head = [
         "[Script Info]",
         "ScriptType: v4.00+",
@@ -518,8 +585,8 @@ def build_ass(subtitles: list[dict], ow: int, oh: int, font_family: str) -> str:
         "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
         "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
         # 기본 스타일(자막별 스타일을 쓰지 않는 도구 호환용)
-        f"Style: Default,{font_family},64,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,"
-        f"-1,0,0,0,100,100,0,0,1,4,0,2,70,70,{MARGIN_V['bottom']},1",
+        f"Style: Default,{font_family},{round(64 * scale)},&H00FFFFFF,&H000000FF,&H00000000,&H00000000,"
+        f"-1,0,0,0,100,100,0,0,1,4,0,2,70,70,{mv['bottom']},1",
     ]
     events: list[str] = []
 
@@ -527,8 +594,8 @@ def build_ass(subtitles: list[dict], ow: int, oh: int, font_family: str) -> str:
         align = {"bottom": 2, "middle": 5, "top": 8}[sub["position"]]
         boxed = sub["background"] == "box"
         border_style = 3 if boxed else 1
-        # ASS Fontsize 는 Canvas px 와 단위가 달라 보정한다(웹 프리뷰와 같은 크기로 보이게)
-        size = max(1, round(sub["fontSize"] * FONT_SCALE))
+        # ASS Fontsize 는 Canvas px 와 단위가 달라 보정하고, 비율에 맞춰 짧은 변 기준으로 축소한다
+        size = max(1, round(sub["fontSize"] * scale * FONT_SCALE))
         outline = (max(6.0, size * 0.22) if boxed
                    else max(2.0, size * 0.06))
         outline_colour = (_ass_color(sub["bgColor"], sub["bgOpacity"]) if boxed
@@ -539,7 +606,7 @@ def build_ass(subtitles: list[dict], ow: int, oh: int, font_family: str) -> str:
             f"Style: {style},{font_family},{size},{_ass_color(sub['color'])},"
             f"&H000000FF,{outline_colour},&H00000000,{-1 if sub['bold'] else 0},0,0,0,"
             f"100,100,0,0,{border_style},{outline:.1f},{shadow},{align},70,70,"
-            f"{MARGIN_V[sub['position']]},1"
+            f"{mv[sub['position']]},1"
         )
         events.append(
             f"Dialogue: 0,{_ass_time(sub['start'])},{_ass_time(sub['end'])},{style},,0,0,0,,"
@@ -687,7 +754,7 @@ def render(video: str, project: dict, out_path: str | None = None,
            ffmpeg: str | None = None, font_family: str | None = None,
            font_dir: str | None = None, font_file: str | None = None,
            progress_cb=None, keep_workdir: bool = False) -> dict:
-    """원본 영상 + 프로젝트를 1080x1920 MP4로 렌더링한다."""
+    """원본 영상 + 프로젝트를 선택한 비율(9:16·4:5·1:1·16:9)의 MP4로 렌더링한다."""
     ffmpeg = ffmpeg or find_ffmpeg()
     video = os.path.abspath(video)
     probe = probe_video(video, ffmpeg)
@@ -733,6 +800,7 @@ def render(video: str, project: dict, out_path: str | None = None,
             "ok": True,
             "out": out_path,
             "bytes": os.path.getsize(out_path),
+            "aspect": norm.get("aspect", ""),
             "width": norm["output"]["width"],
             "height": norm["output"]["height"],
             "fps": norm["output"]["fps"],
@@ -762,7 +830,7 @@ def load_project(path_or_obj) -> dict:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
-        description="쇼츠·릴스 편집기 로컬 렌더러: project.json + 영상 -> 1080x1920 MP4")
+        description="쇼츠·릴스 편집기 로컬 렌더러: project.json + 영상 -> 선택 비율 MP4 (기본 1080x1920)")
     ap.add_argument("--video", help="원본 영상 경로")
     ap.add_argument("--project", help="project.json 경로")
     ap.add_argument("--out", help="출력 MP4 경로 (기본: <원본>_shorts.mp4)")
@@ -816,8 +884,9 @@ def main(argv=None) -> int:
             print(json.dumps(result, ensure_ascii=False, indent=2))
         else:
             print(f"완료: {result['out']}")
-            print(f"  해상도 {result['width']}x{result['height']} · {result['duration']}초 · "
-                  f"{result['bytes'] / 1_048_576:.2f}MB · {result['elapsed']}초 소요")
+            print(f"  해상도 {result['width']}x{result['height']}" +
+                  (f" ({result['aspect']})" if result.get("aspect") else "") +
+                  f" · {result['duration']}초 · {result['bytes'] / 1_048_576:.2f}MB · {result['elapsed']}초 소요")
             print(f"  구간 {result['segments']}개 · 자막 {result['subtitles']}개 · 폰트 {result['font']}")
         return 0
     except RenderError as exc:

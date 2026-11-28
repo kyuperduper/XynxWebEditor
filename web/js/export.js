@@ -16,6 +16,13 @@
     return n.replace(/\.[^.]+$/, '').replace(/[\\/:*?"<>|]+/g, '_') || 'shorts';
   }
 
+  /* 파일 이름에 비율을 넣어 같은 원본의 다른 비율 결과를 구분한다 (예: clip_16x9.mp4) */
+  function aspectTag(project) {
+    const out = project.output || {};
+    const id = project.aspect || (S.aspectByRatio ? S.aspectByRatio(out.width, out.height) : '');
+    return (id || `${out.width || 1080}x${out.height || 1920}`).replace(':', 'x');
+  }
+
   function downloadBlob(blob, filename) {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -85,7 +92,7 @@
     /* 구버전(동기 응답) 호환: 바로 MP4가 오면 그대로 저장 */
     if (ctype.includes('video/')) {
       onProgress && onProgress(1);
-      return { blob: await res.blob(), filename: `${baseName(project)}_shorts.mp4` };
+      return { blob: await res.blob(), filename: `${baseName(project)}_${aspectTag(project)}.mp4` };
     }
     const first = await res.json();
     jobId = first.job;
@@ -104,7 +111,7 @@
     onProgress && onProgress(0.99);
     const dl = await fetch(`${LOCAL_BASE}/render?job=${jobId}&download=1`, { signal });
     if (!dl.ok) throw new Error(`결과 다운로드 실패 (HTTP ${dl.status})`);
-    return { blob: await dl.blob(), filename: `${baseName(project)}_shorts.mp4` };
+    return { blob: await dl.blob(), filename: `${baseName(project)}_${aspectTag(project)}.mp4` };
   }
 
   /* ---------- 1) 브라우저 내보내기 ---------- */
@@ -212,11 +219,11 @@
     if (!blob || !blob.size) throw new Error('녹화된 데이터가 없습니다. 다시 시도해 주세요.');
 
     const ext = mime.includes('mp4') ? 'mp4' : 'webm';
-    return { blob, filename: `${baseName(project)}_shorts.${ext}`, mime };
+    return { blob, filename: `${baseName(project)}_${aspectTag(project)}.${ext}`, mime };
   }
 
   SE.exporters = {
-    LOCAL_BASE, baseName, downloadBlob, saveProject, readProjectFile,
+    LOCAL_BASE, baseName, aspectTag, downloadBlob, saveProject, readProjectFile,
     checkEngine, renderLocal, exportBrowser, pickMime,
   };
 })(window);

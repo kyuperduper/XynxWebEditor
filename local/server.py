@@ -40,6 +40,8 @@ from urllib.parse import parse_qs, urlparse
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from render import (  # noqa: E402  (같은 폴더 모듈)
+    ASPECTS,
+    DEFAULT_ASPECT,
     RenderError,
     detect_font,
     ffmpeg_version,
@@ -50,7 +52,7 @@ from render import (  # noqa: E402  (같은 폴더 모듈)
 )
 
 SERVICE = "shorts-editor-renderer"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 HOST_DEFAULT = "127.0.0.1"
 PORT_DEFAULT = 4789
 MAX_UPLOAD_BYTES = 4 * 1024 * 1024 * 1024  # 4GB
@@ -352,7 +354,9 @@ class Handler(BaseHTTPRequestHandler):
             "ffmpegVersion": STATE["ffmpeg_version"],
             "ffprobe": STATE.get("ffprobe"),
             "font": {"family": STATE["font_family"], "file": STATE["font_file"]},
-            "output": {"width": 1080, "height": 1920, "fps": 30,
+            "output": {"width": ASPECTS[DEFAULT_ASPECT][0], "height": ASPECTS[DEFAULT_ASPECT][1],
+                       "aspect": DEFAULT_ASPECT, "fps": 30,
+                       "aspects": [{"id": k, "width": v[0], "height": v[1]} for k, v in ASPECTS.items()],
                        "video": "H.264 (libx264 / yuv420p)", "audio": "AAC 192k 48kHz"},
             "jobs": {"active": running, "totalRendered": STATE["renders"]},
             "uptimeSeconds": round(time.time() - STATE["started_at"], 1),
@@ -494,7 +498,8 @@ border-radius:6px}a{color:#7cd8ff}h1{font-size:22px}li{margin:4px 0}</style>
 <p>이 서버는 이 컴퓨터(127.0.0.1)에서만 열려 있습니다.</p>
 <ul>
 <li><code>GET /health</code> — 상태 확인</li>
-<li><code>POST /render</code> — multipart(video, project) 또는 JSON(videoPath, project)</li>
+<li><code>POST /render</code> — multipart(video, project) 또는 JSON(videoPath, project)<br>
+project.json 의 <code>aspect</code>(9:16·4:5·1:1·16:9)에 맞는 해상도로 렌더링합니다.</li>
 <li><code>GET /render?job=ID</code> — 진행률, <code>&amp;download=1</code> — 결과 다운로드</li>
 </ul>
 <p>웹 편집기를 열고 상단 배지가 <b>FFmpeg 연결됨</b>으로 바뀌는지 확인하세요.</p>

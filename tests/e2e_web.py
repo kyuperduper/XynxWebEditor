@@ -5,13 +5,17 @@
 검증 항목
   1. 페이지 로드 (콘솔 오류 0)
   2. 영상 로드 → 9:16 프리뷰 / 메타데이터 반영
-  3. 안전영역 가이드 토글
-  4. 자막 추가/편집 (위치·크기·색·배경) 실시간 반영
-  5. 트림 + 멀티 컷 + 배속 → 결과 길이 계산
-  6. project.json 저장 → 내용 검증 → 다시 불러오기
-  7. 로컬 FFmpeg 엔진 자동 감지 → 고화질 MP4 렌더 → 다운로드 검증
-  8. 브라우저 내보내기(MediaRecorder) → 파일 생성 검증
-  9. 모바일 뷰포트 레이아웃
+  3. 출력 비율 전환 (9:16 / 4:5 / 1:1 / 16:9) → 캔버스·라벨·상태·안전영역
+  4. 안전영역 가이드 토글
+  5. 자막 추가/편집 (위치·크기·색·배경) 실시간 반영
+  6. 트림 + 멀티 컷 + 배속 → 결과 길이 계산
+  7. project.json 저장 → 내용 검증 → 다시 불러오기
+  8. 로컬 FFmpeg 엔진 자동 감지 → 9:16 MP4 렌더 → 다운로드 검증
+  9. 브라우저 내보내기(MediaRecorder) → 파일 생성 검증
+ 10. 16:9 로 바꾼 뒤 FFmpeg 렌더 → 1920×1080 확인
+ 11. 모바일 뷰포트 레이아웃
+ 12. 프로젝트만 먼저 열고 영상을 나중에 고르기
+ 13. 비율 필드가 없는 예전 project.json → 9:16 폴백
 
 사용:
   python3 tests/e2e_web.py [--keep] [--skip-browser-export]
@@ -168,13 +172,41 @@ def main() -> int:
             check("드롭존 숨김", page.evaluate("document.getElementById('dropzone').classList.contains('hidden')"))
             shot(page, "02-영상-로드")
 
-            print("\n[3] 안전영역 가이드")
+            print("\n[3] 출력 비율 전환")
+            initial = page.evaluate("({a: window.__shorts.project.aspect, w: window.__shorts.project.output.width, h: window.__shorts.project.output.height})")
+            check("기본 비율 9:16", initial == {"a": "9:16", "w": 1080, "h": 1920}, json.dumps(initial))
+            check("비율 칩 4개", page.locator("[data-aspect]").count() == 4,
+                  str(page.locator("[data-aspect]").count()))
+
+            for asp, w, h in (("4:5", 1080, 1350), ("1:1", 1080, 1080), ("16:9", 1920, 1080)):
+                page.click(f'[data-aspect="{asp}"]')
+                page.wait_for_timeout(320)
+                size = page.evaluate("[document.getElementById('preview').width, document.getElementById('preview').height]")
+                check(f"{asp} 프리뷰 캔버스 {w}×{h}", size == [w, h], str(size))
+                tag = page.inner_text("#canvasTag")
+                check(f"{asp} 라벨", asp in tag and f"{w} × {h}" in tag, tag)
+                sel = page.evaluate("document.querySelector('[data-aspect].sel').dataset.aspect")
+                check(f"{asp} 칩 선택", sel == asp, str(sel))
+                state = page.evaluate("({a: window.__shorts.project.aspect, w: window.__shorts.project.output.width, h: window.__shorts.project.output.height})")
+                check(f"{asp} 프로젝트 반영", state == {"a": asp, "w": w, "h": h}, json.dumps(state))
+                if asp in ("1:1", "16:9"):
+                    page.check("#safeZone")
+                    page.wait_for_timeout(260)
+                    num = {"1:1": "15", "16:9": "16"}[asp]
+                    shot(page, f"{num}-비율-{asp.replace(':', 'x')}-가이드", "#canvasShell")
+
+            page.click('[data-aspect="9:16"]')
+            page.wait_for_timeout(320)
+            back = page.evaluate("[document.getElementById('preview').width, document.getElementById('preview').height]")
+            check("9:16 복귀", back == [1080, 1920], str(back))
+
+            print("\n[4] 안전영역 가이드")
             page.check("#safeZone")
             page.wait_for_timeout(300)
             shot(page, "03-안전영역-가이드", "#canvasShell")
             check("안전영역 토글 상태", page.is_checked("#safeZone"))
 
-            print("\n[4] 트림 · 멀티 컷 · 배속")
+            print("\n[5] 트림 · 멀티 컷 · 배속")
             page.fill("#trimEnd", "3")
             page.dispatch_event("#trimEnd", "change")
             page.wait_for_timeout(250)
@@ -190,7 +222,7 @@ def main() -> int:
             page.wait_for_timeout(250)
             shot(page, "04-트림-멀티컷")
 
-            print("\n[5] 자막 추가/편집")
+            print("\n[6] 자막 추가/편집")
             page.evaluate("window.__shorts.player.seek(1.0)")
             page.click("#btnAddSub")
             page.fill("#subText", "오늘의 꿀팁 3가지")
@@ -218,7 +250,7 @@ def main() -> int:
             check("자막 2개", len(subs) == 2, f"{len(subs)}개")
             shot(page, "06-자막-두번째")
 
-            print("\n[6] project.json 저장 / 불러오기")
+            print("\n[7] project.json 저장 / 불러오기")
             with page.expect_download() as dl_info:
                 page.click("#btnSaveProject")
             download = dl_info.value
@@ -229,21 +261,28 @@ def main() -> int:
             check("project.json 파일", os.path.isfile(proj_path))
             check("JSON 구조", saved.get("app") == "shorts-editor"
                   and len(saved["segments"]) == 2 and len(saved["subtitles"]) == 2)
+            check("JSON 비율 필드", saved.get("aspect") == "9:16"
+                  and saved.get("outputWidth") == 1080 and saved.get("outputHeight") == 1920
+                  and saved["output"]["width"] == 1080 and saved["output"]["height"] == 1920,
+                  json.dumps({k: saved.get(k) for k in ("aspect", "outputWidth", "outputHeight")}))
             check("JSON 구간 값", saved["segments"][1]["speed"] == 0.5
                   and abs(saved["segments"][0]["end"] - 3.0) < 0.01, json.dumps(saved["segments"]))
 
-            # 불러오기: 값을 흔든 뒤 다시 적용해 복원되는지 확인
+            # 불러오기: 값을 흔든 뒤 다시 적용해 복원되는지 확인 (비율 포함)
             page.evaluate("""() => {
               window.__shorts.project.segments = [];
               window.__shorts.project.subtitles = [];
+              SE.ui.setAspect('16:9', {silent: true});
               SE.ui.syncAll();
             }""")
             page.set_input_files("#fileProject", proj_path)
             page.wait_for_timeout(700)
-            restored = page.evaluate("({s: window.__shorts.project.segments.length, t: window.__shorts.project.subtitles.length, d: SE.state.duration(window.__shorts.project)})")
+            restored = page.evaluate("({s: window.__shorts.project.segments.length, t: window.__shorts.project.subtitles.length, d: SE.state.duration(window.__shorts.project), a: window.__shorts.project.aspect, w: window.__shorts.project.output.width, h: window.__shorts.project.output.height})")
             check("불러오기 복원", restored["s"] == 2 and restored["t"] == 2, json.dumps(restored))
+            check("불러오기 비율 복원", restored["a"] == "9:16" and restored["w"] == 1080 and restored["h"] == 1920,
+                  json.dumps({k: restored[k] for k in ("a", "w", "h")}))
 
-            print("\n[7] 로컬 FFmpeg 엔진")
+            print("\n[8] 로컬 FFmpeg 엔진")
             page.wait_for_function(
                 "document.getElementById('engineText').textContent.includes('연결됨')", timeout=15000)
             check("엔진 배지 연결됨", True, page.inner_text("#engineText"))
@@ -267,7 +306,7 @@ def main() -> int:
             shot(page, "09-ffmpeg-렌더-완료")
 
             if not args.skip_browser_export:
-                print("\n[8] 브라우저 내보내기 (MediaRecorder)")
+                print("\n[9] 브라우저 내보내기 (MediaRecorder)")
                 page.wait_for_timeout(500)
                 with page.expect_download(timeout=180000) as dl3:
                     page.click("#btnExportBrowser")
@@ -284,7 +323,28 @@ def main() -> int:
                 page.wait_for_timeout(600)
                 shot(page, "11-브라우저-내보내기-완료")
 
-            print("\n[9] 모바일 레이아웃")
+            print("\n[10] 16:9 로 FFmpeg 렌더")
+            page.click('[data-aspect="16:9"]')
+            page.wait_for_timeout(400)
+            with page.expect_download(timeout=180000) as dl4:
+                page.click("#btnExportLocal")
+                page.wait_for_function(
+                    "parseFloat(document.getElementById('modalBar').style.width) > 25", timeout=90000)
+            dl4v = dl4.value
+            wide_path = os.path.join(OUT_DIR, "ffmpeg-render-16x9.mp4")
+            dl4v.save_as(wide_path)
+            winfo = probe_video(wide_path)
+            check("16:9 렌더 파일", os.path.getsize(wide_path) > 100_000,
+                  f"{dl4v.suggested_filename} · {os.path.getsize(wide_path)/1048576:.2f}MB")
+            check("16:9 렌더 해상도 1920x1080", winfo["width"] == 1920 and winfo["height"] == 1080,
+                  f"{winfo['width']}x{winfo['height']}")
+            check("16:9 파일 이름", "16x9" in (dl4v.suggested_filename or ""), dl4v.suggested_filename)
+            shot(page, "17-16x9-렌더-완료")
+            page.wait_for_timeout(600)
+            page.click('[data-aspect="9:16"]')
+            page.wait_for_timeout(300)
+
+            print("\n[11] 모바일 레이아웃")
             page.set_viewport_size({"width": 390, "height": 844})
             page.wait_for_timeout(600)
             check("모바일: 가로 스크롤 없음",
@@ -298,7 +358,7 @@ def main() -> int:
             page.set_viewport_size({"width": 1440, "height": 900})
             page.wait_for_timeout(400)
 
-            print("\n[10] 프로젝트 → 영상 순서로 열기")
+            print("\n[12] 프로젝트 → 영상 순서로 열기")
             page.goto(f"http://127.0.0.1:{STATIC_PORT}/", wait_until="networkidle")
             page.set_input_files("#fileProject", proj_path)
             page.wait_for_timeout(600)
@@ -312,7 +372,15 @@ def main() -> int:
                   json.dumps(post))
             shot(page, "14-프로젝트-불러오기")
 
-            print("\n[11] 콘솔 오류")
+            print("\n[13] 비율 없는 예전 project.json 폴백")
+            page.goto(f"http://127.0.0.1:{STATIC_PORT}/", wait_until="networkidle")
+            page.set_input_files("#fileProject", os.path.join(ROOT, "tests", "sample-project.json"))
+            page.wait_for_timeout(700)
+            legacy = page.evaluate("({a: window.__shorts.project.aspect, w: window.__shorts.project.output.width, h: window.__shorts.project.output.height, cw: document.getElementById('preview').width, ch: document.getElementById('preview').height, sel: document.querySelector('[data-aspect].sel') && document.querySelector('[data-aspect].sel').dataset.aspect})")
+            check("aspect 없는 파일 → 9:16 폴백", legacy["a"] == "9:16" and legacy["w"] == 1080 and legacy["h"] == 1920
+                  and legacy["cw"] == 1080 and legacy["ch"] == 1920 and legacy["sel"] == "9:16", json.dumps(legacy))
+
+            print("\n[14] 콘솔 오류")
             real_errors = [e for e in console_errors
                            if "favicon" not in e.lower()
                            and "ERR_CONNECTION_REFUSED" not in e

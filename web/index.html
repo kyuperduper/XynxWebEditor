@@ -4,8 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark">
-<meta name="description" content="쇼츠·릴스 9:16 세로 영상 편집기 — 브라우저에서 트림·자막·크롭 후 로컬 FFmpeg로 고화질 MP4 렌더링">
-<title>쇼츠 스튜디오 · 9:16 세로 영상 편집기</title>
+<meta name="description" content="쇼츠·릴스·피드·정사각·가로 영상 편집기 — 브라우저에서 비율 선택·트림·자막·크롭 후 로컬 FFmpeg로 고화질 MP4 렌더링">
+<title>쇼츠 스튜디오 · 화면 비율 편집기 (9:16 · 4:5 · 1:1 · 16:9)</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎬</text></svg>">
 <link rel="stylesheet" href="css/style.css">
 </head>
@@ -16,7 +16,7 @@
     <span class="logo">🎬</span>
     <div class="brand-text">
       <strong>쇼츠 스튜디오</strong>
-      <span class="brand-sub">9:16 세로 영상 편집기</span>
+      <span class="brand-sub">9:16 · 4:5 · 1:1 · 16:9 화면 비율 편집기</span>
     </div>
   </div>
 
@@ -49,6 +49,24 @@
       <h2>화면 · 크롭</h2>
 
       <div class="field">
+        <div class="field-head"><label>출력 비율</label><output id="aspectVal">9:16</output></div>
+        <div class="aspect-picker" id="aspectPicker" role="group" aria-label="출력 화면 비율">
+          <button class="aspect-chip sel" type="button" data-aspect="9:16" aria-pressed="true" title="9:16 세로 · 1080×1920 (쇼츠·릴스)">
+            <span class="ratio">9:16</span><span class="size">1080×1920</span><span class="nm">세로</span>
+          </button>
+          <button class="aspect-chip" type="button" data-aspect="4:5" aria-pressed="false" title="4:5 피드 · 1080×1350 (인스타 피드)">
+            <span class="ratio">4:5</span><span class="size">1080×1350</span><span class="nm">피드</span>
+          </button>
+          <button class="aspect-chip" type="button" data-aspect="1:1" aria-pressed="false" title="1:1 정사각 · 1080×1080">
+            <span class="ratio">1:1</span><span class="size">1080×1080</span><span class="nm">정사각</span>
+          </button>
+          <button class="aspect-chip" type="button" data-aspect="16:9" aria-pressed="false" title="16:9 가로 · 1920×1080 (유튜브·가로)">
+            <span class="ratio">16:9</span><span class="size">1920×1080</span><span class="nm">가로</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="field">
         <div class="field-head"><label for="zoom">줌</label><output id="zoomVal">1.00×</output></div>
         <input type="range" id="zoom" min="1" max="3" step="0.01" value="1">
       </div>
@@ -67,6 +85,7 @@
         <label class="switch"><input type="checkbox" id="safeZone" checked><span>안전영역 가이드</span></label>
         <button id="btnResetCrop" class="btn ghost small" type="button">중앙 초기화</button>
       </div>
+      <p class="hint">비율을 바꾸면 <b>프리뷰·브라우저 내보내기·FFmpeg 렌더</b> 해상도가 함께 바뀝니다. 원본은 cover 로 채우고 줌·위치로 맞춥니다.</p>
     </section>
 
     <section class="card">

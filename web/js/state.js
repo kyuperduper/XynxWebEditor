@@ -7,8 +7,20 @@
 
   const SE = (global.SE = global.SE || {});
 
-  const OUT_W = 1080;
-  const OUT_H = 1920;
+  /* ---------- 출력 비율 프리셋 ----------
+     9:16(세로·기본) / 4:5(인스타 피드) / 1:1(정사각) / 16:9(가로)
+     output.width·height 는 항상 선택한 비율의 해상도와 같게 유지한다. */
+  const ASPECTS = [
+    { id: '9:16', label: '9:16', name: '세로', note: '쇼츠 · 릴스', width: 1080, height: 1920 },
+    { id: '4:5', label: '4:5', name: '피드', note: '인스타 피드', width: 1080, height: 1350 },
+    { id: '1:1', label: '1:1', name: '정사각', note: '정사각형', width: 1080, height: 1080 },
+    { id: '16:9', label: '16:9', name: '가로', note: '유튜브 · 가로', width: 1920, height: 1080 },
+  ];
+  const DEFAULT_ASPECT = '9:16';
+
+  const DEFAULT_OUTPUT = ASPECTS[0];
+  const OUT_W = DEFAULT_OUTPUT.width;
+  const OUT_H = DEFAULT_OUTPUT.height;
 
   const DEFAULT_SUBTITLE = {
     text: '',
@@ -29,6 +41,7 @@
     return {
       app: 'shorts-editor',
       version: 1,
+      aspect: DEFAULT_ASPECT,
       source: { name: '', width: 0, height: 0, duration: 0, fps: 30 },
       output: { width: OUT_W, height: OUT_H, fps: 30, crf: 18, preset: 'medium' },
       crop: { zoom: 1, panX: 0, panY: 0 },
@@ -36,6 +49,30 @@
       audio: { volume: 1, muted: false },
       subtitles: [],
     };
+  }
+
+  /* ---------- 비율 ---------- */
+  function aspectById(id) {
+    const s = String(id || '').trim();
+    return ASPECTS.find(a => a.id === s) || null;
+  }
+
+  /* 해상도 -> 비율 id (프리셋과 같은 비율이면 id, 아니면 '') */
+  function aspectByRatio(w, h) {
+    const width = num(w, 0), height = num(h, 0);
+    if (width <= 0 || height <= 0) return '';
+    const r = width / height;
+    const hit = ASPECTS.find(a => Math.abs(a.width / a.height - r) < 0.005);
+    return hit ? hit.id : '';
+  }
+
+  /* 프로젝트에 비율을 적용한다 (해상도까지 함께 맞춘다) */
+  function applyAspect(project, id) {
+    const a = aspectById(id) || aspectById(DEFAULT_ASPECT);
+    project.aspect = a.id;
+    project.output.width = a.width;
+    project.output.height = a.height;
+    return a;
   }
 
   /* ---------- 숫자 유틸 ---------- */
@@ -132,9 +169,27 @@
     };
 
     const out = raw.output || {};
+    /* 비율(aspect) 우선, 없으면 outputWidth/outputHeight, 그다음 output.*
+       어디에도 비율 정보가 없는 예전 project.json 은 9:16 으로 폴백한다. */
+    let width = Math.round(clamp(num(raw.outputWidth, num(out.width, OUT_W)), 16, 7680));
+    let height = Math.round(clamp(num(raw.outputHeight, num(out.height, OUT_H)), 16, 7680));
+    let aspect = aspectById(raw.aspect) || aspectById(out.aspect);
+    if (aspect) {
+      width = aspect.width;
+      height = aspect.height;
+    } else {
+      const ratioId = aspectByRatio(width, height);
+      if (ratioId) aspect = aspectById(ratioId);
+      else if (!out.width && !raw.outputWidth && !out.height && !raw.outputHeight) {
+        aspect = aspectById(DEFAULT_ASPECT);      /* 아무 정보도 없으면 기본값 */
+        width = aspect.width;
+        height = aspect.height;
+      }
+    }
+    base.aspect = aspect ? aspect.id : '';
     base.output = {
-      width: Math.round(clamp(num(out.width, OUT_W), 16, 7680)),
-      height: Math.round(clamp(num(out.height, OUT_H), 16, 7680)),
+      width: width,
+      height: height,
       fps: clamp(num(out.fps, 30), 1, 120),
       crf: Math.round(clamp(num(out.crf, 18), 0, 51)),
       preset: String(out.preset || 'medium'),
@@ -171,11 +226,17 @@
 
   /* 내보내기용: 화면에 필요한 정보만 담는다 */
   function toJSON(project) {
+    const width = project.output.width;
+    const height = project.output.height;
     return {
       app: 'shorts-editor',
       version: 1,
       exportedAt: new Date().toISOString(),
+      aspect: project.aspect || aspectByRatio(width, height),
       source: { ...project.source },
+      /* output.width/height 가 정본이고, 외부 도구가 바로 읽기 쉽도록 같은 값을 최상위에도 둔다 */
+      outputWidth: width,
+      outputHeight: height,
       output: { ...project.output },
       crop: { ...project.crop },
       segments: project.segments.map(s => ({ start: s.start, end: s.end, speed: s.speed })),
@@ -200,7 +261,9 @@
 
   SE.state = {
     OUT_W, OUT_H, DEFAULT_SUBTITLE,
+    ASPECTS, DEFAULT_ASPECT,
     createProject, fromJSON, toJSON,
+    aspectById, aspectByRatio, applyAspect,
     duration, segmentDuration, mapOutputTime, outputTimeOfSegment,
     normalizeSegment, normalizeSubtitle,
     clamp, num, round, uid, fmtTime,

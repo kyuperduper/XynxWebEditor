@@ -1,15 +1,63 @@
 /* ============================================================
-   render-core.js — 9:16 프레임 그리기 (크롭 계산 / 자막 / 안전영역)
+   render-core.js — 출력 비율별 프레임 그리기 (크롭 계산 / 자막 / 안전영역)
    프리뷰와 내보내기가 같은 함수를 쓴다.
-   local/render.py 의 compute_crop 과 같은 수식을 사용한다.
+   local/render.py 의 compute_crop · margins 와 같은 규칙을 사용한다.
+
+   모든 길이값의 기준은 1080px(짧은 변): s = min(W,H) / 1080
+   1080×1920 / 1080×1350 / 1080×1080 / 1920×1080 네 비율 모두 짧은 변이 1080 이므로
+   자막 크기와 여백이 같은 '디자인 단위'로 유지된다.
    ============================================================ */
 (function (global) {
   'use strict';
 
   const SE = (global.SE = global.SE || {});
 
-  /* 쇼츠/릴스 UI가 가리는 영역 (1080×1920 기준 px) */
+  /* 쇼츠/릴스 UI가 가리는 영역 (1080×1920 기준 px) — 9:16 기본값 */
   const SAFE_ZONE = { top: 150, bottom: 420, left: 48, right: 180 };
+
+  /* 비율별 안전영역(1080px 짧은 변 기준 px)과 라벨 */
+  const SAFE_ZONES = {
+    '9:16': {
+      top: 150, bottom: 420, left: 48, right: 180,
+      labels: { top: '상단 UI', bottom: '하단 캡션 · UI', side: '우측 버튼' },
+    },
+    '4:5': {
+      top: 110, bottom: 210, left: 48, right: 48,
+      labels: { top: '상단 여백', bottom: '하단 캡션 영역', side: '우측 여백' },
+    },
+    '1:1': {
+      top: 100, bottom: 170, left: 48, right: 48,
+      labels: { top: '상단 여백', bottom: '하단 캡션 영역', side: '우측 여백' },
+    },
+    '16:9': {
+      top: 80, bottom: 150, left: 60, right: 60,
+      labels: { top: '상단 여백', bottom: '하단 자막 · UI', side: '우측 여백' },
+    },
+  };
+
+  /* 1080px 짧은 변 기준 스케일 (모든 비율에서 자막·여백 비율을 같게) */
+  function designScale(W, H) {
+    const short = Math.min(W || 0, H || 0);
+    return short > 0 ? short / 1080 : 1;
+  }
+
+  function aspectIdOf(W, H) {
+    if (SE.state && SE.state.aspectByRatio) return SE.state.aspectByRatio(W, H);
+    return '';
+  }
+
+  function safeZoneFor(W, H) {
+    const id = aspectIdOf(W, H);
+    if (SAFE_ZONES[id]) return { id: id, ...SAFE_ZONES[id] };
+    /* 프리셋이 아닌 임의 해상도: 9:16 기준을 비례 축소해 쓴다 */
+    const s = designScale(W, H);
+    return {
+      id: '',
+      top: Math.round(SAFE_ZONE.top * s), bottom: Math.round(SAFE_ZONE.bottom * s),
+      left: Math.round(SAFE_ZONE.left * s), right: Math.round(SAFE_ZONE.right * s),
+      labels: SAFE_ZONES['9:16'].labels,
+    };
+  }
 
   function even(n) {
     const r = Math.round(n);
@@ -89,7 +137,7 @@
   }
 
   function drawSubtitle(ctx, sub, W, H) {
-    const scale = W / 1080;
+    const scale = designScale(W, H);
     const size = sub.fontSize * scale;
     const lineHeight = size * 1.28;
     const maxWidth = W * 0.84;
@@ -143,12 +191,13 @@
 
   /* ---------- 안전영역 가이드 ---------- */
   function drawSafeZone(ctx, W, H) {
-    const s = W / 1080;
+    const s = designScale(W, H);
+    const zone = safeZoneFor(W, H);
     const z = {
-      top: SAFE_ZONE.top * s,
-      bottom: SAFE_ZONE.bottom * s,
-      left: SAFE_ZONE.left * s,
-      right: SAFE_ZONE.right * s,
+      top: zone.top * s,
+      bottom: zone.bottom * s,
+      left: zone.left * s,
+      right: zone.right * s,
     };
     const x = z.left, y = z.top;
     const w = W - z.left - z.right;
@@ -173,20 +222,21 @@
     ctx.font = `700 ${20 * s}px "Pretendard","Apple SD Gothic Neo","Malgun Gothic",sans-serif`;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
-    ctx.fillText('안전 영역 1080×1920', x + 12 * s, y + 10 * s);
+    ctx.fillText('안전 영역 ' + W + '×' + H + (zone.id ? ' · ' + zone.id : ''), x + 12 * s, y + 10 * s);
 
     /* 라벨 */
+    const labels = zone.labels || SAFE_ZONES['9:16'].labels;
     ctx.font = `600 ${17 * s}px "Pretendard","Apple SD Gothic Neo","Malgun Gothic",sans-serif`;
     ctx.fillStyle = 'rgba(255,255,255,0.82)';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText('상단 UI', W / 2, z.top / 2);
-    ctx.fillText('하단 캡션 · UI', W / 2, H - z.bottom / 2);
+    ctx.fillText(labels.top, W / 2, z.top / 2);
+    ctx.fillText(labels.bottom, W / 2, H - z.bottom / 2);
 
     ctx.save();
     ctx.translate(W - z.right / 2, H * 0.5);
     ctx.rotate(Math.PI / 2);
-    ctx.fillText('우측 버튼', 0, 0);
+    ctx.fillText(labels.side, 0, 0);
     ctx.restore();
 
     /* 중앙 십자 */
@@ -233,7 +283,7 @@
       ctx.fillStyle = g;
       ctx.fillRect(0, 0, W, H);
       ctx.fillStyle = 'rgba(255,255,255,0.28)';
-      ctx.font = `600 ${Math.round(W * 0.045)}px "Pretendard","Apple SD Gothic Neo",sans-serif`;
+      ctx.font = `600 ${Math.round(48 * designScale(W, H))}px "Pretendard","Apple SD Gothic Neo",sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText('영상을 불러오세요', W / 2, H / 2);
@@ -246,7 +296,8 @@
   }
 
   SE.render = {
-    SAFE_ZONE, computeCrop, sourceRect, drawFrame, drawSubtitle, drawSafeZone,
+    SAFE_ZONE, SAFE_ZONES, safeZoneFor, designScale,
+    computeCrop, sourceRect, drawFrame, drawSubtitle, drawSafeZone,
     activeSubtitles, wrapLines, hexToRgba,
   };
 })(window);

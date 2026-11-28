@@ -57,7 +57,7 @@
   }
 
   /* ---------------------------------------------------------------- 그리기 */
-  /* 캔버스(1080×1920)를 컨테이너에 9:16 비율로 맞춘다 (찌그러짐 방지) */
+  /* 캔버스를 선택한 비율의 해상도로 맞추고, 화면에서는 비율을 유지해 축소한다 */
   function fitCanvas() {
     const shell = $('canvasShell');
     const canvas = $('preview');
@@ -69,6 +69,39 @@
     const scale = Math.min(bw / canvas.width, bh / canvas.height);
     canvas.style.width = Math.round(canvas.width * scale) + 'px';
     canvas.style.height = Math.round(canvas.height * scale) + 'px';
+  }
+
+  /* 비율 선택 → 캔버스 해상도 · 라벨 · 칩 상태를 함께 갱신 */
+  function applyAspectToPreview() {
+    const canvas = $('preview');
+    const w = app.project.output.width;
+    const h = app.project.output.height;
+    if (canvas.width !== w) canvas.width = w;
+    if (canvas.height !== h) canvas.height = h;
+    const id = app.project.aspect || S.aspectByRatio(w, h);
+    $('canvasTag').textContent = `${w} × ${h} · ${id || '사용자 지정'}`;
+    canvas.setAttribute('aria-label', `${id || '사용자 지정'} 프리뷰`);
+    renderAspectPicker();
+  }
+
+  function renderAspectPicker() {
+    const current = app.project.aspect || S.aspectByRatio(app.project.output.width, app.project.output.height);
+    document.querySelectorAll('[data-aspect]').forEach(btn => {
+      const on = btn.dataset.aspect === current;
+      btn.classList.toggle('sel', on);
+      btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+    const label = $('aspectVal');
+    if (label) label.textContent = current || '사용자 지정';
+  }
+
+  function setAspect(id) {
+    const a = S.applyAspect(app.project, id);
+    applyAspectToPreview();
+    syncMediaInfo();
+    fitCanvas();
+    requestDraw();
+    return a;
   }
 
   function requestDraw() {
@@ -146,7 +179,8 @@
     info.innerHTML =
       `<b>${escapeHtml(src.name)}</b><br>` +
       `원본 ${src.width}×${src.height} (${fit}) · ${S.fmtTime(src.duration)}<br>` +
-      `결과 <b>${app.project.output.width}×${app.project.output.height}</b> · ` +
+      `결과 <b>${app.project.output.width}×${app.project.output.height}</b>` +
+      (app.project.aspect ? ` (${app.project.aspect})` : '') + ` · ` +
       `<span class="ok">${S.fmtTime(S.duration(app.project))}</span> (${app.project.segments.length}개 구간)`;
   }
 
@@ -564,6 +598,7 @@
     app.project = project;
     app.selectedSub = project.subtitles[0] ? project.subtitles[0].id : null;
     app.pendingImported = !!(opts && opts.needVideo);
+    applyAspectToPreview();
     syncCropControls();
     syncAll();
     if (opts && opts.needVideo && !app.file) {
@@ -613,6 +648,11 @@
     shell.addEventListener('drop', e => {
       const f = e.dataTransfer.files && e.dataTransfer.files[0];
       if (f) loadVideoFile(f);
+    });
+
+    /* 비율 */
+    document.querySelectorAll('[data-aspect]').forEach(btn => {
+      btn.addEventListener('click', () => setAspect(btn.dataset.aspect));
     });
 
     /* 크롭 */
@@ -795,6 +835,7 @@
     }
     fitCanvas();
 
+    applyAspectToPreview();
     syncCropControls();
     syncAll();
     setStatus('영상을 불러오거나 프로젝트를 열어 시작하세요.');
@@ -805,5 +846,5 @@
     window.__shorts = app;
   }
 
-  SE.ui = { app, init, toast, syncAll, loadVideoFile, addSubtitle, updateSegment, applyProject, addCut };
+  SE.ui = { app, init, toast, syncAll, loadVideoFile, addSubtitle, updateSegment, applyProject, addCut, setAspect };
 })(window);
