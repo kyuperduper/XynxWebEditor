@@ -1,4 +1,4 @@
-# 로컬 FFmpeg 렌더러 (v1.5)
+# 로컬 FFmpeg 렌더러 (v1.6)
 
 편집 내역(`project.json`)과 미디어(영상·사진)를 받아 **선택한 비율(9:16·4:5·1:1·16:9)의
 H.264/AAC MP4** 를 만드는 로컬 도구입니다. 외부 패키지 없이
@@ -11,8 +11,12 @@ v1.5(1차 캡컷 패리티)는 **비주얼 이펙트 8종 · 크로마키 · PIP
 내장 효과음 12종(`sfx.py`)·오디오 페이드·음성 프리셋·노이즈 감소·역재생·프리즈 프레임**을 추가했습니다.
 효과음은 `local/sfx.py` 가 웹(`web/js/sfx.js`)과 **같은 수식**으로 WAV 를 만들어 amix 합니다.
 
+v1.6(2차 AI 확장)은 **AI 누끼(`POST /remove-bg`) · AI 자동 자막(`POST /auto-captions`)** 을 추가했습니다.
+두 기능은 `local/ai.py` 가 담당하고, 무거운 패키지(`rembg`·`faster-whisper`)는 **선택 설치**입니다.
+없으면 서버는 200 + `ok:false, installed:false, hint, installCommand` 로 안내만 하고 나머지는 그대로 동작합니다.
+
 `mcp_server.py` 는 같은 엔진을 **MCP(Model Context Protocol) 서버**로 노출합니다 —
-Claude Desktop·Claude Code·Cursor 가 영상 편집 툴 9종을 직접 호출할 수 있습니다(로컬 stdio / 원격 `/mcp`).
+Claude Desktop·Claude Code·Cursor 가 영상 편집 툴 16종을 직접 호출할 수 있습니다(로컬 stdio / 원격 `/mcp`).
 → [§8 MCP 서버](#8-mcp-서버-claude--cursor)
 
 ## 🚀 TX2(Jetson) + Tailscale — 한 줄 세팅
@@ -22,12 +26,13 @@ curl -fsSL https://raw.githubusercontent.com/kyuperduper/XynxWebEditor/main/loca
 ```
 
 이 스크립트가 하는 일
-1. **엔진 모듈 전부**(`server.py` `render.py` `mcp_server.py` `sfx.py`)를 내려받고 **임포트 검사**까지 수행
+1. **엔진 모듈 전부**(`server.py` `render.py` `mcp_server.py` `sfx.py` `ai.py`)를 내려받고 **임포트 검사**까지 수행
    (예전에는 `server.py`·`render.py` 만 받아 `ModuleNotFoundError: No module named 'mcp_server'` 가 났습니다)
 2. `python3`(3.7+) · `ffmpeg`(또는 `FFMPEG_BIN`) · 한글 폰트(`fonts-nanum`) 확인, 없으면 `apt-get install`
 3. `/etc/systemd/system/xynx-render.service` 생성 → `Restart=always`, `127.0.0.1:4789` 바인딩
    (systemd 가 없는 Docker·WSL·CI 에서는 `nohup` 백그라운드 실행 + `xynx-render.pid` 로 대체)
 4. `tailscale serve --bg 4789` → `https://<기기>.<tailnet>.ts.net` 주소 추출
+5. (선택) `--with-ai` → `faster-whisper` · `rembg` · `onnxruntime` 설치 (기본은 설치 안 함 — 가볍게 유지)
 5. 로컬/원격 `/health` 확인 후 웹앱에 넣을 주소 출력
 
 `curl … | bash` 파이프 실행 검증: `python3 tests/test_setup_pipe.py`
@@ -144,6 +149,8 @@ python3 render.py --clip clip.mp4 --extract-audio --audio-format mp3 --start 2.5
 | `GET` | `/render?job=<id>` | `{state, progress, result}` |
 | `GET` | `/render?job=<id>&download=1` | 완성 MP4 |
 | `POST` | `/extract-audio` | multipart `video` + `start`/`end`(선택) + `format` |
+| `POST` | `/auto-captions` | **AI 자동 자막** — JSON `{mediaId\|path, language:"auto\|ko\|en", model}` 또는 multipart `file` → `{segments[{start,end,text}], srt}` |
+| `POST` | `/remove-bg` | **AI 누끼** — 이미지는 누끼 PNG(`Content-Type: image/png`), 영상은 마스크 MP4 경로(`maskPath`) |
 | `POST` | `/mcp` | MCP(JSON-RPC 2.0) — 원격 AI 클라이언트. `initialize`·`tools/list`·`tools/call` |
 | `GET` | `/upload/stats` | 업로드 횟수·바이트·캐시 히트 |
 | `GET` | `/app/` | 웹 편집기 정적 파일 (엔진과 같은 오리진) |
@@ -172,7 +179,24 @@ curl -X POST --data-binary @part0.bin \
 curl -X POST -H 'Content-Type: application/json' \
   -d "{\"project\":$(cat project.json),\"media\":{\"m1\":\"up_xxxx\"},\"name\":\"demo\"}" \
   "http://127.0.0.1:4789/render?async=1"
+
+# AI 자동 자막 (엔진이 faster-whisper 를 알고 있을 때)
+curl -X POST -H 'Content-Type: application/json' \
+  -d '{"path":"/abs/clip.mp4","language":"ko"}' \
+  http://127.0.0.1:4789/auto-captions
+
+# AI 누끼 — 이미지 → PNG
+curl -X POST -H 'Content-Type: application/json' \
+  -d '{"path":"/abs/photo.png"}' -o photo-nukgi.png \
+  http://127.0.0.1:4789/remove-bg
+
+# AI 누끼 — 영상 → 마스크 MP4 (미디어 옆 <이름>.matte.mp4)
+curl -X POST -H 'Content-Type: application/json' \
+  -d '{"path":"/abs/clip.mp4","fps":10}' \
+  http://127.0.0.1:4789/remove-bg
 ```
+
+AI 패키지가 없으면 두 엔드포인트 모두 `200 {ok:false, installed:false, hint, installCommand}` 를 돌려줍니다.
 
 multipart 로 한 번에 보내는 예전 방식도 그대로 지원합니다(클라이언트 폴백용).
 
@@ -188,6 +212,8 @@ multipart 로 한 번에 보내는 예전 방식도 그대로 지원합니다(�
 | BGM | `atrim(trimStart~trimEnd)` → `volume` → `adelay(trackStart)` → `apad` → `amix(normalize=0)` → `alimiter` |
 | 자막 | ASS `\an5\pos(x·W, y·H)` (자유 좌표), 박스/외곽선, 짧은 변 1080 기준 크기 |
 | 사진 | `-loop 1` 입력 + `trim=duration` |
+| 누끼 | 마스크 MP4(또는 PNG) `trim/setpts→fps→scale/crop→format=gray` → `alphamerge` → 배경(단색/`gblur`) `overlay` |
+| 자동 자막 | faster-whisper 세그먼트 → 클립 원본 구간을 결과 타임라인 시각으로 환산 (`(t − clip.start)/speed + clipStart`) |
 
 ## 6. 미디어 캐시
 
@@ -221,24 +247,32 @@ multipart 로 한 번에 보내는 예전 방식도 그대로 지원합니다(�
 | 툴 | 파라미터 | 하는 일 |
 |---|---|---|
 | `inspect_media` | `path` | 영상·사진·오디오 메타데이터(해상도·길이·fps·오디오 유무) |
-| `create_project` | `project_path`, `aspect="9:16"`, `fps=30` | 빈 v2 프로젝트 생성 (덮어쓰지 않음) |
-| `get_project` | `project_path` | 클립·전환·자막·BGM·총 길이 요약 (읽기 전용) |
+| `create_project` | `project_path`, `aspect="9:16"`, `fps=30` | 빈 v3 프로젝트 생성 (덮어쓰지 않음) |
+| `get_project` | `project_path` | 클립·전환·자막·BGM·PIP·효과음·총 길이 요약 (읽기 전용) |
 | `add_clip` | `project_path`, `media_path`, `src_start=0`, `src_end`, `speed=1.0`, `color_preset="none"`, `zoom=1.0`, `pan_x=0.0`, `pan_y=0.0` | 영상/사진 클립 추가 (사진은 `src_end`=표시 초) |
 | `set_transition` | `project_path`, `clip_index`, `type="dissolve"`, `duration=0.5` | clip_index → 다음 클립 전환 (none/fade/dissolve/wipeleft) |
 | `add_subtitle` | `project_path`, `text`, `start`, `end`, `x=0.5`, `y=0.78`, `font_size=64`, `color="#FFFFFF"` | 자유 좌표 자막 |
 | `set_bgm` | `project_path`, `audio_path`, `volume=0.35`, `loop=True`, `track_start=0` | BGM 설정 |
 | `render_video` | `project_path`, `output_mp4` | 실제 FFmpeg 렌더 → 해상도·길이 재검증 |
 | `extract_audio` | `media_path`, `output_path`, `format="m4a"`, `start`, `end` | 오디오 추출 (m4a/mp3/wav) |
+| `add_sfx` | `project_path`, `sfx_id`, `track_start`, `volume=0.8` | 내장 효과음 12종 배치 |
+| `set_effect` | `project_path`, `clip_index`, `effect`, `intensity=0.7` | 비주얼 이펙트 8종 |
+| `add_pip` | `project_path`, `media_path`, `track_start=0`, `duration=3.0`, `x=0.5`, `y=0.5`, `scale=0.35`, `opacity=1.0` | PIP 오버레이 |
+| `set_subtitle_animation` | `project_path`, `sub_index`, `animation="pop"` | 자막 애니메이션 |
+| `set_chromakey` | `project_path`, `clip_index`, `color="#00FF00"`, `similarity=0.3`, `blend=0.1` | 크로마키 |
+| `auto_captions` | `project_path`, `language="ko"`, `clip_index`, `model`, `overwrite` | **AI 자동 자막** (미설치 시 isError + 설치 안내) |
+| `remove_background` | `project_path`, `clip_index`, `bg_mode="blur"`, `color`, `feather`, `mask_fps` | **AI 누끼** (마스크 생성 + 배경 모드) |
 
 - 클립 파일 경로는 project.json 의 `clips[].path` 에 저장됩니다(웹의 `mediaId` 옆에 추가되는 필드).
   그래서 `render_video` / `render.py` 가 업로드 없이 로컬 파일을 그대로 읽습니다.
 - `start`/`end`(자막)는 **결과 타임라인 초**, `src_start`/`src_end`(클립)는 **원본 초**입니다.
+- AI 툴은 `XYNX_AI_MOCK=1`(모델 없이 결정론적 결과) / `XYNX_AI_DISABLE=1`(미설치 안내 경로)로 테스트합니다.
 - 렌더 진행률은 stdio 에서는 `notifications/progress`(요청에 `_meta.progressToken` 이 있을 때),
   HTTP 에서는 서버 로그로만 나가며 stdout 은 프로토콜 전용입니다.
 
 ### 준비
 ```bash
-python3 local/mcp_server.py --check     # 툴 9종 · ffmpeg · 프로토콜 버전 확인
+python3 local/mcp_server.py --check     # 툴 16종 · ffmpeg · 프로토콜 버전 확인
 python3 tests/test_mcp.py               # stdio + /mcp 전체 시나리오 (실제 MP4/M4A 생성)
 ```
 

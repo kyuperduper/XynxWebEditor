@@ -21,6 +21,10 @@
 #    --no-tailscale       tailscale serve 설정을 건너뛴다
 #    --no-apt             apt 설치를 하지 않는다 (이미 준비된 경우)
 #    --print-url          세팅 후 URL 만 출력 (스크립트용)
+#    --with-ai            AI 기능 설치 — faster-whisper(자동 자막) + rembg(누끼) + onnxruntime
+#    --with-ai-stt        자동 자막만 설치 (faster-whisper)
+#    --with-ai-bg         누끼만 설치 (rembg onnxruntime)
+#    --ai-dry-run         --with-ai 설치 목록만 보여 주고 끝낸다 (설치 안 함)
 #    -h, --help           도움말
 # =============================================================================
 set -euo pipefail
@@ -35,6 +39,9 @@ WEB_APP_URL="${WEB_APP_URL:-https://kyuperduper.github.io/XynxWebEditor/web/}"
 DO_TAILSCALE=1
 DO_APT=1
 PRINT_URL_ONLY=0
+AI_STT=0
+AI_BG=0
+AI_DRY_RUN=0
 LOCAL_DIR=""
 PYTHON_BIN="${PYTHON_BIN:-}"
 
@@ -67,6 +74,10 @@ Xynx 쇼츠 스튜디오 — Jetson TX2 (Ubuntu ARM64) 원클릭 세팅
   --no-tailscale       tailscale serve 설정을 건너뛴다
   --no-apt             apt 설치를 하지 않는다
   --print-url          세팅 후 URL 만 출력
+  --with-ai            AI 기능 설치 (faster-whisper + rembg + onnxruntime)
+  --with-ai-stt        자동 자막만 설치 (faster-whisper)
+  --with-ai-bg         누끼만 설치 (rembg onnxruntime)
+  --ai-dry-run         설치 목록만 출력 (--with-ai 와 함께)
   -h, --help           이 도움말
 USAGE
 }
@@ -79,6 +90,10 @@ while [ $# -gt 0 ]; do
     --no-tailscale) DO_TAILSCALE=0; shift ;;
     --no-apt)      DO_APT=0; shift ;;
     --print-url)   PRINT_URL_ONLY=1; shift ;;
+    --with-ai)     AI_STT=1; AI_BG=1; shift ;;
+    --with-ai-stt) AI_STT=1; shift ;;
+    --with-ai-bg)  AI_BG=1; shift ;;
+    --ai-dry-run)  AI_DRY_RUN=1; shift ;;
     -h|--help)     usage; exit 0 ;;
     *)             die "알 수 없는 옵션: $1 (--help 참고)" ;;
   esac
@@ -125,10 +140,10 @@ else
 fi
 
 # 엔진이 필요로 하는 모든 파이썬 모듈 — 하나라도 빠지면 ImportError 로 서비스가 죽는다.
-ENGINE_FILES="${ENGINE_FILES:-server.py render.py mcp_server.py sfx.py README.md}"
+ENGINE_FILES="${ENGINE_FILES:-server.py render.py mcp_server.py sfx.py ai.py README.md}"
 
 if [ -z "$LOCAL_DIR" ] || [ ! -f "$LOCAL_DIR/server.py" ]; then
-  step "렌더 엔진 파일 내려받기 (server.py · render.py · mcp_server.py · sfx.py)"
+  step "렌더 엔진 파일 내려받기 (server.py · render.py · mcp_server.py · sfx.py · ai.py)"
   DATA_DIR="${XDG_DATA_HOME:-$RUN_HOME/.local/share}/xynx-render"
   mkdir -p "$DATA_DIR"
   command -v curl >/dev/null 2>&1 || die "curl 이 필요합니다: sudo apt-get install -y curl"
@@ -190,7 +205,7 @@ if ! "$PYTHON_BIN" - "$LOCAL_DIR" <<'PYCHECK'
 import importlib, sys, traceback
 sys.path.insert(0, sys.argv[1])
 failed = []
-for name in ("render", "sfx", "mcp_server", "server"):
+for name in ("render", "sfx", "mcp_server", "ai", "server"):
     try:
         importlib.import_module(name)
     except Exception:
@@ -202,7 +217,7 @@ PYCHECK
 then
   die "엔진 모듈을 불러오지 못했습니다. $LOCAL_DIR 의 파일을 확인하세요 (mcp_server.py · sfx.py 포함)."
 fi
-ok "server · render · mcp_server · sfx 모듈 확인"
+ok "server · render · mcp_server · sfx · ai 모듈 확인"
 
 # ── 2) ffmpeg · 한글 폰트 ─────────────────────────────────────────────────
 step "2/4  ffmpeg · 한글 폰트 확인"
@@ -242,6 +257,47 @@ elif [ "$DO_APT" -eq 1 ]; then
   fi
 else
   warn "한글 폰트 없음 (자막이 네모로 보일 수 있습니다): sudo apt-get install -y fonts-nanum"
+fi
+
+# ── 2b) AI 기능 (선택) ──────────────────────────────────────────────────────
+AI_PKGS=""
+if [ "$AI_STT" -eq 1 ]; then AI_PKGS="$AI_PKGS faster-whisper"; fi
+if [ "$AI_BG" -eq 1 ]; then AI_PKGS="$AI_PKGS rembg onnxruntime"; fi
+
+if [ -n "$AI_PKGS" ]; then
+  step "2b/4  AI 기능 설치 (선택)$( [ "$AI_DRY_RUN" -eq 1 ] && printf " · dry-run" )"
+  info "설치 목록:$AI_PKGS"
+  info "  · faster-whisper  자동 자막(STT) — 모델은 처음 받아쓸 때 내려받습니다"
+  info "  · rembg onnxruntime  배경 제거(누끼) — u2netp 모델을 씁니다"
+  if [ "$AI_DRY_RUN" -eq 1 ]; then
+    ok "--ai-dry-run: 설치하지 않고 목록만 확인했습니다"
+  else
+    info "용량이 큽니다(수백 MB). 기본 파이프 실행은 설치하지 않습니다."
+    if "$PYTHON_BIN" -m pip --version >/dev/null 2>&1; then
+      PIP_ARGS=""
+      if [ "$(id -u)" -ne 0 ]; then PIP_ARGS="--user"; fi
+      if "$PYTHON_BIN" -m pip install $PIP_ARGS --upgrade $AI_PKGS >/tmp/xynx-ai-pip.log 2>&1; then
+        ok "AI 패키지 설치 완료:$AI_PKGS"
+      else
+        warn "AI 패키지 설치 실패 — 로그: /tmp/xynx-ai-pip.log"
+        info "직접 설치: $PYTHON_BIN -m pip install --user$AI_PKGS"
+      fi
+    else
+      warn "pip 가 없어 AI 패키지를 설치하지 못했습니다 ($PYTHON_BIN -m ensurepip)"
+    fi
+    if "$PYTHON_BIN" - "$LOCAL_DIR" <<'AICHECK'
+import sys
+sys.path.insert(0, sys.argv[1])
+import ai
+st = ai.stt_status()
+bg = ai.bg_status()
+print("stt=%s bg=%s" % (st["engine"], bg["engine"]))
+sys.exit(0 if (st["available"] or bg["available"]) else 1)
+AICHECK
+    then ok "AI 엔진 확인"; else warn "AI 엔진이 아직 비활성입니다 — 서버를 다시 시작한 뒤 /health 로 확인하세요"; fi
+  fi
+else
+  info "AI 기능(자동 자막·누끼)은 기본으로 설치하지 않습니다 — 필요할 때 --with-ai"
 fi
 
 # ── 3) systemd 서비스 ─────────────────────────────────────────────────────

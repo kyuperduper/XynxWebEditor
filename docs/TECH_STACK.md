@@ -16,6 +16,9 @@
 | 전송 | **4MB 청크 × 동시 3 + SHA-256 캐시 키** | Cyberduck 식 병렬 업로드, 재렌더 시 0바이트 |
 | 인코딩 | **ffmpeg** (`libx264`, `aac`, `libass`, `xfade`, `eq`) | CRF 기반 고화질·호환성(H.264/yuv420p) |
 | 검증 | **Playwright(Chromium) + ffmpeg** | 실제 브라우저 조작·업로드·렌더 결과 규격 확인 |
+| AI 누끼 (프리뷰) | **MediaPipe Selfie Segmentation** (CDN, 선택) | 브라우저에서 사람 마스크를 실시간으로. CDN 불가 시 자동 폴백 |
+| AI 누끼 (엔진) | **rembg + onnxruntime** (선택 설치) | 영상 프레임 → 마스크 MP4 캐시 → `alphamerge` |
+| AI 자막 (엔진) | **faster-whisper** (대안 openai-whisper) | CPU int8 로 로컬 받아쓰기, 타임코드 세그먼트 |
 
 ## 브라우저 API 사용 목록
 
@@ -72,22 +75,27 @@ video/webm
 
 - **웹**: 런타임 의존성 0. 폰트는 시스템 폰트(`Pretendard → Apple SD Gothic Neo → Malgun Gothic → Noto Sans KR`).
 - **로컬**: Python 표준 라이브러리만. `imageio-ffmpeg` 는 **있으면** 정적 ffmpeg 바이너리를 재사용하는 폴백.
+- **AI(선택)**: `rembg`·`onnxruntime`·`faster-whisper` 는 `setup-tx2.sh --with-ai` 로만 설치합니다.
+  기본 파이프 실행은 설치하지 않고, 없을 때는 상태(`/health features`)와 설치 명령을 돌려줍니다.
 - **테스트**: Playwright(선택), ffmpeg(필수), numpy(선택: 오디오 톤 분석).
 
 ## 폴더별 역할
 
 | 경로 | 역할 |
 |---|---|
-| `web/js/state.js` | 프로젝트 v2 모델·정규화·타임라인 계산 |
+| `web/js/state.js` | 프로젝트 v3 모델·정규화·타임라인 계산 |
 | `web/js/history.js` | 실행취소/다시실행 |
 | `web/js/storage.js` | IndexedDB 프로젝트·미디어·엔진 주소 |
 | `web/js/media.js` | 미디어 라이브러리(요소·필름스트립·파형) |
-| `web/js/render-core.js` | 크롭·색감·전환·자막 그리기 (공용) |
+| `web/js/render-core.js` | 크롭·색감·전환·자막·누끼 그리기 (공용) |
+| `web/js/segment.js` | 브라우저 AI 누끼 마스크(MediaPipe) · 폴백 상태 |
+| `web/js/ai.js` | 엔진 AI 호출(자동 자막·누끼 마스크) · 자막 시각 환산 |
+| `local/ai.py` | rembg 누끼 · faster-whisper 자동 자막 · 설치 상태/안내 |
 | `web/js/player.js` | 멀티 클립 재생·볼륨 |
 | `web/js/timeline.js` | 멀티트랙 타임라인 UI·제스처 |
 | `web/js/export.js` | 청크 업로드·캐시·렌더 클라이언트·MediaRecorder |
 | `web/js/ui.js` | 화면 조립·시트·직접 조작·흐름 |
 | `web/js/icons.js` | 커스텀 SVG 아이콘 스프라이트(24 그리드·stroke 1.6) |
 | `local/render.py` | project.json + 미디어 → ffmpeg 명령 생성·실행 |
-| `local/server.py` | HTTP 서버·업로드 캐시·job 관리·CORS |
+| `local/server.py` | HTTP 서버·업로드 캐시·job 관리·CORS·AI 엔드포인트 |
 | `tests/e2e_web.py` | 브라우저 E2E + 렌더 규격 검증 |

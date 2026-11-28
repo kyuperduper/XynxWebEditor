@@ -9,12 +9,16 @@
 비주얼 이펙트 8종 · 크로마키 · PIP 오버레이 · 자막 애니메이션 5종 · 키프레임 · 자석 스냅 ·
 핀치/Ctrl+휠 줌 · 프리즈 프레임 · 역재생 · 속도 커브**가 웹 프리뷰와 FFmpeg 렌더에 **같은 규칙**으로 들어갑니다.
 
+2차 AI 확장(2026-11)으로 **AI 누끼(배경 제거: 원본/단색/블러) · AI 자동 자막(한국어·영어·자동)** 이
+클립·PIP 시트에 붙었습니다. 프리뷰는 브라우저 AI(MediaPipe Selfie Segmentation)가 실시간으로 인물을 오리고,
+내보내기는 로컬 엔진의 `rembg` · `faster-whisper` 가 처리합니다(선택 설치, 없으면 설치 안내).
+
 - 웹 앱은 **순수 HTML5/CSS3/Vanilla JS** — 빌드 없음, GitHub Pages 그대로 배포, PWA(오프라인).
 - 원본 파일은 **업로드되지 않고** 브라우저 안에서만 처리·자동 저장(IndexedDB).
 - 고화질 MP4 는 **로컬/원격 FFmpeg 엔진**이 편집 내역만 받아 렌더링합니다.
   원격 엔진에는 **바뀐 미디어만 4MB 청크로 병렬 업로드**하고, 이미 올린 파일은
   해시로 확인해 **다시 보내지 않습니다**(Cyberduck 식 캐시).
-- **MCP 서버**(`local/mcp_server.py`) — Claude Desktop · Claude Code · Cursor 가 영상 편집 툴 9종을
+- **MCP 서버**(`local/mcp_server.py`) — Claude Desktop · Claude Code · Cursor 가 영상 편집 툴 16종을
   직접 호출합니다(로컬 stdio · 원격 `POST /mcp`). [→ §8](#8-mcp-서버-claude--claude-code--cursor)
 
 ![멀티트랙 편집기](screenshots/02-멀티클립-타임라인.png)
@@ -22,7 +26,7 @@
 <sub>더 보기: `screenshots/` — 자막 드래그 스냅(03) · 색감 시트(04) · BGM 파형(05) · 전환(06) ·
 16:9(07) · 내보내기(08) · 렌더 진행(09) · 모바일(11·12) · 렌더 결과 프레임(13) ·
 GitHub Pages 라이브(14·15) · 엔진 동봉 앱(16) · **비주얼 이펙트(17) · 효과음(18) · PIP(19) ·
-자막 애니메이션(20) · 모바일 확장 타임라인(21)**</sub>
+자막 애니메이션(20) · 모바일 확장 타임라인(21) · AI 자동 자막(22) · AI 누끼 시트(23·24)**</sub>
 
 ---
 
@@ -73,6 +77,20 @@ GitHub Pages 라이브(14·15) · 엔진 동봉 앱(16) · **비주얼 이펙트
   프리뷰·브라우저 내보내기·FFmpeg 결과가 **정확히** 같습니다 (가속 0.55·1·1.75 / 감속 역순 / 점프 2.6·0.55).
 - **효과음**은 외부 파일을 쓰지 않습니다 — 브라우저와 엔진이 각자 합성하므로 오프라인·PWA 에서도 그대로.
 
+### 2차 AI 확장 (누끼 · 자동 자막)
+| 기능 | 웹 (Canvas · 브라우저 AI) | FFmpeg 엔진 |
+|---|---|---|
+| **AI 누끼(배경 제거)** — 클립 · PIP | MediaPipe **Selfie Segmentation**(CDN 250KB)로 프레임마다 전경 마스크 → 배경을 단색/블러로 교체 | `rembg`(u2netp)로 영상 마스크 MP4 생성 → `alphamerge` + `overlay` |
+| **배경 모드** — 원본 / 단색 / 블러 | 토글 + 3칩 + 색상·경계 강도 | `bgRemove{mode,color,feather}` → 단색 소스/`gblur` |
+| **AI 자동 자막** — 자동/한국어/영어 | 자막 시트에서 언어 선택 → 엔진 `POST /auto-captions` → 타임코드 자막을 팝 애니메이션으로 삽입 | `faster-whisper`(또는 `whisper`) → 세그먼트 → 결과 타임라인 시각으로 환산 |
+| **마스크 캐시** | 프로젝트 `bgRemove.maskPath` 에 엔진 경로 저장 | 미디어 옆 `<이름>.matte.mp4` 자동 재사용 (없으면 경고 후 원본 배경) |
+
+- AI 패키지는 **선택 설치**입니다: `bash local/setup-tx2.sh --with-ai` (`faster-whisper` + `rembg onnxruntime`).
+  설치돼 있지 않으면 서버는 200 + `ok:false, installed:false, hint, installCommand` 로 **명확한 안내**만 돌려주고,
+  편집·렌더는 그대로 동작합니다(브라우저 프리뷰 누끼는 계속 사용 가능).
+- 브라우저 AI 는 CDN 을 못 쓰는 오프라인/차단 환경에서 **자동 폴백**되고 시트에 안내가 표시됩니다.
+  내보낼 때는 엔진 `rembg` 가 처리하므로 결과는 같습니다.
+
 ### 내보내기
 | 경로 | 방식 | 결과 |
 |---|---|---|
@@ -114,6 +132,18 @@ GitHub Pages 편집기를 그대로 쓰고 싶다면 배지가 **FFmpeg ●** �
 > ⚠️ 최신 Chrome 은 **공개 HTTPS 페이지 → 127.0.0.1** 요청을 '로컬 네트워크 접근' 권한으로 막습니다.
 > 이때는 ① 주소 표시줄의 사이트 설정에서 *로컬 네트워크 접근*을 허용하고 ⚙ 에서 [연결 확인]을 다시 누르거나,
 > ② `/app/` 경로로 열거나, ③ Tailscale 같은 **원격 엔진 주소**(`?engine=https://…ts.net`)를 쓰세요.
+
+### AI 기능 (누끼 · 자동 자막) — 선택
+```bash
+# 엔진이 있는 기기에서 한 번 (용량 큼: 수백 MB)
+bash local/setup-tx2.sh --with-ai          # faster-whisper + rembg + onnxruntime
+bash local/setup-tx2.sh --with-ai-stt      # 자동 자막만
+bash local/setup-tx2.sh --with-ai-bg       # 누끼만
+bash local/setup-tx2.sh --with-ai --ai-dry-run   # 설치 목록만 확인
+python3 local/ai.py --status               # 상태(설치 여부·엔진·힌트)
+```
+설치 후 엔진을 다시 시작하면 `/health` 의 `features.autoCaptions · backgroundRemoval` 이
+`installed:true` 로 바뀝니다. (기본 파이프 실행은 가볍게 유지하려고 AI 를 설치하지 않습니다.)
 
 ### 원격 엔진 (Jetson TX2 + Tailscale)
 ```bash
@@ -168,8 +198,8 @@ GET  /upload/stats        업로드/캐시 히트 통계
 |---|---|
 | `aspect` | `9:16`(기본) / `4:5` / `1:1` / `16:9` |
 | `output` | `width`·`height`·`fps`·`crf`·`preset` |
-| `clips[]` | `kind`(**video/image/freeze**) `mediaId` `name` `width` `height` `sourceDuration` `start` `end` `speed` `volume` `muted` `crop{zoom,panX,panY}` `filter{preset,brightness,contrast,saturation}` `transition{type,duration}` (→ 다음 클립) · **`visual{effect,intensity}` `chroma{enabled,color,similarity,blend}` `fadeIn` `fadeOut` `voice` `denoise` `reverse` `freezeAt` `opacity` `keyframes[{t,x,y,scale,opacity}]` `speedCurve`** |
-| `pips[]` | `mediaId` `name` `kind`(image/video) `start` `duration` `x` `y` `scale` `opacity` `chroma` `keyframes` — 영상 위 오버레이 |
+| `clips[]` | `kind`(**video/image/freeze**) `mediaId` `name` `width` `height` `sourceDuration` `start` `end` `speed` `volume` `muted` `crop{zoom,panX,panY}` `filter{preset,brightness,contrast,saturation}` `transition{type,duration}` (→ 다음 클립) · **`visual{effect,intensity}` `chroma{enabled,color,similarity,blend}` `bgRemove{enabled,mode,color,feather,maskPath}` `fadeIn` `fadeOut` `voice` `denoise` `reverse` `freezeAt` `opacity` `keyframes[{t,x,y,scale,opacity}]` `speedCurve`** |
+| `pips[]` | `mediaId` `name` `kind`(image/video) `start` `duration` `x` `y` `scale` `opacity` `chroma` `bgRemove` `keyframes` — 영상 위 오버레이 |
 | `sfx[]` | `kind`(12종) `name` `start` `duration` `volume` — 효과음 블록 |
 | `audio` | 전체 `volume`(0~1) `muted` |
 | `bgm` | `volume` `loop` `muted` `name` `mediaId` `duration` `trackStart` `trimStart` `trimEnd` |
@@ -205,7 +235,9 @@ shorts-editor/
 │   ├── js/history.js         실행취소/다시실행 (60단계)
 │   ├── js/storage.js         IndexedDB: 프로젝트 + 여러 미디어 + 엔진 주소
 │   ├── js/media.js           미디어 라이브러리 (video/img/audio, 썸네일·필름스트립·파형)
-│   ├── js/render-core.js     프리뷰/내보내기 공통 프레임(크롭·색감·전환·자막)
+│   ├── js/segment.js         브라우저 AI 누끼(Selfie Segmentation) 마스크 캐시
+│   ├── js/ai.js              엔진 AI 호출 (자동 자막 · 누끼 마스크 · 자막 시각 환산)
+│   ├── js/render-core.js     프리뷰/내보내기 공통 프레임(크롭·색감·전환·자막·누끼)
 │   ├── js/player.js          멀티 클립 재생 (마스터 클록·크로스페이드)
 │   ├── js/timeline.js        멀티트랙 타임라인 UI (블록·핸들·전환·파형·줌)
 │   ├── js/ui.js              화면 조립 · 직접 조작 · 시트 · 내보내기 흐름
@@ -213,9 +245,11 @@ shorts-editor/
 │   ├── sw.js · pwa.js        서비스 워커(Network-First) · 등록
 │   └── icons/ · manifest.webmanifest
 ├── local/                    로컬·원격 FFmpeg 렌더러 (+ /app/ 로 편집기 동봉 서빙)
-│   ├── server.py             /health /upload/check /upload/chunk /render /extract-audio /mcp /app/
-│   ├── mcp_server.py         MCP 서버 — stdio + HTTP /mcp 공용 JSON-RPC 핸들러 (툴 9종)
-│   ├── render.py             멀티 클립·전환·자유 자막(\pos)·색감·BGM → MP4
+│   ├── server.py             /health /upload/check /upload/chunk /render /extract-audio
+│   │                          /auto-captions /remove-bg /mcp /app/
+│   ├── mcp_server.py         MCP 서버 — stdio + HTTP /mcp 공용 JSON-RPC 핸들러 (툴 16종)
+│   ├── ai.py                 선택 AI — rembg 누끼(PNG·마스크 MP4) · faster-whisper 자동 자막
+│   ├── render.py             멀티 클립·전환·자유 자막(\pos)·색감·BGM·누끼 → MP4
 │   └── setup-tx2.sh          Jetson TX2 + Tailscale 원클릭 세팅
 ├── docs/                     PRD · ARCHITECTURE · TECH_STACK
 ├── tests/                    e2e_web.py (Playwright) · test_mcp.py (stdio·/mcp) · 미디어 생성
@@ -228,16 +262,16 @@ shorts-editor/
 
 ```bash
 cd shorts-editor
-python3 tests/e2e_web.py            # Chromium + FFmpeg 엔진 전체 검증 (118 체크, ~5분)
-python3 tests/test_mcp.py           # MCP stdio + /mcp 전체 시나리오 (63 체크, 실제 MP4/M4A)
-python3 tests/render_check.py       # CLI 렌더 규격 + 1차 확장 픽셀 검증 (21 체크)
+python3 tests/e2e_web.py            # Chromium + FFmpeg 엔진 전체 검증 (141 체크, ~7분)
+python3 tests/test_mcp.py           # MCP stdio + /mcp + AI 엔드포인트 (99 체크, 실제 MP4/M4A)
+python3 tests/render_check.py       # CLI 렌더 규격 + 1차 확장 + AI 누끼 픽셀 (32 체크)
 python3 tests/test_setup_pipe.py    # curl … | bash 설치 → 모듈 4개 + /health (파이프 실행)
 python3 local/render.py --check     # ffmpeg/폰트/기능 확인
 python3 tests/make_screenshots.py   # screenshots/ 01~13 · 17~21 재생성
 python3 tests/make_live_screenshots.py  # 배포 후 라이브 Pages·/app 화면 (14~16)
 ```
 
-E2E 가 확인하는 것(118개 체크):
+E2E 가 확인하는 것(141개 체크):
 - 100dvh 한 화면(데스크톱 1440×900 · 모바일 390×844) 가로/세로 넘침 없음
 - 멀티 클립(영상2+사진1) · 필름스트립 · 전환 버튼 · 분할 · 핸들 트림 · 실행취소/다시실행
 - 프리뷰 자막 직접 드래그(중앙 스냅) · 클립 팬 · 휠 줌
@@ -250,6 +284,8 @@ E2E 가 확인하는 것(118개 체크):
 - **1차 확장**: 효과음 12종 시트·블록 배치/드래그/실제 재생 · 비네트 픽셀 · 크로마키 초록→검정 ·
   PIP 추가·프리뷰 드래그·투명도 · 키프레임 2개 보간 · 자막 팝 곡선 · 속도 커브 3조각/해제 ·
   프리즈 프레임 1.5초 · 역재생 · 오디오 페이드 · 자석 스냅 · Ctrl+휠 줌 · 확장 기능 FFmpeg 렌더
+- **2차 AI 확장**: 클립/PIP 누끼 토글·배경 3모드·색상 저장 · MediaPipe 마스크 생성 · 누끼 프리뷰 픽셀 ·
+  AI 자동 자막(언어 선택 → 팝 자막) · 엔진 미연결 안내 · 누끼 마스크 자동 생성 후 FFmpeg 렌더 픽셀
 
 ### CLI 렌더 (엔진 없이)
 ```bash
@@ -266,26 +302,39 @@ python3 local/render.py \
 외부 패키지 없이 Python 3 표준 라이브러리만 쓰고, **stdio**(로컬 프로세스)와
 **HTTP `POST /mcp`**(원격 · Streamable HTTP)를 같은 JSON-RPC 핸들러로 처리합니다.
 
-### 툴 9종 (project.json v2 와 100% 호환)
+### 툴 16종 (project.json v3 와 100% 호환)
 | 툴 | 하는 일 |
 |---|---|
 | `inspect_media(path)` | 영상·사진·오디오 메타데이터(해상도 · 길이 · fps · 오디오 유무) |
-| `create_project(project_path, aspect="9:16", fps=30)` | 빈 v2 프로젝트 생성 (기존 파일은 덮어쓰지 않음) |
-| `get_project(project_path)` | 클립·전환·자막·BGM·총 길이 요약 (읽기 전용) |
+| `create_project(project_path, aspect="9:16", fps=30)` | 빈 v3 프로젝트 생성 (기존 파일은 덮어쓰지 않음) |
+| `get_project(project_path)` | 클립·전환·자막·BGM·PIP·효과음·총 길이 요약 (읽기 전용) |
 | `add_clip(project_path, media_path, src_start=0, src_end=None, speed=1.0, color_preset="none", zoom=1.0, pan_x=0.0, pan_y=0.0)` | 영상/사진 클립 추가 (사진은 `src_end`=표시 초) |
 | `set_transition(project_path, clip_index, type="dissolve", duration=0.5)` | 인접 클립 전환 (none/fade/dissolve/wipeleft, 0.1~1.0초) |
 | `add_subtitle(project_path, text, start, end, x=0.5, y=0.78, font_size=64, color="#FFFFFF")` | 자유 좌표 자막 (결과 타임라인 초) |
 | `set_bgm(project_path, audio_path, volume=0.35, loop=True, track_start=0)` | BGM 트랙 |
 | `render_video(project_path, output_mp4)` | `render.py` 로 실제 MP4 렌더 → 해상도·길이 재검증 |
 | `extract_audio(media_path, output_path, format="m4a", start=None, end=None)` | 오디오 추출 (m4a/mp3/wav) |
+| `add_sfx(project_path, sfx_id, track_start, volume=0.8)` | 내장 효과음 12종 배치 (`sfx_id`: whoosh·pop·click·dingdong·boing·dun·glitch·sparkle·ring·thud·swish·notify) |
+| `set_effect(project_path, clip_index, effect, intensity=0.7)` | 비주얼 이펙트 8종 (none/vignette/blur/glitch/grain/shake/retro/mirror) |
+| `add_pip(project_path, media_path, track_start=0, duration=3.0, x=0.5, y=0.5, scale=0.35, opacity=1.0)` | PIP 오버레이 (화면 중심 비율 좌표 · 폭 비율) |
+| `set_subtitle_animation(project_path, sub_index, animation="pop")` | 자막 애니메이션 (none/fade/pop/slideUp/typewriter) |
+| `set_chromakey(project_path, clip_index, color="#00FF00", similarity=0.3, blend=0.1)` | 크로마키 (키 색 · 유사도 · 경계) |
+| `auto_captions(project_path, language="ko")` | **AI 자동 자막** — faster-whisper 로 받아쓰고 클립 구간을 타임라인 시각으로 환산 (auto/ko/en) |
+| `remove_background(project_path, clip_index, bg_mode="blur")` | **AI 누끼** — rembg 마스크 생성 + 배경 모드(original/solid/blur) · 색·경계 |
 
 - 클립 파일 경로는 `clips[].path` 에 함께 저장됩니다 (웹의 `mediaId` 와 나란히). 그래서 업로드 없이
   로컬 파일을 그대로 렌더합니다. 같은 project.json 을 웹 편집기에서 열어 이어서 편집할 수도 있습니다.
 - `add_clip` 의 `color_preset` 은 웹과 같은 6종(`none/vivid/cinema/mono/soft/punch`), `zoom`·`pan` 은 크롭입니다.
+- `add_pip` 은 PIP 파일 경로도 저장해 `render_video` 가 업로드 없이 합성합니다.
+- `auto_captions` · `remove_background` 는 AI 패키지가 없으면 **설치 명령이 담긴 isError**(자막) 또는
+  **설정 저장 + warnings**(누끼)를 돌려줍니다. 테스트는 `XYNX_AI_MOCK=1`(결정론적 결과) /
+  `XYNX_AI_DISABLE=1`(미설치 경로) 로 검증합니다.
+
+- `add_clip` 의 `color_preset` 은 웹과 같은 6종(`none/vivid/cinema/mono/soft/punch`), `zoom`·`pan` 은 크롭입니다.
 
 ### 연결하기
 ```bash
-python3 local/mcp_server.py --check    # 툴 9종 · ffmpeg 확인
+python3 local/mcp_server.py --check    # 툴 16종 · ffmpeg 확인
 python3 tests/test_mcp.py              # stdio + /mcp 전체 시나리오
 ```
 
@@ -338,3 +387,6 @@ stateless 라서 세션 id 가 필요 없고, 알림은 `202`, 파싱 오류는 
 - 브라우저 내보내기는 실시간 녹화라 **영상 길이만큼** 걸리고, 탭이 백그라운드면 프레임이 줄 수 있습니다.
 - 원격 엔진의 미디어 캐시는 파일 내용 해시 기준입니다. 같은 파일을 고쳐 크기·수정시각이 바뀌면 새로 올립니다.
 - 자막 폰트는 엔진이 자동 탐색한 한글 폰트를 씁니다(없으면 `--font-file`).
+- AI 기능은 선택 패키지입니다. 누끼는 `rembg`, 자동 자막은 `faster-whisper` 가 없으면 안내만 하고,
+  브라우저 프리뷰 누끼(MediaPipe CDN)는 네트워크가 막히면 자동 폴백합니다.
+- 누끼 마스크 첫 생성은 영상 길이만큼 걸립니다(10fps · 짧은 변 480px). 이후에는 `maskPath` 캐시를 재사용합니다.

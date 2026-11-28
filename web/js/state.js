@@ -130,6 +130,17 @@
   function sfxKind(id) { return SFX_KINDS.find(s => s.id === id) || SFX_KINDS[0]; }
 
   const DEFAULT_CHROMA = { enabled: false, color: '#00FF00', similarity: 0.32, blend: 0.12 };
+
+  /* ---------- AI 누끼(배경 제거) ----------
+     enabled + mode(원본/단색/블러). maskPath 는 FFmpeg 엔진이 만든 마스크 파일 경로다.
+     웹 프리뷰는 브라우저 AI(Selfie Segmentation) 마스크를 실시간으로 쓴다. */
+  const BG_MODES = [
+    { id: 'original', label: '원본' },
+    { id: 'solid', label: '단색' },
+    { id: 'blur', label: '블러' },
+  ];
+  const BG_IDS = BG_MODES.map(b => b.id);
+  const DEFAULT_BG_REMOVE = { enabled: false, mode: 'blur', color: '#101014', feather: 0.35, maskPath: '' };
   const DEFAULT_VISUAL = { effect: 'none', intensity: 1 };
   const CLIP_FADE_MAX = 5;
   const PIP_MIN = 0.3;
@@ -259,6 +270,7 @@
       transition: normalizeTransition(raw && raw.transition),
       visual: normalizeVisual(raw && raw.visual),
       chroma: normalizeChroma(raw && raw.chroma),
+      bgRemove: normalizeBgRemove(raw && raw.bgRemove),
       fadeIn: round(clamp(num(raw && raw.fadeIn, 0), 0, CLIP_FADE_MAX), 2),
       fadeOut: round(clamp(num(raw && raw.fadeOut, 0), 0, CLIP_FADE_MAX), 2),
       voice: VOICE_IDS.includes(raw && raw.voice) ? raw.voice : 'none',
@@ -276,6 +288,18 @@
     const v = raw && typeof raw === 'object' ? raw : {};
     const effect = VISUAL_IDS.includes(v.effect) ? v.effect : 'none';
     return { effect, intensity: round(clamp(num(v.intensity, 1), 0, 2), 2) };
+  }
+
+  function normalizeBgRemove(raw) {
+    const b = raw && typeof raw === 'object' ? raw : {};
+    const mode = BG_IDS.includes(b.mode) ? b.mode : DEFAULT_BG_REMOVE.mode;
+    return {
+      enabled: !!b.enabled,
+      mode,
+      color: hex(b.color, DEFAULT_BG_REMOVE.color),
+      feather: round(clamp(num(b.feather, DEFAULT_BG_REMOVE.feather), 0, 1), 3),
+      maskPath: String(b.maskPath || b.matte || ''),
+    };
   }
 
   function normalizeChroma(raw) {
@@ -532,6 +556,7 @@
       scale: round(clamp(num(p.scale, 0.3), 0.05, 1.5), 3),
       opacity: round(clamp(num(p.opacity, 1), 0, 1), 3),
       chroma: normalizeChroma(p.chroma),
+      bgRemove: normalizeBgRemove(p.bgRemove),
       keyframes: normalizeKeyframes(p.keyframes, duration),
     };
   }
@@ -683,6 +708,7 @@
         transition: normalizeTransition(c.transition),
         visual: { ...(c.visual || DEFAULT_VISUAL) },
         chroma: { ...(c.chroma || DEFAULT_CHROMA) },
+        bgRemove: normalizeBgRemove(c.bgRemove),
         fadeIn: c.fadeIn || 0,
         fadeOut: c.fadeOut || 0,
         voice: c.voice || 'none',
@@ -698,6 +724,7 @@
         start: p.start, duration: p.duration, x: p.x, y: p.y,
         scale: p.scale, opacity: p.opacity,
         chroma: { ...(p.chroma || DEFAULT_CHROMA) },
+        bgRemove: normalizeBgRemove(p.bgRemove),
         keyframes: (p.keyframes || []).map(k => ({ t: k.t, x: k.x, y: k.y, scale: k.scale, opacity: k.opacity })),
       })),
       sfx: (project.sfx || []).map(s => ({
@@ -747,6 +774,7 @@
     SPEED_CURVES, SPEED_CURVE_IDS,
     SFX_KINDS, SFX_IDS, sfxKind,
     DEFAULT_CHROMA, CLIP_FADE_MAX, PIP_MIN, PIP_MAX,
+    BG_MODES, BG_IDS, DEFAULT_BG_REMOVE, normalizeBgRemove,
     createProject, createClip, clone,
     fromJSON, toJSON,
     aspectById, aspectByRatio, applyAspect,

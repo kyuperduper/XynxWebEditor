@@ -48,6 +48,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mcp_server import handle_payload as mcp_handle_payload  # noqa: E402
 from mcp_server import SERVICE as MCP_SERVICE  # noqa: E402
 from mcp_server import TOOLS as MCP_TOOLS, VERSION as MCP_VERSION  # noqa: E402
+import ai as AI  # noqa: E402  (배경 제거 · 자동 자막)
 from render import (  # noqa: E402
     ASPECTS,
     AUDIO_FORMATS,
@@ -59,11 +60,12 @@ from render import (  # noqa: E402
     find_ffmpeg,
     find_ffprobe,
     find_font_file,
+    probe_media as R_probe,
     render,
 )
 
 SERVICE = "xynx-editor-renderer"
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 HOST_DEFAULT = "127.0.0.1"
 PORT_DEFAULT = 4789
 
@@ -84,6 +86,7 @@ MIME_TYPES = {
 MAX_UPLOAD_BYTES = 8 * 1024 * 1024 * 1024   # 8GB
 MAX_JSON_BYTES = 16 * 1024 * 1024
 MAX_MCP_BYTES = 8 * 1024 * 1024
+MAX_AI_BYTES = 512 * 1024 * 1024            # /auto-captions · /remove-bg 업로드 상한
 JOB_TTL_SECONDS = 60 * 60
 CHUNK_MAX_BYTES = 64 * 1024 * 1024          # 청크 한 개 상한
 
@@ -578,6 +581,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._upload_chunk()
             if route == "/mcp":
                 return self._mcp_http()
+            if route == "/remove-bg":
+                return self._remove_bg(query)
+            if route == "/auto-captions":
+                return self._auto_captions(query)
             if route not in ("/render", "/extract-audio"):
                 return self._send_json({"ok": False, "error": "not found"}, status=404)
             ctype = (self.headers.get("Content-Type") or "").lower()
@@ -648,6 +655,12 @@ class Handler(BaseHTTPRequestHandler):
                 "mcp": {"path": "/mcp", "transport": "streamable-http (POST, JSON 응답)",
                         "server": MCP_SERVICE, "version": MCP_VERSION,
                         "tools": [t["name"] for t in MCP_TOOLS]},
+                "autoCaptions": {k: AI.stt_status()[k] for k in
+                                 ("installed", "engine", "mocked", "model", "languages",
+                                  "installCommand")},
+                "backgroundRemoval": {k: AI.bg_status()[k] for k in
+                                      ("installed", "engine", "mocked", "model", "modes",
+                                       "installCommand")},
             },
             "upload": self._upload_stats(),
             "output": {"width": ASPECTS[DEFAULT_ASPECT][0], "height": ASPECTS[DEFAULT_ASPECT][1],
@@ -983,6 +996,136 @@ class Handler(BaseHTTPRequestHandler):
             })
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
+
+    # --- AI: 배경 제거 · 자동 자막 ---------------------------------------------
+    def _ai_media(self, query: dict) -> tuple[str, str, dict, callable]:
+        """JSON(mediaId|path) 또는 multipart(file) → (경로, 이름, 필드, 정리함수)"""
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
+            raise RenderError("본문이 비었습니다.")
+        if length > MAX_AI_BYTES:
+            raise RenderError("업로드가 너무 큽니다 (AI 요청 상한 512MB).")
+
+        def noop():
+            return None
+
+        if ctype.startswith("multipart/form-data"):
+            m = re.search(r'boundary="?([^";]+)"?', self.headers.get("Content-Type") or "")
+            if not m:
+                raise RenderError("multipart boundary 를 찾지 못했습니다.")
+            boundary = m.group(1).encode("latin-1")
+            workdir = tempfile.mkdtemp(prefix="xynx_ai_")
+            body_path = os.path.join(workdir, "_body.bin")
+            remaining = length
+            with open(body_path, "wb") as fh:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    remaining -= len(chunk)
+            if remaining > 0:
+                shutil.rmtree(workdir, ignore_errors=True)
+                raise RenderError("업로드가 중간에 끊겼습니다. 다시 시도해 주세요.")
+            parsed = parse_multipart_file(body_path, boundary, workdir)
+            files, fields = parsed["files"], parsed["fields"]
+            key = "file" if "file" in files else ("media" if "media" in files else
+                                                  ("video" if "video" in files else
+                                                   ("image" if "image" in files else "")))
+            if not key:
+                shutil.rmtree(workdir, ignore_errors=True)
+                raise RenderError("file(또는 media) 파일 필드가 필요합니다.")
+            os.remove(body_path)
+            name, path = files[key]
+            return os.path.abspath(path), name, fields, lambda: shutil.rmtree(workdir, ignore_errors=True)
+
+        raw = self.rfile.read(length) if length > 0 else b""
+        try:
+            payload = json.loads(raw.decode("utf-8")) if raw else {}
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise RenderError(f"JSON 본문을 해석하지 못했습니다: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise RenderError("JSON 본문은 객체여야 합니다.")
+        fields = {k: v for k, v in payload.items() if k not in ("mediaId", "path")}
+        path = ""
+        media_id = str(payload.get("mediaId") or "")
+        if media_id:
+            entry = cache_by_media_id(media_id)
+            if not entry:
+                raise RenderError(f"mediaId 를 찾지 못했습니다: {media_id} — 먼저 /upload/chunk 로 올리세요.")
+            path = str(entry.get("path") or "")
+        elif payload.get("path"):
+            path = os.path.abspath(os.path.expanduser(str(payload["path"])))
+        if not path or not os.path.isfile(path):
+            raise RenderError("mediaId 또는 path(로컬 파일) 중 하나가 필요합니다.")
+        return path, os.path.basename(path), fields, noop
+
+    def _media_kind(self, path: str) -> str:
+        ext = os.path.splitext(path)[1].lower()
+        if ext in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif", ".heic", ".tif", ".tiff"):
+            return "image"
+        try:
+            meta = R_probe(path)
+            return "image" if meta.get("kind") == "image" else "video"
+        except Exception:  # noqa: BLE001
+            return "video"
+
+    def _remove_bg(self, query: dict) -> None:
+        """POST /remove-bg — 이미지는 누끼 PNG, 영상은 누끼 마스크 MP4(흑백)."""
+        src, name, fields, cleanup = self._ai_media(query)
+        try:
+            status = AI.bg_status()
+            if not status["available"]:
+                return self._send_json({"ok": False, "status": "engine-missing",
+                                        "error": status["hint"], **status})
+            base = os.path.splitext(src)[0]
+            kind = self._media_kind(src)
+            if kind == "image":
+                out = base + "-nukgi.png"
+                result = AI.remove_background(src, out)
+                result["maskPath"] = result["out"]
+                result["source"] = src
+                result["name"] = os.path.splitext(name)[0] + "-nukgi.png"
+                fmt = str(fields.get("format") or (query.get("format") or ["png"])[0]).lower()
+                if fmt == "json":
+                    return self._send_json({"ok": True, **result})
+                with open(result["out"], "rb") as fh:
+                    data = fh.read()
+                return self._send_bytes(data, "image/png", filename=result["name"], extra={
+                    "X-BG-Engine": result["engine"], "X-BG-Mocked": str(result["mocked"]).lower(),
+                    "X-BG-Info": json.dumps(result, ensure_ascii=False)})
+            fps = float(fields.get("fps") or (query.get("fps") or [10])[0] or 10)
+            out = base + ".matte.mp4"
+            result = AI.make_matte(src, out, fps=max(2.0, min(30.0, fps)),
+                                   max_side=int(fields.get("maxSide") or 480))
+            result["maskPath"] = result["out"]
+            result["source"] = src
+            return self._send_json({"ok": True, **result})
+        finally:
+            cleanup()
+
+    def _auto_captions(self, query: dict) -> None:
+        """POST /auto-captions — 영상/오디오 → 타임코드 자막 JSON(+SRT)."""
+        src, name, fields, cleanup = self._ai_media(query)
+        try:
+            language = str(fields.get("language") or (query.get("language") or ["auto"])[0]).lower()
+            model = fields.get("model") or None
+            status = AI.stt_status()
+            if not status["available"]:
+                return self._send_json({"ok": False, "status": "engine-missing",
+                                        "error": status["hint"], **status})
+            try:
+                result = AI.transcribe(src, language, model=str(model) if model else None)
+            except AI.AIUnavailable as exc:
+                return self._send_json({"ok": False, "status": "engine-missing",
+                                        "error": str(exc), **(exc.status or {})})
+            result["srt"] = AI.segments_to_srt(result.get("segments") or [])
+            result["source"] = src
+            result["name"] = name
+            return self._send_json({"ok": True, **result})
+        finally:
+            cleanup()
 
     def _start_render(self, query: dict, media_paths: list[str], project: dict,
                       original_name: str, workdir: str | None = None,

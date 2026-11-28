@@ -1,4 +1,4 @@
-# 아키텍처 — XynxWebEditor v3 (멀티트랙 · 1차 캡컷 패리티)
+# 아키텍처 — XynxWebEditor v3 (멀티트랙 · 캡컷 패리티 · 2차 AI 확장)
 
 ## 1. 한눈에 보기
 
@@ -10,7 +10,9 @@
 │    storage.js       IndexedDB: 프로젝트 + 여러 미디어(media:{id}) + 엔진 주소         │
 │    media.js         미디어 라이브러리: video/img/audio, 메타·썸네일·필름스트립·파형    │
 │    icons.js         커스텀 벡터 아이콘 세트(24 그리드 · stroke 1.6 · currentColor)     │
-│    render-core.js   프레임 그리기(크롭·색감·전환 블렌딩·자유 좌표 자막·안전영역)       │
+│    segment.js       브라우저 AI 누끼(Selfie Segmentation) 마스크 캐시(120ms 스로틀)     │
+│    ai.js            엔진 AI 호출(자동 자막·누끼 마스크) + 세그먼트→타임라인 환산        │
+│    render-core.js   프레임 그리기(크롭·색감·전환·자막·누끼·안전영역)                   │
 │    player.js        마스터 클록 재생, 요소 동기화, 클립 볼륨/크로스페이드, BGM        │
 │    timeline.js      눈금·플레이헤드·클립/자막/BGM 블록, 핸들 트림·이동·전환·줌        │
 │    ui.js            화면 조립, 프리뷰 직접 조작, 툴바/시트, 복원, 내보내기 흐름       │
@@ -55,7 +57,9 @@
 | `storage.js` | IndexedDB CRUD + 디바운스 저장 + 엔진 주소 이중 저장 | state |
 | `media.js` | Blob URL, `<video>`/`<img>`/`<audio>`, 메타, 필름스트립(6프레임), peaks(1600버킷) | state, storage, audio |
 | `icons.js` | SVG 심볼 스프라이트 + `SE.icons.icon()` — 이모지 없는 단일 아이콘 세트 | — |
-| `render-core.js` | 순수 그리기. 프리뷰·내보내기 공용 | state |
+| `render-core.js` | 순수 그리기. 프리뷰·내보내기 공용 | state, segment |
+| `segment.js` | MediaPipe Selfie Segmentation 로더 · 120ms 스로틀 마스크 캐시 · 폴백 상태 | — |
+| `ai.js` | `/auto-captions`·`/remove-bg` 클라이언트, 마스크 준비(ensureMasks), 자막 시각 환산 | state, export |
 | `player.js` | 재생 클록·요소 동기화·볼륨 계산 | state |
 | `timeline.js` | 타임라인 DOM, 포인터 제스처(트림/이동/스크럽), 줌 | state, history, library |
 | `export.js` | 엔진 클라이언트(청크 업로드/캐시), 브라우저 녹화, JSON | state, audio, library |
@@ -247,6 +251,9 @@ cy    = even((dh−H)/2 − panY·(dh−H)/2)
 | `GET /render?job=` | 진행률/결과, `&download=1` |
 | `POST /extract-audio` | `video` + `start`/`end` + `format` → 오디오 |
 | `GET /upload/stats` | 업로드 횟수·바이트·캐시 히트 |
+| `POST /auto-captions` | AI 자동 자막 (`mediaId\|path`/multipart + `language`) → `segments`·`srt` |
+| `POST /remove-bg` | AI 누끼 — 이미지 PNG / 영상 마스크 MP4(`maskPath`) |
+| `POST /mcp` | MCP JSON-RPC (툴 16종) |
 
 - `ThreadingHTTPServer` + 렌더 세마포어(2). 작업은 1시간 뒤 파일까지 정리.
 - multipart 는 디스크로 스풀한 뒤 boundary 를 스캔(메모리에 영상 전체를 올리지 않음).
@@ -267,14 +274,51 @@ cy    = even((dh−H)/2 − panY·(dh−H)/2)
 | 프리즈/역재생 | `kind='freeze'`(요소를 freezeAt 에 멈춤) / `reverse` | `tpad=stop_mode=clone` / `reverse`·`areverse` |
 
 **일관성 규칙**: 웹과 FFmpeg 는 같은 상수(`state.js` ↔ `render.py`)를 쓰고,
-`tests/render_check.py` 가 실제 MP4 픽셀(비네트·크로마키·PIP·키프레임)로 확인합니다.
+`tests/render_check.py` 가 실제 MP4 픽셀(비네트·크로마키·PIP·키프레임·누끼)로 확인합니다.
+
+## 14-1. 2차 AI 확장 레이어
+
+```
+[브라우저]  클립/PIP 시트 ──▶ bgRemove{enabled,mode,color,feather}
+              │
+              ├─ 프리뷰: segment.js (MediaPipe Selfie Segmentation, CDN)
+              │            └ maskFor(mediaId, src, local) → 0.25초 버킷 캐시(최대 12장)
+              │            └ render-core.drawRemovedBackground: 배경(단색/블러) + destination-in 마스크
+              │
+              └─ 내보내기: ai.js.ensureMasks → POST /remove-bg {mediaId} → maskPath 저장
+                            └ 실패(미설치) → 경고만, 렌더는 원본 배경
+
+[엔진]  local/ai.py
+   ├ stt_status()/bg_status()  → /health features, 미설치 hint·installCommand
+   ├ transcribe(path, language) → faster-whisper(우선) / whisper → segments
+   ├ make_matte(video)          → 10fps·짧은 변 480 프레임 → rembg → alphaextract → gray MP4 캐시
+   └ remove_background(image)   → rembg → RGBA PNG
+
+[FFmpeg] render.py
+   clip: ...visual → [split] 배경(gblur|color) + 전경(alphamerge mask) → overlay → chroma/opacity
+   mask: trim/setpts/(reverse)/speed → fps → scale(clip W×H) → 같은 크롭·줌·팬 → format=gray
+```
+
+| 규칙 | 웹 | FFmpeg |
+|---|---|---|
+| 누끼 마스크 | MediaPipe 세그멘테이션(프레임) → 알파 | `rembg` 마스크 MP4 → `alphamerge` |
+| 배경 단색 | `fillRect(color)` | `color=c=#RRGGBB` 소스 + `overlay(shortest=1)` |
+| 배경 블러 | `ctx.filter blur(8+46·feather) brightness(0.94)` | `gblur=sigma=6+26·feather,eq=brightness=-0.05` |
+| 누끼 폴백 | 상태 문구 + 원본 프레임 | `warnings[]` + 원본 배경 |
+| 자동 자막 시각 | `(t−clip.start)/speed + clipStart` | 같은 식 (MCP `auto_captions`) |
+
+`XYNX_AI_MOCK=1` 은 모델 없이 결정론적 자막/마스크를, `XYNX_AI_DISABLE=1` 은 미설치 경로를 만듭니다.
+누끼 마스크가 실제로 전경만 남기는지는 `tests/render_check.py` 가 모서리/가운데 픽셀과
+`#223344` 단색 대체로 확인합니다.
 
 ## 15. 검증
 
-`tests/e2e_web.py` 가 실제 Chromium 으로 웹 + 엔진을 함께 검증합니다(118 체크).
+`tests/e2e_web.py` 가 실제 Chromium 으로 웹 + 엔진을 함께 검증합니다(141 체크).
 레이아웃(1440×900·390×844), 멀티 클립, 분할/트림/자막 드래그/팬/줌, 순서·복제·색감,
 파형, 전환, 비율 4종, JSON 왕복, v1 호환, **청크 업로드·캐시 히트**, 복원, PWA, 콘솔 오류 0.
 렌더 결과는 ffmpeg 로 해상도·길이·오디오를 확인합니다.
+2차 AI 확장은 누끼 토글/모드/색 저장, MediaPipe 마스크 생성과 프리뷰 픽셀, AI 자동 자막(언어 선택 → 팝 자막),
+엔진 미연결 안내, 누끼 마스크 자동 생성 후 FFmpeg 렌더의 배경 단색 대체까지 확인합니다.
 
 ## 16. 확장 지점
 
@@ -287,3 +331,5 @@ cy    = even((dh−H)/2 − panY·(dh−H)/2)
 | 다중 오디오 트랙 | `bgm` 을 `audios[]` 로 확장, 타임라인 lane 추가, `amix inputs=N` |
 | 자막 프리셋 | `subtitles[]` 를 JSON 으로 저장/적용 |
 | WebCodecs 내보내기 | `export.exportBrowser` 대체 (실시간 녹화 → 프레임 단위 인코딩) |
+| 누끼 모델 교체 | `local/ai.py` 의 `XYNX_REMBG_MODEL`, `web/js/segment.js` 의 CDN/모델 선택 |
+| STT 모델·언어 | `XYNX_WHISPER_MODEL`, `ai.STT_LANGUAGES` + `ai.js.LANGUAGES` |

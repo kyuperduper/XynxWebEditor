@@ -287,12 +287,15 @@
     ctx.restore();
   }
 
-  /* 한 클립 레이어(이펙트·크로마키 포함)를 그린다 */
+  /* 한 클립 레이어(이펙트·크로마키·누끼 포함)를 그린다 */
   function drawClipLayer(ctx, project, clip, src, W, H, local, alphaMul) {
     if (!clip || !src) return false;
     const v = (clip.visual) || { effect: 'none', intensity: 1 };
     const needKey = !!(clip.chroma && clip.chroma.enabled);
-    const needScratch = needKey || v.effect === 'glitch' || v.effect === 'mirror';
+    const bg = clip.bgRemove || null;
+    const wantBg = !!(bg && bg.enabled && bg.mode !== 'original');
+    const mask = wantBg && SE.segment ? SE.segment.maskFor(clip.mediaId, src, local, { image: clip.kind === 'image' }) : null;
+    const needScratch = needKey || v.effect === 'glitch' || v.effect === 'mirror' || !!mask;
     if (!needScratch) {
       const ok = drawClipFrame(ctx, project, clip, src, W, H, local, alphaMul);
       if (ok) postEffects(ctx, W, H, v, local);
@@ -303,13 +306,61 @@
     if (!ok) return false;
     if (v.effect === 'mirror') mirrorCanvas(canvas, W, H);
     if (needKey) applyChromaKey(canvas, W, H, clip.chroma);
-    ctx.save();
-    ctx.globalAlpha = clamp(alphaMul === undefined ? 1 : alphaMul, 0, 1);
-    ctx.drawImage(canvas, 0, 0);
-    ctx.restore();
+    const a = clamp(alphaMul === undefined ? 1 : alphaMul, 0, 1);
+    if (mask) {
+      drawRemovedBackground(ctx, project, clip, canvas, mask, W, H, local, a, bg);
+    } else {
+      ctx.save();
+      ctx.globalAlpha = a;
+      ctx.drawImage(canvas, 0, 0);
+      ctx.restore();
+    }
     if (v.effect === 'glitch') glitchLayer(ctx, canvas, W, H, local || 0, v.intensity);
     postEffects(ctx, W, H, v, local, true);
     return true;
+  }
+
+  /* 누끼: 배경(단색/블러) + 마스크로 오린 전경 */
+  function drawRemovedBackground(ctx, project, clip, fgCanvas, mask, W, H, local, alphaMul, bg) {
+    const m = clipMotion(clip, local);
+    if (bg.mode === 'solid') {
+      ctx.save();
+      ctx.globalAlpha = alphaMul;
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.filter = 'none';
+      ctx.fillStyle = bg.color || '#101014';
+      ctx.fillRect(0, 0, W, H);
+      ctx.restore();
+    } else {
+      const strength = clamp(bg.feather === undefined ? 0.35 : bg.feather, 0, 1);
+      const px = 8 + 46 * strength;
+      ctx.save();
+      ctx.globalAlpha = alphaMul;
+      try { ctx.filter = `blur(${px.toFixed(1)}px) brightness(0.94)`; } catch (e) { /* ignore */ }
+      const over = 1.06;
+      ctx.drawImage(fgCanvas, -(W * (over - 1)) / 2, -(H * (over - 1)) / 2, W * over, H * over);
+      ctx.restore();
+    }
+    /* 전경에 마스크를 씌운 뒤 위에 얹는다 */
+    const { ctx: mc } = scratchCtx('m', W, H, true);
+    const size = { w: mask.w || mask.canvas.width, h: mask.h || mask.canvas.height };
+    const crop = computeCrop(size.w, size.h, W, H, m.zoom, m.panX, m.panY);
+    const r = sourceRect(size.w, size.h, W, H, crop);
+    mc.globalCompositeOperation = 'source-over';
+    mc.drawImage(mask.canvas, r.sx, r.sy, r.sw, r.sh, 0, 0, W, H);
+    const fg = fgCanvas.getContext('2d');
+    fg.save();
+    fg.setTransform(1, 0, 0, 1, 0, 0);
+    fg.globalAlpha = 1;
+    fg.filter = 'none';
+    fg.globalCompositeOperation = 'destination-in';
+    fg.drawImage(mc.canvas, 0, 0);
+    fg.restore();
+    ctx.save();
+    ctx.globalAlpha = alphaMul;
+    ctx.filter = 'none';
+    ctx.drawImage(fgCanvas, 0, 0);
+    ctx.restore();
   }
 
   function postEffects(ctx, W, H, v, local, skipGlitch) {
@@ -426,15 +477,41 @@
       if (!size.w || !size.h) continue;
       if (src.tagName === 'VIDEO' && src.readyState < 1) continue;
       const r = pipRect(pip, ctx.canvas.width, ctx.canvas.height, src, t);
+      const bg = pip.bgRemove || null;
+      const wantBg = !!(bg && bg.enabled && bg.mode !== 'original');
+      const mask = wantBg && SE.segment
+        ? SE.segment.maskFor(pip.mediaId, src, Math.max(0, t - pip.start), { image: pip.kind === 'image' })
+        : null;
       ctx.save();
       ctx.globalAlpha = r.opacity;
-      if (pip.chroma && pip.chroma.enabled) {
-        /* PIP 크로마키: PIP 크기의 임시 캔버스에서 키잉한다 (최대 720px) */
+      if (pip.chroma && pip.chroma.enabled || mask) {
+        /* PIP 크로마키/누끼: PIP 크기의 임시 캔버스에서 처리한다 (최대 720px) */
         const cw = Math.round(Math.min(720, r.w));
         const chh = Math.round(cw * (r.h / Math.max(1, r.w)));
-        const { canvas, ctx: c2 } = scratchCtx('k', cw, chh);
+        const { canvas, ctx: c2 } = scratchCtx(mask ? 'a' : 'k', cw, chh);
         c2.drawImage(src, 0, 0, cw, chh);
-        applyChromaKey(canvas, cw, chh, pip.chroma);
+        if (pip.chroma && pip.chroma.enabled) applyChromaKey(canvas, cw, chh, pip.chroma);
+        if (mask) {
+          if (bg.mode === 'solid') {
+            ctx.fillStyle = bg.color || '#101014';
+            ctx.fillRect(r.x, r.y, r.w, r.h);
+          } else {
+            const strength = clamp(bg.feather === undefined ? 0.35 : bg.feather, 0, 1);
+            ctx.save();
+            try { ctx.filter = `blur(${(6 + 26 * strength).toFixed(1)}px) brightness(0.94)`; } catch (e) { /* ignore */ }
+            ctx.drawImage(src, r.x - r.w * 0.03, r.y - r.h * 0.03, r.w * 1.06, r.h * 1.06);
+            ctx.restore();
+          }
+          const { canvas: mc, ctx: m2 } = scratchCtx('m', cw, chh);
+          m2.drawImage(mask.canvas, 0, 0, cw, chh);
+          c2.save();
+          c2.setTransform(1, 0, 0, 1, 0, 0);
+          c2.globalAlpha = 1;
+          c2.filter = 'none';
+          c2.globalCompositeOperation = 'destination-in';
+          c2.drawImage(mc, 0, 0);
+          c2.restore();
+        }
         ctx.drawImage(canvas, r.x, r.y, r.w, r.h);
       } else {
         ctx.drawImage(src, r.x, r.y, r.w, r.h);

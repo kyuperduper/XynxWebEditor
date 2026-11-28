@@ -17,6 +17,9 @@ Cursor · 기타 MCP 호스트)에 연결할 수 있다.
 툴 목록
   inspect_media  create_project  get_project   add_clip      set_transition
   add_subtitle   set_bgm         render_video  extract_audio
+  2차 확장 (AI·캡컷 패리티)
+  add_sfx        set_effect      add_pip       set_subtitle_animation
+  set_chromakey  auto_captions   remove_background
 
 문서: local/README.md §8, README.md §9
 """
@@ -39,9 +42,11 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import render as R  # noqa: E402  (같은 폴더의 렌더 엔진)
+import ai as AI  # noqa: E402  (배경 제거 · 자동 자막 — 선택 패키지)
+import sfx as SFX  # noqa: E402  (내장 효과음 12종)
 
 SERVICE = "xynx-web-editor"
-VERSION = "1.4.0"
+VERSION = "1.6.0"
 
 # 지원하는 MCP 프로토콜 버전 (최신이 기본)
 MCP_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -49,6 +54,12 @@ LATEST_PROTOCOL = MCP_VERSIONS[0]
 
 ASPECTS = R.ASPECTS  # {"9:16": (1080, 1920), ...}
 TRANSITION_TYPES = ("none", "fade", "dissolve", "wipeleft")
+VISUAL_EFFECTS = R.VISUAL_EFFECTS
+SUB_ANIMS = R.SUB_ANIMS
+SFX_IDS = tuple(SFX.SFX_KINDS)
+SFX_DURATIONS = dict(SFX.SFX_KINDS)
+BG_MODES = ("original", "solid", "blur")
+PIP_MIN, PIP_MAX = 0.3, 60.0
 AUDIO_EXTS = (".m4a", ".mp3", ".wav", ".aac", ".flac", ".ogg", ".oga", ".opus",
               ".wma", ".aiff", ".aif", ".m4b", ".caf")
 IMAGE_MAX_SECONDS = 60.0
@@ -70,6 +81,10 @@ _FFMPEG: str | None = None
 
 class ToolError(Exception):
     """툴 입력/실행 오류 — JSON-RPC 오류가 아니라 isError 결과로 돌려준다."""
+
+    def __init__(self, message: str, payload: dict | None = None):
+        super().__init__(message)
+        self.payload = payload or {}
 
 
 # ---------------------------------------------------------------------------
@@ -194,6 +209,10 @@ def _read_project(path: str) -> tuple[dict, str]:
         project["clips"] = []
     if not isinstance(project.get("subtitles"), list):
         project["subtitles"] = []
+    if not isinstance(project.get("pips"), list):
+        project["pips"] = []
+    if not isinstance(project.get("sfx"), list):
+        project["sfx"] = []
     if not isinstance(project.get("bgm"), dict):
         project["bgm"] = _default_bgm()
     if not isinstance(project.get("audio"), dict):
@@ -243,6 +262,12 @@ def _default_clip(**values) -> dict:
         "crop": {"zoom": 1.0, "panX": 0.0, "panY": 0.0},
         "filter": {"preset": "none", "brightness": 0.0, "contrast": 1.0, "saturation": 1.0},
         "transition": {"type": "none", "duration": R.DEFAULT_TRANSITION_DURATION},
+        "visual": {"effect": "none", "intensity": 1.0},
+        "chroma": dict(R.CHROMA_DEFAULT),
+        "bgRemove": {"enabled": False, "mode": "blur", "color": "#101014", "feather": 0.35,
+                     "maskPath": ""},
+        "fadeIn": 0.0, "fadeOut": 0.0, "voice": "none", "denoise": False,
+        "reverse": False, "freezeAt": 0.0, "opacity": 1.0, "keyframes": [], "speedCurve": None,
     }
     clip.update(values)
     return clip
@@ -338,7 +363,7 @@ def tool_create_project(args: dict) -> dict:
     width, height = ASPECTS[aspect]
     project = {
         "app": "shorts-editor",
-        "version": 2,
+        "version": 3,
         "aspect": aspect,
         "output": {"width": width, "height": height, "fps": round(fps, 3), "crf": 18,
                    "preset": "medium"},
@@ -346,6 +371,8 @@ def tool_create_project(args: dict) -> dict:
         "audio": {"volume": 1, "muted": False},
         "bgm": _default_bgm(),
         "subtitles": [],
+        "pips": [],
+        "sfx": [],
         "createdAt": _now(),
     }
     _write_project(project, path)
@@ -386,6 +413,12 @@ def tool_get_project(args: dict) -> dict:
                                           "contrast": 1, "saturation": 1},
             "transition": c.get("transition") or {"type": "none", "duration": 0},
             "transitionEffective": _transition_effective(clips, i),
+            "visual": c.get("visual") or {"effect": "none", "intensity": 1},
+            "chroma": c.get("chroma") or dict(R.CHROMA_DEFAULT),
+            "bgRemove": c.get("bgRemove") or {"enabled": False, "mode": "blur"},
+            "fadeIn": _num(c.get("fadeIn"), 0), "fadeOut": _num(c.get("fadeOut"), 0),
+            "opacity": _num(c.get("opacity"), 1),
+            "keyframes": len(c.get("keyframes") or []),
         })
     total = _timeline_total(project)
     warnings = []
@@ -409,10 +442,22 @@ def tool_get_project(args: dict) -> dict:
         "duration": total,
         "clipCount": len(clips),
         "subtitleCount": len(subtitles),
+        "pipCount": len(project.get("pips") or []),
+        "sfxCount": len(project.get("sfx") or []),
         "hasBgm": bool(bgm.get("path") or bgm.get("name")) and not bool(bgm.get("muted")),
         "audio": {"volume": _num((project.get("audio") or {}).get("volume"), 1),
                   "muted": bool((project.get("audio") or {}).get("muted"))},
         "clips": summary,
+        "pips": [{"index": i, "id": p.get("id") or "", "name": p.get("name") or "",
+                  "kind": p.get("kind") or "image", "path": p.get("path") or "",
+                  "start": _num(p.get("start"), 0), "duration": _num(p.get("duration"), 3),
+                  "x": _num(p.get("x"), 0.5), "y": _num(p.get("y"), 0.5),
+                  "scale": _num(p.get("scale"), 0.35), "opacity": _num(p.get("opacity"), 1),
+                  "bgRemove": p.get("bgRemove") or {"enabled": False, "mode": "blur"}}
+                 for i, p in enumerate(project.get("pips") or []) if isinstance(p, dict)],
+        "sfx": [{"index": i, "kind": s2.get("kind") or "", "start": _num(s2.get("start"), 0),
+                 "duration": _num(s2.get("duration"), 0), "volume": _num(s2.get("volume"), 0.8)}
+                for i, s2 in enumerate(project.get("sfx") or []) if isinstance(s2, dict)],
         "subtitles": subtitles,
         "bgm": {"volume": _num(bgm.get("volume"), 0.35), "loop": bool(bgm.get("loop", True)),
                 "muted": bool(bgm.get("muted")), "name": bgm.get("name") or "",
@@ -679,10 +724,18 @@ def tool_render_video(args: dict, emit=None, progress_token=None) -> dict:
                   "params": {"progressToken": progress_token, "progress": round(pct * 100, 1),
                              "total": 100}})
 
+    pip_paths: dict[str, str] = {}
+    for pip in project.get("pips") or []:
+        if not isinstance(pip, dict):
+            continue
+        pp = str(pip.get("path") or "").strip()
+        if pp and os.path.isfile(pp):
+            pip_paths[str(pip.get("mediaId") or "")] = pp
+
     started = time.time()
     try:
         result = R.render(paths, project, out, ffmpeg=_ffmpeg(), bgm=bgm_path,
-                          progress_cb=on_progress)
+                          pip_paths=pip_paths, progress_cb=on_progress)
     except R.RenderError as exc:
         raise ToolError(str(exc)) from exc
     verify = _probe_media(out)
@@ -703,6 +756,10 @@ def tool_render_video(args: dict, emit=None, progress_token=None) -> dict:
         "images": result.get("images"),
         "transitions": result.get("transitions"),
         "subtitles": result.get("subtitles"),
+        "pips": result.get("pips"),
+        "sfx": result.get("sfx"),
+        "bgRemoval": result.get("bgRemoval"),
+        "warnings": result.get("warnings") or [],
         "bgm": result.get("bgm"),
         "font": result.get("font"),
         "elapsed": result.get("elapsed"),
@@ -742,6 +799,289 @@ def tool_extract_audio(args: dict) -> dict:
                          "sampleRate": verify.get("sampleRate"),
                          "channels": verify.get("channels"),
                          "bytes": verify.get("bytes")}}
+
+
+# ---------------------------------------------------------------------------
+# 툴 10~16 — 2차 확장 (효과음·이펙트·PIP·자막 애니메이션·크로마키·AI 자막·누끼)
+# ---------------------------------------------------------------------------
+
+SFX_LABELS = {
+    "whoosh": "슈웅", "pop": "팝", "click": "찰칵", "dingdong": "딩동", "boing": "뿅",
+    "dun": "두둥", "glitch": "글리치", "sparkle": "반짝", "ring": "띠링", "thud": "쿵",
+    "swish": "스위시", "notify": "알림",
+}
+
+
+def _clip_starts(clips: list[dict]) -> list[float]:
+    """클립이 결과 타임라인에서 시작하는 시각 (전환 겸침 반영)."""
+    starts: list[float] = []
+    t = 0.0
+    for i, c in enumerate(clips):
+        td = _transition_effective(clips, i - 1) if i > 0 else 0.0
+        start = max(0.0, t - td)
+        starts.append(start)
+        t = start + _clip_duration(c)
+    return starts
+
+
+def _clip_arg(project: dict, args: dict) -> tuple[list[dict], int, dict]:
+    clips = [c for c in project.get("clips") or [] if isinstance(c, dict)]
+    if not clips:
+        raise ToolError("클립이 없습니다 — add_clip 으로 먼저 미디어를 넣으세요.")
+    index = _int(_arg(args, "clip_index"), 0)
+    if not 0 <= index < len(clips):
+        raise ToolError(f"clip_index 는 0~{len(clips) - 1} 범위여야 합니다 (받은 값: {index}).")
+    return clips, index, clips[index]
+
+
+# 툴 10 — add_sfx
+def tool_add_sfx(args: dict) -> dict:
+    project, path = _read_project(_arg(args, "project_path"))
+    kind = str(_arg(args, "sfx_id")).strip().lower()
+    if kind not in SFX_IDS:
+        raise ToolError(f"sfx_id 는 {', '.join(SFX_IDS)} 중 하나여야 합니다 (받은 값: {kind!r}).")
+    total = _timeline_total(project)
+    if total <= 0.05:
+        raise ToolError("타임라인이 비었습니다 — 클립을 먼저 넣으세요.")
+    start = _num(_arg(args, "track_start"), 0.0, 0.0)
+    warnings: list[str] = []
+    if start >= total - 0.05:
+        raise ToolError(f"track_start({start:.2f}s) 가 타임라인 길이({total:.2f}s)보다 뒤입니다.")
+    kind_max = float(SFX_DURATIONS[kind])
+    duration = _num(args.get("duration"), kind_max, 0.05, kind_max)
+    volume = _num(args.get("volume"), 0.8, 0.0, 1.0)
+    if start + duration > total:
+        duration = round(max(0.05, total - start), 3)
+        warnings.append(f"효과음이 타임라인 끝을 넘어 {duration:.2f}초로 줄었습니다.")
+    block = {
+        "id": "sfx_" + uuid.uuid4().hex[:8],
+        "kind": kind,
+        "name": SFX_LABELS.get(kind, kind),
+        "start": round(start, 3),
+        "duration": round(duration, 3),
+        "volume": round(volume, 3),
+    }
+    project["sfx"].append(block)
+    _write_project(project, path)
+    return {"ok": True, "sfx": block, "sfxCount": len(project["sfx"]),
+            "duration": total, "warnings": warnings}
+
+
+# 툴 11 — set_effect
+def tool_set_effect(args: dict) -> dict:
+    project, path = _read_project(_arg(args, "project_path"))
+    clips, index, clip = _clip_arg(project, args)
+    effect = str(_arg(args, "effect")).strip().lower()
+    if effect not in VISUAL_EFFECTS:
+        raise ToolError(f"effect 는 {', '.join(VISUAL_EFFECTS)} 중 하나여야 합니다 (받은 값: {effect!r}).")
+    intensity = _num(args.get("intensity"), 0.7, 0.0, 2.0)
+    clip["visual"] = {"effect": effect, "intensity": round(intensity, 2)}
+    _write_project(project, path)
+    return {"ok": True, "clip_index": index, "visual": clip["visual"],
+            "duration": _timeline_total(project)}
+
+
+# 툴 12 — add_pip
+def tool_add_pip(args: dict) -> dict:
+    project, path = _read_project(_arg(args, "project_path"))
+    media = _abs(_arg(args, "media_path"))
+    meta = _probe_media(media)
+    if meta["kind"] == "audio":
+        raise ToolError("오디오 파일은 PIP 로 넣을 수 없습니다 — set_bgm 을 쓰세요.")
+    total = _timeline_total(project)
+    if total <= 0.1:
+        raise ToolError("타임라인이 비었습니다 — add_clip 으로 배경 클립을 먼저 넣으세요.")
+    start = _num(args.get("track_start"), 0.0, 0.0, max(0.0, total - 0.2))
+    duration = _num(args.get("duration"), 3.0, PIP_MIN, PIP_MAX)
+    warnings: list[str] = []
+    if start + duration > total:
+        duration = round(max(PIP_MIN, total - start), 3)
+        warnings.append(f"PIP 가 타임라인 끝을 넘어 {duration:.2f}초로 줄었습니다.")
+    kind = "image" if meta["kind"] == "image" else "video"
+    pip = {
+        "id": "pip_" + uuid.uuid4().hex[:8],
+        "mediaId": "pip_" + uuid.uuid4().hex[:10],
+        "name": os.path.basename(media),
+        "path": media,
+        "kind": kind,
+        "start": round(start, 3),
+        "duration": round(duration, 3),
+        "x": round(_num(args.get("x"), 0.5, 0.0, 1.0), 4),
+        "y": round(_num(args.get("y"), 0.5, 0.0, 1.0), 4),
+        "scale": round(_num(args.get("scale"), 0.35, 0.05, 1.5), 3),
+        "opacity": round(_num(args.get("opacity"), 1.0, 0.0, 1.0), 3),
+        "chroma": dict(R.CHROMA_DEFAULT),
+        "bgRemove": {"enabled": False, "mode": "blur", "color": "#101014",
+                     "feather": 0.35, "maskPath": ""},
+        "keyframes": [],
+    }
+    project["pips"].append(pip)
+    _write_project(project, path)
+    return {"ok": True, "pip_index": len(project["pips"]) - 1, "pip": pip,
+            "pipCount": len(project["pips"]), "duration": total, "warnings": warnings}
+
+
+# 툴 13 — set_subtitle_animation
+def tool_set_subtitle_animation(args: dict) -> dict:
+    project, path = _read_project(_arg(args, "project_path"))
+    subs = [s for s in project.get("subtitles") or [] if isinstance(s, dict)]
+    if not subs:
+        raise ToolError("자막이 없습니다 — add_subtitle 로 먼저 자막을 넣으세요.")
+    index = _int(_arg(args, "sub_index"), 0)
+    if not 0 <= index < len(subs):
+        raise ToolError(f"sub_index 는 0~{len(subs) - 1} 범위여야 합니다 (받은 값: {index}).")
+    animation = str(args.get("animation") or "pop").strip()
+    if animation not in SUB_ANIMS:
+        raise ToolError(f"animation 은 {', '.join(SUB_ANIMS)} 중 하나여야 합니다 (받은 값: {animation!r}).")
+    subs[index]["anim"] = animation
+    _write_project(project, path)
+    return {"ok": True, "sub_index": index, "animation": animation,
+            "subtitle": {"text": subs[index].get("text") or "",
+                         "start": _num(subs[index].get("start"), 0),
+                         "end": _num(subs[index].get("end"), 0)}}
+
+
+# 툴 14 — set_chromakey
+def tool_set_chromakey(args: dict) -> dict:
+    project, path = _read_project(_arg(args, "project_path"))
+    clips, index, clip = _clip_arg(project, args)
+    enabled = _bool(args.get("enabled"), True)
+    chroma = {
+        "enabled": enabled,
+        "color": _hex(args.get("color"), "#00FF00"),
+        "similarity": round(_num(args.get("similarity"), 0.3, 0.01, 1.0), 3),
+        "blend": round(_num(args.get("blend"), 0.1, 0.0, 1.0), 3),
+    }
+    clip["chroma"] = chroma
+    _write_project(project, path)
+    warnings = []
+    if enabled and _num(chroma["similarity"], 0.3) < 0.05:
+        warnings.append("유사도가 너무 낮아 거의 지워지지 않습니다 (0.1~0.4 권장).")
+    return {"ok": True, "clip_index": index, "chroma": chroma,
+            "duration": _timeline_total(project), "warnings": warnings}
+
+
+# 툴 15 — auto_captions
+def tool_auto_captions(args: dict) -> dict:
+    project, path = _read_project(_arg(args, "project_path"))
+    clips = [c for c in project.get("clips") or [] if isinstance(c, dict)]
+    if not clips:
+        raise ToolError("클립이 없습니다 — add_clip 으로 미디어를 넣은 뒤 자막을 생성하세요.")
+    language = str(args.get("language") or "ko").strip().lower()
+    if language not in ("auto", "ko", "en"):
+        raise ToolError(f"language 는 auto·ko·en 중 하나여야 합니다 (받은 값: {language!r}).")
+    only = args.get("clip_index")
+    if only is None:
+        targets = list(range(len(clips)))
+    else:
+        idx = _int(only, 0)
+        if not 0 <= idx < len(clips):
+            raise ToolError(f"clip_index 는 0~{len(clips) - 1} 범위여야 합니다 (받은 값: {idx}).")
+        targets = [idx]
+
+    status = AI.stt_status()
+    if not status.get("available"):
+        raise ToolError(status.get("hint") or "STT 엔진이 없습니다.",
+                        {k: status.get(k) for k in ("installed", "engine", "hint",
+                                                    "installCommand", "installCommandAlt")})
+
+    total = _timeline_total(project)
+    starts = _clip_starts(clips)
+    added: list[dict] = []
+    warnings: list[str] = []
+    engine = None
+    mocked = False
+    model = None
+    for i in targets:
+        clip = clips[i]
+        src = str(clip.get("path") or "").strip()
+        if not src or not os.path.isfile(src):
+            warnings.append(f"클립 {i} 파일을 찾지 못해 건너뛰었습니다: {src or '(경로 없음)'}")
+            continue
+        try:
+            res = AI.transcribe(src, language,
+                                model=str(args.get("model")) if args.get("model") else None)
+        except AI.AIUnavailable as exc:
+            raise ToolError(str(exc), {k: (exc.status or {}).get(k) for k in
+                                       ("installed", "engine", "hint", "installCommand")}) from exc
+        engine = res.get("engine") or engine
+        mocked = bool(res.get("mocked")) or mocked
+        model = res.get("model") or model
+        cs = _num(clip.get("start"), 0.0)
+        ce = _num(clip.get("end"), 0.0)
+        speed = _num(clip.get("speed"), 1.0, 0.25, 4.0)
+        for seg in res.get("segments") or []:
+            s = max(float(seg.get("start") or 0.0), cs)
+            e = min(float(seg.get("end") or 0.0), ce)
+            if e - s < 0.12:
+                continue
+            out_s = round(starts[i] + (s - cs) / speed, 3)
+            out_e = round(starts[i] + (e - cs) / speed, 3)
+            if total > 0:
+                out_e = min(out_e, total)
+            if out_e - out_s < 0.1:
+                continue
+            text = str(seg.get("text") or "").strip()[:SUBTITLE_MAX_CHARS]
+            if not text:
+                continue
+            sub = {
+                "id": "sub_" + uuid.uuid4().hex[:8],
+                "start": out_s, "end": out_e, "text": text,
+                "position": "bottom", "x": 0.5, "y": 0.82,
+                "fontSize": 64, "color": "#FFFFFF", "bold": True,
+                "background": "box", "bgColor": "#000000", "bgOpacity": 0.55,
+                "anim": "pop",
+            }
+            project["subtitles"].append(sub)
+            added.append(sub)
+
+    if args.get("overwrite"):
+        keep = [s for s in project["subtitles"] if s not in added]
+        project["subtitles"] = keep + added
+
+    _write_project(project, path)
+    return {"ok": True, "added": len(added), "subtitleCount": len(project["subtitles"]),
+            "engine": engine, "mocked": mocked, "model": model,
+            "language": language, "duration": total,
+            "subtitles": [{"start": s["start"], "end": s["end"], "text": s["text"]}
+                          for s in added],
+            "warnings": warnings}
+
+
+# 툴 16 — remove_background
+def tool_remove_background(args: dict) -> dict:
+    project, path = _read_project(_arg(args, "project_path"))
+    clips, index, clip = _clip_arg(project, args)
+    mode = str(args.get("bg_mode") or "blur").strip().lower()
+    if mode not in BG_MODES:
+        raise ToolError(f"bg_mode 는 {', '.join(BG_MODES)} 중 하나여야 합니다 (받은 값: {mode!r}).")
+    color = _hex(args.get("color"), "#101014")
+    feather = round(_num(args.get("feather"), 0.35, 0.0, 1.0), 3)
+    cfg = {"enabled": mode != "original", "mode": mode, "color": color,
+           "feather": feather, "maskPath": ""}
+    clip["bgRemove"] = cfg
+    warnings: list[str] = []
+    mask = None
+    if cfg["enabled"]:
+        src = str(clip.get("path") or "").strip()
+        status = AI.bg_status()
+        if not src or not os.path.isfile(src):
+            warnings.append("클립 파일 경로가 없어 누끼 마스크를 만들지 못했습니다 (렌더 시 원본 배경).")
+        elif not status.get("available"):
+            warnings.append(status.get("hint") or "rembg 가 없습니다.")
+        else:
+            try:
+                out = os.path.splitext(src)[0] + ".matte.mp4"
+                mask = AI.make_matte(src, out, fps=_num(args.get("mask_fps"), 10.0, 2.0, 30.0))
+                cfg["maskPath"] = mask["out"]
+            except (AI.AIUnavailable, RuntimeError, OSError) as exc:
+                warnings.append(f"누끼 마스크 생성 실패 — 원본 배경으로 렌더합니다: {exc}")
+    _write_project(project, path)
+    status = AI.bg_status()
+    return {"ok": True, "clip_index": index, "bgRemove": cfg,
+            "engine": status.get("engine"), "installed": status.get("installed"),
+            "mask": mask, "duration": _timeline_total(project),
+            "warnings": warnings}
 
 
 # ---------------------------------------------------------------------------
@@ -938,6 +1278,167 @@ TOOLS: list[dict] = [
         },
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
     },
+    {
+        "name": "add_sfx",
+        "title": "효과음 추가",
+        "description": ("결과 타임라인의 track_start 초에 내장 효과음(12종)을 넣습니다. "
+                        "외부 파일이 필요 없고 웹 프리뷰와 FFmpeg 렌더가 같은 소리를 냅니다."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string", "description": "project.json 경로"},
+                "sfx_id": {"type": "string", "enum": list(SFX_IDS),
+                           "description": "효과음 종류 (whoosh·pop·click·dingdong·boing·dun·glitch·sparkle·ring·thud·swish·notify)"},
+                "track_start": {"type": "number", "minimum": 0,
+                                "description": "타임라인에서 소리가 시작할 초"},
+                "volume": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.8,
+                           "description": "볼륨 (0~1)"},
+                "duration": {"type": ["number", "null"], "default": None,
+                             "description": "길이(초) — 기본은 그 효과음의 최대 길이"},
+            },
+            "required": ["project_path", "sfx_id", "track_start"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    },
+    {
+        "name": "set_effect",
+        "title": "비주얼 이펙트 설정",
+        "description": ("클립에 비주얼 이펙트(비네트·블러·글리치·그레인·흔들림·레트로·거울)와 "
+                        "강도를 지정합니다. 웹 프리뷰와 FFmpeg 렌더가 같은 이펙트를 씁니다."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string", "description": "project.json 경로"},
+                "clip_index": {"type": "integer", "minimum": 0, "description": "클립 번호 (0부터)"},
+                "effect": {"type": "string", "enum": list(VISUAL_EFFECTS),
+                           "description": "이펙트 종류 (none 이면 해제)"},
+                "intensity": {"type": "number", "minimum": 0, "maximum": 2, "default": 0.7,
+                              "description": "강도 (0~2, 1 = 기본)"},
+            },
+            "required": ["project_path", "clip_index", "effect"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+    },
+    {
+        "name": "add_pip",
+        "title": "PIP 오버레이 추가",
+        "description": ("영상·사진을 화면 위 작은 창(PIP)으로 얹습니다. x·y 는 화면 중심 비율(0~1), "
+                        "scale 은 화면 가로 대비 폭, track_start/duration 은 타임라인 시각(초)입니다."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string", "description": "project.json 경로"},
+                "media_path": {"type": "string", "description": "PIP 로 쓸 영상/사진 경로"},
+                "track_start": {"type": "number", "minimum": 0, "default": 0,
+                                "description": "타임라인 시작 초"},
+                "duration": {"type": "number", "minimum": PIP_MIN, "maximum": PIP_MAX, "default": 3.0,
+                             "description": "표시 길이(초)"},
+                "x": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.5,
+                      "description": "가로 중심 (0 왼쪽 ~ 1 오른쪽)"},
+                "y": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.5,
+                      "description": "세로 중심 (0 위 ~ 1 아래)"},
+                "scale": {"type": "number", "minimum": 0.05, "maximum": 1.5, "default": 0.35,
+                          "description": "화면 가로 대비 폭 (0.35 = 35%)"},
+                "opacity": {"type": "number", "minimum": 0, "maximum": 1, "default": 1.0,
+                            "description": "불투명도"},
+            },
+            "required": ["project_path", "media_path"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    },
+    {
+        "name": "set_subtitle_animation",
+        "title": "자막 애니메이션 설정",
+        "description": ("자막에 등장 애니메이션을 지정합니다 (none·fade·pop·slideUp·typewriter). "
+                        "프리뷰(Canvas)와 FFmpeg(ASS)가 같은 곡선으로 움직입니다."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string", "description": "project.json 경로"},
+                "sub_index": {"type": "integer", "minimum": 0, "description": "자막 번호 (0부터)"},
+                "animation": {"type": "string", "enum": list(SUB_ANIMS), "default": "pop",
+                              "description": "애니메이션 종류"},
+            },
+            "required": ["project_path", "sub_index"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+    },
+    {
+        "name": "set_chromakey",
+        "title": "크로마키 설정",
+        "description": ("클립의 키 색(기본 초록)을 투명하게 만듭니다. similarity 는 색 허용 범위, "
+                        "blend 는 경계 부드러움입니다 (웹 픽셀 키잉 = FFmpeg chromakey)."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string", "description": "project.json 경로"},
+                "clip_index": {"type": "integer", "minimum": 0, "description": "클립 번호 (0부터)"},
+                "color": {"type": "string", "pattern": "^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$",
+                          "default": "#00FF00", "description": "키 색"},
+                "similarity": {"type": "number", "minimum": 0.01, "maximum": 1, "default": 0.3,
+                               "description": "색 유사도 허용치"},
+                "blend": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.1,
+                          "description": "경계 부드러움"},
+                "enabled": {"type": "boolean", "default": True, "description": "크로마키 사용"},
+            },
+            "required": ["project_path", "clip_index"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+    },
+    {
+        "name": "auto_captions",
+        "title": "AI 자동 자막",
+        "description": ("클립의 소리를 STT(faster-whisper/whisper)로 받아 타임코드 자막을 만듭니다. "
+                        "클립 원본 구간을 결과 타임라인 시각으로 환산해 자막을 넣습니다. "
+                        "STT 가 없으면 설치 명령과 함께 isError 로 알립니다."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string", "description": "project.json 경로"},
+                "language": {"type": "string", "enum": ["auto", "ko", "en"], "default": "ko",
+                             "description": "자막 언어 (auto = 자동 감지)"},
+                "clip_index": {"type": ["integer", "null"], "default": None,
+                               "description": "이 클립만 받아쓰기 (기본: 전체 클립)"},
+                "model": {"type": ["string", "null"], "default": None,
+                          "description": "whisper 모델 이름 (기본 base)"},
+                "overwrite": {"type": "boolean", "default": False,
+                              "description": "true 면 이번에 만든 자막만 남깁니다"},
+            },
+            "required": ["project_path"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    },
+    {
+        "name": "remove_background",
+        "title": "AI 누끼(배경 제거)",
+        "description": ("클립에 AI 배경 제거를 켜고 배경 모드(원본·단색·블러)를 정합니다. "
+                        "rembg 가 설치돼 있으면 전경 마스크를 만들어 영상 옆에 캐시하고, "
+                        "없으면 설정만 저장한 뒤 설치 안내를 warnings 로 돌려줍니다."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string", "description": "project.json 경로"},
+                "clip_index": {"type": "integer", "minimum": 0, "description": "클립 번호 (0부터)"},
+                "bg_mode": {"type": "string", "enum": list(BG_MODES), "default": "blur",
+                            "description": "배경 처리 (original = 누끼 끔, solid = 단색, blur = 흐리게)"},
+                "color": {"type": "string", "pattern": "^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$",
+                          "default": "#101014", "description": "단색 배경 색 (bg_mode=solid)"},
+                "feather": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.35,
+                            "description": "배경 블러/경계 강도"},
+                "mask_fps": {"type": "number", "minimum": 2, "maximum": 30, "default": 10,
+                             "description": "마스크 생성 프레임레이트"},
+            },
+            "required": ["project_path", "clip_index"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+    },
 ]
 
 TOOL_MAP = {
@@ -950,13 +1451,22 @@ TOOL_MAP = {
     "set_bgm": tool_set_bgm,
     "render_video": tool_render_video,
     "extract_audio": tool_extract_audio,
+    "add_sfx": tool_add_sfx,
+    "set_effect": tool_set_effect,
+    "add_pip": tool_add_pip,
+    "set_subtitle_animation": tool_set_subtitle_animation,
+    "set_chromakey": tool_set_chromakey,
+    "auto_captions": tool_auto_captions,
+    "remove_background": tool_remove_background,
 }
 
 INSTRUCTIONS = (
     "XynxWebEditor 는 세로 쇼츠(9:16) 중심의 멀티클립 영상 편집기다. "
-    "project.json(v2)은 클립 배열·전환·자막·BGM 을 담고, render.py 가 FFmpeg 로 MP4 를 만든다. "
-    "일반 흐름: inspect_media → create_project → add_clip(반복) → set_transition / add_subtitle / set_bgm "
-    "→ render_video. 렌더 전에 get_project 로 총 길이와 클립 순서를 확인하면 좋다. "
+    "project.json(v3)은 클립·전환·자막·BGM·PIP·효과음을 담고, render.py 가 FFmpeg 로 MP4 를 만든다. "
+    "일반 흐름: inspect_media → create_project → add_clip(반복) → set_transition / set_effect / "
+    "set_chromakey / add_pip / add_sfx / add_subtitle / set_subtitle_animation / set_bgm → render_video. "
+    "AI 기능: auto_captions(음성 → 자막), remove_background(누끼) — 선택 패키지가 없으면 설치 안내를 돌려준다. "
+    "렌더 전에 get_project 로 총 길이와 클립 순서를 확인하면 좋다. "
     "자막 start/end 는 클립이 아니라 결과 타임라인 시간(초)이다."
 )
 
@@ -1040,7 +1550,8 @@ def handle_message(msg: dict, emit=None) -> dict | None:
                 payload = fn(arguments)
             return _result(mid, _tool_result(payload, False))
         except ToolError as exc:
-            return _result(mid, _tool_result({"ok": False, "error": str(exc)}, True))
+            return _result(mid, _tool_result(
+                {"ok": False, "error": str(exc), **(exc.payload or {})}, True))
         except R.RenderError as exc:
             return _result(mid, _tool_result({"ok": False, "error": str(exc)}, True))
         except (OSError, subprocess.SubprocessError) as exc:

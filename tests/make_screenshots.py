@@ -4,7 +4,9 @@
 
 사용:
   python3 tests/make_screenshots.py
-결과: screenshots/01…12-*.png
+결과: screenshots/01…21 + 22~24 (AI 자동 자막 · AI 누끼 시트)
+      AI 누끼 시연용 인물 사진(tests/media/person.jpg)은 없으면 받아 오고,
+      네트워크가 없으면 기존 테스트 사진으로 대체한다.
 """
 from __future__ import annotations
 
@@ -28,6 +30,9 @@ CLIP_L = os.path.join(MEDIA, "clip_landscape.mp4")
 CLIP_P = os.path.join(MEDIA, "clip_portrait.mp4")
 PHOTO = os.path.join(MEDIA, "photo_portrait.png")
 BGM = os.path.join(MEDIA, "bgm_loop.m4a")
+PERSON = os.path.join(MEDIA, "person.jpg")
+PERSON_URL = ("https://images.pexels.com/photos/415829/pexels-photo-415829.jpeg"
+              "?auto=compress&cs=tinysrgb&w=900")
 STATIC_PORT = 8131
 RENDER_PORT = 4789
 
@@ -59,6 +64,14 @@ def make_media():
                  "-af", "volume=6,tremolo=f=2:d=0.85", "-c:a", "aac", "-b:a", "128k", BGM])
     for j in jobs:
         subprocess.run(j, check=True, capture_output=True)
+    # AI 누끼 시연용 인물 사진 (Pexels 무료 라이선스) — 실패해도 스크린샷은 계속
+    if not os.path.isfile(PERSON):
+        try:
+            req = urllib.request.Request(PERSON_URL, headers={"User-Agent": "xynx-shots/1.0"})
+            with urllib.request.urlopen(req, timeout=20) as r, open(PERSON, "wb") as fh:
+                fh.write(r.read())
+        except Exception as exc:  # noqa: BLE001
+            print("  (인물 사진 생략:", exc, ")")
 
 
 def main() -> int:
@@ -77,9 +90,11 @@ def main() -> int:
 
     cache = tempfile.mkdtemp(prefix="xynx_shot_cache_")
     log = open(os.path.join(tempfile.gettempdir(), "xynx_shot_server.log"), "w")
+    server_env = dict(os.environ)
+    server_env["XYNX_AI_MOCK"] = "1"      # 자동 자막 데모는 모델 없이 결정론적으로
     server = subprocess.Popen([sys.executable, os.path.join(ROOT, "local", "server.py"),
                                "--port", str(RENDER_PORT), "--cache-dir", cache],
-                              stdout=log, stderr=subprocess.STDOUT)
+                              env=server_env, stdout=log, stderr=subprocess.STDOUT)
     for _ in range(60):
         try:
             urllib.request.urlopen(f"http://127.0.0.1:{RENDER_PORT}/health", timeout=4).read()
@@ -260,6 +275,17 @@ def main() -> int:
             shot(page, "20-자막-애니메이션.png")
             page.evaluate("SE.ui.closeSheet()")
 
+            # ── 2차 AI 확장: 자동 자막 시트 ─────────────────────────
+            page.evaluate("() => { const w = document.getElementById('toastWrap'); if (w) w.innerHTML = ''; }")
+            page.evaluate("""() => {
+              const s = window.__shorts.project.subtitles[0];
+              window.__shorts.player.seek(s.start + 0.6);
+              SE.ui.openSubSheet(s.id, 'ai-captions');
+            }""")
+            page.wait_for_timeout(800)
+            shot(page, "22-AI자동자막.png")
+            page.evaluate("SE.ui.closeSheet()")
+
             page.set_viewport_size({"width": 390, "height": 844})
             page.wait_for_timeout(700)
             page.evaluate("window.__shorts.player.seek(2.2)")
@@ -273,6 +299,41 @@ def main() -> int:
             os.makedirs(os.path.join(ROOT, "tests", "out"), exist_ok=True)
             with open(os.path.join(ROOT, "tests", "out", "shot-project.json"), "w", encoding="utf-8") as fh:
                 fh.write(project_json)
+
+            # ── 2차 AI 확장: 누끼 시트 (인물 사진) ────────────────────
+            person = PERSON if os.path.isfile(PERSON) else PHOTO
+            page.evaluate("async () => { await SE.ui.clearSavedState({}); }")
+            page.wait_for_timeout(400)
+            page.set_input_files("#fileMedia", [person])
+            page.wait_for_function("window.__shorts.project.clips.length === 1", timeout=30000)
+            page.wait_for_timeout(1200)
+            page.evaluate("""() => {
+              const c = window.__shorts.project.clips[0];
+              c.end = Math.max(3, c.end || 3);
+              c.bgRemove = SE.state.normalizeBgRemove({ enabled: true, mode: 'blur', color: '#0f131b', feather: 0.45 });
+              SE.ui.select('clip', c.id);
+              SE.ui.commit();
+            }""")
+            try:
+                page.wait_for_function("() => ['ready','unavailable'].includes(SE.segment.status())", timeout=25000)
+                page.evaluate("document.getElementById('safeZone').checked = false")
+                page.evaluate("window.__shorts.player.seek(0.0)")
+                page.evaluate("SE.ui.drawPreview()")
+                page.wait_for_timeout(1200)
+                page.evaluate("SE.ui.drawPreview()")
+                page.wait_for_timeout(800)
+            except Exception as exc:  # noqa: BLE001
+                print("  (누끼 마스크 대기 생략:", str(exc)[:80], ")")
+            page.evaluate("() => { const w = document.getElementById('toastWrap'); if (w) w.innerHTML = ''; }")
+            shot(page, "23-AI누끼-미리보기.png")
+            page.evaluate("() => { const c = window.__shorts.project.clips[0]; SE.ui.openClipSheet(c.id, 'bgremove'); }")
+            page.wait_for_timeout(700)
+            page.evaluate("() => { const w = document.getElementById('toastWrap'); if (w) w.innerHTML = ''; }")
+            shot(page, "24-AI누끼-클립시트.png")
+            page.evaluate("SE.ui.closeSheet()")
+            page.evaluate("document.getElementById('safeZone').checked = true")
+            page.evaluate("SE.ui.drawPreview()")
+            page.wait_for_timeout(300)
             browser.close()
     finally:
         server.terminate()

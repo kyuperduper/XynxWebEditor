@@ -4,7 +4,7 @@
 
 검증 항목
   1.  stdio initialize(프로토콜 협상) · notifications/initialized · ping
-  2.  tools/list — 툴 9종의 이름·입력 스키마
+  2.  tools/list — 툴 16종의 이름·입력 스키마
   3.  inspect_media — 영상/사진/오디오 메타데이터
   4.  create_project — v2 project.json 생성
   5.  add_clip ×2 (영상 트림 + 사진) · color_preset · zoom/pan
@@ -12,7 +12,11 @@
   7.  get_project — 타임라인 요약(클립/자막/BGM/총 길이)
   8.  render_video — 실제 MP4(1080×1920 · 길이 · 오디오) 검증
   9.  extract_audio — 실제 M4A 추출 검증
-  10. 오류 처리 — 중복 create_project · 마지막 클립 전환 · 오디오 클립 · 없는 툴
+  10. 2차 확장 — add_sfx · set_effect · add_pip · set_subtitle_animation ·
+      set_chromakey · auto_captions(mock) · remove_background(mock) · 통합 렌더
+  11. AI 미설치 경로 — XYNX_AI_DISABLE=1 에서 auto_captions 가 설치 안내를 돌려주는가
+  12. 오류 처리 — 중복 create_project · 마지막 클립 전환 · 오디오 클립 · 없는 툴
+  13. POST /mcp + /auto-captions · /remove-bg (server.py)
   11. POST /mcp — initialize · tools/list · tools/call · 알림(202) · 파싱 오류(400)
   12. CORS 프리플라이트 · GET /mcp 405
 
@@ -41,6 +45,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOCAL = os.path.join(ROOT, "local")
 MEDIA = os.path.join(ROOT, "tests", "media")
 CLIP_P = os.path.join(MEDIA, "clip_portrait.mp4")
+GREEN = os.path.join(MEDIA, "clip_green.mp4")
 PHOTO = os.path.join(MEDIA, "photo_portrait.png")
 BGM = os.path.join(MEDIA, "bgm_loop.m4a")
 
@@ -71,6 +76,17 @@ def ffmpeg_bin() -> str:
     return imageio_ffmpeg.get_ffmpeg_exe()
 
 
+def frame_px(video: str, t: float, x: int, y: int, tag: str) -> tuple:
+    """영상의 t초 프레임에서 (x,y) 픽셀 RGB (PIL 필요)."""
+    out = os.path.join(tempfile.gettempdir(), f"xynx-px-{tag}.png")
+    subprocess.run([ffmpeg_bin(), "-hide_banner", "-y", "-ss", f"{t:.3f}", "-i", video,
+                    "-frames:v", "1", out], capture_output=True)
+    from PIL import Image
+    im = Image.open(out).convert("RGB")
+    w, h = im.size
+    return im.getpixel((max(0, min(w - 1, x)), max(0, min(h - 1, y))))
+
+
 def probe(path: str) -> dict:
     out = subprocess.run([ffmpeg_bin(), "-hide_banner", "-i", path],
                          capture_output=True, text=True).stderr
@@ -91,11 +107,13 @@ def probe(path: str) -> dict:
 # ---------------------------------------------------------------------------
 
 class MCPStdio:
-    def __init__(self) -> None:
+    def __init__(self, env_extra: dict | None = None) -> None:
+        env = dict(os.environ)
+        env.update(env_extra or {})
         self.proc = subprocess.Popen(
             [sys.executable, os.path.join(LOCAL, "mcp_server.py")],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", bufsize=1, cwd=ROOT)
+            text=True, encoding="utf-8", bufsize=1, cwd=ROOT, env=env)
         self.inbox: "queue.Queue[dict | None]" = queue.Queue()
         self.notes: list[dict] = []
         self.stderr: list[str] = []
@@ -201,6 +219,18 @@ def http_post(url: str, payload, timeout: float = 600):
         return exc.code, dict(exc.headers), parsed
 
 
+def http_post_raw(url: str, payload, timeout: float = 300):
+    """(status, headers, body bytes) — PNG 같은 바이너리 응답용"""
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method="POST",
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, dict(resp.headers), resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, dict(exc.headers), exc.read()
+
+
 def free_port() -> int:
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
@@ -215,7 +245,7 @@ def free_port() -> int:
 
 def run_stdio(tmp: str) -> dict:
     print("\n[1] stdio MCP — initialize → tools/list")
-    cli = MCPStdio()
+    cli = MCPStdio({"XYNX_AI_MOCK": "1"})
     info: dict = {}
     try:
         init = cli.request("initialize", {
@@ -240,8 +270,10 @@ def run_stdio(tmp: str) -> dict:
         tools = (listing.get("result") or {}).get("tools") or []
         names = [t.get("name") for t in tools]
         expected = ["inspect_media", "create_project", "get_project", "add_clip", "set_transition",
-                    "add_subtitle", "set_bgm", "render_video", "extract_audio"]
-        check("tools/list 9종", len(tools) == 9 and names == expected, ", ".join(map(str, names)))
+                    "add_subtitle", "set_bgm", "render_video", "extract_audio",
+                    "add_sfx", "set_effect", "add_pip", "set_subtitle_animation",
+                    "set_chromakey", "auto_captions", "remove_background"]
+        check("tools/list 16종", len(tools) == 16 and names == expected, ", ".join(map(str, names)))
         check("모든 툴에 description", all(str(t.get("description") or "").strip() for t in tools))
         check("모든 툴 inputSchema object", all(
             (t.get("inputSchema") or {}).get("type") == "object" for t in tools))
@@ -261,6 +293,28 @@ def run_stdio(tmp: str) -> dict:
         check("extract_audio format enum", set((((by_name.get("extract_audio") or {}).get("inputSchema") or {})
                                                 .get("properties") or {}).get("format", {}).get("enum") or [])
               == {"m4a", "mp3", "wav"})
+        sfx_schema = (by_name.get("add_sfx") or {}).get("inputSchema") or {}
+        check("add_sfx 스키마", set(sfx_schema.get("required") or []) == {"project_path", "sfx_id", "track_start"}
+              and len((sfx_schema.get("properties") or {}).get("sfx_id", {}).get("enum") or []) == 12)
+        eff_schema = (by_name.get("set_effect") or {}).get("inputSchema") or {}
+        check("set_effect 스키마", set((eff_schema.get("properties") or {}).get("effect", {}).get("enum") or [])
+              == {"none", "vignette", "blur", "glitch", "grain", "shake", "retro", "mirror"})
+        pip_schema = (by_name.get("add_pip") or {}).get("inputSchema") or {}
+        check("add_pip 스키마", all(k in (pip_schema.get("properties") or {}) for k in
+                                  ("project_path", "media_path", "track_start", "duration", "x", "y", "scale", "opacity")))
+        anim_schema = (by_name.get("set_subtitle_animation") or {}).get("inputSchema") or {}
+        check("set_subtitle_animation 스키마", set(((anim_schema.get("properties") or {})
+                                                   .get("animation", {})).get("enum") or [])
+              == {"none", "fade", "pop", "slideUp", "typewriter"})
+        chroma_schema = (by_name.get("set_chromakey") or {}).get("inputSchema") or {}
+        check("set_chromakey 스키마", all(k in (chroma_schema.get("properties") or {}) for k in
+                                         ("color", "similarity", "blend")))
+        bg_schema = (by_name.get("remove_background") or {}).get("inputSchema") or {}
+        check("remove_background 스키마", set(((bg_schema.get("properties") or {})
+                                              .get("bg_mode", {})).get("enum") or []) == {"original", "solid", "blur"})
+        cap_schema = (by_name.get("auto_captions") or {}).get("inputSchema") or {}
+        check("auto_captions 스키마", set(((cap_schema.get("properties") or {})
+                                          .get("language", {})).get("enum") or []) == {"auto", "ko", "en"})
         check("알림 처리 후에도 서버 응답", isinstance(pong.get("result"), dict))
         info["tools"] = names
 
@@ -287,13 +341,14 @@ def run_stdio(tmp: str) -> dict:
         check("create_project", created["payload"].get("ok") is True and os.path.isfile(project_path),
               str(created["payload"].get("error", "")))
         on_disk = json.load(open(project_path, encoding="utf-8"))
-        check("v2 스키마 필드", on_disk.get("app") == "shorts-editor" and on_disk.get("version") == 2
+        check("v3 스키마 필드", on_disk.get("app") == "shorts-editor" and on_disk.get("version") == 3
               and on_disk.get("aspect") == "9:16"
               and (on_disk.get("output") or {}).get("width") == 1080
               and (on_disk.get("output") or {}).get("height") == 1920
               and (on_disk.get("output") or {}).get("fps") == 30,
               json.dumps(on_disk.get("output")))
-        check("빈 클립/자막 배열", on_disk.get("clips") == [] and on_disk.get("subtitles") == []
+        check("빈 클립/자막/PIP/효과음 배열", on_disk.get("clips") == [] and on_disk.get("subtitles") == []
+              and on_disk.get("pips") == [] and on_disk.get("sfx") == []
               and isinstance(on_disk.get("bgm"), dict))
         empty = cli.call("get_project", {"project_path": project_path}, timeout=60)["payload"]
         check("get_project 초기", empty.get("clipCount") == 0 and empty.get("duration") == 0)
@@ -382,7 +437,105 @@ def run_stdio(tmp: str) -> dict:
               and probe(out_m4a).get("audio") is True,
               f"{probe(out_m4a) if os.path.isfile(out_m4a) else {}}")
 
-        print("\n[6] 오류 처리")
+        print("\n[6] 2차 확장 — SFX · 이펙트 · PIP · 자막 애니메이션 · 크로마키 · AI 자막 · 누끼")
+        ext_path = os.path.join(tmp, "mcp-ext.json")
+        ext = cli.call("create_project", {"project_path": ext_path, "aspect": "9:16"}, timeout=60)["payload"]
+        check("확장 프로젝트 생성 (v3)", ext.get("ok") is True and ext.get("clips") == 0)
+        e1 = cli.call("add_clip", {"project_path": ext_path, "media_path": CLIP_P,
+                                   "src_end": 2.0}, timeout=120)["payload"]
+        e2 = cli.call("add_clip", {"project_path": ext_path, "media_path": GREEN,
+                                   "src_end": 1.5}, timeout=120)["payload"]
+        check("확장 클립 2개", e1.get("clipCount") == 1 and e2.get("clipCount") == 2)
+
+        eff = cli.call("set_effect", {"project_path": ext_path, "clip_index": 0,
+                                      "effect": "vignette", "intensity": 0.8}, timeout=60)["payload"]
+        check("set_effect 적용", (eff.get("visual") or {}).get("effect") == "vignette"
+              and abs((eff.get("visual") or {}).get("intensity", 0) - 0.8) < 0.01, str(eff.get("visual")))
+        bad_eff = cli.call("set_effect", {"project_path": ext_path, "clip_index": 0, "effect": "nope"}, timeout=60)
+        check("set_effect 잘못된 값 거부", bad_eff["isError"] is True)
+
+        chroma = cli.call("set_chromakey", {"project_path": ext_path, "clip_index": 1,
+                                            "color": "#00FF00", "similarity": 0.35, "blend": 0.1},
+                          timeout=60)["payload"]
+        check("set_chromakey 적용", (chroma.get("chroma") or {}).get("enabled") is True
+              and (chroma.get("chroma") or {}).get("color") == "#00FF00", str(chroma.get("chroma")))
+
+        sfx = cli.call("add_sfx", {"project_path": ext_path, "sfx_id": "whoosh",
+                                   "track_start": 0.6, "volume": 0.9}, timeout=60)["payload"]
+        check("add_sfx 적용", (sfx.get("sfx") or {}).get("kind") == "whoosh"
+              and abs((sfx.get("sfx") or {}).get("start", 0) - 0.6) < 0.01, str(sfx.get("sfx")))
+        bad_sfx = cli.call("add_sfx", {"project_path": ext_path, "sfx_id": "nope", "track_start": 0}, timeout=60)
+        check("add_sfx 잘못된 종류 거부", bad_sfx["isError"] is True)
+
+        pip = cli.call("add_pip", {"project_path": ext_path, "media_path": PHOTO,
+                                   "track_start": 0.3, "duration": 2.4, "x": 0.74, "y": 0.26,
+                                   "scale": 0.32, "opacity": 0.95}, timeout=120)["payload"]
+        check("add_pip 적용", (pip.get("pip") or {}).get("name") == os.path.basename(PHOTO)
+              and abs((pip.get("pip") or {}).get("scale", 0) - 0.32) < 0.01, str(pip.get("pip")))
+
+        sub = cli.call("add_subtitle", {"project_path": ext_path, "text": "2차 확장 자막",
+                                        "start": 0.4, "end": 2.0}, timeout=60)["payload"]
+        sub_idx = sub.get("subtitleCount", 1) - 1
+        anim = cli.call("set_subtitle_animation", {"project_path": ext_path, "sub_index": sub_idx,
+                                                   "animation": "pop"}, timeout=60)["payload"]
+        check("set_subtitle_animation 적용", anim.get("animation") == "pop")
+        bad_anim = cli.call("set_subtitle_animation", {"project_path": ext_path, "sub_index": 0,
+                                                       "animation": "nope"}, timeout=60)
+        check("set_subtitle_animation 잘못된 값 거부", bad_anim["isError"] is True)
+
+        caps = cli.call("auto_captions", {"project_path": ext_path, "language": "ko"}, timeout=300)["payload"]
+        check("auto_captions (mock) 자막 생성", caps.get("ok") is True and int(caps.get("added") or 0) > 0
+              and caps.get("engine") == "mock", f"added={caps.get('added')} engine={caps.get('engine')}")
+        caps_start = (caps.get("subtitles") or [{}])[0].get("start", 0)
+        check("자동 자막 타임코드(타임라인 기준)", 0.0 <= caps_start < 2.0, str(caps_start))
+
+        bg = cli.call("remove_background", {"project_path": ext_path, "clip_index": 0,
+                                            "bg_mode": "solid", "color": "#223344"}, timeout=300)["payload"]
+        mask_path = (bg.get("bgRemove") or {}).get("maskPath") or ""
+        check("remove_background 설정 + 마스크 생성", (bg.get("bgRemove") or {}).get("enabled") is True
+              and os.path.isfile(mask_path), f"mask={mask_path} warnings={bg.get('warnings')}")
+        bad_bg = cli.call("remove_background", {"project_path": ext_path, "clip_index": 0,
+                                                "bg_mode": "nope"}, timeout=60)
+        check("remove_background 잘못된 모드 거부", bad_bg["isError"] is True)
+
+        summary_ext = cli.call("get_project", {"project_path": ext_path}, timeout=60)["payload"]
+        check("get_project 확장 요약", summary_ext.get("pipCount") == 1 and summary_ext.get("sfxCount") == 1
+              and (summary_ext.get("clips") or [{}])[0].get("visual", {}).get("effect") == "vignette",
+              f"pips={summary_ext.get('pipCount')} sfx={summary_ext.get('sfxCount')}")
+
+        out_ext = os.path.join(tmp, "mcp-ext-render.mp4")
+        r_ext = cli.call("render_video", {"project_path": ext_path, "output_mp4": out_ext}, timeout=900)["payload"]
+        check("확장 렌더 ok", r_ext.get("ok") is True and os.path.isfile(out_ext),
+              str(r_ext.get("error", ""))[:300])
+        check("확장 렌더 메타", r_ext.get("pips") == 1 and r_ext.get("sfx") == 1
+              and r_ext.get("bgRemoval") == 1 and int(r_ext.get("subtitles") or 0) >= 2,
+              f"pips={r_ext.get('pips')} sfx={r_ext.get('sfx')} bg={r_ext.get('bgRemoval')} subs={r_ext.get('subtitles')}")
+        check("확장 렌더 경고 없음", not (r_ext.get("warnings") or []), " / ".join(r_ext.get("warnings") or []))
+        if os.path.isfile(out_ext):
+            corner = frame_px(out_ext, 0.8, 40, 40, "ext-corner")
+            check("누끼: 클립 배경이 단색(#223344)으로", all(abs(corner[i] - v) < 26 for i, v in enumerate((0x22, 0x33, 0x44))),
+                  str(corner))
+
+        print("\n[7] AI 미설치 경로 (XYNX_AI_DISABLE=1)")
+        cli2 = MCPStdio({"XYNX_AI_DISABLE": "1"})
+        try:
+            cli2.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                        "clientInfo": {"name": "xynx-test", "version": "1"}}, timeout=60)
+            missing_caps = cli2.call("auto_captions", {"project_path": ext_path, "language": "ko"}, timeout=120)
+            hint = str(missing_caps["payload"].get("hint") or "") + str(missing_caps["payload"].get("error") or "")
+            check("auto_captions 미설치 → isError", missing_caps["isError"] is True,
+                  str(missing_caps["payload"])[:160])
+            check("설치 명령 안내 포함", "faster-whisper" in hint or "pip install" in hint, hint[:160])
+            bg2 = cli2.call("remove_background", {"project_path": ext_path, "clip_index": 1,
+                                                  "bg_mode": "blur"}, timeout=120)
+            check("remove_background 미설치 → 설정 저장 + 경고",
+                  bg2["isError"] is False and (bg2["payload"].get("bgRemove") or {}).get("enabled") is True
+                  and bool(bg2["payload"].get("warnings")),
+                  str(bg2["payload"].get("warnings"))[:200])
+        finally:
+            cli2.close()
+
+        print("\n[8] 오류 처리")
         duplicate = cli.call("create_project", {"project_path": project_path}, timeout=60)
         check("기존 파일 덮어쓰지 않음", duplicate["isError"] is True
               and "이미 파일이" in str(duplicate["payload"].get("error")), str(duplicate["payload"].get("error"))[:120])
@@ -413,10 +566,11 @@ def run_stdio(tmp: str) -> dict:
 
 
 def run_http() -> dict:
-    print("\n[7] HTTP POST /mcp — server.py")
+    print("\n[9] HTTP POST /mcp · AI 엔드포인트 — server.py")
     sys.path.insert(0, LOCAL)
     import server as engine  # noqa: E402
 
+    os.environ["XYNX_AI_MOCK"] = "1"
     port = free_port()
     cache = tempfile.mkdtemp(prefix="xynx-mcp-cache-")
     httpd = engine.build_server("127.0.0.1", port, cache_dir=cache)
@@ -429,7 +583,12 @@ def run_http() -> dict:
         mcp_feat = (health.get("features") or {}).get("mcp") or {}
         check("/health 에 mcp 기능 노출", mcp_feat.get("path") == "/mcp"
               and mcp_feat.get("server") == "xynx-web-editor"
-              and len(mcp_feat.get("tools") or []) == 9, json.dumps(mcp_feat, ensure_ascii=False)[:160])
+              and len(mcp_feat.get("tools") or []) == 16, json.dumps(mcp_feat, ensure_ascii=False)[:160])
+        feats = health.get("features") or {}
+        check("/health AI 기능 노출", (feats.get("autoCaptions") or {}).get("engine") == "mock"
+              and (feats.get("backgroundRemoval") or {}).get("engine") == "mock",
+              json.dumps({"stt": feats.get("autoCaptions"), "bg": feats.get("backgroundRemoval")},
+                         ensure_ascii=False)[:200])
 
         status, headers, body = http_post(base + "/mcp", {
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -449,7 +608,7 @@ def run_http() -> dict:
 
         status, _h, body = http_post(base + "/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         names = [t.get("name") for t in ((body or {}).get("result") or {}).get("tools") or []]
-        check("POST /mcp tools/list 9종", status == 200 and len(names) == 9, ", ".join(map(str, names)))
+        check("POST /mcp tools/list 16종", status == 200 and len(names) == 16, ", ".join(map(str, names)))
 
         status, _h, body = http_post(base + "/mcp", {
             "jsonrpc": "2.0", "id": 3, "method": "tools/call",
@@ -483,6 +642,41 @@ def run_http() -> dict:
               and "POST" in (opt_headers.get("Access-Control-Allow-Methods") or ""),
               f"status={opt_status} origin={opt_headers.get('Access-Control-Allow-Origin')}")
 
+        status, _h, body = http_post(base + "/auto-captions",
+                                     {"path": CLIP_P, "language": "ko"}, timeout=300)
+        check("POST /auto-captions (mock)", status == 200 and (body or {}).get("ok") is True
+              and len((body or {}).get("segments") or []) > 0 and bool((body or {}).get("srt")),
+              f"status={status} segs={len((body or {}).get('segments') or [])}")
+
+        status, headers, raw = http_post_raw(base + "/remove-bg", {"path": PHOTO}, timeout=300)
+        check("POST /remove-bg 이미지 → PNG", status == 200
+              and "image/png" in (headers.get("Content-Type") or "") and raw[:8] == b"\x89PNG\r\n\x1a\n",
+              f"status={status} type={headers.get('Content-Type')} bytes={len(raw)}")
+
+        status, _h, body = http_post(base + "/remove-bg",
+                                     {"path": CLIP_P, "fps": 6}, timeout=600)
+        matte = (body or {}).get("maskPath") or ""
+        check("POST /remove-bg 영상 → 마스크 MP4", status == 200 and (body or {}).get("ok") is True
+              and os.path.isfile(matte), f"status={status} mask={matte}")
+        if os.path.isfile(matte):
+            mp = probe(matte)
+            check("마스크 규격 (흑백·길이)", mp.get("width", 0) > 0 and mp.get("duration", 0) > 1,
+                  f"{mp.get('width')}x{mp.get('height')} {mp.get('duration')}s")
+            os.remove(matte)
+
+        os.environ["XYNX_AI_DISABLE"] = "1"
+        try:
+            status, _h, body = http_post(base + "/auto-captions", {"path": CLIP_P, "language": "ko"})
+            check("/auto-captions 미설치 → ok:false + 안내", status == 200
+                  and (body or {}).get("ok") is False and (body or {}).get("installed") is False
+                  and bool((body or {}).get("hint")), json.dumps(body, ensure_ascii=False)[:200])
+            status, _h, body = http_post(base + "/remove-bg", {"path": PHOTO})
+            check("/remove-bg 미설치 → ok:false + 안내", status == 200
+                  and (body or {}).get("ok") is False and bool((body or {}).get("hint")),
+                  json.dumps(body, ensure_ascii=False)[:200])
+        finally:
+            os.environ.pop("XYNX_AI_DISABLE", None)
+
         try:
             urllib.request.urlopen(base + "/mcp", timeout=10)
             get_status = 200
@@ -493,6 +687,7 @@ def run_http() -> dict:
         httpd.shutdown()
         httpd.server_close()
         shutil.rmtree(cache, ignore_errors=True)
+        os.environ.pop("XYNX_AI_MOCK", None)
     return {}
 
 
@@ -512,6 +707,14 @@ def main(argv=None) -> int:
     print(f"  ffmpeg: {ffmpeg_bin()}")
     print(f"  python: {sys.version.split()[0]}")
     print("=" * 72)
+
+    if not os.path.isfile(GREEN):
+        os.makedirs(MEDIA, exist_ok=True)
+        subprocess.run([ffmpeg_bin(), "-hide_banner", "-y", "-f", "lavfi",
+                        "-i", "color=c=0x00FF00:s=720x1280:r=30:d=3",
+                        "-vf", "drawbox=x=260:y=200:w=200:h=200:color=red@1:t=fill",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", GREEN],
+                       check=True, capture_output=True)
 
     tmp = tempfile.mkdtemp(prefix="xynx-mcp-test-")
     info: dict = {}

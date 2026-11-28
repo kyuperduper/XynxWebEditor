@@ -362,6 +362,9 @@ SUB_ANIMS = ("none", "fade", "pop", "slideUp", "typewriter")
 SFX_KINDS = ("whoosh", "pop", "click", "dingdong", "boing", "dun",
              "glitch", "sparkle", "ring", "thud", "swish", "notify")
 CHROMA_DEFAULT = {"enabled": False, "color": "#00FF00", "similarity": 0.32, "blend": 0.12}
+BG_MODES = ("original", "solid", "blur")
+BG_DEFAULT = {"enabled": False, "mode": "blur", "color": "#101014",
+              "feather": 0.35, "mask_path": ""}
 
 
 def _normalize_visual(raw) -> dict:
@@ -379,6 +382,36 @@ def _normalize_chroma(raw) -> dict:
         "color": _hex_color(c.get("color"), CHROMA_DEFAULT["color"]),
         "similarity": round(_num(c.get("similarity"), CHROMA_DEFAULT["similarity"], 0.01, 1.0), 3),
         "blend": round(_num(c.get("blend"), CHROMA_DEFAULT["blend"], 0.0, 1.0), 3),
+    }
+
+
+def _normalize_bg_remove(raw, source_path: str = "") -> dict:
+    """누끼(AI 배경 제거) 설정 — 마스크 파일이 있으면 함께 기억한다.
+
+    maskPath 가 없으면 원본 옆의 `<이름>.matte.mp4`(또는 .png)를 자동으로 찾는다.
+    서버/CLI 의 ai.make_matte 가 만든 마스크가 그 자리에 놓인다.
+    """
+    b = raw if isinstance(raw, dict) else {}
+    mode = str(b.get("mode") or "blur").lower()
+    if mode not in BG_MODES:
+        mode = "blur"
+    mask = str(b.get("maskPath") or b.get("matte") or b.get("mask") or "").strip()
+    if mask:
+        mask = os.path.abspath(os.path.expanduser(mask))
+    if not mask and source_path:
+        base = os.path.splitext(os.path.abspath(source_path))[0]
+        for cand in (base + ".matte.mp4", base + ".matte.png"):
+            if os.path.isfile(cand):
+                mask = cand
+                break
+    if mask and not os.path.isfile(mask):
+        mask = ""
+    return {
+        "enabled": bool(b.get("enabled")),
+        "mode": mode,
+        "color": _hex_color(b.get("color"), BG_DEFAULT["color"]),
+        "feather": round(_num(b.get("feather"), BG_DEFAULT["feather"], 0.0, 1.0), 3),
+        "mask_path": mask,
     }
 
 
@@ -508,9 +541,10 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
             if end - start < 0.05:
                 continue
             crop = raw.get("crop") or {}
+            clip_path = paths[i] if i < len(paths) else meta.get("path", "")
             clips.append({
                 "index": len(clips), "kind": kind,
-                "path": paths[i] if i < len(paths) else meta.get("path", ""),
+                "path": clip_path,
                 "width": int(meta.get("width") or raw.get("width") or 0),
                 "height": int(meta.get("height") or raw.get("height") or 0),
                 "has_audio": bool(meta.get("has_audio")) and kind == "video",
@@ -524,6 +558,8 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
                 "transition_raw": raw.get("transition"),
                 "visual": _normalize_visual(raw.get("visual")),
                 "chroma": _normalize_chroma(raw.get("chroma")),
+                "bg_remove": _normalize_bg_remove(raw.get("bgRemove") or raw.get("bg_remove"),
+                                                  clip_path),
                 "fade_in": _num(raw.get("fadeIn"), 0.0, 0.0, 5.0),
                 "fade_out": _num(raw.get("fadeOut"), 0.0, 0.0, 5.0),
                 "voice": str(raw.get("voice") or "none").lower(),
@@ -546,6 +582,7 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
             c["duration"] = round(max(0.05, c["duration"]), 4)
         c.setdefault("visual", _normalize_visual(None))
         c.setdefault("chroma", _normalize_chroma(None))
+        c.setdefault("bg_remove", _normalize_bg_remove(None, c.get("path", "")))
         c.setdefault("fade_in", 0.0)
         c.setdefault("fade_out", 0.0)
         c.setdefault("voice", "none")
@@ -568,6 +605,14 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
         )
     if clips:
         clips[-1]["transition"] = {"type": "none", "duration": 0.0}
+
+    warnings: list[str] = []
+    for c in clips:
+        bg = c.get("bg_remove") or {}
+        if bg.get("enabled") and bg.get("mode") != "original" and not bg.get("mask_path"):
+            warnings.append(
+                f"클립 {c['index']} 누끼: 마스크가 없어 원본 배경으로 렌더했습니다 — "
+                "python3 local/ai.py --matte <영상> 또는 pip install rembg onnxruntime 후 다시 렌더하세요.")
 
     bgm_raw = project.get("bgm") or {}
     bgm = {
@@ -638,6 +683,7 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
             "scale": _num(p.get("scale"), 0.3, 0.05, 1.5),
             "opacity": _num(p.get("opacity"), 1.0, 0.0, 1.0),
             "chroma": _normalize_chroma(p.get("chroma")),
+            "bg_remove": _normalize_bg_remove(p.get("bgRemove") or p.get("bg_remove")),
             "keyframes": _normalize_keyframes(p.get("keyframes"), dur),
         })
 
@@ -667,6 +713,7 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
         "pips": pips,
         "sfx": sfx,
         "total": total,
+        "warnings": warnings,
     }
 
 
@@ -1003,11 +1050,12 @@ def _visual_filters(clip: dict, ow: int, oh: int) -> list[str]:
 
 
 def _clip_video_stage(clip: dict, ow: int, oh: int, fps: float, pfx: str,
-                      add_black, src_label: str) -> tuple[list[str], str]:
+                      add_black, src_label: str, mask_label: str | None = None,
+                      add_solid=None) -> tuple[list[str], str]:
     """클립 하나의 비디오 체인 → (필터 문장들, 출력 라벨)
 
     트림/역재생/배속 → fps → 크롭·줌·팬(키프레임) → 색감 → 비주얼 이펙트
-    → 거울(좌우) → 크로마키 → 불투명도(검정과 합성)
+    → 거울(좌우) → 누끼(배경 분리·합성) → 크로마키 → 불투명도(검정과 합성)
     """
     stmts: list[str] = []
     parts: list[str] = []
@@ -1060,6 +1108,46 @@ def _clip_video_stage(clip: dict, ow: int, oh: int, fps: float, pfx: str,
 
     parts.append(f"trim=duration={dur:.4f}")
     parts.append("setpts=PTS-STARTPTS")
+    flush("t")
+
+    bg = clip.get("bg_remove") or {}
+    if mask_label and bg.get("enabled") and bg.get("mode") != "original":
+        # 누끼: 같은 시간축의 마스크를 알파로 합성하고, 배경은 단색 또는 블러
+        if bg.get("mode") == "blur":
+            sigma = max(2.0, 6.0 + 26.0 * _num(bg.get("feather"), 0.35, 0.0, 1.0))
+            stmts.append(f"[{cur}]split=2[{pfx}bgs][{pfx}fgs]")
+            stmts.append(f"[{pfx}bgs]gblur=sigma={sigma:.2f},eq=brightness=-0.05[{pfx}bg]")
+        else:
+            color = str(bg.get("color") or BG_DEFAULT["color"]).lstrip("#").upper()
+            side = add_solid("0x" + color) if add_solid else add_black()
+            stmts.append(f"[{cur}]null[{pfx}fgs]")
+            stmts.append(f"[{side}:v]format=yuv420p[{pfx}bg]")
+
+        mp: list[str] = []
+        if kind == "image":
+            mp.append("setpts=PTS-STARTPTS")
+        elif kind == "freeze":
+            at = clip.get("freeze_at", 0.0)
+            mp += [f"trim=start={at:.3f}:end={at + 0.12:.3f}", "setpts=PTS-STARTPTS",
+                   f"tpad=stop_mode=clone:stop_duration={dur + 0.3:.3f}",
+                   f"trim=duration={dur:.4f}", "setpts=PTS-STARTPTS"]
+        else:
+            mp += [f"trim=start={clip['start']:.3f}:end={clip['end']:.3f}", "setpts=PTS-STARTPTS"]
+            if clip.get("reverse"):
+                mp.append("reverse")
+            mp.append(f"setpts=(PTS-STARTPTS)/{clip['speed']:.4f}")
+        mp.append(f"fps={fps:g}")
+        if clip.get("width") and clip.get("height"):
+            mp.append(f"scale={clip['width']}:{clip['height']}:flags=bilinear")
+            mp.extend(_geometry_filters(clip, ow, oh))
+        else:
+            mp.append(f"scale={ow}:{oh}:flags=bilinear")
+        mp += ["format=gray", f"trim=duration={dur:.4f}", "setpts=PTS-STARTPTS"]
+        stmts.append(f"[{mask_label}]{','.join(mp)}[{pfx}mask]")
+        stmts.append(f"[{pfx}fgs]format=rgba[{pfx}fgr]")
+        stmts.append(f"[{pfx}fgr][{pfx}mask]alphamerge[{pfx}fgm]")
+        stmts.append(f"[{pfx}bg][{pfx}fgm]overlay=0:0:shortest=1:format=auto,format=yuv420p[{pfx}bgc]")
+        cur = f"{pfx}bgc"
 
     chroma = clip.get("chroma") or {}
     alpha = _alpha_expr(clip)
@@ -1161,8 +1249,9 @@ def _sfx_filter(block: dict, in_label: str, total: float, out_label: str) -> str
 
 
 def _pip_stage(pip: dict, meta: dict, ow: int, oh: int, fps: float, pfx: str,
-               in_label: str, out_label: str) -> list[str]:
-    """PIP 오버레이: 크기·위치·투명도·크로마키 (키프레임 보간 포함)"""
+               in_label: str, out_label: str, mask_label: str | None = None,
+               add_solid=None) -> tuple[list[str], str]:
+    """PIP 오버레이: 크기·위치·투명도·크로마키·누끼 (키프레임 보간 포함)→(문장들, 출력 라벨)"""
     src_w = int(meta.get("width") or 0)
     src_h = int(meta.get("height") or 0)
     w = max(8, int(round(ow * pip["scale"])))
@@ -1195,22 +1284,55 @@ def _pip_stage(pip: dict, meta: dict, ow: int, oh: int, fps: float, pfx: str,
         parts.append("setpts=PTS-STARTPTS")
     parts.append(scale_part)
     parts.append("setsar=1")
-    parts.append("format=rgba")
+
+    stmts: list[str] = []
+    bg = pip.get("bg_remove") or {}
+    if mask_label and bg.get("enabled") and bg.get("mode") != "original":
+        # PIP 누끼: PIP 크기 안에서 전경만 남기고 배경은 단색/블러
+        stmts.append(f"[{in_label}:v]{','.join(parts)}[{pfx}p]")
+        if bg.get("mode") == "blur":
+            stmts.append(f"[{pfx}p]split=2[{pfx}bgs][{pfx}fgs]")
+            sigma = max(2.0, 6.0 + 22.0 * _num(bg.get("feather"), 0.35, 0.0, 1.0))
+            stmts.append(f"[{pfx}bgs]gblur=sigma={sigma:.2f}[{pfx}bg]")
+        else:
+            stmts.append(f"[{pfx}p]null[{pfx}fgs]")
+            color = str(bg.get("color") or BG_DEFAULT["color"]).lstrip("#").upper()
+            si = add_solid("0x" + color) if add_solid else None
+            src = f"{si}:v" if si is not None else f"{pfx}bgs"
+            tail = (f"scale={w}:{h}:flags=bilinear" if not kfs
+                    else f"scale=w='{w_expr}':h='-2':eval=frame:flags=bilinear")
+            shift = f",setpts=PTS+{pip['start']:.3f}/TB" if pip["kind"] == "video" else ""
+            stmts.append(f"[{src}]{tail},setsar=1,format=yuv420p{shift}[{pfx}bg]")
+        mp = [f"trim=duration={dur:.3f}", "setpts=PTS-STARTPTS", f"fps={fps:g}",
+              scale_part, "setsar=1", "format=gray"]
+        stmts.append(f"[{mask_label}]{','.join(mp)}[{pfx}mask]")
+        stmts.append(f"[{pfx}fgs]format=rgba[{pfx}fgr]")
+        stmts.append(f"[{pfx}fgr][{pfx}mask]alphamerge[{pfx}fgm]")
+        stmts.append(f"[{pfx}bg][{pfx}fgm]overlay=0:0:shortest=1:format=auto,format=yuv420p[{pfx}pbg]")
+        cur = f"{pfx}pbg"
+    else:
+        parts.append("format=rgba")
+        stmts.append(f"[{in_label}:v]{','.join(parts)}[{pfx}p]")
+        cur = f"{pfx}p"
+
+    tail_parts = []
     chroma = pip.get("chroma") or {}
     if chroma.get("enabled"):
         color = str(chroma.get("color") or "#00FF00").lstrip("#").upper()
-        parts.append(f"chromakey=color=0x{color}:similarity={chroma['similarity']:.3f}:blend={chroma['blend']:.3f}")
+        tail_parts.append(f"chromakey=color=0x{color}:similarity={chroma['similarity']:.3f}:blend={chroma['blend']:.3f}")
     if pip.get("opacity", 1.0) < 0.999:
-        parts.append(f"colorchannelmixer=aa={pip['opacity']:.3f}")
+        tail_parts.append(f"colorchannelmixer=aa={pip['opacity']:.3f}")
+    if tail_parts:
+        stmts.append(f"[{cur}]{','.join(tail_parts)}[{pfx}pt]")
+        cur = f"{pfx}pt"
 
     start = pip["start"]
     end = min(pip["start"] + dur, max(0.05, start + dur))
     enable = f"between(t,{start:.3f},{end:.3f})"
-    return [
-        f"[{in_label}:v]{','.join(parts)}[{pfx}p]",
-        f"[{out_label}][{pfx}p]overlay=x='{x_expr}':y='{y_expr}':enable='{enable}'"
-        f":eof_action=pass:format=auto[{pfx}o]",
-    ]
+    stmts.append(
+        f"[{out_label}][{cur}]overlay=x='{x_expr}':y='{y_expr}':enable='{enable}'"
+        f":eof_action=pass:format=auto[{pfx}o]")
+    return stmts, f"{pfx}o"
 
 
 def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | None,
@@ -1235,6 +1357,29 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
         next_input += 1
         return idx
 
+    def add_solid(color: str) -> int:
+        nonlocal next_input
+        inputs.extend(["-f", "lavfi", "-i", f"color=c={color}:s={ow}x{oh}:r={fps:g}"])
+        idx = next_input
+        next_input += 1
+        return idx
+
+    def add_mask(clip: dict) -> str | None:
+        """누끼 마스크 입력을 추가하고 라벨을 돌려준다 (없으면 None)."""
+        nonlocal next_input
+        bg = clip.get("bg_remove") or {}
+        path = bg.get("mask_path") or ""
+        if not (bg.get("enabled") and bg.get("mode") != "original" and path and os.path.isfile(path)):
+            return None
+        if os.path.splitext(path)[1].lower() in IMAGE_EXT:
+            inputs.extend(["-loop", "1", "-framerate", f"{fps:g}",
+                           "-t", f"{clip['duration'] + 0.6:.3f}", "-i", path])
+        else:
+            inputs.extend(["-i", path])
+        label = f"{next_input}:v"
+        next_input += 1
+        return label
+
     video_labels: list[str] = []
     audio_labels: list[str | None] = []
 
@@ -1247,7 +1392,9 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
         next_input += 1
 
         pfx = f"c{i}_"
-        st, vlabel = _clip_video_stage(c, ow, oh, fps, pfx, add_black, f"{vi}:v")
+        mask_label = add_mask(c)
+        st, vlabel = _clip_video_stage(c, ow, oh, fps, pfx, add_black, f"{vi}:v",
+                                       mask_label=mask_label, add_solid=add_solid)
         parts.extend(st)
         video_labels.append(vlabel)
 
@@ -1307,9 +1454,21 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
         idx = next_input
         next_input += 1
         pfx = f"p{pi}_"
-        st = _pip_stage(pip, meta, ow, oh, fps, pfx, str(idx), cur_v)
+        pmask = None
+        pbg = pip.get("bg_remove") or {}
+        ppath = pbg.get("mask_path") or ""
+        if pbg.get("enabled") and pbg.get("mode") != "original" and ppath and os.path.isfile(ppath):
+            if os.path.splitext(ppath)[1].lower() in IMAGE_EXT:
+                inputs.extend(["-loop", "1", "-framerate", f"{fps:g}",
+                               "-t", f"{pip['duration'] + 0.6:.3f}", "-i", ppath])
+            else:
+                inputs.extend(["-i", ppath])
+            pmask = f"{next_input}:v"
+            next_input += 1
+        st, plabel = _pip_stage(pip, meta, ow, oh, fps, pfx, str(idx), cur_v,
+                                mask_label=pmask, add_solid=add_solid)
         parts.extend(st)
-        cur_v = f"{pfx}o"
+        cur_v = plabel
 
     vf = f"[{cur_v}]"
     if ass_name:
@@ -1504,7 +1663,12 @@ def render(media_paths: list[str], project: dict, out_path: str | None = None,
             "subtitles": len(norm["subtitles"]),
             "pips": len(norm.get("pips") or []),
             "sfx": len(norm.get("sfx") or []),
+            "bgRemoval": sum(1 for c in norm["clips"]
+                             if (c.get("bg_remove") or {}).get("mask_path")
+                             and (c.get("bg_remove") or {}).get("enabled")
+                             and (c.get("bg_remove") or {}).get("mode") != "original"),
             "font": family,
+            "warnings": norm.get("warnings") or [],
             "elapsed": round(time.time() - started, 2),
         }
     finally:

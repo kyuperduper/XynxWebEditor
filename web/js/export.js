@@ -274,6 +274,18 @@
     };
     onProgress && onProgress(0.6, { phase: 'render', cached: ctx.cached, bytes: ctx.bytes });
 
+    /* 1b) AI 누끼 — 마스크가 없는 클립/PIP 만 엔진에서 만든다 (rembg 없으면 안내만) */
+    let aiWarnings = [];
+    if (SE.ai && SE.ai.ensureMasks) {
+      try {
+        aiWarnings = await SE.ai.ensureMasks(project, media, (msg) => {
+          onProgress && onProgress(0.6, { phase: 'ai', message: msg });
+        });
+      } catch (e) {
+        aiWarnings = ['AI 누끼 준비 실패: ' + (e && e.message ? e.message : e)];
+      }
+    }
+
     /* 2) 업로드된 mediaId 로 렌더 요청 */
     const payload = {
       project: S.toJSON(project),
@@ -295,7 +307,7 @@
     }
     if (ctype.includes('video/')) {
       onProgress && onProgress(1);
-      return { blob: await res.blob(), filename: `${baseName(project)}_${aspectTag(project)}.mp4` };
+      return { blob: await res.blob(), filename: `${baseName(project)}_${aspectTag(project)}.mp4`, warnings: aiWarnings };
     }
     const first = await res.json();
     const jobId = first.job;
@@ -314,7 +326,7 @@
     onProgress && onProgress(0.99, { phase: 'render' });
     const dl = await fetch(`${base}/render?job=${jobId}&download=1`, { signal });
     if (!dl.ok) throw new Error(`결과 다운로드 실패 (HTTP ${dl.status})`);
-    return { blob: await dl.blob(), filename: `${baseName(project)}_${aspectTag(project)}.mp4` };
+    return { blob: await dl.blob(), filename: `${baseName(project)}_${aspectTag(project)}.mp4`, warnings: aiWarnings };
   }
 
   /* 업로드 API 가 없는 예전 엔진: 파일을 통째로 multipart 로 보낸다 */
@@ -337,7 +349,7 @@
     }
     if (ctype.includes('video/')) {
       onProgress && onProgress(1);
-      return { blob: await res.blob(), filename: `${baseName(project)}_${aspectTag(project)}.mp4` };
+      return { blob: await res.blob(), filename: `${baseName(project)}_${aspectTag(project)}.mp4`, warnings: aiWarnings };
     }
     const first = await res.json();
     const jobId = first.job;

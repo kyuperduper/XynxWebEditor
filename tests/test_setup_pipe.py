@@ -3,10 +3,11 @@
 """setup-tx2.sh 파이프 실행 검증 — curl … | bash 로 내려받아 /health 까지 확인한다.
 
 검증
-  1.  RAW_BASE 가리키는 정적 서버에서 모듈(server·render·mcp_server·sfx)이 모두 내려받아지는가
+  1.  RAW_BASE 가리키는 정적 서버에서 모듈(server·render·mcp_server·sfx·ai)이 모두 내려받아지는가
   2.  임포트 검사(1b)를 통과하는가
   3.  systemd 없는 환경에서 nohup 으로 뜨고 /health 가 응답하는가
-  4.  내려받은 폴더에 4개 .py 가 모두 있는가
+  4.  내려받은 폴더에 5개 .py 가 모두 있는가
+  5.  기본 파이프 실행은 AI 패키지를 설치하지 않고, --with-ai --ai-dry-run 은 목록만 보여 주는가
 
 사용:
   python3 tests/test_setup_pipe.py
@@ -78,7 +79,7 @@ def main() -> int:
 
     ok = True
     data_dir = os.path.join(home, "share", "xynx-render")
-    for name in ("server.py", "render.py", "mcp_server.py", "sfx.py"):
+    for name in ("server.py", "render.py", "mcp_server.py", "sfx.py", "ai.py"):
         path = os.path.join(data_dir, name)
         exists = os.path.isfile(path)
         print(f"  {'✅' if exists else '❌'} 내려받음: {name}")
@@ -100,6 +101,34 @@ def main() -> int:
         print(f"     version={health.get('version')} sfx={len(feats.get('sfx', []))} pip={feats.get('pip')} "
               f"mcp={bool(feats.get('mcp'))}")
     ok = ok and bool(health)
+
+    text = proc.stdout + proc.stderr
+    print(f"  {'✅' if '--with-ai' in text else '❌'} 기본 실행은 AI 설치를 건너뛴다 (안내만)")
+    ok = ok and ("--with-ai" in text) and ("faster-whisper" not in text.split("AI 기능(자동 자막·누끼)")[0])
+
+    # ---- --with-ai --ai-dry-run : 목록만 확인 (설치 안 함)
+    home2 = tempfile.mkdtemp(prefix="xynx_pipe_home2_")
+    env2 = dict(env)
+    env2.update({"XDG_DATA_HOME": os.path.join(home2, "share"), "HOME": home2})
+    dry_port = ENGINE_PORT + 7
+    proc2 = subprocess.run(
+        ["bash", "-s", "--", "--no-apt", "--no-tailscale", "--port", str(dry_port),
+         "--with-ai", "--ai-dry-run"],
+        input=script, text=True, capture_output=True, env=env2, timeout=300)
+    out2 = proc2.stdout + proc2.stderr
+    has_stt = "faster-whisper" in out2
+    has_bg = "rembg" in out2 and "onnxruntime" in out2
+    print(f"  {'✅' if has_stt and has_bg else '❌'} --with-ai 목록에 faster-whisper·rembg 안내")
+    ok = ok and has_stt and has_bg
+    print(f"  {'✅' if '--ai-dry-run' in out2 else '❌'} --ai-dry-run 으로 설치하지 않음")
+    ok = ok and ("--ai-dry-run" in out2)
+    data2 = os.path.join(home2, "share", "xynx-render")
+    pid2 = os.path.join(data2, "xynx-render.pid")
+    if os.path.isfile(pid2):
+        try:
+            os.kill(int(open(pid2).read().strip()), 15)
+        except Exception:
+            pass
 
     # 정리
     pid_file = os.path.join(data_dir, "xynx-render.pid")

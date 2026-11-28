@@ -19,8 +19,10 @@
  14.  PWA(manifest·sw·아이콘) · ?engine= · 엔진 설정 팝오버
  15.  1차 확장 — SFX 12종·비주얼 이펙트·크로마키·PIP·키프레임·자막 애니메이션·
       속도 커브·프리즈 프레임·역재생·오디오 페이드·자석 스냅·Ctrl+휠 줌·확장 FFmpeg 렌더
- 16.  브라우저 내보내기(MediaRecorder)
- 17.  콘솔 오류 0
+ 16.  2차 AI 확장 — 클립/PIP 누끼 토글·배경 모드·브라우저 세그멘테이션 ·
+      AI 자동 자막(언어 선택) · 엔진 미연결 안내 · 누끼 포함 FFmpeg 렌더
+ 17.  브라우저 내보내기(MediaRecorder)
+ 18.  콘솔 오류 0
 
 사용:
   python3 tests/e2e_web.py [--skip-browser-export] [--keep]
@@ -247,10 +249,12 @@ def main() -> int:
     print("· 정적 서버 / FFmpeg 렌더 서버 시작")
     static = start_static()
     server_log = open(os.path.join(OUT_DIR, "server.log"), "w")
+    server_env = dict(os.environ)
+    server_env["XYNX_AI_MOCK"] = "1"   # AI 자막·누끼는 엔진 모킹으로 검증 (brief: 테스트는 모킹/환경 분기)
     server = subprocess.Popen(
         [sys.executable, os.path.join(ROOT, "local", "server.py"),
          "--port", str(RENDER_PORT), "--cache-dir", cache_dir],
-        stdout=server_log, stderr=subprocess.STDOUT)
+        env=server_env, stdout=server_log, stderr=subprocess.STDOUT)
     base = f"http://127.0.0.1:{STATIC_PORT}/"
     engine = f"http://127.0.0.1:{RENDER_PORT}"
 
@@ -1016,7 +1020,146 @@ def main() -> int:
             page.evaluate("SE.ui.closeSheet()")
 
             # ---------------------------------------------------------- 16
-            print("\n[16] 브라우저 내보내기(MediaRecorder)")
+            print("\n[16] 2차 AI 확장 — 누끼(클립·PIP) · AI 자동 자막")
+            page.evaluate("async () => { await SE.ui.clearSavedState(); }")
+            page.evaluate("""async () => { try { await SE.storage.clearAll(); } catch (e) {} }""")
+            page.wait_for_timeout(300)
+            page.set_input_files("#fileMedia", [CLIP_P])
+            page.wait_for_function("window.__shorts.project.clips.length === 1", timeout=30000)
+            page.wait_for_timeout(1200)
+            page.evaluate("() => { const c = window.__shorts.project.clips[0]; SE.ui.select('clip', c.id); SE.ui.openClipSheet(c.id); }")
+            page.wait_for_timeout(400)
+
+            check("클립 시트에 AI 누끼 섹션", page.locator("#sec-bgremove").count() == 1)
+            check("누끼 배경 모드 3종", page.locator("[data-bgmode]").count() == 3,
+                  str(page.locator("[data-bgmode]").count()))
+            page.click("#bgRemoveOn")
+            page.wait_for_timeout(500)
+            bg0 = page.evaluate("window.__shorts.project.clips[0].bgRemove")
+            check("누끼 토글 → 프로젝트에 저장", bg0.get("enabled") is True, str(bg0))
+            page.click('[data-bgmode="solid"]')
+            page.wait_for_timeout(350)
+            check("배경 모드(단색) 선택", page.evaluate("window.__shorts.project.clips[0].bgRemove.mode") == "solid")
+            page.evaluate("""() => {
+              const el = document.getElementById('bgRemoveColor');
+              el.value = '#223344';
+              el.dispatchEvent(new Event('input', {bubbles:true}));
+              el.dispatchEvent(new Event('change', {bubbles:true}));
+            }""")
+            page.wait_for_timeout(300)
+            check("누끼 배경색 지정", page.evaluate("window.__shorts.project.clips[0].bgRemove.color") == "#223344",
+                  page.evaluate("window.__shorts.project.clips[0].bgRemove.color"))
+            pg_errs0 = len(errors)
+            page.wait_for_function("() => ['ready','unavailable'].includes(SE.segment.status())", timeout=30000)
+            seg = page.evaluate("SE.segment.info()")
+            if seg["ready"]:
+                check("브라우저 AI 누끼 준비(MediaPipe)", seg["ready"] is True, seg["message"][:80])
+                page.evaluate("document.getElementById('safeZone').checked = false")
+                page.evaluate("() => { window.__shorts.player.seek(0.6); SE.ui.drawPreview(); }")
+                page.wait_for_timeout(900)
+                page.evaluate("() => { window.__shorts.player.seek(0.6); SE.ui.drawPreview(); }")
+                page.wait_for_timeout(900)
+                dbg = page.evaluate("SE.segment.debug()")
+                check("누끼 마스크 생성", dbg["masks"] >= 1, str(dbg))
+                pxc = page.evaluate("""() => {
+                  const c = document.getElementById('preview');
+                  const g = c.getContext('2d');
+                  const d = g.getImageData(Math.round(c.width*0.03), Math.round(c.height*0.3), 1, 1).data;
+                  return [d[0], d[1], d[2]];
+                }""")
+                near = all(abs(pxc[i] - v) < 60 for i, v in enumerate((0x22, 0x33, 0x44)))
+                check("누끼 프리뷰: 배경이 지정 색으로", near, str(pxc))
+            else:
+                check("브라우저 AI 누끼 불가 시 안내(폴백)", "누끼" in seg["message"] or "오프라인" in seg["message"],
+                      seg["message"][:120])
+            check("누끼 상태 문구 표시", len(page.locator("#bgRemoveStatus").inner_text()) > 4)
+            page.evaluate("document.getElementById('safeZone').checked = true; SE.ui.drawPreview();")
+            page.evaluate("SE.ui.closeSheet()")
+            page.wait_for_timeout(200)
+
+            # --- PIP 시트 누끼 ---
+            page.set_input_files("#filePip", PHOTO)
+            page.wait_for_function("window.__shorts.project.pips.length === 1", timeout=20000)
+            page.wait_for_timeout(500)
+            page.evaluate("SE.ui.openPipSheet(window.__shorts.project.pips[0].id)")
+            page.wait_for_timeout(400)
+            check("PIP 시트에 AI 누끼 섹션", page.locator("#sec-pip-bgremove").count() == 1)
+            page.click("#pipBgRemoveOn")
+            page.wait_for_timeout(400)
+            check("PIP 누끼 토글 저장", page.evaluate("window.__shorts.project.pips[0].bgRemove.enabled") is True)
+            page.click('[data-pipbgmode="solid"]')
+            page.wait_for_timeout(300)
+            check("PIP 배경 모드", page.evaluate("window.__shorts.project.pips[0].bgRemove.mode") == "solid")
+            page.evaluate("SE.ui.closeSheet()")
+
+            # --- AI 자동 자막 ---
+            page.evaluate("window.__shorts.player.seek(0.5)")
+            page.evaluate("SE.ui.addSubtitleAtPlayhead()")
+            page.wait_for_timeout(400)
+            check("자막 시트에 AI 자동 자막", page.locator("#sec-ai-captions").count() == 1)
+            check("자막 언어 3종", page.locator("[data-ailang]").count() == 3,
+                  str(page.locator("[data-ailang]").count()))
+            before_subs = page.evaluate("window.__shorts.project.subtitles.length")
+            page.click('[data-ailang="ko"]')
+            page.wait_for_timeout(250)
+            page.click("#btnAiCaptions")
+            page.wait_for_timeout(700)
+            page.wait_for_function(
+                f"window.__shorts.project.subtitles.length > {before_subs}", timeout=60000)
+            subs_ai = page.evaluate("""() => window.__shorts.project.subtitles.map(s => ({t: s.text, a: s.anim, st: s.start}))""")
+            added = [x for x in subs_ai if x["a"] == "pop"]
+            check("AI 자동 자막 추가", len(added) >= 1, f"{len(added)}개 · {str(subs_ai[-1])[:80]}")
+            st_ai = page.locator("#aiCaptionsStatus").inner_text()
+            check("AI 자막 결과 문구", "자막" in st_ai, st_ai[:120])
+            page.evaluate("() => { const w = document.getElementById('toastWrap'); if (w) w.innerHTML = ''; }")
+            page.wait_for_timeout(200)
+            shot(page, "22-AI자동자막.png")
+
+            # 엔진 미연결 시 안내
+            page.evaluate("SE.exporters.setEngineBase('http://127.0.0.1:45999')")
+            before_subs2 = page.evaluate("window.__shorts.project.subtitles.length")
+            page.click("#btnAiCaptions")
+            page.wait_for_timeout(1500)
+            st_dead = page.locator("#aiCaptionsStatus").inner_text()
+            check("엔진 미연결 안내", "엔진" in st_dead and page.evaluate("window.__shorts.project.subtitles.length") == before_subs2,
+                  st_dead[:120])
+            page.evaluate(f"SE.exporters.setEngineBase({engine!r})")
+            page.wait_for_timeout(300)
+            page.evaluate("SE.ui.openPipSheet(window.__shorts.project.pips[0].id, 'pip-bgremove')")
+            page.wait_for_timeout(500)
+            shot(page, "23-AI누끼-시트.png")
+            page.evaluate("SE.ui.closeSheet()")
+
+            # --- 누끼 포함 FFmpeg 렌더 (마스크 자동 생성) ---
+            page.evaluate("window.__shorts.player.seek(0)")
+            page.evaluate("window.__shorts.project.output.preset = 'veryfast'; window.__shorts.project.output.crf = 26")
+            page.evaluate("() => { const c = window.__shorts.project.clips[0]; SE.ui.select('clip', c.id); SE.ui.openClipSheet(c.id, 'bgremove'); }")
+            page.wait_for_timeout(600)
+            shot(page, "24-AI누끼-클립시트.png")
+            page.evaluate("SE.ui.closeSheet()")
+            page.click("#btnExport")
+            page.wait_for_timeout(400)
+            render_ai = render_and_save(page, os.path.join(OUT_DIR, "e2e-render-ai.mp4"), timeout=300000)
+            if not render_ai:
+                check("누끼 FFmpeg 렌더", False,
+                      page.evaluate("(document.getElementById('renderModalStatus')||{}).textContent || ''"))
+            else:
+                pr_ai = probe_video(render_ai)
+                check("누끼 FFmpeg 렌더 파일", pr_ai["video"] and pr_ai["width"] == 1080, f"{pr_ai['width']}x{pr_ai['height']} {pr_ai['duration']}s")
+                frame_png = os.path.join(OUT_DIR, "e2e-ai-frame.png")
+                page.evaluate("SE.ui.closeSheet()")
+                subprocess.run([ffmpeg_bin(), "-hide_banner", "-y", "-ss", "1.0", "-i", render_ai,
+                                "-frames:v", "1", frame_png], capture_output=True)
+                if os.path.isfile(frame_png):
+                    from PIL import Image
+                    im = Image.open(frame_png).convert("RGB")
+                    corner = im.getpixel((30, int(im.height * 0.1)))
+                    check("누끼 렌더: 배경이 단색으로 대체", all(abs(corner[i] - v) < 40 for i, v in
+                                                              enumerate((0x22, 0x33, 0x44))), str(corner))
+            page.evaluate("SE.ui.closeSheet()")
+
+            # ---------------------------------------------------------- 17
+            print("\n[17] 브라우저 내보내기(MediaRecorder)")
             if not args.skip_browser_export:
                 page.evaluate("SE.ui.closeSheet()")
                 page.click("#btnExport")
@@ -1034,7 +1177,7 @@ def main() -> int:
                 page.evaluate("SE.ui.closeSheet()")
 
             # ---------------------------------------------------------- errors
-            print("\n[17] 콘솔 오류")
+            print("\n[18] 콘솔 오류")
             real = [e for e in errors if "ERR_CONNECTION_REFUSED" not in e and "favicon" not in e.lower()]
             check("콘솔 오류 0", not real, "; ".join(real[:3]))
 

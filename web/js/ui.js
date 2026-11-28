@@ -14,6 +14,9 @@
   const X = SE.exporters;
   const $ = (id) => document.getElementById(id);
 
+  let aiLang = 'auto';   /* AI 자동 자막 언어 (자동/한국어/영어) */
+  let aiStatus = { text: '', kind: '' };   /* 시트를 다시 그려도 남는 AI 자막 상태 */
+
   const app = {
     project: S.createProject(),
     selection: { kind: null, id: null },
@@ -648,6 +651,82 @@
     return k;
   }
 
+  /* ---------- AI 누끼 상태 문구 ---------- */
+  function bgStatusText(cfg) {
+    if (!cfg || !cfg.enabled || cfg.mode === 'original') {
+      return '누끼를 켜면 인물만 남기고 배경을 바꿉니다. 내보내기는 로컬 엔진 rembg 가 처리합니다.';
+    }
+    const seg = SE.segment ? SE.segment.info() : { message: '' };
+    const parts = [seg.message];
+    if (cfg.maskPath) parts.push('내보내기용 마스크 준비됨');
+    return parts.filter(Boolean).join(' · ');
+  }
+
+  function refreshBgStatus(id, cfg) {
+    const el = $(id);
+    if (el) el.textContent = bgStatusText(cfg);
+  }
+
+  /* ---------- AI 자동 자막 ---------- */
+  async function runAutoCaptions(scope) {
+    const clip = activeClip();
+    const targets = scope === 'all' ? (app.project.clips || []).slice() : (clip ? [clip] : []);
+    if (!targets.length) { toast('자막을 만들 클립이 없습니다.', 'err'); return; }
+    const statusEl = $('aiCaptionsStatus');
+    const setStatus = (text, kind) => {
+      aiStatus = { text, kind: kind || '' };
+      if (!statusEl) return;
+      statusEl.textContent = text;
+      statusEl.style.color = kind === 'err' ? '#ff9db5' : (kind === 'ok' ? '#9ef0c0' : '');
+    };
+    setStatus('렌더 엔진에 연결하는 중…');
+    try {
+      const feats = await SE.ai.features();
+      const st = feats.autoCaptions || {};
+      if (!st.installed && !st.mocked) {
+        setStatus(st.hint || '로컬 엔진에 faster-whisper 가 필요합니다.', 'err');
+        toast('AI 자막 엔진이 설치되어 있지 않습니다 — 안내를 확인하세요.', 'err', 5200);
+        return;
+      }
+    } catch (e) {
+      setStatus('렌더 엔진에 연결하지 못했습니다 — 상단 엔진 배지에서 주소를 확인하세요.', 'err');
+      return;
+    }
+    SE.history.before('AI 자동 자막');
+    let made = 0;
+    const warns = [];
+    for (const c of targets) {
+      const item = SE.library.get(c.mediaId);
+      if (!item || !item.file) { warns.push(`${c.name || '클립'} 원본 파일이 없습니다.`); continue; }
+      setStatus(`${c.name || '클립'} 받아쓰는 중… (처음에는 모델을 내려받아 오래 걸릴 수 있습니다)`);
+      try {
+        const res = await SE.ai.autoCaptions({ file: item.file, language: aiLang });
+        if (!res || !res.ok) {
+          warns.push((res && (res.error || res.hint)) || '자막을 만들지 못했습니다.');
+          continue;
+        }
+        const subs = SE.ai.segmentsToSubtitles(app.project, c, res.segments || []);
+        if (subs.length) {
+          app.project.subtitles.push(...subs);
+          made += subs.length;
+        } else {
+          warns.push(`${c.name || '클립'} 에서 인식된 음성이 없습니다.`);
+        }
+      } catch (e) {
+        warns.push(e && e.message ? e.message : String(e));
+      }
+    }
+    if (made) {
+      commit();
+      setStatus(`${made}개 자막을 추가했습니다 · ${(SE.ai.LANGUAGES.find(l => l.id === aiLang) || {}).label || aiLang}`, 'ok');
+      toast(`AI 자동 자막 ${made}개를 추가했습니다.`, 'ok', 3800);
+      refreshSheet();
+    } else {
+      setStatus(warns[0] || '자막을 만들지 못했습니다.', 'err');
+      if (warns.length) toast(warns[0], 'err', 5200);
+    }
+  }
+
   function addSubtitleAtPlayhead() {
     if (!app.project.clips.length) { toast('먼저 미디어를 추가하세요.', 'err'); return null; }
     const total = S.duration(app.project);
@@ -747,17 +826,17 @@
     refreshToolbar();
     openSheet('clip', clip.id, focus);
   }
-  function openSubSheet(id) {
+  function openSubSheet(id, focus) {
     const sub = (app.project.subtitles || []).find(s => s.id === id) || selectedSub();
     if (!sub) return;
     app.selection = { kind: 'sub', id: sub.id };
     if (sub.start > app.player.currentTime() || sub.end < app.player.currentTime()) app.player.seek(sub.start + 0.01);
     refreshToolbar();
     requestDraw();
-    openSheet('sub', sub.id);
+    openSheet('sub', sub.id, focus);
   }
   function openAudioSheet() { openSheet('audio'); }
-  function openPipSheet(id) {
+  function openPipSheet(id, focus) {
     const pip = (app.project.pips || []).find(p => p.id === id) || selectedPip();
     if (!pip) { toast('PIP 를 먼저 선택하세요.', 'err'); return; }
     app.selection = { kind: 'pip', id: pip.id };
@@ -765,7 +844,7 @@
       app.player.seek(pip.start + 0.02);
     }
     refreshToolbar();
-    openSheet('pip', pip.id);
+    openSheet('pip', pip.id, focus);
   }
   function openSfxSheet(id) {
     const sfx = id ? (app.project.sfx || []).find(s => s.id === id) : selectedSfx();
@@ -899,6 +978,19 @@
         <p class="hint">키 색과 가까운 픽셀을 투명하게 만듭니다 (웹 픽셀 키잉 = FFmpeg chromakey).</p>
       </div>
 
+      <div class="section" id="sec-bgremove">
+        <p class="section-title">AI 누끼 (배경 제거)</p>
+        <label class="switch"><input type="checkbox" id="bgRemoveOn" ${c.bgRemove.enabled ? 'checked' : ''}><span>인물만 남기고 배경 지우기</span></label>
+        <div class="chip-row" style="margin-top:10px">
+          ${S.BG_MODES.map(m => `<button class="chip-btn${c.bgRemove.mode === m.id ? ' sel' : ''}" data-bgmode="${m.id}" type="button" ${c.bgRemove.enabled ? '' : 'disabled'}>${m.label}</button>`).join('')}
+        </div>
+        <div class="grid2" style="margin-top:10px">
+          <label class="field"><span>배경 색</span><input type="color" id="bgRemoveColor" value="${(c.bgRemove.color || '#101014').toLowerCase()}" ${c.bgRemove.enabled && c.bgRemove.mode === 'solid' ? '' : 'disabled'}></label>
+          <label class="field"><span>경계·블러 <b id="bgFeatherVal">${Math.round((c.bgRemove.feather === undefined ? 0.35 : c.bgRemove.feather) * 100)}</b></span><input type="range" id="bgFeather" min="0" max="100" step="5" value="${Math.round((c.bgRemove.feather === undefined ? 0.35 : c.bgRemove.feather) * 100)}"></label>
+        </div>
+        <p class="hint" id="bgRemoveStatus">${esc(bgStatusText(c.bgRemove))}</p>
+      </div>
+
       <div class="section" id="sec-frame">
         <p class="section-title">화면 맞춤</p>
         <div class="row between">
@@ -983,6 +1075,36 @@
       c.chroma = S.normalizeChroma({ ...c.chroma, blend: v / 100 });
       $('chromaBlendVal').textContent = Math.round(v);
     });
+    $('bgRemoveOn').addEventListener('change', (e) => {
+      SE.history.before('AI 누끼');
+      c.bgRemove = S.normalizeBgRemove({ ...(c.bgRemove || {}), enabled: e.target.checked });
+      if (c.bgRemove.enabled) {
+        const p = SE.segment.ensure();
+        refreshBgStatus('bgRemoveStatus', c.bgRemove);
+        p.then(() => refreshBgStatus('bgRemoveStatus', c.bgRemove));
+      }
+      commit();
+      renderClipSheet(c.id);
+      if (app.player) app.player.sync(true);
+    });
+    $('sheetBody').querySelectorAll('[data-bgmode]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        SE.history.before('누끼 배경');
+        c.bgRemove = S.normalizeBgRemove({ ...(c.bgRemove || {}), mode: btn.dataset.bgmode });
+        commit();
+        renderClipSheet(c.id);
+      });
+    });
+    if ($('bgRemoveColor')) $('bgRemoveColor').addEventListener('input', (e) => {
+      SE.history.begin('누끼 배경색');
+      c.bgRemove = S.normalizeBgRemove({ ...(c.bgRemove || {}), color: e.target.value });
+      touch();
+    });
+    if ($('bgRemoveColor')) $('bgRemoveColor').addEventListener('change', () => { SE.history.end(); commit(); });
+    liveRange($('bgFeather'), '누끼 경계', (v) => {
+      c.bgRemove = S.normalizeBgRemove({ ...(c.bgRemove || {}), feather: v / 100 });
+      $('bgFeatherVal').textContent = Math.round(v);
+    });
     if ($('btnKfAdd')) $('btnKfAdd').addEventListener('click', () => { addKeyframe(c); renderClipSheet(c.id); });
     if ($('btnKfClear')) $('btnKfClear').addEventListener('click', () => {
       SE.history.before('키프레임');
@@ -1061,6 +1183,17 @@
         <span class="spacer"></span>
         <button class="btn ghost tiny" id="subCenter" type="button">가운데로</button>
       </div>
+      <div class="section" id="sec-ai-captions">
+        <p class="section-title">AI 자동 자막</p>
+        <div class="chip-row">
+          ${SE.ai.LANGUAGES.map(l => `<button class="chip-btn${aiLang === l.id ? ' sel' : ''}" data-ailang="${l.id}" type="button">${l.label}</button>`).join('')}
+        </div>
+        <div class="row wrap" style="margin-top:10px">
+          <button class="btn small" id="btnAiCaptions" type="button">${SE.icons.icon('captions', '', 13)}<span>이 클립 자동 자막</span></button>
+          <button class="btn ghost small" id="btnAiCaptionsAll" type="button">전체 클립</button>
+        </div>
+        <p class="hint" id="aiCaptionsStatus" ${aiStatus.kind === 'err' ? 'style="color:#ff9db5"' : (aiStatus.kind === 'ok' ? 'style="color:#9ef0c0"' : '')}>${esc(aiStatus.text || '로컬 엔진의 faster-whisper 가 음성을 받아 타임코드 자막을 만듭니다. 미설치면 설치 명령을 안내합니다.')}</p>
+      </div>
       <div class="section">
         <p class="section-title">애니메이션</p>
         <div class="chip-row">
@@ -1131,6 +1264,14 @@
     $('subBg').addEventListener('change', (e) => {
       SE.history.before('자막 배경'); sub.background = e.target.value; commit(); renderSubSheet(sub.id);
     });
+    $('sheetBody').querySelectorAll('[data-ailang]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        aiLang = btn.dataset.ailang;
+        renderSubSheet(sub.id);
+      });
+    });
+    if ($('btnAiCaptions')) $('btnAiCaptions').addEventListener('click', () => runAutoCaptions('clip'));
+    if ($('btnAiCaptionsAll')) $('btnAiCaptionsAll').addEventListener('click', () => runAutoCaptions('all'));
     $('sheetBody').querySelectorAll('[data-anim]').forEach(btn => {
       btn.addEventListener('click', () => {
         SE.history.before('자막 애니메이션');
@@ -1282,6 +1423,18 @@
           <label class="field"><span>유사도 <b id="pipChromaSimVal">${Math.round(pip.chroma.similarity * 100)}</b></span><input type="range" id="pipChromaSim" min="1" max="100" step="1" value="${Math.round(pip.chroma.similarity * 100)}"></label>
         </div>
       </div>
+      <div class="section" id="sec-pip-bgremove">
+        <p class="section-title">AI 누끼 (배경 제거)</p>
+        <label class="switch"><input type="checkbox" id="pipBgRemoveOn" ${pip.bgRemove.enabled ? 'checked' : ''}><span>PIP 인물만 남기기</span></label>
+        <div class="chip-row" style="margin-top:10px">
+          ${S.BG_MODES.map(m => `<button class="chip-btn${pip.bgRemove.mode === m.id ? ' sel' : ''}" data-pipbgmode="${m.id}" type="button" ${pip.bgRemove.enabled ? '' : 'disabled'}>${m.label}</button>`).join('')}
+        </div>
+        <div class="grid2" style="margin-top:10px">
+          <label class="field"><span>배경 색</span><input type="color" id="pipBgColor" value="${(pip.bgRemove.color || '#101014').toLowerCase()}" ${pip.bgRemove.enabled && pip.bgRemove.mode === 'solid' ? '' : 'disabled'}></label>
+          <label class="field"><span>경계·블러 <b id="pipBgFeatherVal">${Math.round((pip.bgRemove.feather === undefined ? 0.35 : pip.bgRemove.feather) * 100)}</b></span><input type="range" id="pipBgFeather" min="0" max="100" step="5" value="${Math.round((pip.bgRemove.feather === undefined ? 0.35 : pip.bgRemove.feather) * 100)}"></label>
+        </div>
+        <p class="hint" id="pipBgStatus">${esc(bgStatusText(pip.bgRemove))}</p>
+      </div>
       <div class="section">
         <p class="section-title">키프레임 (위치·크기·투명도)</p>
         <div class="row wrap">
@@ -1337,6 +1490,35 @@
     liveRange($('pipChromaSim'), '크로마 유사도', (v) => {
       pip.chroma = S.normalizeChroma({ ...pip.chroma, similarity: v / 100 });
       $('pipChromaSimVal').textContent = Math.round(v);
+    });
+    $('pipBgRemoveOn').addEventListener('change', (e) => {
+      SE.history.before('PIP 누끼');
+      pip.bgRemove = S.normalizeBgRemove({ ...(pip.bgRemove || {}), enabled: e.target.checked });
+      if (pip.bgRemove.enabled) {
+        const p = SE.segment.ensure();
+        refreshBgStatus('pipBgStatus', pip.bgRemove);
+        p.then(() => refreshBgStatus('pipBgStatus', pip.bgRemove));
+      }
+      commit();
+      renderPipSheet(pip.id);
+    });
+    $('sheetBody').querySelectorAll('[data-pipbgmode]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        SE.history.before('PIP 누끼 배경');
+        pip.bgRemove = S.normalizeBgRemove({ ...(pip.bgRemove || {}), mode: btn.dataset.pipbgmode });
+        commit();
+        renderPipSheet(pip.id);
+      });
+    });
+    if ($('pipBgColor')) $('pipBgColor').addEventListener('input', (e) => {
+      SE.history.begin('PIP 누끼 색');
+      pip.bgRemove = S.normalizeBgRemove({ ...(pip.bgRemove || {}), color: e.target.value });
+      touch();
+    });
+    if ($('pipBgColor')) $('pipBgColor').addEventListener('change', () => { SE.history.end(); commit(); });
+    liveRange($('pipBgFeather'), 'PIP 누끼 경계', (v) => {
+      pip.bgRemove = S.normalizeBgRemove({ ...(pip.bgRemove || {}), feather: v / 100 });
+      $('pipBgFeatherVal').textContent = Math.round(v);
     });
     $('pipKfAdd').addEventListener('click', () => {
       SE.history.before('키프레임');
@@ -2396,5 +2578,6 @@
     select, selectedClip, activeClip, updateTransport,
     addPipFiles, addPipFile, addSfx, openPipSheet, openSfxSheet, previewSfx,
     freezeFrame, setSpeedCurve, applyReverse, addKeyframe, keyframeSlot, getPipSource,
+    runAutoCaptions, bgStatusText,
   };
 })(window);

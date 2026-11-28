@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""CLI 렌더 검증 — 기본(전환·자막·BGM) + 1차 확장(이펙트·크로마키·PIP·키프레임·SFX·페이드·역재생·프리즈·자막 애니메이션).
+"""CLI 렌더 검증 — 기본(전환·자막·BGM) + 1차 확장(이펙트·크로마키·PIP·키프레임·SFX·페이드·역재생·프리즈·자막 애니메이션)
++ 2차 확장(AI 누끼: 단색·블러 배경, 마스크 없는 폴백 경고).
 
 `local/render.py` 를 브라우저 없이 실행해 결과 규격(해상도·길이·오디오)과
 **실제 픽셀**(비네트·크로마키·PIP·키프레임)을 확인한다.
@@ -352,6 +353,109 @@ def main() -> int:
         check("역재생: 정방향은 밝아지고 역재생은 어두워진다",
               f0 < 30 and f1 > 200 and r0 > 200 and r1 < 30,
               f"fwd {f0:.0f}→{f1:.0f} · rev {r0:.0f}→{r1:.0f}")
+
+
+    # ------------------------------------------------------------------ 3) AI 누끼
+    print("\n· AI 누끼 렌더 (단색·블러 배경 · 마스크 없는 폴백)")
+    sys.path.insert(0, os.path.join(ROOT, "local"))
+    os.environ.setdefault("XYNX_AI_MOCK", "1")
+    import ai as AI  # noqa: E402
+    matte = os.path.join(OUT_DIR, "ai-nukgi.matte.mp4")
+    mask_res = AI.make_matte(CLIP_P, matte, fps=10)
+    check("누끼 마스크 생성", mask_res.get("ok") is True and os.path.isfile(matte), str(mask_res)[:160])
+    mf = frame_at(matte, 1.0, os.path.join(OUT_DIR, "ai-matte.png"))
+    if mf:
+        mw, mh = mask_res.get("width", 480), mask_res.get("height", 852)
+        corner = px(mf, 4, 4)
+        center = px(mf, int(mw * 0.5), int(mh * 0.55))
+        check("마스크: 모서리 검정 · 가운데 흰색", max(corner) < 40 and min(center) > 190,
+              f"corner {corner} center {center}")
+
+    def bg_project(mode, with_mask=True):
+        bg = {"enabled": True, "mode": mode, "color": "#223344", "feather": 0.6}
+        if with_mask:
+            bg["maskPath"] = matte
+        return {
+            "app": "shorts-editor", "version": 3, "aspect": "9:16",
+            "output": {"width": 540, "height": 960, "fps": 30, "crf": 26, "preset": "veryfast"},
+            "audio": {"volume": 1, "muted": False},
+            "bgm": {"volume": 0, "loop": False, "muted": True, "mediaId": "",
+                    "duration": 0, "trackStart": 0, "trimStart": 0, "trimEnd": 0},
+            "clips": [{"id": "b1", "kind": "video", "mediaId": "m1", "name": "clip_portrait.mp4",
+                       "start": 0.0, "end": 2.0, "speed": 1,
+                       "crop": {"zoom": 1, "panX": 0, "panY": 0},
+                       "filter": {"preset": "none", "brightness": 0, "contrast": 1, "saturation": 1},
+                       "bgRemove": bg,
+                       "transition": {"type": "none", "duration": 0.4}}],
+            "pips": [], "sfx": [], "subtitles": [],
+        }
+
+    def patch_std(path, box):
+        from PIL import Image, ImageStat
+        im = Image.open(path).convert("L").crop(box)
+        return ImageStat.Stat(im).stddev[0]
+
+    bg_results = {}
+    baseline_png = None
+    for mode in ("original", "solid", "blur"):
+        proj = bg_project(mode)
+        pj3 = os.path.join(OUT_DIR, f"render-nukgi-{mode}.json")
+        with open(pj3, "w", encoding="utf-8") as fh:
+            json.dump(proj, fh, ensure_ascii=False)
+        out3 = os.path.join(OUT_DIR, f"render-nukgi-{mode}.mp4")
+        proc = subprocess.run([sys.executable, os.path.join(ROOT, "local", "render.py"),
+                               "--clip", CLIP_P, "--project", pj3, "--out", out3, "--json"],
+                              capture_output=True, text=True)
+        if proc.returncode != 0:
+            check(f"누끼({mode}) 렌더", False, proc.stderr[-500:])
+            continue
+        res3 = json.loads(proc.stdout[proc.stdout.index("{"):])
+        expect_bg = 0 if mode == "original" else 1
+        check(f"누끼({mode}) 렌더", res3.get("ok") is True and res3.get("bgRemoval") == expect_bg,
+              f"bgRemoval={res3.get('bgRemoval')} warnings={res3.get('warnings')}")
+        fr = frame_at(out3, 1.0, os.path.join(OUT_DIR, f"ai-{mode}.png"))
+        if not fr:
+            check(f"누끼({mode}) 프레임 추출", False)
+            continue
+        from PIL import Image as _Img
+        fw, fh = _Img.open(fr).size
+        corner = px(fr, int(fw * 0.02), int(fh * 0.12))
+        center = px(fr, int(fw * 0.5), int(fh * 0.55))
+        if mode == "original":
+            baseline_png = fr
+            check("누끼 끔(원본): 마스크 없이 렌더", res3.get("bgRemoval") == 0, str(res3.get("bgRemoval")))
+        elif mode == "solid":
+            near = all(abs(corner[i] - v) < 30 for i, v in enumerate((0x22, 0x33, 0x44)))
+            check("누끼 단색: 배경이 #223344 로", near, str(corner))
+            check("누끼 단색: 전경은 남아 있다", sum(abs(corner[i] - center[i]) for i in range(3)) > 40,
+                  f"corner {corner} center {center}")
+        else:
+            check("누끼 블러: 배경이 단색이 아니다(원본 흐림)", sum(abs(corner[i] - v) for i, v in
+                                                          enumerate((0x22, 0x33, 0x44))) > 40, str(corner))
+            if baseline_png:
+                box = (0, 120, 200, 320)   # testsrc2 색 경계가 지나는 영역
+                blurred = patch_std(fr, box)
+                original = patch_std(baseline_png, box)
+                check("누끼 블러: 배경 디테일이 줄어든다", blurred < original * 0.75,
+                      f"std blurred {blurred:.1f} < original {original:.1f}")
+        bg_results[mode] = res3
+
+    # 마스크 없이 켜면: 원본 배경으로 렌더 + 경고
+    proj = bg_project("solid", with_mask=False)
+    pj4 = os.path.join(OUT_DIR, "render-nukgi-nomask.json")
+    with open(pj4, "w", encoding="utf-8") as fh:
+        json.dump(proj, fh, ensure_ascii=False)
+    out4 = os.path.join(OUT_DIR, "render-nukgi-nomask.mp4")
+    proc = subprocess.run([sys.executable, os.path.join(ROOT, "local", "render.py"),
+                           "--clip", CLIP_P, "--project", pj4, "--out", out4, "--json"],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        check("누끼 폴백 렌더", False, proc.stderr[-400:])
+    else:
+        res4 = json.loads(proc.stdout[proc.stdout.index("{"):])
+        warns = " ".join(res4.get("warnings") or [])
+        check("마스크 없으면 원본 배경 + 경고", res4.get("bgRemoval") == 0 and "누끼" in warns,
+              warns[:160])
 
     print(f"\n결과: {len(PASS)} 통과 · {len(FAIL)} 실패 → {out2}")
     if FAIL:
