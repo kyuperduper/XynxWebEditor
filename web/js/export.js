@@ -1,0 +1,222 @@
+/* ============================================================
+   export.js — 내보내기 3가지
+   1) 브라우저 내보내기 (Canvas + MediaRecorder)
+   2) 로컬 FFmpeg 엔진 (127.0.0.1:4789)
+   3) project.json 저장 / 불러오기
+   ============================================================ */
+(function (global) {
+  'use strict';
+
+  const SE = (global.SE = global.SE || {});
+  const LOCAL_BASE = 'http://127.0.0.1:4789';
+  const S = SE.state;
+
+  function baseName(project) {
+    const n = (project.source && project.source.name) || 'shorts';
+    return n.replace(/\.[^.]+$/, '').replace(/[\\/:*?"<>|]+/g, '_') || 'shorts';
+  }
+
+  function downloadBlob(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 4000);
+  }
+
+  /* ---------- 3) project.json ---------- */
+  function saveProject(project) {
+    const json = JSON.stringify(S.toJSON(project), null, 2);
+    downloadBlob(new Blob([json], { type: 'application/json' }), `${baseName(project)}-project.json`);
+  }
+
+  function readProjectFile(file) {
+    return new Promise((resolve, reject) => {
+      const fr = new FileReader();
+      fr.onload = () => {
+        try {
+          resolve(S.fromJSON(JSON.parse(String(fr.result))));
+        } catch (e) {
+          reject(new Error('project.json 형식이 아닙니다: ' + e.message));
+        }
+      };
+      fr.onerror = () => reject(new Error('파일을 읽지 못했습니다.'));
+      fr.readAsText(file);
+    });
+  }
+
+  /* ---------- 2) 로컬 FFmpeg 엔진 ---------- */
+  async function checkEngine(timeoutMs) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs || 1800);
+    try {
+      const res = await fetch(`${LOCAL_BASE}/health`, {
+        signal: ctrl.signal, cache: 'no-store', mode: 'cors',
+      });
+      if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
+      const info = await res.json();
+      return { ok: info.status === 'ok', info };
+    } catch (e) {
+      return { ok: false, error: e.name === 'AbortError' ? '응답 없음' : e.message };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function renderLocal({ file, project, onProgress, signal }) {
+    if (!file) throw new Error('원본 영상 파일이 필요합니다. 영상을 다시 선택해 주세요.');
+    const form = new FormData();
+    form.append('video', file, file.name || 'source.mp4');
+    form.append('project', JSON.stringify(S.toJSON(project)));
+    form.append('name', baseName(project));
+
+    let jobId = null;
+    const res = await fetch(`${LOCAL_BASE}/render?async=1`, {
+      method: 'POST', body: form, signal,
+    });
+    const ctype = res.headers.get('Content-Type') || '';
+    if (!res.ok) {
+      let msg = `렌더 요청 실패 (HTTP ${res.status})`;
+      try { const j = await res.json(); if (j.error) msg = j.error; } catch (e) { /* ignore */ }
+      throw new Error(msg);
+    }
+    /* 구버전(동기 응답) 호환: 바로 MP4가 오면 그대로 저장 */
+    if (ctype.includes('video/')) {
+      onProgress && onProgress(1);
+      return { blob: await res.blob(), filename: `${baseName(project)}_shorts.mp4` };
+    }
+    const first = await res.json();
+    jobId = first.job;
+    if (!jobId) throw new Error('렌더 작업을 시작하지 못했습니다.');
+
+    onProgress && onProgress(0.02);
+    while (true) {
+      if (signal && signal.aborted) throw new DOMException('canceled', 'AbortError');
+      await new Promise(r => setTimeout(r, 700));
+      const st = await fetch(`${LOCAL_BASE}/render?job=${jobId}`, { cache: 'no-store', signal });
+      const data = await st.json();
+      if (data.state === 'error') throw new Error(data.message || data.error || '렌더링 실패');
+      onProgress && onProgress(Math.max(0.02, Math.min(0.99, data.progress || 0)));
+      if (data.state === 'done') break;
+    }
+    onProgress && onProgress(0.99);
+    const dl = await fetch(`${LOCAL_BASE}/render?job=${jobId}&download=1`, { signal });
+    if (!dl.ok) throw new Error(`결과 다운로드 실패 (HTTP ${dl.status})`);
+    return { blob: await dl.blob(), filename: `${baseName(project)}_shorts.mp4` };
+  }
+
+  /* ---------- 1) 브라우저 내보내기 ---------- */
+  function pickMime() {
+    const list = [
+      'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+      'video/mp4',
+      'video/webm;codecs=vp9,opus',
+      'video/webm;codecs=vp8,opus',
+      'video/webm',
+    ];
+    for (const m of list) {
+      if (window.MediaRecorder && MediaRecorder.isTypeSupported(m)) return m;
+    }
+    return '';
+  }
+
+  /* 원본 오디오 트랙: 요소 captureStream 우선, 실패하면 WebAudio */
+  function audioTracks(video) {
+    try {
+      if (video.captureStream) {
+        const s = video.captureStream();
+        if (s && s.getAudioTracks().length) return s.getAudioTracks();
+      }
+      if (video.mozCaptureStream) {
+        const s = video.mozCaptureStream();
+        if (s && s.getAudioTracks().length) return s.getAudioTracks();
+      }
+    } catch (e) { /* fall through */ }
+    return [];
+  }
+
+  async function exportBrowser({ video, project, player, onProgress, signal }) {
+    const mime = pickMime();
+    if (!mime) throw new Error('이 브라우저는 MediaRecorder 녹화를 지원하지 않습니다. FFmpeg 렌더를 사용하세요.');
+
+    const total = S.duration(project);
+    if (total <= 0) throw new Error('내보낼 구간이 없습니다.');
+
+    const canvas = document.createElement('canvas');
+    canvas.width = project.output.width || 1080;
+    canvas.height = project.output.height || 1920;
+    const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+
+    const stream = canvas.captureStream(30);
+    for (const t of audioTracks(video)) stream.addTrack(t);
+
+    const rec = new MediaRecorder(stream, {
+      mimeType: mime,
+      videoBitsPerSecond: 9_000_000,
+      audioBitsPerSecond: 192_000,
+    });
+    const chunks = [];
+    rec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+
+    let raf = 0;
+    let stopped = false;
+    const finish = new Promise((resolve, reject) => {
+      rec.onerror = (e) => reject(new Error('녹화 오류: ' + (e.error && e.error.message || 'unknown')));
+      rec.onstop = () => resolve(new Blob(chunks, { type: mime.split(';')[0] }));
+    });
+
+    const drawLoop = () => {
+      if (stopped) return;
+      const t = player.currentTime();
+      SE.render.drawFrame(ctx, video, project, t, { guides: false });
+      onProgress && onProgress(Math.min(0.98, t / total));
+      if (t >= total - 0.03) { stopAll(); return; }
+      raf = requestAnimationFrame(drawLoop);
+    };
+
+    const stopAll = () => {
+      if (stopped) return;
+      stopped = true;
+      cancelAnimationFrame(raf);
+      player.pause();
+      if (rec.state !== 'inactive') rec.stop();
+    };
+
+    const onAbort = () => { stopAll(); };
+    if (signal) signal.addEventListener('abort', onAbort);
+
+    /* 녹화 시작 → 처음부터 실시간 재생 */
+    player.pause();
+    player.seek(0);
+    SE.render.drawFrame(ctx, video, project, 0, { guides: false });
+    rec.start(250);
+    player.play();
+    raf = requestAnimationFrame(drawLoop);
+
+    /* 안전장치: 길이 + 15초 넘게 끝나지 않으면 중단 */
+    const guard = setTimeout(() => stopAll(), (total + 15) * 1000);
+
+    let blob;
+    try {
+      blob = await finish;
+    } finally {
+      clearTimeout(guard);
+      stopped = true;
+      cancelAnimationFrame(raf);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      stream.getTracks().forEach(t => t.stop());
+    }
+    if (signal && signal.aborted) throw new DOMException('canceled', 'AbortError');
+    if (!blob || !blob.size) throw new Error('녹화된 데이터가 없습니다. 다시 시도해 주세요.');
+
+    const ext = mime.includes('mp4') ? 'mp4' : 'webm';
+    return { blob, filename: `${baseName(project)}_shorts.${ext}`, mime };
+  }
+
+  SE.exporters = {
+    LOCAL_BASE, baseName, downloadBlob, saveProject, readProjectFile,
+    checkEngine, renderLocal, exportBrowser, pickMime,
+  };
+})(window);

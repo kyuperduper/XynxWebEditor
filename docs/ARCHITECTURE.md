@@ -1,0 +1,139 @@
+# 아키텍처
+
+## 1. 한눈에 보기
+
+```
+┌────────────────────────── 브라우저 (정적 호스팅) ──────────────────────────┐
+│  web/index.html                                                            │
+│    ├─ state.js         프로젝트 상태(project.json)와 파생 계산             │
+│    ├─ render-core.js   9:16 크롭 계산 · 캔버스 그리기 · 자막 · 안전영역     │
+│    ├─ player.js        컷 구간 + 배속 재생 엔진(원본 ↔ 결과 시간 변환)      │
+│    ├─ export.js        MediaRecorder 내보내기 / 로컬 엔진 클라이언트        │
+│    ├─ ui.js            패널 · 타임라인 · 자막 편집 · 내보내기 흐름          │
+│    └─ main.js          부트스트랩                                          │
+│                                                                            │
+│  원본 영상: File → URL.createObjectURL  (서버 업로드 없음)                  │
+└───────────────┬────────────────────────────────────────────┬──────────────┘
+                │ ① Canvas + MediaRecorder                    │ ② fetch(multipart)
+                │    (실시간 녹화 → Blob → 다운로드)          │    video + project.json
+                ▼                                             ▼
+        MP4/WebM 파일                              ┌─────────────────────────┐
+                                                    │ local/server.py         │
+                                                    │ 127.0.0.1:4789          │
+                                                    │  /health  /render       │
+                                                    └───────────┬─────────────┘
+                                                                │ subprocess
+                                                                ▼
+                                                    ┌─────────────────────────┐
+                                                    │ ffmpeg (libx264/libass) │
+                                                    └───────────┬─────────────┘
+                                                                ▼
+                                                    1080×1920 H.264/AAC MP4
+```
+
+같은 렌더 규칙을 두 곳에서 구현합니다.
+- **브라우저**: `render-core.js` 의 캔버스 그리기
+- **로컬**: `render.py` 의 ffmpeg 필터 그래프
+
+두 구현이 어긋나지 않도록 크롭 수식을 동일하게 맞추고(`computeCrop` ↔ `compute_crop`),
+자막 위치·여백 값(`상단 220px / 하단 260px / 중앙`)도 같은 상수를 사용합니다.
+
+## 2. 데이터 흐름
+
+1. **불러오기** — `File` 객체를 `URL.createObjectURL` 로 `<video>` 에 연결.
+   `loadedmetadata` 에서 `source{width,height,duration}` 을 project 에 기록하고
+   구간을 `[0, duration]` 한 개로 초기화.
+2. **편집** — 모든 조작은 `project` 객체를 직접 수정하고 `syncAll()` 로
+   (미디어 정보 · 구간 목록 · 자막 목록 · 타임라인 · 프리뷰)를 다시 그립니다.
+   별도 프레임워크/상태 라이브러리 없음.
+3. **재생** — `Player` 가 `video.currentTime` 을 구간 경계와 비교하며 다음 구간으로 넘깁니다.
+   결과 시각 `tOut` ↔ 원본 시각 `srcTime` 변환은 `mapOutputTime()` 하나로 처리.
+4. **내보내기**
+   - ① 브라우저: 1080×1920 오프스크린 캔버스에 매 프레임 그리고 `captureStream(30)` → `MediaRecorder`.
+     오디오는 `<video>.captureStream()` 의 오디오 트랙을 그대로 합칩니다.
+   - ② 로컬: `FormData(video, project)` → `POST /render?async=1` → `job` 폴링 → `GET …&download=1`.
+   - ③ 파일: `state.toJSON()` 결과를 `.json` 으로 저장/불러오기.
+
+## 3. project.json 스키마
+
+| 필드 | 타입 | 설명 |
+|---|---|---|
+| `source` | object | 원본 이름·해상도·길이·fps (참고용, 렌더에는 파일이 필요) |
+| `output` | object | `width`(1080) `height`(1920) `fps` `crf` `preset` |
+| `crop` | object | `zoom` 1~3, `panX`/`panY` −1~1 |
+| `segments[]` | array | `start`,`end`(원본 초), `speed`(0.5~2.0) |
+| `audio` | object | `volume` 0~1, `muted` |
+| `subtitles[]` | array | `start`,`end`(결과 초), `text`, `position`(top/middle/bottom), `fontSize`(24~140), `color`, `bold`, `background`(box/outline/none), `bgColor`, `bgOpacity` |
+
+검증은 양쪽 모두 "느슨하게 받아 안전하게 정규화"합니다.
+- 웹: `state.fromJSON()` — 범위 밖 값은 clamp, 구간이 비면 전체 구간 1개로 복구
+- 로컬: `render.normalize_project()` — 같은 규칙으로 clamp, 0.05초 미만 구간/빈 자막 제거
+
+## 4. 크롭 수식 (공통)
+
+```
+base  = max(출력W/원본W, 출력H/원본H)     # cover
+scale = base × zoom
+dw,dh = even(원본W × scale), even(원본H × scale)   # 짝수 픽셀(yuv420)
+cx    = even((dw − 출력W)/2 − panX × (dw − 출력W)/2)
+cy    = even((dh − 출력H)/2 − panY × (dh − 출력H)/2)
+```
+- 브라우저: `drawImage(video, sx, sy, sw, sh, 0, 0, 1080, 1920)`
+  (`sx = cx·원본W/dw` 등으로 원본 좌표 변환)
+- ffmpeg: `scale=dw:dh:flags=lanczos,setsar=1,crop=1080:1920:cx:cy`
+
+## 5. ffmpeg 필터 그래프 (로컬 렌더)
+
+구간 N개일 때:
+
+```
+[0:v]trim=start=A:end=B,setpts=(PTS-STARTPTS)/SPEED,fps=30[v0]
+[0:a]atrim=start=A:end=B,asetpts=PTS-STARTPTS,aresample=48000,
+     aformat=sample_fmts=fltp:channel_layouts=stereo,atempo=SPEED[a0]
+… (구간 수만큼 반복)
+[v0][a0][v1][a1]…concat=n=N:v=1:a=1[vcat][acat]
+[vcat]scale=dw:dh:flags=lanczos,setsar=1,crop=W:H:cx:cy,
+      subtitles=subs.ass:fontsdir=fonts,format=yuv420p[vout]
+[acat]volume=V,alimiter=limit=0.98,aresample=48000[aout]
+```
+
+- 원본에 **오디오 스트림이 없으면** `anullsrc` 를 두 번째 입력으로 만들어 무음 트랙을 붙입니다
+  (구간 길이에 맞춰 `atrim`).
+- 자막은 `render.build_ass()` 가 만든 ASS 파일을 libass로 합성합니다.
+  `BorderStyle=3` + `Outline` = 반투명 박스, `BorderStyle=1` + `Shadow` = 외곽선.
+  `PlayResX/Y` 를 출력 해상도와 같게 두어 픽셀 값이 그대로 쓰입니다.
+- **자막 크기 보정**: libass 의 `Fontsize` 단위는 브라우저 Canvas 의 px 와 같지 않습니다.
+  같은 문자열(78px)을 그려 보면 Canvas 583px / ASS 398px 이라, 웹 프리뷰와 같은 크기로 보이도록
+  `FONT_SCALE = 1.4645` 를 곱합니다. `PlayRes` 가 출력 해상도를 따라가므로 해상도를 바꿔도 비율은 같습니다.
+- 폰트는 자동 탐색(`fc-list :lang=ko` → 플랫폼별 후보 → 파일명 패턴) 후
+  **작업 폴더로 하드링크/복사**해 `fontsdir` 로 넘깁니다. 시스템 fontconfig 설정과 무관하게 동작.
+- 진행률은 `-progress pipe:1` 의 `out_time=` 을 파싱해 0~1로 변환합니다.
+
+## 6. 서버 구조
+
+- `ThreadingHTTPServer`, `127.0.0.1` 바인드(외부 인터페이스 노출 없음).
+- 동시 렌더는 세마포어로 2개까지, 나머지는 `queued` 상태로 대기.
+- 업로드는 **디스크로 스풀**(`_body.bin`)한 뒤 boundary 오프셋을 스캔해 파일/필드를 분리합니다.
+  메모리에 영상 전체를 올리지 않습니다(최대 4GB).
+- 작업(`job`)은 결과 파일 경로와 함께 메모리에 보관, 1시간 뒤 자동 정리(파일 삭제).
+- 응답 헤더
+  - `Access-Control-Allow-Origin: <요청 Origin>` (+ `Vary: Origin`)
+  - `Access-Control-Expose-Headers: Content-Disposition, Content-Length, X-Render-Info`
+  - `X-Render-Info`: 완료 결과 요약 JSON(해상도·길이·바이트·소요시간)
+
+## 7. 시간 축 정리
+
+- **원본 축**: `segments[].start/end`, 플레이어의 `video.currentTime`
+- **결과 축**: 타임라인 눈금, 재생헤드, `subtitles[].start/end`, 내보내기 진행률
+
+`segments` 는 원본 축, `subtitles` 는 결과 축입니다.
+"자막 시작 ← 현재" 버튼은 `player.currentTime()`(= 결과 축)을 그대로 넣으므로 축이 섞이지 않습니다.
+
+## 8. 확장 지점
+
+| 하고 싶은 것 | 손볼 곳 |
+|---|---|
+| 출력 해상도 변경 | `state.js` 의 `OUT_W/OUT_H` + UI 캔버스 크기, `render.py` 의 `OUT_W/OUT_H` |
+| 새 자막 스타일 | `render-core.drawSubtitle()` + `render.build_ass()` (같은 규칙으로) |
+| BGM/오디오 교체 | `render.py` 필터 그래프에 추가 입력·`amix` |
+| 템플릿(자주 쓰는 자막 세트) | `project.subtitles` 를 JSON으로 저장/불러오기로 처리 |

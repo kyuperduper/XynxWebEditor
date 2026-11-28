@@ -1,0 +1,189 @@
+# 🎬 쇼츠 스튜디오 — 쇼츠·릴스 편집기
+
+가로 영상을 **9:16 세로(1080×1920)** 쇼츠·릴스로 잘라 편집하고 내보내는 웹 편집기입니다.
+웹 앱은 **순수 HTML5/CSS3/Vanilla JS** 라서 GitHub Pages 같은 정적 호스팅에 그대로 올릴 수 있고,
+고화질 MP4가 필요할 때는 **내 컴퓨터에서 도는 로컬 FFmpeg 엔진**(Python 표준 라이브러리 + ffmpeg)이
+편집 내역(`project.json`)만 받아 렌더링합니다.
+
+```
+shorts-editor/
+├── web/                 웹 편집기 (정적 파일, 빌드 없음)
+│   ├── index.html
+│   ├── css/style.css
+│   └── js/ state · render-core · player · export · ui · main
+├── local/               로컬 FFmpeg 렌더러
+│   ├── server.py        127.0.0.1:4789 HTTP 서버 (/health, /render)
+│   ├── render.py        CLI 렌더러 (python3 render.py --video … )
+│   └── README.md        Mac / Windows 실행법
+├── docs/                PRD · ARCHITECTURE · TECH_STACK
+├── tests/               테스트 영상 생성 · CLI/서버/브라우저 검증 스크립트
+└── screenshots/         실제 동작 화면 캡처
+```
+
+---
+
+## 1. 바로 쓰기
+
+### 웹 앱만 (가장 빠른 길)
+1. `web/index.html` 을 Chrome·Edge·Safari 최신 버전으로 엽니다.
+   (로컬 서버로 열어도 되고, GitHub Pages 주소로 열어도 됩니다.)
+2. **영상 선택** → 원본 영상은 브라우저 안에서만 디코딩되고 어디로도 업로드되지 않습니다.
+3. 크롭·구간·자막을 편집하고 **내보내기**를 누릅니다.
+
+> `file://` 로 열어도 대부분 동작하지만, 브라우저 정책상 로컬 서버(`python3 -m http.server`)로
+> 여는 편이 안전합니다.
+
+### 고화질 MP4까지 (로컬 FFmpeg 엔진)
+```bash
+# 1) ffmpeg 설치 확인 (macOS: brew install ffmpeg / Windows: ffmpeg.org 배포본을 PATH에)
+ffmpeg -version
+
+# 2) 로컬 엔진 실행
+cd shorts-editor/local
+python3 server.py            # → http://127.0.0.1:4789
+```
+웹 앱 상단의 배지가 **● FFmpeg 연결됨** 으로 바뀌면, **⚡ FFmpeg 고화질 렌더** 버튼으로
+원본 영상 + 편집 내역을 보내 1080×1920 H.264/AAC MP4를 받습니다. (진행률 표시)
+
+### GitHub Pages 배포
+- 저장소 → Settings → Pages → **Deploy from a branch** → 브랜치 `main`, 폴더 **`/ (root)`**
+- 배포 주소 `https://<계정>.github.io/<저장소>/` 는 자동으로 `web/` 으로 이동합니다.
+- 로컬 엔진은 `127.0.0.1` 에서 돌기 때문에 **HTTPS 페이지에서도 호출 가능**합니다(CORS 허용).
+  각 사용자의 컴퓨터에서 `local/server.py` 를 직접 실행해야 합니다.
+
+---
+
+## 2. 기능
+
+| 영역 | 내용 |
+|---|---|
+| 불러오기 | 파일 선택 · 드래그&드롭. 로컬 처리(서버 업로드 없음) |
+| 프리뷰 | 1080×1920 세로 캔버스, 커버 크롭, 줌 1.0~3.0×, X/Y 위치 |
+| 안전영역 | 쇼츠/릴스 UI가 가리는 영역(상단 150 · 하단 420 · 우측 180 · 좌측 48px) 가이드 토글 |
+| 구간 | 트림 시작/끝, 멀티 컷 구간 추가·삭제, 구간별 배속 0.5~2.0× |
+| 오디오 | 볼륨 0~100%, 음소거 |
+| 자막 | 시작/끝 시간, 텍스트(여러 줄), 위치(상/중/하), 크기 24~140px, 글자색, 굵게, 배경(반투명 박스 / 외곽선 / 없음), 실시간 프리뷰 |
+| 타임라인 | 결과 타임라인 기준 눈금·구간 블록·자막 블록·재생헤드, 클릭/드래그 이동 |
+| 내보내기 ① | **브라우저 내보내기** — Canvas + MediaRecorder (MP4 지원 시 MP4, 아니면 WebM), 진행률 표시 후 다운로드 |
+| 내보내기 ② | **로컬 FFmpeg 엔진** — 엔진 자동 감지 배지, 진행률 폴링, 1080×1920 H.264/AAC MP4 |
+| 내보내기 ③ | **project.json 저장/불러오기** — 편집 내역을 파일로 보관, CLI 렌더에 그대로 사용 |
+| UI | 다크 테마, 한국어, 3단(편집/프리뷰/자막) 레이아웃 → 760px 이하 모바일 단일 컬럼 |
+
+### 내보내기 방식 비교
+
+| | 브라우저 내보내기 | 로컬 FFmpeg 엔진 |
+|---|---|---|
+| 준비물 | 최신 브라우저 | ffmpeg + Python 3 |
+| 속도 | 실시간(9초 영상 ≈ 9초) | 대개 실시간보다 빠름(테스트: 9초 영상 ≈ 8초) |
+| 화질 | MediaRecorder 실시간 인코딩(≈9Mbps) | libx264 CRF 18 (원본에 가깝게) |
+| 형식 | MP4(브라우저가 지원하면) 또는 WebM | 항상 MP4 (H.264 + AAC) |
+| 원본 전송 | 없음 (브라우저 내부) | `127.0.0.1` 로만 전송 |
+
+---
+
+## 3. project.json
+
+편집 내역은 아래 구조의 JSON 하나로 저장됩니다(웹 저장 파일 = CLI/엔진 입력).
+
+```json
+{
+  "app": "shorts-editor",
+  "version": 1,
+  "source":  { "name": "clip.mp4", "width": 1920, "height": 1080, "duration": 12.5, "fps": 30 },
+  "output":  { "width": 1080, "height": 1920, "fps": 30, "crf": 18, "preset": "medium" },
+  "crop":    { "zoom": 1.2, "panX": 0.15, "panY": 0 },
+  "segments": [
+    { "start": 0.5, "end": 3.0, "speed": 1 },
+    { "start": 4.0, "end": 5.5, "speed": 0.5 }
+  ],
+  "audio":   { "volume": 0.8, "muted": false },
+  "subtitles": [
+    { "start": 0.3, "end": 2.2, "text": "첫 번째 자막", "position": "bottom",
+      "fontSize": 72, "color": "#FFFFFF", "bold": true,
+      "background": "box", "bgColor": "#000000", "bgOpacity": 0.55 }
+  ]
+}
+```
+
+- `segments[].start/end` 는 **원본 영상 시간(초)**, `speed` 는 배속입니다.
+  결과 길이 = Σ `(end − start) / speed`.
+- `subtitles[].start/end` 는 **결과(출력) 시간** 입니다. 컷으로 잘린 구간은 결과에서 빠지므로
+  자막은 항상 "완성된 영상에서 보이는 시간" 기준입니다.
+- `crop.panX/panY` 는 −1~1 (0 = 중앙, ±1 = 끝까지 이동), `zoom` 은 1 이상.
+
+---
+
+## 4. 검증 결과 (실제 실행)
+
+`tests/e2e_web.py` 로 실제 Chromium을 띄워 확인했고, 터미널에서도 CLI/서버를 직접 실행했습니다.
+
+```
+통과 27 / 실패 0
+```
+
+| 검증 | 결과 |
+|---|---|
+| CLI 렌더 (`render.py`) — 2구간 + 자막 2개 | `1080x1920`, `5.50초`, H.264 High + AAC 48kHz stereo |
+| 서버 동기 렌더 (`POST /render`, multipart) | HTTP 200, 703,808 bytes, ffmpeg -i 로 해상도/길이 확인 |
+| 서버 비동기 렌더 (`?async=1` → 진행률 폴링 → 다운로드) | running 1%→44%→78%→done, 다운로드 703,808 bytes |
+| 웹: 영상 로드 | 원본 1280×720 · 6.00초 인식, 프리뷰 캔버스 1080×1920 |
+| 웹: 자막 2개 추가(하단 박스 / 상단 외곽선) | 프로젝트 상태·캔버스에 즉시 반영 |
+| 웹: 자막 2개 추가(하단 박스 / 상단 외곽선) | 프로젝트 상태·캔버스에 즉시 반영 |
+| 웹: 트림 + 멀티 컷 + 0.5× | 구간 2개, 결과 길이 9.00초 |
+| 웹: project.json 저장 → 구조 검증 → 다시 불러오기 | 구간/자막/길이 복원 |
+| 웹: FFmpeg 엔진 자동 감지 → 렌더 → 다운로드 | `FFmpeg 연결됨`, 1080×1920 · 9.0초 · 2.66MB |
+| 웹: 브라우저 내보내기(MediaRecorder) | MP4 2.9MB, 비디오 트랙 확인 |
+| 웹: 모바일 390×844 | 가로 스크롤 없음, 프리뷰 정상 |
+| 웹: project.json 먼저 열고 영상을 나중에 선택 | 편집 내용 유지(구간 2개·자막 2개·9초) |
+| 콘솔 오류 | 0건 |
+
+### 스크린샷 (`screenshots/`)
+
+| 파일 | 내용 |
+|---|---|
+| `01-에디터-초기화면.png` | 첫 진입(빈 상태) |
+| `02-영상-로드.png` | 영상 로드 + 9:16 프리뷰 |
+| `03-안전영역-가이드.png` | 쇼츠/릴스 안전영역 가이드 |
+| `04-트림-멀티컷.png` | 트림 + 컷 2구간 + 배속, 타임라인 |
+| `05-자막-편집.png` | 자막(하단·박스) 실시간 반영 |
+| `06-자막-두번째.png` | 자막(상단·외곽선·2줄) |
+| `07-엔진-연결됨.png` | FFmpeg 엔진 배지 연결 상태 |
+| `08-ffmpeg-렌더-진행.png` | 렌더 진행률 모달 |
+| `09-ffmpeg-렌더-완료.png` | 렌더 완료/다운로드 |
+| `10-브라우저-녹화-진행.png` | 브라우저 내보내기 진행 |
+| `11-브라우저-내보내기-완료.png` | 완료 상태 |
+| `12-모바일-레이아웃.png` | 390×844 모바일 레이아웃 |
+| `13-모바일-하단.png` | 모바일 하단(내보내기 바) |
+| `14-프로젝트-불러오기.png` | project.json 불러온 뒤 영상 선택 |
+
+---
+
+## 5. 다시 검증하기
+
+```bash
+cd shorts-editor
+
+# 테스트 영상 생성 (ffmpeg 필요)
+bash tests/make_test_video.sh tests/media
+
+# CLI 렌더
+python3 local/render.py --video tests/media/clip_landscape.mp4 \
+                        --project tests/sample-project.json \
+                        --out tests/out/render_cli.mp4
+
+# 브라우저 E2E (playwright + chromium 설치 필요)
+pip install playwright && python3 -m playwright install chromium
+python3 tests/e2e_web.py
+```
+
+---
+
+## 6. 알려진 제한
+
+- **브라우저 재생 가능한 형식만** 불러올 수 있습니다(H.264 MP4 / WebM 권장). HEVC·ProRes 등은
+  로컬 엔진의 `render.py`(영상 경로 직접 입력)로만 렌더할 수 있습니다.
+- 브라우저 내보내기는 **실시간 녹화**라 길이만큼 시간이 걸리고, 백그라운드 탭에서는 느려질 수 있습니다.
+- 로컬 엔진은 `127.0.0.1` 에만 열립니다. 같은 컴퓨터의 다른 페이지도 호출할 수 있으므로
+  공용 PC에서는 쓰지 않을 때 서버를 종료하세요.
+- 자막 폰트는 시스템의 한글 폰트를 자동 선택합니다. 원하는 폰트가 없으면
+  `python3 local/render.py --font-file /경로/폰트.ttf` 또는 `server.py --font-file …` 로 지정하세요.
