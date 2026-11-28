@@ -54,10 +54,15 @@
     has(id) { return !!(id && this.items.has(id)); }
     list() { return Array.from(this.items.values()); }
 
-    /* 파일을 라이브러리에 연다. persist=true 면 IndexedDB 에도 저장한다. */
+    /* 파일을 라이브러리에 연다. persist=true 면 IndexedDB 에도 저장한다.
+       opts.report(stage, pct, detail) 로 읽기·썸네일·파형·저장 단계를 알린다. */
     async add(file, opts) {
       opts = opts || {};
       if (!file) throw new Error('파일이 없습니다.');
+      const emit = (stage, pct, detail) => {
+        if (typeof opts.report !== 'function') return;
+        try { opts.report(stage, pct, detail); } catch (e) { /* 진행 표시 실패는 가져오기를 막지 않는다 */ }
+      };
       const id = opts.id || ('m_' + Math.random().toString(36).slice(2, 10));
       const existing = this.items.get(id);
       if (existing) this.dispose(id);
@@ -75,21 +80,26 @@
       this.items.set(id, item);
 
       try {
-        if (kind === 'video') await this._prepareVideo(item);
-        else if (kind === 'image') await this._prepareImage(item);
-        else await this._prepareAudio(item);
+        if (kind === 'video') await this._prepareVideo(item, emit);
+        else if (kind === 'image') await this._prepareImage(item, emit);
+        else await this._prepareAudio(item, emit);
       } catch (err) {
         item.error = err.message || String(err);
       }
 
       if (opts.persist !== false) {
+        emit('save', 88);
         try { await SE.storage.saveMedia(id, file); } catch (e) { /* 저장 실패는 편집을 막지 않는다 */ }
+        emit('save', 100);
+      } else {
+        emit('done', 100);
       }
       this._emit();
       return item;
     }
 
-    async _prepareVideo(item) {
+    async _prepareVideo(item, emit) {
+      const say = emit || function () {};
       const el = global.document.createElement('video');
       el.playsInline = true;
       el.preload = 'auto';
@@ -97,6 +107,7 @@
       el.muted = true;
       elsHost(el);
       el.src = item.url;
+      say('read', 3);
       await waitEvent(el, 'loadedmetadata', 15000, () => el.load());
       item.video = el;
       item.width = el.videoWidth || 0;
@@ -104,54 +115,69 @@
       item.duration = Number.isFinite(el.duration) ? el.duration : 0;
       item.hasAudio = true;   /* 브라우저는 오디오 유무를 바로 알려주지 않는다: FFmpeg 쪽에서 판단 */
       item.ready = item.width > 0;
+      say('read', 16);
       /* 첫 프레임 썸네일 */
       try { item.thumb = await this._grabFrame(el, Math.min(0.1, item.duration * 0.05)); } catch (e) { /* ignore */ }
-      this._filmstrip(item);
+      say('thumb', 20);
+      await this._filmstrip(item, say);
     }
 
-    async _prepareImage(item) {
+    async _prepareImage(item, emit) {
+      const say = emit || function () {};
       const img = new global.Image();
       img.decoding = 'async';
       img.src = item.url;
+      say('read', 4);
       await waitEvent(img, 'load', 15000);
       item.image = img;
       item.width = img.naturalWidth || 0;
       item.height = img.naturalHeight || 0;
       item.duration = 0;
       item.hasAudio = false;
+      say('read', 32);
+      say('thumb', 40);
       item.thumb = this._imageThumb(img);
       item.strip = item.thumb;
       item.ready = item.width > 0;
+      say('thumb', 84);
     }
 
-    async _prepareAudio(item) {
+    async _prepareAudio(item, emit) {
+      const say = emit || function () {};
       const el = global.document.createElement('audio');
       el.preload = 'auto';
       elsHost(el, true);
       el.src = item.url;
+      say('read', 4);
       try {
         await waitEvent(el, 'loadedmetadata', 12000, () => el.load());
         item.audioEl = el;
         item.duration = Number.isFinite(el.duration) ? el.duration : 0;
       } catch (e) { /* 디코딩으로 다시 시도 */ }
       item.ready = true;
-      this._peaks(item);
+      say('read', 26);
+      say('wave', 30);
+      await this._peaks(item, say);
     }
 
-    /* 오디오 파형(peaks) — 백그라운드에서 계산해 준비되면 알린다 */
-    async _peaks(item) {
+    /* 오디오 파형(peaks) — 계산이 끝나면 duration·파형을 확정한다 */
+    async _peaks(item, emit) {
+      const say = emit || function () {};
       try {
         const buf = await SE.audio.decodeFile(item.file);
         item.audioBuffer = buf;
         item.duration = buf.duration || item.duration;
+        say('wave', 70);
         item.peaks = SE.audio.computePeaks(buf, 1600);
+        say('wave', 84);
       } catch (e) { /* 파형 없이 진행 */ }
       this._emit();
     }
 
-    async _filmstrip(item) {
+    async _filmstrip(item, emit) {
+      const say = emit || function () {};
       const el = item.video;
-      if (!el || !item.ready) return;
+      if (!el || !item.ready) { say('thumb', 84); return; }
       const count = FILM_FRAMES;
       const dur = item.duration || 0;
       const cellW = Math.max(24, Math.round(FILM_H * (item.width / Math.max(1, item.height))));
@@ -173,6 +199,7 @@
             await seekTo(temp, at);
             ctx.drawImage(temp, i * cellW, 0, cellW, FILM_H);
           } catch (e) { /* 프레임 하나 실패는 넘어간다 */ }
+          say('thumb', 20 + Math.round(64 * (i + 1) / count), { i: i + 1, n: count });
         }
         item.strip = canvas.toDataURL('image/jpeg', 0.62);
       } catch (e) { /* 필름스트립 없이 썸네일만 */ }
@@ -202,12 +229,12 @@
     }
 
     /* 저장된 미디어를 라이브러리에 올린다 (새로고침 복원) */
-    async restore(id) {
+    async restore(id, opts) {
       if (!id) return null;
       if (this.items.has(id)) return this.items.get(id);
       const rec = await SE.storage.loadMedia(id);
       if (!rec || !rec.file) return null;
-      return this.add(rec.file, { id, persist: false });
+      return this.add(rec.file, { id, persist: false, report: opts && opts.report });
     }
 
     dispose(id) {

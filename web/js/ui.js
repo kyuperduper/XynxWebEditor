@@ -289,53 +289,93 @@
     return bound;
   }
 
+  /* ---------------------------------------------------------------- 미디어 가져오기 */
+  /* 파일 하나를 열면서 진행 바에 단계·%를 흘려보낸다.
+     job 을 넘기지 않으면 이 파일만의 작업을 만들어 finally 에서 반드시 정리한다. */
+  async function openMedia(file, job, opts) {
+    opts = opts || {};
+    if (job) return openMediaInJob(file, job, opts);
+    const own = SE.importProgress.begin({ total: 1, label: opts.label || '미디어 가져오는 중' });
+    try {
+      return await openMediaInJob(file, own, opts);
+    } finally {
+      own.finish();
+    }
+  }
+
+  async function openMediaInJob(file, job, opts) {
+    opts = opts || {};
+    const handle = job.file({
+      name: (file && file.name) || 'media',
+      size: (file && file.size) || 0,
+      kind: opts.kind || SE.media.kindOf(file),
+    });
+    const report = (stage, pct, detail) => handle.stage(stage, pct, detail);
+    let item;
+    try {
+      item = opts.restoreId
+        ? await SE.library.restore(opts.restoreId, { report })
+        : await SE.library.add(file, { id: opts.id, persist: opts.persist, report });
+    } catch (err) {
+      handle.fail(err && err.message ? err.message : String(err));
+      throw err;
+    }
+    if (item && item.error) handle.fail(item.error);
+    return item;
+  }
+
   async function addFiles(fileList) {
     const files = Array.from(fileList || []);
     if (!files.length) return;
-    const videoFiles = [];
-    let bgmCount = 0;
-    for (const file of files) {
-      const kind = SE.media.kindOf(file);
-      if (kind === 'audio') { await setBgmFile(file); bgmCount += 1; continue; }
-      videoFiles.push(file);
-    }
-    if (!videoFiles.length) { if (bgmCount) commit(); return; }
+    const job = SE.importProgress.begin({ total: files.length, label: '미디어 가져오는 중' });
+    try {
+      const videoFiles = [];
+      let bgmCount = 0;
+      for (const file of files) {
+        const kind = SE.media.kindOf(file);
+        if (kind === 'audio') { await setBgmFile(file, { job }); bgmCount += 1; continue; }
+        videoFiles.push(file);
+      }
+      if (!videoFiles.length) { if (bgmCount) commit(); return; }
 
-    /* 프로젝트를 먼저 열고 영상을 나중에 고른 경우: 비어 있는 클립에 그대로 연결 */
-    if (videoFiles.length === 1 && unboundClips().length) {
-      try {
-        const item = await SE.library.add(videoFiles[0]);
-        if (item.error) { toast('미디어를 열지 못했습니다: ' + item.error, 'err', 4500); return; }
-        SE.history.before('영상 연결');
-        const n = bindMediaToUnbound(item);
-        S.prepareSubtitles(app.project);
+      /* 프로젝트를 먼저 열고 영상을 나중에 고른 경우: 비어 있는 클립에 그대로 연결 */
+      if (videoFiles.length === 1 && unboundClips().length) {
+        try {
+          const item = await openMedia(videoFiles[0], job);
+          if (item.error) { toast('미디어를 열지 못했습니다: ' + item.error, 'err', 4500); return; }
+          SE.history.before('영상 연결');
+          const n = bindMediaToUnbound(item);
+          S.prepareSubtitles(app.project);
+          commit();
+          toast(`프로젝트의 빈 클립 ${n}개에 영상을 연결했습니다.`, 'ok');
+          return;
+        } catch (err) {
+          toast('미디어를 열지 못했습니다: ' + err.message, 'err', 4500);
+          return;
+        }
+      }
+
+      SE.history.before('클립 추가');
+      let added = 0;
+      for (const file of videoFiles) {
+        try {
+          const item = await openMedia(file, job);
+          if (item.error) { toast(`'${file.name}' 을(를) 열지 못했습니다: ${item.error}`, 'err', 4500); continue; }
+          const clip = makeClip(item);
+          app.project.clips.push(clip);
+          app.selection = { kind: 'clip', id: clip.id };
+          added += 1;
+        } catch (err) {
+          toast(`'${file.name}' 을(를) 열지 못했습니다: ${err.message}`, 'err', 4500);
+        }
+      }
+      if (added) {
+        app.player.seek(S.clipStart(app.project, app.selection.id) + 0.01);
         commit();
-        toast(`프로젝트의 빈 클립 ${n}개에 영상을 연결했습니다.`, 'ok');
-        return;
-      } catch (err) {
-        toast('미디어를 열지 못했습니다: ' + err.message, 'err', 4500);
-        return;
+        toast(added === 1 ? '클립을 추가했습니다.' : `클립 ${added}개를 추가했습니다.`, 'ok');
       }
-    }
-
-    SE.history.before('클립 추가');
-    let added = 0;
-    for (const file of videoFiles) {
-      try {
-        const item = await SE.library.add(file);
-        if (item.error) { toast(`'${file.name}' 을(를) 열지 못했습니다: ${item.error}`, 'err', 4500); continue; }
-        const clip = makeClip(item);
-        app.project.clips.push(clip);
-        app.selection = { kind: 'clip', id: clip.id };
-        added += 1;
-      } catch (err) {
-        toast(`'${file.name}' 을(를) 열지 못했습니다: ${err.message}`, 'err', 4500);
-      }
-    }
-    if (added) {
-      app.player.seek(S.clipStart(app.project, app.selection.id) + 0.01);
-      commit();
-      toast(added === 1 ? '클립을 추가했습니다.' : `클립 ${added}개를 추가했습니다.`, 'ok');
+    } finally {
+      job.finish();
     }
   }
 
@@ -468,26 +508,32 @@
     const files = Array.from(fileList || []).filter(f => SE.media.kindOf(f) !== 'audio');
     if (!files.length) return 0;
     if (!(app.project.clips || []).length) { toast('PIP 를 얹으려면 먼저 영상을 추가하세요.', 'err'); return 0; }
+    const targets = files.slice(0, 4);
+    const job = SE.importProgress.begin({ total: targets.length, label: '오버레이 가져오는 중' });
     SE.history.before('PIP 추가');
     let added = 0;
     const total = S.duration(app.project);
     const start = S.clamp(app.player.currentTime(), 0, Math.max(0, total - S.PIP_MIN));
-    for (const file of files.slice(0, 4)) {
-      try {
-        const item = await SE.library.add(file);
-        if (item.error) { toast(`'${file.name}' 을(를) 열지 못했습니다: ${item.error}`, 'err', 4200); continue; }
-        const dur = item.kind === 'video' ? Math.min(item.duration || 3, 5) : 3;
-        const pip = S.normalizePip({
-          mediaId: item.id, name: item.name, kind: item.kind === 'video' ? 'video' : 'image',
-          start, duration: Math.min(dur, Math.max(S.PIP_MIN, total - start)),
-          x: 0.72, y: 0.28, scale: 0.32, opacity: 1,
-        });
-        app.project.pips.push(pip);
-        app.selection = { kind: 'pip', id: pip.id };
-        added += 1;
-      } catch (err) {
-        toast(`'${file.name}' 을(를) 열지 못했습니다: ${err.message}`, 'err', 4200);
+    try {
+      for (const file of targets) {
+        try {
+          const item = await openMedia(file, job);
+          if (item.error) { toast(`'${file.name}' 을(를) 열지 못했습니다: ${item.error}`, 'err', 4200); continue; }
+          const dur = item.kind === 'video' ? Math.min(item.duration || 3, 5) : 3;
+          const pip = S.normalizePip({
+            mediaId: item.id, name: item.name, kind: item.kind === 'video' ? 'video' : 'image',
+            start, duration: Math.min(dur, Math.max(S.PIP_MIN, total - start)),
+            x: 0.72, y: 0.28, scale: 0.32, opacity: 1,
+          });
+          app.project.pips.push(pip);
+          app.selection = { kind: 'pip', id: pip.id };
+          added += 1;
+        } catch (err) {
+          toast(`'${file.name}' 을(를) 열지 못했습니다: ${err.message}`, 'err', 4200);
+        }
       }
+    } finally {
+      job.finish();
     }
     if (added) {
       commit();
@@ -752,7 +798,7 @@
   async function setBgmFile(file, opts) {
     opts = opts || {};
     try {
-      const item = await SE.library.add(file);
+      const item = await openMedia(file, opts.job, { label: opts.silent ? 'BGM 복원' : 'BGM 추가' });
       if (item.error) { toast('오디오를 열지 못했습니다: ' + item.error, 'err'); return; }
       SE.history.before(opts.silent ? 'BGM 복원' : 'BGM 추가');
       const dur = item.duration || 0;
@@ -2288,20 +2334,33 @@
         out.project = true;
       }
 
-      /* 미디어 복원 */
+      /* 미디어 복원 — 진행 바에 파일명·단계를 보여 준다 */
       const ids = new Set();
       for (const c of app.project.clips || []) if (c.mediaId) ids.add(c.mediaId);
       for (const p of app.project.pips || []) if (p.mediaId) ids.add(p.mediaId);
       if (app.project.bgm.mediaId && app.project.bgm.mediaId !== 'bgm') ids.add(app.project.bgm.mediaId);
-      for (const id of ids) {
-        try { const it = await SE.library.restore(id); if (it) out.media += 1; } catch (e) { /* ignore */ }
+      if (ids.size) {
+        const job = SE.importProgress.begin({ total: ids.size, label: '저장된 작업 복원 중' });
+        try {
+          for (const id of ids) {
+            if (SE.library.get(id)) continue;
+            try {
+              const rec = await SE.storage.loadMedia(id);
+              if (!rec || !rec.file) continue;
+              const it = await openMedia(rec.file, job, { id, persist: false });
+              if (it) out.media += 1;
+            } catch (e) { /* ignore */ }
+          }
+        } finally {
+          job.finish();
+        }
       }
       /* BGM: 예전 키(current-bgm) 호환 */
       if (app.project.bgm.mediaId) {
         let bitem = SE.library.get(app.project.bgm.mediaId);
         if (!bitem) {
           const legacy = await SE.storage.loadMedia(SE.storage.LEGACY_BGM_ID);
-          if (legacy) bitem = await SE.library.add(legacy.file, { id: app.project.bgm.mediaId, persist: true });
+          if (legacy) bitem = await openMedia(legacy.file, null, { id: app.project.bgm.mediaId, persist: true, label: 'BGM 복원' });
         }
         if (bitem) {
           app.bgm.loadUrl(bitem.url, bitem.name, bitem.id);
@@ -2317,7 +2376,7 @@
       if (unboundClips().length) {
         const legacy = await SE.storage.loadLegacyVideo();
         if (legacy && legacy.file) {
-          const item = await SE.library.add(legacy.file, { id: 'legacy-video', persist: true });
+          const item = await openMedia(legacy.file, null, { id: 'legacy-video', persist: true, label: '영상 복원' });
           if (bindMediaToUnbound(item)) out.media += 1;
         }
       }

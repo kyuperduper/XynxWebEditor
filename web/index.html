@@ -240,6 +240,26 @@
   </div>
 </div>
 
+<!-- ── 미디어 임포트 진행 바 (파일 선택 · 드래그&드롭 · 복원) ───────── -->
+<div class="import-bar" id="importBar" role="status" aria-live="polite" data-state="active" hidden>
+  <span class="ib-kind" id="importBarKind" aria-hidden="true"></span>
+  <div class="ib-body">
+    <div class="ib-line">
+      <span class="ib-name" id="importBarName">미디어</span>
+      <span class="ib-size" id="importBarSize"></span>
+      <span class="ib-pct" id="importBarPct">0%</span>
+    </div>
+    <div class="ib-track" id="importBarTrack" role="progressbar" aria-label="미디어 가져오기 진행률"
+         aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+      <div class="ib-fill" id="importBarFill"></div>
+    </div>
+    <div class="ib-line foot">
+      <span class="ib-stage"><span class="ib-state" id="importBarState"></span><span id="importBarStage">미디어 읽는 중</span></span>
+      <span class="ib-count" id="importBarCount"></span>
+    </div>
+  </div>
+</div>
+
 <div class="toast-wrap" id="toastWrap"></div>
 
 <input type="file" id="fileMedia" accept="video/*,image/*,.mp4,.mov,.webm,.mkv,.m4v,.png,.jpg,.jpeg,.webp" multiple hidden>
@@ -248,6 +268,7 @@
 <input type="file" id="fileProject" accept="application/json,.json" hidden>
 
 <script src="js/icons.js"></script>
+<script src="js/progress.js"></script>
 <script src="js/state.js"></script>
 <script src="js/sfx.js"></script>
 <script src="js/storage.js"></script>

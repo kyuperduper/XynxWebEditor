@@ -9,13 +9,14 @@
    ============================================================ */
 'use strict';
 
-const CACHE_NAME = 'xynx-studio-shell-v6';
+const CACHE_NAME = 'xynx-studio-shell-v7';
 const SHELL = [
   './',
   './index.html',
   './manifest.webmanifest',
   './css/style.css',
   './js/icons.js',
+  './js/progress.js',
   './js/state.js',
   './js/sfx.js',
   './js/storage.js',

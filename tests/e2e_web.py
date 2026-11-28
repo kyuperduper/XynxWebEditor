@@ -5,6 +5,8 @@
 검증 항목
   1.  한 화면(100dvh) 레이아웃 — 데스크톱/모바일 가로·세로 넘침 없음
   2.  멀티 클립 추가(영상 2 + 사진 1) · 필름스트립 · 클립 블록/전환 버튼
+  2b. 미디어 임포트 로딩 바 — 파일명·용량·단계(읽기→썸네일 n/6→파형→저장)·%
+      · 손상 파일에서도 오류 표시 후 반드시 정리(try/finally)
   3.  플레이헤드 위치 분할(Split) · 실행취소/다시실행
   4.  타임라인 핸들 드래그 트림
   5.  프리뷰 자막 직접 드래그(중앙 스냅) · 클립 팬/휠 줌
@@ -55,6 +57,7 @@ CLIP_P = os.path.join(MEDIA, "clip_portrait.mp4")
 PHOTO = os.path.join(MEDIA, "photo_portrait.png")
 GREEN = os.path.join(MEDIA, "clip_green.mp4")
 BGM = os.path.join(MEDIA, "bgm_loop.m4a")
+BROKEN = os.path.join(MEDIA, "broken_media.mp4")   # 임포트 오류 경로 검증용(재생 불가 파일)
 SAMPLE_V1 = os.path.join(ROOT, "tests", "sample-project.json")
 STATIC_PORT = 8123
 RENDER_PORT = 4789
@@ -116,6 +119,9 @@ def make_media() -> None:
                     "-i", "sine=frequency=330:sample_rate=48000:duration=6",
                     "-af", "volume=6,tremolo=f=2:d=0.85",
                     "-c:a", "aac", "-b:a", "128k", BGM], check=True, capture_output=True)
+    if not os.path.isfile(BROKEN) or os.path.getsize(BROKEN) < 1000:
+        with open(BROKEN, "wb") as f:
+            f.write(b"XynxWebEditor broken media fixture - not a real mp4\n" * 200)
 
 
 def free_port(port: int) -> bool:
@@ -300,9 +306,51 @@ def main() -> int:
             shot(page, "01-에디터-초기화면.png")
 
             # ---------------------------------------------------------- 2
-            print("\n[2] 멀티 클립 추가 (영상 2 + 사진 1)")
+            print("\n[2] 멀티 클립 추가 (영상 2 + 사진 1) — 임포트 로딩 바")
             page.set_input_files("#fileMedia", [CLIP_L, PHOTO, CLIP_P])
+            page.wait_for_function("!document.getElementById('importBar').hidden", timeout=8000)
+            ib = page.evaluate("""() => ({
+              name: importBarName.textContent, size: importBarSize.textContent,
+              pct: importBarPct.textContent, stage: importBarStage.textContent,
+              count: importBarCount.textContent, width: importBarFill.style.width,
+              ico: !!document.querySelector('#importBarKind svg'),
+              spin: !!document.querySelector('#importBarState svg'),
+              state: importBar.dataset.state, role: importBarTrack.getAttribute('role'),
+            })""")
+            check("임포트 로딩 바 표시", ib["state"] == "active" and ib["ico"] and ib["spin"], str(ib))
+            check("로딩 바 파일명·용량", ib["name"] == "clip_landscape.mp4" and "MB" in ib["size"],
+                  f"{ib['name']} · {ib['size']}")
+            check("로딩 바 단계 라벨", "읽는 중" in ib["stage"] or "썸네일" in ib["stage"], ib["stage"])
+            check("로딩 바 진행률·바 너비", re.fullmatch(r"\d+%", ib["pct"]) is not None
+                  and ib["width"].endswith("%") and ib["role"] == "progressbar",
+                  f"{ib['pct']} / {ib['width']}")
+            check("로딩 바 파일 순서 표시", ib["count"].strip() == "1 / 3", ib["count"])
+            try:
+                page.wait_for_function(
+                    "document.getElementById('importBarStage').textContent.includes('/6')", timeout=8000)
+                check("썸네일 추출 단계(n/6)", True,
+                      page.evaluate("importBarStage.textContent"))
+            except Exception:  # noqa: BLE001
+                check("썸네일 추출 단계(n/6)", False,
+                      page.evaluate("importBarStage.textContent"))
             page.wait_for_function("window.__shorts.project.clips.length === 3", timeout=30000)
+            page.wait_for_function("document.getElementById('importBar').hidden", timeout=30000)
+            check("임포트 완료 후 로딩 바 사라짐", page.locator("#importBar").is_hidden())
+            ilog = page.evaluate("SE.importProgress.log()")
+            iseq = [e["stage"] for e in ilog]
+            check("로딩 바 단계 순서 (읽기→썸네일→저장)",
+                  "read" in iseq and "thumb" in iseq and "save" in iseq
+                  and iseq.index("read") < iseq.index("thumb") < iseq.index("save"), str(iseq[:12]))
+            frames = {e["detail"]["i"] for e in ilog
+                      if e["stage"] == "thumb" and e.get("detail") and e["detail"].get("n") and e["detail"]["n"] == 6}
+            check("필름스트립 6프레임 진행 표시", frames >= {1, 6}, str(sorted(frames)))
+            ifiles = [e["name"] for e in ilog if e["stage"] == "file"]
+            check("파일 3개 순차 진행", ifiles == ["clip_landscape.mp4", "photo_portrait.png", "clip_portrait.mp4"],
+                  str(ifiles))
+            ipcts = [e["pct"] for e in ilog if e["name"] == "clip_landscape.mp4" and e["stage"] in
+                     ("read", "thumb", "save")]
+            check("진행률 0→100% 단조 증가", ipcts == sorted(ipcts) and max(ipcts) == 100 and min(ipcts) > 0,
+                  str(ipcts))
             page.wait_for_timeout(1200)
             st = state(page)
             check("클립 3개", st["clips"] == 3, str(st["names"]))
@@ -318,6 +366,24 @@ def main() -> int:
             check("결과 길이 = 6+3+4", abs(page.evaluate("SE.state.duration(window.__shorts.project)") - 13) < 0.2,
                   str(st["durations"]))
             shot(page, "02-멀티클립-타임라인.png")
+
+            # ---------------------------------------------------------- 2b
+            print("\n[2b] 손상 파일 — 오류에도 로딩 바 정리(try/finally)")
+            page.evaluate("() => { const w = document.getElementById('toastWrap'); if (w) w.innerHTML = ''; }")
+            page.set_input_files("#fileMedia", BROKEN)
+            page.wait_for_function("!document.getElementById('importBar').hidden", timeout=8000)
+            page.wait_for_function("document.getElementById('importBar').dataset.state === 'error'", timeout=20000)
+            ib_err = page.evaluate("""() => ({
+              stage: importBarStage.textContent, state: importBar.dataset.state,
+              close: !!document.querySelector('#importBarState svg use[href="#i-close"]'),
+            })""")
+            check("손상 파일: 로딩 바 오류 상태", ib_err["state"] == "error" and "가져오지 못했습니다" in ib_err["stage"],
+                  str(ib_err))
+            page.wait_for_function("document.getElementById('importBar').hidden", timeout=20000)
+            check("손상 파일: 로딩 바 정리됨", page.locator("#importBar").is_hidden())
+            check("손상 파일: 클립 수 그대로", state(page)["clips"] == 3, str(state(page)["clips"]))
+            check("손상 파일: 오류 토스트", "열지 못했습니다" in page.locator("#toastWrap").inner_text(),
+                  page.locator("#toastWrap").inner_text()[:100])
 
             # ---------------------------------------------------------- 3
             print("\n[3] 분할 + 실행취소/다시실행")
@@ -429,9 +495,22 @@ def main() -> int:
             page.evaluate("SE.ui.closeSheet()")
 
             # ---------------------------------------------------------- 7
-            print("\n[7] BGM 파형 · 이동/트림")
+            print("\n[7] BGM 파형 · 이동/트림 — 오디오 임포트 로딩 바")
             page.set_input_files("#fileBgm", BGM)
+            page.wait_for_function("!document.getElementById('importBar').hidden", timeout=8000)
+            ib_bgm = page.evaluate("""() => ({
+              name: importBarName.textContent, size: importBarSize.textContent,
+              count: importBarCount.textContent, stage: importBarStage.textContent,
+              glyph: (document.querySelector('#importBarKind use') || { getAttribute: () => '' }).getAttribute('href'),
+            })""")
+            check("BGM 로딩 바 파일명·용량·아이콘", ib_bgm["name"] == "bgm_loop.m4a"
+                  and ib_bgm["glyph"] == "#i-music", str(ib_bgm))
+            page.wait_for_function(
+                "document.getElementById('importBarStage').textContent.includes('파형')", timeout=20000)
+            check("BGM 파형 분석 단계 표시", True, page.evaluate("importBarStage.textContent"))
             page.wait_for_function("!!window.__shorts.project.bgm.mediaId", timeout=20000)
+            page.wait_for_function("document.getElementById('importBar').hidden", timeout=20000)
+            check("BGM 임포트 후 로딩 바 사라짐", page.locator("#importBar").is_hidden())
             page.wait_for_function(
                 "(() => { const b = window.__shorts.project.bgm; const it = SE.library.get(b.mediaId); return it && it.peaks && it.peaks.length > 0; })()",
                 timeout=25000)
@@ -558,7 +637,8 @@ def main() -> int:
             page.wait_for_timeout(500)
             if state(page)["media"].count(False) > 0:
                 page.set_input_files("#fileMedia", [CLIP_L])
-                page.wait_for_timeout(1500)
+                page.wait_for_function(
+                    "window.__shorts.project.clips.every(c => !!SE.library.get(c.mediaId))", timeout=20000)
                 check("빈 클립에 원본 연결", all(state(page)["media"][:1]))
 
             # ---------------------------------------------------------- 10
@@ -630,6 +710,11 @@ def main() -> int:
             after = state(page)
             check("클립 복원", after["clips"] == before["clips"] == 3, str(after["clips"]))
             check("미디어 복원", all(after["media"]), str(after["media"]))
+            rlog = page.evaluate("SE.importProgress.log()")
+            rfiles = [e["name"] for e in rlog if e["stage"] == "file"]
+            check("복원 시 임포트 로딩 바 단계 기록",
+                  len(rfiles) >= 3 and any(e["stage"] == "thumb" for e in rlog), str(rfiles))
+            check("복원 후 로딩 바 정리", page.locator("#importBar").is_hidden())
             check("자막·BGM·색감 복원",
                   after["subs"] == 1 and after["bgm"]["mediaId"] != ""
                   and page.evaluate("window.__shorts.project.clips[0].filter.preset") == "cinema")

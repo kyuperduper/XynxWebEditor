@@ -4,7 +4,7 @@
 
 사용:
   python3 tests/make_screenshots.py
-결과: screenshots/01…21 + 22~24 (AI 자동 자막 · AI 누끼 시트)
+결과: screenshots/01…13·17~25 (전체 기능 · AI 확장 · 임포트 로딩 바)
       AI 누끼 시연용 인물 사진(tests/media/person.jpg)은 없으면 받아 오고,
       네트워크가 없으면 기존 테스트 사진으로 대체한다.
 """
@@ -122,8 +122,13 @@ def main() -> int:
             page.wait_for_timeout(4200)   # 초기화 토스트가 사라진 뒤
             shot(page, "01-에디터-초기화면.png")
 
-            # 데모 프로젝트
+            # 데모 프로젝트 — 미디어 임포트 진행 바(썸네일 추출 중)를 먼저 캡처
+            page.evaluate("() => { const w = document.getElementById('toastWrap'); if (w) w.innerHTML = ''; }")
             page.set_input_files("#fileMedia", [CLIP_L, PHOTO, CLIP_P])
+            page.wait_for_function(
+                "document.getElementById('importBarStage').textContent.includes('(3/6)')", timeout=15000)
+            page.screenshot(path=os.path.join(OUT, "25-임포트-로딩바.png"))
+            print("  ·", "25-임포트-로딩바.png")
             page.wait_for_function("window.__shorts.project.clips.length === 3", timeout=30000)
             page.wait_for_timeout(1800)
             page.set_input_files("#fileBgm", BGM)

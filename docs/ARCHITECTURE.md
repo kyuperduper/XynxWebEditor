@@ -9,6 +9,7 @@
 │    history.js       실행취소/다시실행 스냅샷 (60단계, 드래그는 1단계로 묶음)          │
 │    storage.js       IndexedDB: 프로젝트 + 여러 미디어(media:{id}) + 엔진 주소         │
 │    media.js         미디어 라이브러리: video/img/audio, 메타·썸네일·필름스트립·파형    │
+│    progress.js      미디어 임포트 로딩 바(단계·%·파일명/용량 · 항상 정리)              │
 │    icons.js         커스텀 벡터 아이콘 세트(24 그리드 · stroke 1.6 · currentColor)     │
 │    segment.js       브라우저 AI 누끼(Selfie Segmentation) 마스크 캐시(120ms 스로틀)     │
 │    ai.js            엔진 AI 호출(자동 자막·누끼 마스크) + 세그먼트→타임라인 환산        │
@@ -55,7 +56,8 @@
 | `state.js` | 스키마·정규화·파생값. UI/DOM 모름 | — |
 | `history.js` | 스냅샷 스택. `before()` = 변경 직전 상태 push | state |
 | `storage.js` | IndexedDB CRUD + 디바운스 저장 + 엔진 주소 이중 저장 | state |
-| `media.js` | Blob URL, `<video>`/`<img>`/`<audio>`, 메타, 필름스트립(6프레임), peaks(1600버킷) | state, storage, audio |
+| `media.js` | Blob URL, `<video>`/`<img>`/`<audio>`, 메타, 필름스트립(6프레임), peaks(1600버킷). `report(stage,pct)` 로 읽기·썸네일·파형·저장 단계를 알린다 | state, storage, audio |
+| `progress.js` | `SE.importProgress.begin({total})` → `job.file()`·`handle.stage()`·`job.finish()`. 파일명·용량·단계·%·오류를 그리고, 최소 표시 시간 뒤 스스로 사라진다 | icons |
 | `icons.js` | SVG 심볼 스프라이트 + `SE.icons.icon()` — 이모지 없는 단일 아이콘 세트 | — |
 | `render-core.js` | 순수 그리기. 프리뷰·내보내기 공용 | state, segment |
 | `segment.js` | MediaPipe Selfie Segmentation 로더 · 120ms 스로틀 마스크 캐시 · 폴백 상태 | — |
@@ -313,9 +315,11 @@ cy    = even((dh−H)/2 − panY·(dh−H)/2)
 
 ## 15. 검증
 
-`tests/e2e_web.py` 가 실제 Chromium 으로 웹 + 엔진을 함께 검증합니다(141 체크).
+`tests/e2e_web.py` 가 실제 Chromium 으로 웹 + 엔진을 함께 검증합니다(161 체크).
 레이아웃(1440×900·390×844), 멀티 클립, 분할/트림/자막 드래그/팬/줌, 순서·복제·색감,
 파형, 전환, 비율 4종, JSON 왕복, v1 호환, **청크 업로드·캐시 히트**, 복원, PWA, 콘솔 오류 0.
+**미디어 임포트 로딩 바**는 파일명·용량·단계(읽기 → 썸네일 n/6 → 파형 → 저장)·%·파일 순서,
+완료 후 정리, 손상 파일에서도 오류 표시 후 정리를 확인합니다.
 렌더 결과는 ffmpeg 로 해상도·길이·오디오를 확인합니다.
 2차 AI 확장은 누끼 토글/모드/색 저장, MediaPipe 마스크 생성과 프리뷰 픽셀, AI 자동 자막(언어 선택 → 팝 자막),
 엔진 미연결 안내, 누끼 마스크 자동 생성 후 FFmpeg 렌더의 배경 단색 대체까지 확인합니다.

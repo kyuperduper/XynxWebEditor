@@ -26,7 +26,8 @@
 <sub>더 보기: `screenshots/` — 자막 드래그 스냅(03) · 색감 시트(04) · BGM 파형(05) · 전환(06) ·
 16:9(07) · 내보내기(08) · 렌더 진행(09) · 모바일(11·12) · 렌더 결과 프레임(13) ·
 GitHub Pages 라이브(14·15) · 엔진 동봉 앱(16) · **비주얼 이펙트(17) · 효과음(18) · PIP(19) ·
-자막 애니메이션(20) · 모바일 확장 타임라인(21) · AI 자동 자막(22) · AI 누끼 시트(23·24)**</sub>
+자막 애니메이션(20) · 모바일 확장 타임라인(21) · AI 자동 자막(22) · AI 누끼 시트(23·24) ·
+임포트 로딩 바(25)**</sub>
 
 ---
 
@@ -56,6 +57,9 @@ GitHub Pages 라이브(14·15) · 엔진 동봉 앱(16) · **비주얼 이펙트
   프리뷰는 Canvas `ctx.filter`, 렌더는 FFmpeg `eq` 로 **같은 값**을 적용합니다.
 - **오디오**: 전체 볼륨/음소거, 클립별 볼륨, BGM(볼륨·반복·이동·트림), 오디오만 추출(WAV 웹 / M4A FFmpeg).
 - **실행 취소/다시 실행**: 60단계 스냅샷(`Ctrl+Z` / `Ctrl+Shift+Z`).
+- **미디어 임포트 로딩 바**: 파일 선택·드래그&드롭·클립/PIP/BGM 추가·IndexedDB 복원에서
+  파일명·용량과 단계(`미디어 읽는 중` → `썸네일 추출 중 (n/6)` → `오디오 파형 분석 중` → `작업 저장 중`),
+  진행률 %·바 너비를 프로 NLE 톤으로 보여 줍니다. 오류가 나도 `try/finally` 로 로딩 바가 반드시 정리됩니다.
 - **자동 저장/복원**: 클립·미디어·자막·BGM·색감·비율까지 IndexedDB 에 저장, 새로고침해도 그대로.
 
 ### 1차 캡컷 패리티 (웹 = FFmpeg)
@@ -235,6 +239,7 @@ shorts-editor/
 │   ├── js/history.js         실행취소/다시실행 (60단계)
 │   ├── js/storage.js         IndexedDB: 프로젝트 + 여러 미디어 + 엔진 주소
 │   ├── js/media.js           미디어 라이브러리 (video/img/audio, 썸네일·필름스트립·파형)
+│   ├── js/progress.js        미디어 임포트 로딩 바 (단계·%·파일명/용량·오류 정리)
 │   ├── js/segment.js         브라우저 AI 누끼(Selfie Segmentation) 마스크 캐시
 │   ├── js/ai.js              엔진 AI 호출 (자동 자막 · 누끼 마스크 · 자막 시각 환산)
 │   ├── js/render-core.js     프리뷰/내보내기 공통 프레임(크롭·색감·전환·자막·누끼)
@@ -262,19 +267,21 @@ shorts-editor/
 
 ```bash
 cd shorts-editor
-python3 tests/e2e_web.py            # Chromium + FFmpeg 엔진 전체 검증 (141 체크, ~7분)
+python3 tests/e2e_web.py            # Chromium + FFmpeg 엔진 전체 검증 (161 체크, ~3분)
 python3 tests/test_mcp.py           # MCP stdio + /mcp + AI 엔드포인트 (99 체크, 실제 MP4/M4A)
 python3 tests/render_check.py       # CLI 렌더 규격 + 1차 확장 + AI 누끼 픽셀 (32 체크)
 python3 tests/test_setup_pipe.py    # curl … | bash 설치 → 모듈 4개 + /health (파이프 실행)
 python3 local/render.py --check     # ffmpeg/폰트/기능 확인
-python3 tests/make_screenshots.py   # screenshots/ 01~13 · 17~24 재생성 (AI 누끼는 인물 사진으로)
+python3 tests/make_screenshots.py   # screenshots/ 01~13 · 17~25 재생성 (AI 누끼는 인물 사진으로)
 python3 tests/make_live_screenshots.py  # 배포 후 라이브 Pages·/app 화면 (14~16)
 python3 local/ai.py --status        # AI 설치 상태(누끼·자막 엔진) 확인
 ```
 
-E2E 가 확인하는 것(141개 체크):
+E2E 가 확인하는 것(161개 체크):
 - 100dvh 한 화면(데스크톱 1440×900 · 모바일 390×844) 가로/세로 넘침 없음
 - 멀티 클립(영상2+사진1) · 필름스트립 · 전환 버튼 · 분할 · 핸들 트림 · 실행취소/다시실행
+- **미디어 임포트 로딩 바**: 파일명·용량·단계(`읽기→썸네일 n/6→파형→저장`)·%·파일 순서 ·
+  완료 후 정리 · 손상 파일에서도 오류 표시 후 로딩 바 정리(try/finally)
 - 프리뷰 자막 직접 드래그(중앙 스냅) · 클립 팬 · 휠 줌
 - 순서 이동(◀/▶) · 복제 · 색감 프리셋(캔버스 픽셀로 무채색 확인)
 - BGM 파형 Canvas · BGM 이동/트림
