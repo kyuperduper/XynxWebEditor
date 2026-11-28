@@ -19,3 +19,6 @@ node_modules/
 # ── OS ──
 .DS_Store
 Thumbs.db
+
+# ── 엔진 업로드 캐시 ──
+local/.media_cache/

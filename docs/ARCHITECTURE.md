@@ -1,236 +1,269 @@
-# 아키텍처
+# 아키텍처 — XynxWebEditor v2 (멀티트랙)
 
 ## 1. 한눈에 보기
 
 ```
-┌────────────────────────── 브라우저 (정적 호스팅 / PWA) ─────────────────────┐
-│  web/index.html  (manifest.webmanifest · theme-color · apple-touch-icon)    │
-│    ├─ state.js         프로젝트 상태(project.json)와 파생 계산 · 비율 프리셋 · 타임라인(트랜지션) │
-│    ├─ storage.js       IndexedDB(xynx_studio_db): 엔진 주소·편집 상태·원본 영상·BGM│
-│    ├─ audio.js         WAV 인코딩/구간 추출 · BGM 재생 · 내보내기용 WebAudio 믹싱 │
-│    ├─ render-core.js   비율별 크롭 계산 · 캔버스 그리기 · 자막 · 안전영역 · 전환 합성 │
-│    ├─ player.js        컷 구간 + 배속 + 전환 재생 엔진(원본 ↔ 결과 시간 변환) │
-│    ├─ export.js        MediaRecorder 내보내기 / FFmpeg 엔진 클라이언트       │
-│    ├─ ui.js            패널 · 타임라인 · 자막 편집 · 내보내기 흐름 · 자동 저장│
-│    ├─ pwa.js           서비스 워커 등록                                    │
-│    └─ main.js          부트스트랩                                          │
-│  sw.js                 정적 셸 Network-First 캐시 (API 는 통과)              │
-│                                                                            │
-│  원본 영상: File → URL.createObjectURL  (서버 업로드 없음)                  │
-└───────────────┬────────────────────────────────────────────┬──────────────┘
-                │ ① Canvas + MediaRecorder                    │ ② fetch(multipart)
-                │    (실시간 녹화 → Blob → 다운로드)          │    video + project.json
-                ▼                                             ▼
-        MP4/WebM 파일                              ┌─────────────────────────┐
-                                                    │ local/server.py         │
-                                                    │ 127.0.0.1:4789          │
-                                                    │ (또는 원격 ts.net)      │
-                                                    │  /health  /render       │
-│  /extract-audio         │
-                                                    └───────────┬─────────────┘
-                                                                │ subprocess
-                                                                ▼
-                                                    ┌─────────────────────────┐
-                                                    │ ffmpeg (libx264/libass) │
-                                                    └───────────┬─────────────┘
-                                                                ▼
-                                        선택 비율 H.264/AAC MP4 (9:16·4:5·1:1·16:9)
+┌──────────────────────────── 브라우저 (정적 호스팅 / PWA) ────────────────────────────┐
+│  index.html  (상단 바 · 프리뷰 · 3트랙 타임라인 · 컨텍스트 툴바 · 시트)               │
+│    state.js        프로젝트 v2 모델 · 클립/자막/BGM 정규화 · 타임라인 계산(v1 호환)   │
+│    history.js       실행취소/다시실행 스냅샷 (60단계, 드래그는 1단계로 묶음)          │
+│    storage.js       IndexedDB: 프로젝트 + 여러 미디어(media:{id}) + 엔진 주소         │
+│    media.js         미디어 라이브러리: video/img/audio, 메타·썸네일·필름스트립·파형    │
+│    render-core.js   프레임 그리기(크롭·색감·전환 블렌딩·자유 좌표 자막·안전영역)       │
+│    player.js        마스터 클록 재생, 요소 동기화, 클립 볼륨/크로스페이드, BGM        │
+│    timeline.js      눈금·플레이헤드·클립/자막/BGM 블록, 핸들 트림·이동·전환·줌        │
+│    ui.js            화면 조립, 프리뷰 직접 조작, 툴바/시트, 복원, 내보내기 흐름       │
+│    export.js        청크 업로드 + 캐시 확인 + 렌더 클라이언트 / MediaRecorder          │
+│    pwa.js · sw.js   서비스 워커(정적 셸 Network-First, API 는 통과)                    │
+│                                                                                      │
+│  원본 파일: URL.createObjectURL — 어디로도 업로드되지 않음(로컬 엔진 제외)            │
+└───────────────┬──────────────────────────────────────────────┬───────────────────────┘
+                │ ① Canvas + MediaRecorder(실시간)             │ ② /upload/check → /upload/chunk ×N
+                ▼                                              ▼    → /render(mediaId)
+          MP4/WebM 파일                                 ┌──────────────────────────────┐
+                                                       │ local/server.py (127.0.0.1)   │
+                                                       │  미디어 캐시(.media_cache)     │
+                                                       │  job 큐 · 진행률 · CORS       │
+                                                       └──────────────┬───────────────┘
+                                                                      │ subprocess
+                                                                      ▼
+                                                       ┌──────────────────────────────┐
+                                                       │ ffmpeg (libx264/libass/eq)    │
+                                                       └──────────────┬───────────────┘
+                                                                      ▼
+                                             선택 비율 H.264/AAC MP4 (9:16·4:5·1:1·16:9)
 ```
 
-같은 렌더 규칙을 두 곳에서 구현합니다.
-- **브라우저**: `render-core.js` 의 캔버스 그리기
-- **로컬**: `render.py` 의 ffmpeg 필터 그래프
+같은 렌더 규칙을 두 곳에서 구현하며, 상수를 맞춰 결과가 어긋나지 않게 합니다.
 
-두 구현이 어긋나지 않도록 크롭 수식(`computeCrop` ↔ `compute_crop`), 자막 여백(`상단 220 / 하단 260 / 중앙`),
-글자 크기 기준(짧은 변 1080px)을 같은 상수로 맞춥니다.
-
-## 1-1. 출력 비율 (aspect)
-
-| id | 해상도 | 용도 | 안전영역(1080px 짧은 변 기준) |
-|---|---|---|---|
-| `9:16` (기본) | 1080×1920 | 쇼츠·릴스 | 상 150 · 하 420 · 좌 48 · 우 180 (쇼츠 UI) |
-| `4:5` | 1080×1350 | 인스타 피드 | 상 110 · 하 210 · 좌/우 48 |
-| `1:1` | 1080×1080 | 정사각 | 상 100 · 하 170 · 좌/우 48 |
-| `16:9` | 1920×1080 | 유튜브·가로 | 상 80 · 하 150 · 좌/우 60 |
-
-- `project.aspect` 가 정본입니다. `outputWidth/outputHeight`(없으면 `output.width/height`)도 같은 값으로 맞춥니다.
-  `aspect` 가 없으면 해상도 비율로 프리셋을 찾고, 그것도 없으면 9:16으로 폴백합니다.
-- 프리뷰 캔버스 크기 = 출력 해상도, CSS 크기는 `fitCanvas()` 가 컨테이너에 맞춰 축소합니다(비율 유지).
-- 자막 크기·여백의 기준은 **짧은 변 1080px**: `s = min(W,H)/1080`. 네 비율 모두 짧은 변이 1080이라
-  같은 `fontSize` 가 같은 비율로 보입니다. 자막 상단 여백 `220·s`, 하단 여백 `260·s`.
-- 안전영역은 비율별 표를 쓰고, 표에 없는 임의 해상도는 9:16 값을 비례 축소해 씁니다.
-- 크롭은 cover 방식이라 비율이 바뀌면 같은 `zoom/pan` 값이 새 프레임 기준으로 다시 계산됩니다.
-
-## 2. 데이터 흐름
-
-1. **불러오기** — `File` 객체를 `URL.createObjectURL` 로 `<video>` 에 연결.
-   `loadedmetadata` 에서 `source{width,height,duration}` 을 project 에 기록하고
-   구간을 `[0, duration]` 한 개로 초기화.
-2. **편집** — 모든 조작은 `project` 객체를 직접 수정하고 `syncAll()` 로
-   (미디어 정보 · 구간 목록 · 자막 목록 · 타임라인 · 프리뷰)를 다시 그립니다.
-   별도 프레임워크/상태 라이브러리 없음.
-3. **재생** — `Player` 가 `video.currentTime` 을 구간 경계와 비교하며 다음 구간으로 넘깁니다.
-   결과 시각 `tOut` ↔ 원본 시각 `srcTime` 변환은 `mapOutputTime()` 하나로 처리.
-4. **내보내기**
-   - ① 브라우저: 선택 비율 해상도의 오프스크린 캔버스에 매 프레임 그리고 `captureStream(30)` → `MediaRecorder`.
-     오디오는 `<video>.captureStream()` 의 오디오 트랙을 그대로 합칩니다.
-   - ② 로컬: `FormData(video, project)` → `POST /render?async=1` → `job` 폴링 → `GET …&download=1`.
-   - ③ 파일: `state.toJSON()` 결과를 `.json` 으로 저장/불러오기.
-
-## 2-1. 상태 보존 (storage.js) · PWA (sw.js)
-
-앱을 닫았다 다시 열어도 작업이 이어지도록 IndexedDB `xynx_studio_db` 에 세 가지를 둡니다.
-
-| 저장소 | 키 | 내용 | 복원 시점 |
-|---|---|---|---|
-| IDB `state` | `engineUrl` | 렌더 엔진 주소 (`localStorage['xynx_engine_url']` 와 이중 저장) | 부팅 직후 |
-| IDB `state` | `project` | `state.toJSON()` 결과 (비율·크롭·트림·배속·오디오·자막) | 부팅 직후 |
-| IDB `media` | `current-video` | `{ name, type, size, blob }` — 원본 영상 파일 | 부팅 직후 (프리뷰까지) |
-
-- **자동 저장**: `ui.js` 의 `markDirty()` 가 편집 변경마다 불리고, 300ms 디바운스 뒤 한 번만 씁니다.
-  `pagehide`/`beforeunload`/`visibilitychange(hidden)` 에서 `flushProject()` 로 밀린 저장을 밀어 넣습니다.
-- **복원 순서**: 엔진 URL → 프로젝트(비율·자막 등) → 영상(편집 유지한 채 연결).
-  프로젝트가 먼저 놓이므로 영상 메타데이터가 도착할 때 구간·자막이 유지됩니다(`keepEdits`).
-- **덮어쓰기 방지**: 저장본을 다 읽기 전(`sessionReady`)과 복원 중(`app.restoring`)에는 쓰지 않습니다.
-  빈 프로젝트(구간 0개)는 "저장된 작업 없음"으로 보고 저장본을 삭제합니다.
-- **용량 초과**: `QuotaExceededError` 는 토스트만 띄우고 편집을 계속합니다(영상 저장만 건너뜀).
-- **초기화**: `저장된 작업 초기화`(두 번 클릭) · 매니페스트 단축아이콘 `?new=1`.
-- **PWA**: `manifest.webmanifest`(standalone·다크 테마·192/512/maskable 아이콘) + `sw.js`.
-  서비스 워커는 정적 셸만 Network-First 로 캐시하고(새 배포 즉시 반영 + 오프라인 폴백),
-  `/health` · `/render` · 다른 오리진 · POST · Range 요청은 가로채지 않고 통과시킵니다.
-
-## 3. project.json 스키마
-
-| 필드 | 타입 | 설명 |
+| 규칙 | 웹 | FFmpeg |
 |---|---|---|
-| `aspect` | string | `9:16`(기본) / `4:5` / `1:1` / `16:9` |
-| `outputWidth` / `outputHeight` | number | `aspect` 의 해상도 (외부 도구 편의용, 정본은 `output.*`) |
-| `source` | object | 원본 이름·해상도·길이·fps (참고용, 렌더에는 파일이 필요) |
-| `output` | object | `width`·`height`(비율 해상도) `fps` `crf` `preset` |
-| `crop` | object | `zoom` 1~3, `panX`/`panY` −1~1 |
-| `segments[]` | array | `start`,`end`(원본 초), `speed`(0.5~2.0) |
-| `transitions[]` | array | `type`(none/fade/dissolve/wipeleft), `duration`(0.1~1.0초). 길이 = `segments` − 1 |
-| `audio` | object | `volume` 0~1, `muted` |
-| `bgm` | object | `volume` 0~1, `loop`, `muted`, `name` (파일 자체는 포함하지 않음) |
-| `subtitles[]` | array | `start`,`end`(결과 초), `text`, `position`(top/middle/bottom), `fontSize`(24~140), `color`, `bold`, `background`(box/outline/none), `bgColor`, `bgOpacity` |
+| 크롭(cover+zoom/pan) | `render-core.computeCrop` | `render.compute_crop` |
+| 클립 시간축 | `state.timeline` | `render.timeline_duration` |
+| 전환(겹침) | `drawTransitionFrame` | `xfade` + `acrossfade` / `concat` |
+| 색감 | `ctx.filter brightness/contrast/saturate` | `eq=brightness:contrast:saturation` |
+| 자막 위치 | `drawSubtitle` (`x*W`, `y*H` 중심) | ASS `\an5\pos(x*W, y*H)` |
+| 자막 크기 | `fontSize * min(W,H)/1080` | `Fontsize = fontSize * s * 1.4645` |
 
-검증은 양쪽 모두 "느슨하게 받아 안전하게 정규화"합니다.
-- 웹: `state.fromJSON()` — 범위 밖 값은 clamp, 구간이 비면 전체 구간 1개로 복구,
-  `aspect` → `outputWidth/outputHeight` → `output.width/height` 순으로 읽고 없으면 9:16
-- 로컬: `render.normalize_project()` / `resolve_output()` — 같은 규칙으로 clamp, 0.05초 미만 구간/빈 자막 제거
+## 2. 모듈 지도
 
-## 3-1. 트랜지션 시간 모델 (웹 = FFmpeg)
+| 파일 | 책임 | 의존 |
+|---|---|---|
+| `state.js` | 스키마·정규화·파생값. UI/DOM 모름 | — |
+| `history.js` | 스냅샷 스택. `before()` = 변경 직전 상태 push | state |
+| `storage.js` | IndexedDB CRUD + 디바운스 저장 + 엔진 주소 이중 저장 | state |
+| `media.js` | Blob URL, `<video>`/`<img>`/`<audio>`, 메타, 필름스트립(6프레임), peaks(1600버킷) | state, storage, audio |
+| `render-core.js` | 순수 그리기. 프리뷰·내보내기 공용 | state |
+| `player.js` | 재생 클록·요소 동기화·볼륨 계산 | state |
+| `timeline.js` | 타임라인 DOM, 포인터 제스처(트림/이동/스크럽), 줌 | state, history, library |
+| `export.js` | 엔진 클라이언트(청크 업로드/캐시), 브라우저 녹화, JSON | state, audio, library |
+| `ui.js` | 조립·이벤트·시트·복원·진행 모달 | 전부 |
 
-전환은 **두 구간이 겹치는** 방식입니다(크로스페이드).
+`SE.library` 는 `media.js` 가 만드는 단일 인스턴스입니다. 타임라인·플레이어·렌더러가 모두 여기서
+`clip.mediaId` 로 요소를 찾습니다.
+
+## 3. 데이터 모델 (`project`)
+
+```js
+{
+  aspect: '9:16',
+  output: { width, height, fps, crf, preset },
+  clips: [{
+    id, kind: 'video'|'image', mediaId, name,
+    width, height, sourceDuration,          // 원본 메타(사진은 0)
+    start, end, speed,                      // 원본 in/out(초), 0.25~4×
+    volume, muted,                          // 클립별 소리
+    crop: { zoom 1~4, panX -1~1, panY -1~1 },
+    filter: { preset, brightness -0.5~0.5, contrast 0.4~2, saturation 0~3 },
+    transition: { type, duration }          // '다음' 클립으로 넘어가는 전환
+  }],
+  audio: { volume, muted },                 // 전체(마스터)
+  bgm: { volume, loop, muted, name, mediaId, duration,
+         trackStart, trimStart, trimEnd },   // 타임라인 위치 + 파일 구간
+  subtitles: [{ id, start, end, text, x, y, fontSize, color, bold,
+                background, bgColor, bgOpacity }]
+}
+```
+
+- `clip.transition` 은 **그 클립의 꼬리**에 붙습니다(마지막 클립은 항상 none).
+- `subtitles.x/y` 는 0~1 정규화 좌표이며 **블록 중심**입니다. `position(top/middle/bottom)` 은
+  v1 호환용으로만 읽고 y(0.16/0.5/0.82)로 변환합니다.
+- 사진 클립은 `start=0`, `end` 가 표시 길이(0.2~60초)입니다.
+
+### v1 → v2 마이그레이션
+`fromJSON()` 은 `clips` 가 없고 `segments` 가 있으면 **같은 원본을 쓰는 클립 배열**로 바꿉니다.
+`crop` 은 모든 클립에, `transitions[i]` 는 `clips[i].transition` 에 매핑합니다.
+BGM `mediaId` 가 없으면 관례 키 `bgm` 으로 연결하고, 저장소의 옛 키(`current-video`, `current-bgm`)도
+복원 시 확인합니다.
+
+## 4. 타임라인 시간 모델 (웹 = FFmpeg)
 
 ```
-segDur[i]  = (end − start) / speed
-td[i]      = type==none ? 0 : min(duration, 1.0, segDur[i]/2, segDur[i+1]/2)   # 0.1 미만이면 0
+clipDur[i] = (end − start) / speed
+td[i]      = type==none ? 0 : min(duration, 1.0, clipDur[i]/2, clipDur[i+1]/2)   # 0.1 미만 → 0
 outStart[0] = 0
-outStart[i] = outEnd[i-1] − td[i-1]
-outEnd[i]   = outStart[i] + segDur[i]
-total      = outEnd[last]                                                    # = Σ segDur − Σ td
+outStart[i] = outEnd[i−1] − td[i−1]
+outEnd[i]   = outStart[i] + clipDur[i]
+total       = outEnd[last]
 ```
 
-- 결과 시각 `t` 가 `outEnd[i] − td[i] … outEnd[i]` 안에 있으면 **나가는 컷 i** 와 **들어오는 컷 i+1** 이 동시에 보입니다.
-  `mapOutputTime()` 이 `transition = { type, duration, progress, nextIndex, nextSrcTime }` 를 돌려줍니다.
-- 웹 프리뷰: `<video>` 하나로는 두 프레임을 동시에 못 그리므로, `player.js` 가 두 번째 `<video>`(overlay)를
-  같은 시각에 맞춰 재생하고 `render-core.drawTransitionFrame()` 이 합성합니다.
-  `fade` = 검정 경유(앞 절반 나가는 컷 ↓, 뒤 절반 들어오는 컷 ↑), `dissolve` = 알파 블렌드,
-  `wipeleft` = 오른쪽에서 왼쪽으로 드러남.
-- FFmpeg: 효과가 이어진 구간을 그룹으로 묶어 그룹 안은 `xfade`+`acrossfade`,
-  효과가 없는 경계는 `concat` 으로 이어 붙입니다(`fade` → xfade `fadeblack`).
+`mapOutputTime(project, t)` 는 `{index, clip, local, srcTime, transition}` 을 돌려줍니다.
+`transition` 은 `{type, duration, progress, nextIndex, nextClip, nextSrcTime}` 으로,
+`local ≥ dur − td` 인 구간에서만 채워집니다. 프리뷰는 이 값으로 두 프레임을 합성합니다.
 
-## 3-2. 오디오 추출 · BGM 믹싱
+## 5. 재생 엔진 (`player.js`)
 
-| 경로 | 오디오 추출 | BGM 믹싱 |
+- **마스터 클록**: `requestAnimationFrame` + `performance.now()` 델타. 사진 클립·전환·BGM 이
+  모두 같은 시계를 쓰므로 클립 종류와 무관하게 결과 타임라인이 일정합니다.
+- **요소 동기화**: 활성 클립(과 전환 중 다음 클립)의 `<video>` 에 `playbackRate=clip.speed`,
+  기대 시각과 0.22초(재생)/0.04초(정지) 이상 벌어지면 `currentTime` 보정.
+  화면에 없는 클립은 `pause()` 하고 `volume=0`.
+- **소리**: `gains(map)` 이 `masterVolume × clip.volume` 을 계산하고, 전환 중에는
+  `(1−progress)`/`progress` 로 크로스페이드합니다. 내보내기(WebAudio)도 같은 함수를 씁니다.
+- **BGM**: `trackStart` 이전은 정지, `trimStart~trimEnd` 구간을 `loop` 여부에 따라 반복/종료.
+- 끝에 도달하면 `loop` 가 아니면 정지합니다.
+
+## 6. 프리뷰 직접 조작 (`ui.js`)
+
+- **자막**: 캔버스 좌표로 `layoutSubtitle()` 의 박스를 히트테스트 → 선택 후 드래그.
+  이동량은 캔버스 픽셀 → 정규화 좌표로 변환하고, `|x − 0.5| < 0.025` 면 x=0.5 로 스냅하며
+  세로 가이드(`#pvGuide`)를 표시합니다.
+- **클립 팬**: 선택된 클립을 드래그하면 `computeCrop` 의 여유분(overX/overY)에 비례해
+  `panX/panY` 를 바꿉니다(여유가 없으면 그 축은 고정).
+- **줌**: 휠(`exp(−deltaY·0.0015)`) 또는 두 손가락 핀치 비율. 1~4×.
+- **선택 박스**는 캔버스가 CSS 로 축소된 배율을 곱해 DOM(`#pvSel`)에 그립니다.
+
+## 7. 타임라인 UI (`timeline.js`)
+
+- 눈금 간격은 `step·pps ≥ 54px` 인 후보(0.25…300초) 중 첫 값. `pps = 60 × zoom` (0.4~8×).
+- 블록은 절대 위치(`left = outStart·pps`)이고, 전환 버튼(`⚡`)은 트랙 위 여백에 놓습니다.
+- 포인터 제스처는 **document 레벨** 리스너로 처리해, 드래그 중 `render()` 로 DOM 을 다시 그려도
+  이어집니다. 이동/트림 값은 항상 원본 스냅샷(`orig`) + 델타로 계산해 누적 오차가 없습니다.
+- 트림 규칙
+  - 영상 왼쪽: `start += Δt·speed` (0 ~ end − 0.2·speed)
+  - 영상 오른쪽: `end += Δt·speed` (start + 0.2·speed ~ sourceDuration)
+  - 사진: 좌우 모두 길이(`end`)를 늘리고 줄임(0.2~60초)
+  - BGM 왼쪽: `trimStart` 와 `trackStart` 를 함께 밀어 오른쪽 끝을 고정
+- 클립 몸통 드래그 → 손을 뗄 때 대상 인덱스로 이동(순서 변경).
+- 오디오 트랙은 peaks 배열을 블록 폭에 맞춰 Canvas 에 그립니다(2× DPR).
+
+## 8. 실행 취소 / 다시 실행 (`history.js`)
+
+```js
+history.before(label)   // 변경 직전 스냅샷을 push (드래그 중에는 무시)
+history.begin(label)    // 제스처 시작: 한 번만 push
+history.end()           // 제스처 끝: 현재 상태를 기준값으로
+history.abort()         // 움직임이 없었으면 방금 항목 제거
+history.undo()/redo()   // apply → state.fromJSON(snapshot)
+```
+`lastJson` 비교로 같은 상태의 중복 항목을 막고, 최대 60단계를 유지합니다.
+모든 스냅샷은 `state.toJSON()` 결과이므로 미디어 Blob 은 포함되지 않습니다(mediaId 만).
+
+## 9. 저장소 (`storage.js`)
+
+| 스토어 | 키 | 값 |
 |---|---|---|
-| 웹 단독 | `SE.audio.extractRangeToWav()` — `decodeAudioData` → 16bit PCM WAV | 프리뷰는 `<audio>` 재생, 내보내기는 `createExportMix()` 가 원본·BGM 을 `MediaStreamDestination` 으로 합쳐 MediaRecorder 에 한 트랙으로 넣음 |
-| FFmpeg 엔진 | `POST /extract-audio`(multipart) → `render.extract_audio()` → M4A(AAC 192k)/MP3 | `render.py` 가 bgm 을 추가 입력(`-stream_loop -1`)으로 받아 `volume` → `amix(normalize=0)` → `alimiter` |
+| `state` | `project` | `state.toJSON()` + savedAt (localStorage 미러 동반) |
+| `state` | `engineUrl` | `{url, savedAt}` (localStorage `xynx_engine_url` 과 이중) |
+| `media` | `m_<id>` | `{id, name, type, size, blob, savedAt}` — 클립 원본·사진 |
+| `media` | `bgm` | BGM 파일 (관례 키) |
 
-추출 범위는 **첫 구간 시작 ~ 마지막 구간 끝**의 원본 소리입니다(배속·컷 미적용).
-BGM 설정(볼륨·반복)은 `project.bgm` 에 있고 파일은 IndexedDB(`media.current-bgm`)에 따로 저장합니다.
+- 300ms 디바운스 자동 저장, `pagehide`/`beforeunload`/`visibilitychange` 에서 flush.
+- 복원: 프로젝트 → 참조된 mediaId 들을 병렬 복원 → BGM → 옛 키 폴백 → 빈 클립에 원본 연결.
+- `pruneMedia(keepIds)` 로 참조되지 않는 파일을 정리할 수 있습니다(초기화 시 전체 삭제).
+- 용량 초과(`QuotaExceededError`)는 토스트만 띄우고 편집을 계속합니다.
 
-## 4. 크롭 수식 (공통)
+## 10. 내보내기
+
+### 10-1. 브라우저 (MediaRecorder)
+오프스크린 캔버스에 `render.drawFrame()` 으로 프레임을 그리고 `captureStream(30)` → `MediaRecorder`.
+오디오는 **모든 클립의 `<video>` + BGM** 을 WebAudio `MediaStreamDestination` 으로 섞고,
+매 프레임 `player.gains()` 로 클립별 GainNode 를 갱신해 전환 크로스페이드를 반영합니다.
+
+### 10-2. FFmpeg 엔진 — 병렬 청크 업로드 + 캐시
 
 ```
-base  = max(출력W/원본W, 출력H/원본H)     # cover
+1) 파일마다 key = sha256(내용)  (64MB 초과·crypto.subtle 없으면 name:size:lastModified)
+2) GET /upload/check?key=…&name=…&size=…
+   ├ cached → mediaId 재사용 (업로드 0바이트)
+   └ miss   → 3) 4MB 청크를 동시 3개 업로드 (진행률·속도 콜백)
+3) POST /upload/chunk  헤더: X-Upload-Key/Name/Index/Total/Size, 본문: octet-stream
+   서버: parts/<hash(key)>/<index>.part 로 저장 → 마지막 조각에서 순서대로 조립
+         → media/<mediaId>_<name> → index.json 등록
+4) POST /render {project, media:{<clip.mediaId>: <uploadMediaId>}, bgm}
+   → job 폴링 → GET /render?job=…&download=1
+```
+- `mediaId = up_<sha1(key)[:12]>` 로 결정적입니다.
+- 서버가 업로드 API 를 모르면(404) 클라이언트는 **multipart 폴백**으로 한 번에 보냅니다.
+- 캐시는 `local/.media_cache` (`--cache-dir`), `/health`·`/upload/stats` 로 통계를 봅니다.
+
+## 11. FFmpeg 필터 그래프
+
+클립 N개(입력 N개, 소리 없는 클립마다 `anullsrc` 1개, BGM 1개):
+
+```
+[i:v]trim=start=S:end=E,setpts=(PTS-STARTPTS)/SPEED,
+     scale=dw:dh:flags=lanczos,setsar=1,crop=W:H:cx:cy,
+     eq=brightness:B:contrast:C:saturation:S,
+     fps=FPS,trim=duration=D,setpts=PTS-STARTPTS,format=yuv420p [vi]
+[i:a]atrim=start=S:end=E,asetpts=PTS-STARTPTS,atempo…,aresample=48000,
+     aformat=fltp:stereo,volume=V,atrim=duration=D [ai]
+# 전환이 이어진 그룹: xfade + acrossfade (fade→fadeblack)
+[v0][v1]xfade=transition=dissolve:duration=TD:offset=ACC-TD [vx]
+[a0][a1]acrossfade=d=TD:c1=tri:c2=tri [ax]
+# 효과 없는 경계: concat
+[vxA][axA][v2][a2]concat=n=2:v=1:a=1 [vcat][acat]
+[vcat]ass=subs.ass:fontsdir=fonts,format=yuv420p [vout]
+[acat]volume=1.0 [amain]
+[bgm]atrim=trimStart:trimEnd,volume=B,adelay=trackStart,apad,atrim=duration=total [bgm]
+[amain][bgm]amix=inputs=2:duration=first:normalize=0 → alimiter → aout
+```
+- `atempo` 는 0.5~2.0 만 받으므로 0.25/4× 는 두 번 이어 붙입니다.
+- 자막은 `build_ass()` 가 `\an5\pos(x·W, y·H)` 로 배치하고, 박스는 `BorderStyle=3`+`Outline`,
+  외곽선은 `BorderStyle=1`+`Shadow` 로 그립니다. `FONT_SCALE=1.4645` 로 Canvas px 와 크기를 맞춥니다.
+- 진행률은 `-progress pipe:1` 의 `out_time` 파싱.
+
+## 12. 크롭 수식 (공통)
+
+```
+base  = max(W/vw, H/vh)                 # cover
 scale = base × zoom
-dw,dh = even(원본W × scale), even(원본H × scale)   # 짝수 픽셀(yuv420)
-cx    = even((dw − 출력W)/2 − panX × (dw − 출력W)/2)
-cy    = even((dh − 출력H)/2 − panY × (dh − 출력H)/2)
+dw,dh = even(vw·scale), even(vh·scale)  # yuv420 짝수
+cx    = even((dw−W)/2 − panX·(dw−W)/2)
+cy    = even((dh−H)/2 − panY·(dh−H)/2)
 ```
-- 브라우저: `drawImage(video, sx, sy, sw, sh, 0, 0, W, H)` (W·H = 선택 비율 해상도)
-  (`sx = cx·원본W/dw` 등으로 원본 좌표 변환)
-- ffmpeg: `scale=dw:dh:flags=lanczos,setsar=1,crop=W:H:cx:cy`
+웹: `drawImage(v, sx, sy, sw, sh, 0, 0, W, H)` / FFmpeg: `scale=dw:dh,crop=W:H:cx:cy`.
 
-## 5. ffmpeg 필터 그래프 (로컬 렌더)
+## 13. 서버 (`local/server.py`)
 
-구간 N개일 때:
+| 엔드포인트 | 설명 |
+|---|---|
+| `GET /health` | ffmpeg/폰트/기능/업로드 캐시 통계 |
+| `GET /upload/check` | 해시 키로 캐시 확인(+이어올리기 조각 목록) |
+| `POST /upload/chunk` | 청크 저장, 마지막 조각에서 조립·등록 |
+| `POST /render` | JSON(mediaId 매핑) 또는 multipart(`clip_0…`), `?async=1` |
+| `GET /render?job=` | 진행률/결과, `&download=1` |
+| `POST /extract-audio` | `video` + `start`/`end` + `format` → 오디오 |
+| `GET /upload/stats` | 업로드 횟수·바이트·캐시 히트 |
 
-```
-[0:v]trim=start=A:end=B,setpts=(PTS-STARTPTS)/SPEED,fps=30,settb=AVTB[v0]
-[0:a]atrim=start=A:end=B,asetpts=PTS-STARTPTS,aresample=48000,
-     aformat=sample_fmts=fltp:channel_layouts=stereo,atempo=SPEED[a0]
-… (구간 수만큼 반복)
-# 전환이 있으면: 그룹 안에서 xfade/acrossfade
-[v0][v1]xfade=transition=dissolve:duration=0.5:offset=2.5[vx0_1]
-[a0][a1]acrossfade=d=0.5:c1=tri:c2=tri[ax0_1]
-# 효과 없는 경계는 concat 으로 그룹을 이어 붙인다
-[vx0_1][ax0_1][v2][a2]concat=n=2:v=1:a=1[vcat][acat]
-[vcat]scale=dw:dh:flags=lanczos,setsar=1,crop=W:H:cx:cy,
-      subtitles=subs.ass:fontsdir=fonts,format=yuv420p[vout]
-[acat]volume=V[amain]
-[1:a]atrim=0:TOTAL,asetpts=PTS-STARTPTS,aresample=48000,
-     aformat=sample_fmts=fltp:channel_layouts=stereo,volume=B[bgm]
-[amain][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[amixed]
-[amixed]alimiter=limit=0.98,aresample=48000[aout]
-```
+- `ThreadingHTTPServer` + 렌더 세마포어(2). 작업은 1시간 뒤 파일까지 정리.
+- multipart 는 디스크로 스풀한 뒤 boundary 를 스캔(메모리에 영상 전체를 올리지 않음).
+- CORS: Origin 반사 + `X-Upload-*` 헤더 허용 + Private Network Access 프리플라이트 허용.
 
-- 원본에 **오디오 스트림이 없으면** `anullsrc` 를 두 번째 입력으로 만들어 무음 트랙을 붙입니다
-  (구간 길이에 맞춰 `atrim`).
-- 자막은 `render.build_ass()` 가 만든 ASS 파일을 libass로 합성합니다.
-  `BorderStyle=3` + `Outline` = 반투명 박스, `BorderStyle=1` + `Shadow` = 외곽선.
-  `PlayResX/Y` 를 출력 해상도와 같게 두어 픽셀 값이 그대로 쓰입니다.
-- **자막 크기 보정**: libass 의 `Fontsize` 단위는 브라우저 Canvas 의 px 와 같지 않습니다.
-  같은 문자열(78px)을 그려 보면 Canvas 583px / ASS 398px 이라, 웹 프리뷰와 같은 크기로 보이도록
-  `FONT_SCALE = 1.4645` 를 곱합니다. 여기에 비율 스케일 `s = min(W,H)/1080` 을 함께 곱하고
-  `MarginV` 도 `220·s / 260·s` 로 잡아 모든 비율에서 웹 프리뷰와 같은 비율로 보입니다.
-- 폰트는 자동 탐색(`fc-list :lang=ko` → 플랫폼별 후보 → 파일명 패턴) 후
-  **작업 폴더로 하드링크/복사**해 `fontsdir` 로 넘깁니다. 시스템 fontconfig 설정과 무관하게 동작.
-- 진행률은 `-progress pipe:1` 의 `out_time=` 을 파싱해 0~1로 변환합니다.
-- `xfade` 는 두 입력의 크기·픽셀 포맷·fps 가 같아야 하므로 구간 체인에 `fps`·`settb=AVTB` 를 고정합니다.
-  `offset` 은 "지금까지 이어 붙인 길이 − 전환 길이"입니다(마지막 프레임이 겹치는 지점).
-- BGM 은 원본 오디오가 없는 영상에서도 섞이도록 `anullsrc`(무음) 뒤에 입력 인덱스를 잡습니다.
+## 14. 검증
 
-## 6. 서버 구조
+`tests/e2e_web.py` 가 실제 Chromium 으로 웹 + 엔진을 함께 검증합니다(77 체크).
+레이아웃(1440×900·390×844), 멀티 클립, 분할/트림/자막 드래그/팬/줌, 순서·복제·색감,
+파형, 전환, 비율 4종, JSON 왕복, v1 호환, **청크 업로드·캐시 히트**, 복원, PWA, 콘솔 오류 0.
+렌더 결과는 ffmpeg 로 해상도·길이·오디오를 확인합니다.
 
-- `ThreadingHTTPServer`, `127.0.0.1` 바인드(외부 인터페이스 노출 없음).
-- 동시 렌더는 세마포어로 2개까지, 나머지는 `queued` 상태로 대기.
-- 업로드는 **디스크로 스풀**(`_body.bin`)한 뒤 boundary 오프셋을 스캔해 파일/필드를 분리합니다.
-  메모리에 영상 전체를 올리지 않습니다(최대 4GB).
-- 작업(`job`)은 결과 파일 경로와 함께 메모리에 보관, 1시간 뒤 자동 정리(파일 삭제).
-- 응답 헤더
-  - `Access-Control-Allow-Origin: <요청 Origin>` (+ `Vary: Origin`)
-  - `Access-Control-Expose-Headers: Content-Disposition, Content-Length, X-Render-Info`
-  - `X-Render-Info`: 완료 결과 요약 JSON(해상도·길이·바이트·소요시간)
-  - `X-Audio-Info`: `/extract-audio` 결과 요약 JSON(포맷·구간·길이·바이트)
-- `POST /extract-audio` 는 동기 응답입니다(추출은 보통 수 초). `format` 은 `m4a`(기본)/`mp3`/`wav`.
-
-## 7. 시간 축 정리
-
-- **원본 축**: `segments[].start/end`, 플레이어의 `video.currentTime`
-- **결과 축**: 타임라인 눈금, 재생헤드, `subtitles[].start/end`, 내보내기 진행률
-
-`segments` 는 원본 축, `subtitles` 는 결과 축입니다.
-"자막 시작 ← 현재" 버튼은 `player.currentTime()`(= 결과 축)을 그대로 넣으므로 축이 섞이지 않습니다.
-
-## 8. 확장 지점
+## 15. 확장 지점
 
 | 하고 싶은 것 | 손볼 곳 |
 |---|---|
-| 출력 비율 추가·변경 | `state.js` 의 `ASPECTS`, `render.py` 의 `ASPECTS`, `render-core.js` 의 `SAFE_ZONES`, `web/index.html` 비율 칩 |
-| 새 자막 스타일 | `render-core.drawSubtitle()` + `render.build_ass()` (같은 규칙으로) |
-| BGM/오디오 교체 | `render.py` 필터 그래프에 추가 입력·`amix`, `web/js/audio.js` 의 `createExportMix` |
-| 전환 효과 추가 | `state.js` 의 `TRANSITION_TYPES`·`render-core.drawTransitionFrame()`, `render.py` 의 `XFADE_NAMES` |
-| 템플릿(자주 쓰는 자막 세트) | `project.subtitles` 를 JSON으로 저장/불러오기로 처리 |
+| 비율 추가 | `state.ASPECTS`, `render.ASPECTS`, `render-core.SAFE_ZONES`, `index.html` 칩 |
+| 필터 프리셋 추가 | `state.FILTER_PRESETS` (eq 값만 쓰므로 양쪽 자동 반영) |
+| 클립 효과(애니메이션·마스크) | `render-core.drawClipFrame`, `render._clip_video_filter` |
+| 다중 오디오 트랙 | `bgm` 을 `audios[]` 로 확장, 타임라인 lane 추가, `amix inputs=N` |
+| 자막 프리셋 | `subtitles[]` 를 JSON 으로 저장/적용 |
+| WebCodecs 내보내기 | `export.exportBrowser` 대체 (실시간 녹화 → 프레임 단위 인코딩) |

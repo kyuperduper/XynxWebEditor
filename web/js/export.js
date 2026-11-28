@@ -1,19 +1,29 @@
 /* ============================================================
-   export.js — 내보내기 3가지
-   1) 브라우저 내보내기 (Canvas + MediaRecorder)
-   2) FFmpeg 엔진 (기본 127.0.0.1:4789, 주소는 설정에서 변경 가능)
+   export.js — 내보내기
+   1) 브라우저 내보내기 (Canvas + MediaRecorder, 실시간)
+   2) FFmpeg 엔진 — Cyberduck 식 병렬 청크 업로드 + 서버 미디어 캐시
+      · /upload/check 로 이미 올린 파일인지 먼저 확인 (해시 키)
+      · 없으면 4MB 청크를 3개 동시에 올리고 진행률·속도를 표시
+      · 다 올린 뒤 /render 에는 파일 대신 mediaId 만 보낸다
    3) project.json 저장 / 불러오기
    ============================================================ */
 (function (global) {
   'use strict';
 
   const SE = (global.SE = global.SE || {});
-  /* 엔진 주소: localStorage 에 저장, ?engine=... 쿼리로도 지정할 수 있다 */
-  const ENGINE_KEY = 'xynx_engine_url';
-  const LOCAL_BASE = 'http://127.0.0.1:4789';
   const S = SE.state;
 
-  /* 앞뒤 공백과 끝의 '/' 를 제거하고, 스킴이 없으면 https:// 를 붙인다 */
+  const ENGINE_KEY = 'xynx_engine_url';
+  const LOCAL_BASE = 'http://127.0.0.1:4789';
+
+  /* 테스트에서 청크 크기를 줄여 병렬 업로드를 검증할 수 있게 객체로 둔다 */
+  const uploadConfig = {
+    chunkSize: 4 * 1024 * 1024,     /* 4MB */
+    concurrency: 3,                 /* 동시 3청크 */
+    hashLimit: 64 * 1024 * 1024,    /* 이 크기까지는 SHA-256 키 사용(메모리 보호) */
+  };
+  let lastUpload = { files: 0, cached: 0, bytes: 0, parts: 0, ms: 0 };
+
   function normalizeEngineUrl(raw) {
     let v = String(raw == null ? '' : raw).trim();
     if (!v) return LOCAL_BASE;
@@ -23,18 +33,13 @@
   }
 
   function engineBase() {
-    try {
-      return normalizeEngineUrl(global.localStorage.getItem(ENGINE_KEY));
-    } catch (e) {
-      return LOCAL_BASE;
-    }
+    try { return normalizeEngineUrl(global.localStorage.getItem(ENGINE_KEY)); }
+    catch (e) { return LOCAL_BASE; }
   }
 
-  /* 저장은 localStorage + IndexedDB 두 곳에 한다(한쪽만 남아도 복원되도록).
-     IndexedDB 쓰기는 실패해도 편집을 막지 않는다. */
   function setEngineBase(url) {
     const v = normalizeEngineUrl(url);
-    try { global.localStorage.setItem(ENGINE_KEY, v); } catch (e) { /* 저장 불가(사생활 모드 등) */ }
+    try { global.localStorage.setItem(ENGINE_KEY, v); } catch (e) { /* 사생활 모드 */ }
     try { if (SE.storage) SE.storage.saveEngineUrl(v); } catch (e) { /* ignore */ }
     return v;
   }
@@ -45,12 +50,11 @@
     return LOCAL_BASE;
   }
 
-  /* ?engine=https://...ts.net → 저장하고 주소창에서 파라미터를 지운다(공유 링크용) */
+  /* ?engine=https://…ts.net → 저장하고 주소창에서 파라미터를 지운다 */
   function applyEngineQueryParam() {
-    let value = null;
     try {
       const params = new URLSearchParams(global.location.search || '');
-      value = params.get('engine');
+      const value = params.get('engine');
       if (!value) return { changed: false, url: engineBase() };
       const url = setEngineBase(value);
       params.delete('engine');
@@ -64,11 +68,11 @@
   }
 
   function baseName(project) {
-    const n = (project.source && project.source.name) || 'shorts';
-    return n.replace(/\.[^.]+$/, '').replace(/[\\/:*?"<>|]+/g, '_') || 'shorts';
+    const c = (project.clips || [])[0];
+    const n = (c && c.name) || 'shorts';
+    return String(n).replace(/\.[^.]+$/, '').replace(/[\\/:*?"<>|]+/g, '_') || 'shorts';
   }
 
-  /* 파일 이름에 비율을 넣어 같은 원본의 다른 비율 결과를 구분한다 (예: clip_16x9.mp4) */
   function aspectTag(project) {
     const out = project.output || {};
     const id = project.aspect || (S.aspectByRatio ? S.aspectByRatio(out.width, out.height) : '');
@@ -85,7 +89,7 @@
     setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 4000);
   }
 
-  /* ---------- 3) project.json ---------- */
+  /* ---------- project.json ---------- */
   function saveProject(project) {
     const json = JSON.stringify(S.toJSON(project), null, 2);
     downloadBlob(new Blob([json], { type: 'application/json' }), `${baseName(project)}-project.json`);
@@ -95,28 +99,22 @@
     return new Promise((resolve, reject) => {
       const fr = new FileReader();
       fr.onload = () => {
-        try {
-          resolve(S.fromJSON(JSON.parse(String(fr.result))));
-        } catch (e) {
-          reject(new Error('project.json 형식이 아닙니다: ' + e.message));
-        }
+        try { resolve(S.fromJSON(JSON.parse(String(fr.result)))); }
+        catch (e) { reject(new Error('project.json 형식이 아닙니다: ' + e.message)); }
       };
       fr.onerror = () => reject(new Error('파일을 읽지 못했습니다.'));
       fr.readAsText(file);
     });
   }
 
-  /* ---------- 2) FFmpeg 엔진 ---------- */
+  /* ---------- 엔진 확인 ---------- */
   async function checkEngine(timeoutMs, base) {
-    /* 예전 호출 형태 checkEngine(true) 도 허용 */
     if (typeof timeoutMs === 'object' && timeoutMs) timeoutMs = timeoutMs.timeoutMs;
     const target = normalizeEngineUrl(base === undefined ? engineBase() : base);
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs || 1800);
     try {
-      const res = await fetch(`${target}/health`, {
-        signal: ctrl.signal, cache: 'no-store', mode: 'cors',
-      });
+      const res = await fetch(`${target}/health`, { signal: ctrl.signal, cache: 'no-store', mode: 'cors' });
       if (!res.ok) return { ok: false, url: target, error: `HTTP ${res.status}` };
       const info = await res.json();
       return { ok: info.status === 'ok', info, url: target };
@@ -127,19 +125,160 @@
     }
   }
 
-  async function renderLocal({ file, project, onProgress, signal, bgmFile }) {
-    if (!file) throw new Error('원본 영상 파일이 필요합니다. 영상을 다시 선택해 주세요.');
-    const form = new FormData();
-    form.append('video', file, file.name || 'source.mp4');
-    form.append('project', JSON.stringify(S.toJSON(project)));
-    form.append('name', baseName(project));
-    /* BGM 은 파일 자체를 함께 보낸다 (볼륨·반복은 project.bgm 에 들어 있음) */
-    if (bgmFile) form.append('bgm', bgmFile, bgmFile.name || 'bgm.mp3');
+  /* ---------- 업로드 키 ---------- */
+  function bytesToHex(buf) {
+    return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  async function fileKey(file) {
+    const meta = `meta:${file.name || 'clip'}:${file.size || 0}:${file.lastModified || 0}`;
+    const subtle = global.crypto && global.crypto.subtle;
+    if (!subtle || !file.size || file.size > uploadConfig.hashLimit) return meta;
+    try {
+      const buf = await file.arrayBuffer();
+      const digest = await subtle.digest('SHA-256', buf);
+      return 'sha256:' + bytesToHex(digest);
+    } catch (e) {
+      return meta;
+    }
+  }
+
+  /* ---------- 병렬 청크 업로드 ---------- */
+  /* 파일 하나를 서버 캐시에 올린다(이미 있으면 건너뛰고 mediaId 만 받는다). */
+  async function uploadFile(base, file, ctx) {
+    const key = await fileKey(file);
+    const name = file.name || 'clip.bin';
+    const checkUrl = `${base}/upload/check?key=${encodeURIComponent(key)}&name=${encodeURIComponent(name)}&size=${file.size || 0}`;
+    let info = null;
+    try {
+      const res = await fetch(checkUrl, { cache: 'no-store', mode: 'cors' });
+      if (res.status === 404) throw Object.assign(new Error('no-upload-api'), { code: 404 });
+      if (res.ok) info = await res.json();
+    } catch (e) {
+      if (e && e.code === 404) throw e;
+      /* 네트워크 오류는 업로드로 진행 */
+    }
+    if (info && info.cached && info.mediaId) {
+      ctx.cached += 1;
+      ctx.cachedBytes += file.size || 0;
+      return info.mediaId;
+    }
+
+    const chunkSize = Math.max(64 * 1024, uploadConfig.chunkSize);
+    const total = Math.max(1, Math.ceil((file.size || 1) / chunkSize));
+    const concurrency = Math.max(1, Math.min(uploadConfig.concurrency, total));
+    let next = 0;
+    let mediaId = '';
+    ctx.parts += total;
+
+    const send = async (index) => {
+      const from = index * chunkSize;
+      const to = Math.min(file.size || 0, from + chunkSize);
+      const blob = file.slice(from, to);
+      const res = await fetch(`${base}/upload/chunk`, {
+        method: 'POST',
+        cache: 'no-store',
+        mode: 'cors',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'X-Upload-Key': key,
+          'X-Upload-Name': encodeURIComponent(name),
+          'X-Upload-Index': String(index),
+          'X-Upload-Total': String(total),
+          'X-Upload-Size': String(file.size || 0),
+        },
+        body: blob,
+      });
+      if (!res.ok) {
+        let msg = `청크 업로드 실패 (HTTP ${res.status})`;
+        try { const j = await res.json(); if (j.error) msg = j.error; } catch (e) { /* ignore */ }
+        throw new Error(msg);
+      }
+      const data = await res.json().catch(() => ({}));
+      if (data && data.mediaId) mediaId = data.mediaId;
+      ctx.bytes += blob.size;
+      if (ctx.onBytes) ctx.onBytes(ctx);
+      return data;
+    };
+
+    const worker = async () => {
+      for (;;) {
+        const i = next++;
+        if (i >= total) return;
+        await send(i);
+      }
+    };
+    await Promise.all(Array.from({ length: concurrency }, worker));
+    if (!mediaId) throw new Error('업로드를 마치지 못했습니다. 엔진 상태를 확인해 주세요.');
+    return mediaId;
+  }
+
+  function fmtSpeed(bps) {
+    if (!bps || bps < 1) return '';
+    if (bps > 1024 * 1024) return (bps / 1024 / 1024).toFixed(1) + 'MB/s';
+    return Math.max(1, Math.round(bps / 1024)) + 'KB/s';
+  }
+
+  /* ---------- FFmpeg 렌더 (멀티 클립) ---------- */
+  /* files: [{file, name}] (클립 순서) · bgmFile · onProgress(p, info) */
+  async function renderLocal({ files, project, onProgress, signal, bgmFile }) {
+    const list = (files || []).filter(Boolean);
+    if (!list.length) throw new Error('내보낼 클립의 미디어가 없습니다.');
+    if (list.some(f => !f.file)) throw new Error('일부 클립의 원본 파일이 없습니다. 미디어를 다시 추가해 주세요.');
 
     const base = engineBase();
-    let jobId = null;
+    const started = (global.performance ? performance.now() : Date.now());
+    lastUpload = { files: 0, cached: 0, bytes: 0, parts: 0, ms: 0 };
+    const totalBytes = list.reduce((n, f) => n + (f.file.size || 0), 0) + (bgmFile ? bgmFile.size || 0 : 0);
+    const ctx = {
+      bytes: 0, cached: 0, cachedBytes: 0, parts: 0, totalBytes,
+      onBytes(c) {
+        const pct = totalBytes ? c.bytes / totalBytes : 0;
+        const secs = Math.max(0.001, ((global.performance ? performance.now() : Date.now()) - started) / 1000);
+        onProgress && onProgress(Math.min(0.6, pct * 0.6), {
+          phase: 'upload', bytes: c.bytes, total: totalBytes,
+          speed: fmtSpeed(c.bytes / secs), cached: c.cached, parts: c.parts,
+        });
+      },
+    };
+
+    /* 1) 서버 캐시 확인 + 없는 파일만 병렬 청크 업로드 */
+    const media = {};
+    let bgmId = '';
+    try {
+      for (const f of list) {
+        const id = await uploadFile(base, f.file, ctx);
+        if (f.mediaId) media[f.mediaId] = id;
+      }
+      if (bgmFile) bgmId = await uploadFile(base, bgmFile, ctx);
+    } catch (err) {
+      if (err && (err.code === 404 || err.message === 'no-upload-api')) {
+        return renderLocalMultipart({ files, project, onProgress, signal, bgmFile, base });
+      }
+      throw err;
+    }
+
+    lastUpload = {
+      files: list.length + (bgmFile ? 1 : 0),
+      cached: ctx.cached,
+      bytes: ctx.bytes,
+      parts: ctx.parts,
+      ms: Math.round(((global.performance ? performance.now() : Date.now()) - started)),
+    };
+    onProgress && onProgress(0.6, { phase: 'render', cached: ctx.cached, bytes: ctx.bytes });
+
+    /* 2) 업로드된 mediaId 로 렌더 요청 */
+    const payload = {
+      project: S.toJSON(project),
+      name: baseName(project),
+      media,
+      bgm: bgmId,
+    };
     const res = await fetch(`${base}/render?async=1`, {
-      method: 'POST', body: form, signal,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
     });
     const ctype = res.headers.get('Content-Type') || '';
     if (!res.ok) {
@@ -147,40 +286,77 @@
       try { const j = await res.json(); if (j.error) msg = j.error; } catch (e) { /* ignore */ }
       throw new Error(msg);
     }
-    /* 구버전(동기 응답) 호환: 바로 MP4가 오면 그대로 저장 */
     if (ctype.includes('video/')) {
       onProgress && onProgress(1);
       return { blob: await res.blob(), filename: `${baseName(project)}_${aspectTag(project)}.mp4` };
     }
     const first = await res.json();
-    jobId = first.job;
+    const jobId = first.job;
     if (!jobId) throw new Error('렌더 작업을 시작하지 못했습니다.');
 
-    onProgress && onProgress(0.02);
-    while (true) {
+    for (;;) {
       if (signal && signal.aborted) throw new DOMException('canceled', 'AbortError');
       await new Promise(r => setTimeout(r, 700));
       const st = await fetch(`${base}/render?job=${jobId}`, { cache: 'no-store', signal });
       const data = await st.json();
       if (data.state === 'error') throw new Error(data.message || data.error || '렌더링 실패');
-      onProgress && onProgress(Math.max(0.02, Math.min(0.99, data.progress || 0)));
+      const p = Math.max(0.02, Math.min(0.99, data.progress || 0));
+      onProgress && onProgress(0.6 + p * 0.39, { phase: 'render' });
       if (data.state === 'done') break;
     }
-    onProgress && onProgress(0.99);
+    onProgress && onProgress(0.99, { phase: 'render' });
     const dl = await fetch(`${base}/render?job=${jobId}&download=1`, { signal });
     if (!dl.ok) throw new Error(`결과 다운로드 실패 (HTTP ${dl.status})`);
     return { blob: await dl.blob(), filename: `${baseName(project)}_${aspectTag(project)}.mp4` };
   }
 
-  /* ---------- 오디오 추출 (로컬 FFmpeg) ---------- */
-  async function extractAudioLocal({ file, project, format, signal }) {
-    if (!file) throw new Error('원본 영상 파일이 필요합니다.');
-    const fmt = (format === 'mp3') ? 'mp3' : 'm4a';
+  /* 업로드 API 가 없는 예전 엔진: 파일을 통째로 multipart 로 보낸다 */
+  async function renderLocalMultipart({ files, project, onProgress, signal, bgmFile, base }) {
+    const form = new FormData();
+    form.append('project', JSON.stringify(S.toJSON(project)));
+    form.append('name', baseName(project));
+    form.append('clipCount', String(files.length));
+    files.forEach((f, i) => form.append(`clip_${i}`, f.file, f.file.name || `clip_${i}.mp4`));
+    if (bgmFile) form.append('bgm', bgmFile, bgmFile.name || 'bgm.mp3');
+
+    onProgress && onProgress(0.05, { phase: 'upload' });
+    const res = await fetch(`${base}/render?async=1`, { method: 'POST', body: form, signal });
+    const ctype = res.headers.get('Content-Type') || '';
+    if (!res.ok) {
+      let msg = `렌더 요청 실패 (HTTP ${res.status})`;
+      try { const j = await res.json(); if (j.error) msg = j.error; } catch (e) { /* ignore */ }
+      throw new Error(msg);
+    }
+    if (ctype.includes('video/')) {
+      onProgress && onProgress(1);
+      return { blob: await res.blob(), filename: `${baseName(project)}_${aspectTag(project)}.mp4` };
+    }
+    const first = await res.json();
+    const jobId = first.job;
+    if (!jobId) throw new Error('렌더 작업을 시작하지 못했습니다.');
+    for (;;) {
+      if (signal && signal.aborted) throw new DOMException('canceled', 'AbortError');
+      await new Promise(r => setTimeout(r, 700));
+      const st = await fetch(`${base}/render?job=${jobId}`, { cache: 'no-store', signal });
+      const data = await st.json();
+      if (data.state === 'error') throw new Error(data.message || data.error || '렌더링 실패');
+      onProgress && onProgress(Math.max(0.05, Math.min(0.99, data.progress || 0)), { phase: 'render' });
+      if (data.state === 'done') break;
+    }
+    const dl = await fetch(`${base}/render?job=${jobId}&download=1`, { signal });
+    if (!dl.ok) throw new Error(`결과 다운로드 실패 (HTTP ${dl.status})`);
+    return { blob: await dl.blob(), filename: `${baseName(project)}_${aspectTag(project)}.mp4` };
+  }
+
+  /* ---------- 오디오 추출 (FFmpeg) ---------- */
+  async function extractAudioLocal({ file, start, end, format, signal, name }) {
+    if (!file) throw new Error('오디오를 추출할 원본이 필요합니다.');
+    const fmt = (format === 'mp3') ? 'mp3' : (format === 'wav' ? 'wav' : 'm4a');
     const form = new FormData();
     form.append('video', file, file.name || 'source.mp4');
-    form.append('project', JSON.stringify(S.toJSON(project)));
+    if (Number.isFinite(start)) form.append('start', String(start));
+    if (Number.isFinite(end)) form.append('end', String(end));
     form.append('format', fmt);
-
     const base = engineBase();
     const res = await fetch(`${base}/extract-audio`, { method: 'POST', body: form, signal });
     if (!res.ok) {
@@ -190,10 +366,11 @@
     }
     const blob = await res.blob();
     if (!blob || !blob.size) throw new Error('추출된 오디오가 비어 있습니다.');
-    return { blob, filename: `${baseName(project)}_audio.${fmt}` };
+    const stem = String(name || 'audio').replace(/\.[^.]+$/, '').replace(/[\\/:*?"<>|]+/g, '_');
+    return { blob, filename: `${stem}_audio.${fmt}` };
   }
 
-  /* ---------- 1) 브라우저 내보내기 ---------- */
+  /* ---------- 브라우저 내보내기 ---------- */
   function pickMime() {
     const list = [
       'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
@@ -203,84 +380,65 @@
       'video/webm',
     ];
     for (const m of list) {
-      if (window.MediaRecorder && MediaRecorder.isTypeSupported(m)) return m;
+      if (global.MediaRecorder && MediaRecorder.isTypeSupported(m)) return m;
     }
     return '';
   }
 
-  /* 원본 오디오 트랙: 요소 captureStream 우선, 실패하면 WebAudio */
-  function audioTracks(video) {
-    try {
-      if (video.captureStream) {
-        const s = video.captureStream();
-        if (s && s.getAudioTracks().length) return s.getAudioTracks();
-      }
-      if (video.mozCaptureStream) {
-        const s = video.mozCaptureStream();
-        if (s && s.getAudioTracks().length) return s.getAudioTracks();
-      }
-    } catch (e) { /* fall through */ }
-    return [];
-  }
-
-  async function exportBrowser({ video, project, player, onProgress, signal }) {
+  /* player 로 실시간 재생하면서 캔버스 프레임을 녹화한다 (클립·전환·자막·색감·BGM 그대로) */
+  async function exportBrowser({ project, player, onProgress, signal }) {
     const mime = pickMime();
     if (!mime) throw new Error('이 브라우저는 MediaRecorder 녹화를 지원하지 않습니다. FFmpeg 렌더를 사용하세요.');
-
     const total = S.duration(project);
-    if (total <= 0) throw new Error('내보낼 구간이 없습니다.');
+    if (total <= 0) throw new Error('내보낼 클립이 없습니다.');
 
     const canvas = document.createElement('canvas');
     canvas.width = project.output.width || 1080;
     canvas.height = project.output.height || 1920;
     const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
-
     const stream = canvas.captureStream(30);
 
-    /* 오디오: 원본 + BGM 을 WebAudio 로 섞어 단일 트랙으로 넣는다 */
-    let mix = null;
-    const bgmCfg = project.bgm || S.DEFAULT_BGM;
-    const bgmEl = player && player.bgm ? player.bgm.el : null;
-    const bgmActive = !!(bgmEl && bgmEl.src && !bgmCfg.muted && bgmCfg.volume > 0);
-    try {
-      mix = await SE.audio.createExportMix({
-        video,
-        bgmEl,
-        originalVolume: project.audio.muted ? 0 : project.audio.volume,
-        bgmVolume: bgmCfg.volume,
-        bgmActive,
-      });
-    } catch (e) {
-      mix = null;
+    const videos = [];
+    const seen = new Set();
+    for (const clip of project.clips || []) {
+      if (clip.kind !== 'video' || seen.has(clip.mediaId)) continue;
+      const item = SE.library.get(clip.mediaId);
+      if (item && item.video) { videos.push({ id: clip.mediaId, el: item.video }); seen.add(clip.mediaId); }
     }
+    const bgmEl = player.bgm && player.bgm.el ? player.bgm.el : null;
+    let mix = null;
+    try { mix = await SE.audio.createExportMix({ videos, bgmEl }); } catch (e) { mix = null; }
     if (mix && mix.hasAudio) {
       for (const t of mix.stream.getAudioTracks()) stream.addTrack(t);
-    } else {
-      for (const t of audioTracks(video)) stream.addTrack(t);
     }
 
-    const rec = new MediaRecorder(stream, {
-      mimeType: mime,
-      videoBitsPerSecond: 9_000_000,
-      audioBitsPerSecond: 192_000,
-    });
+    const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 9_000_000, audioBitsPerSecond: 192_000 });
     const chunks = [];
     rec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
-
     let raf = 0;
     let stopped = false;
     const finish = new Promise((resolve, reject) => {
-      rec.onerror = (e) => reject(new Error('녹화 오류: ' + (e.error && e.error.message || 'unknown')));
+      rec.onerror = (e) => reject(new Error('녹화 오류: ' + ((e.error && e.error.message) || 'unknown')));
       rec.onstop = () => resolve(new Blob(chunks, { type: mime.split(';')[0] }));
     });
 
-    const drawLoop = () => {
+    const getSource = (clip) => {
+      const item = SE.library.get(clip.mediaId);
+      return item ? (clip.kind === 'image' ? item.image : item.video) : null;
+    };
+
+    const draw = () => {
       if (stopped) return;
       const t = player.currentTime();
-      SE.render.drawFrame(ctx, video, project, t, { guides: false, overlayVideo: player.overlay });
+      SE.render.drawFrame(ctx, project, t, { getSource });
+      if (mix) {
+        const gains = player.gains(player.map(t));
+        for (const clip of project.clips || []) mix.setClipGain(clip.mediaId, gains.get(clip.mediaId) || 0);
+        const bgm = project.bgm || {};
+        mix.setBgmGain(bgm.muted ? 0 : (bgm.volume || 0));
+      }
       onProgress && onProgress(Math.min(0.98, t / total));
-      if (t >= total - 0.03) { stopAll(); return; }
-      raf = requestAnimationFrame(drawLoop);
+      raf = requestAnimationFrame(draw);
     };
 
     const stopAll = () => {
@@ -291,25 +449,25 @@
       if (rec.state !== 'inactive') rec.stop();
     };
 
-    const onAbort = () => { stopAll(); };
+    const onAbort = () => stopAll();
     if (signal) signal.addEventListener('abort', onAbort);
 
-    /* 녹화 시작 → 처음부터 실시간 재생 */
     player.pause();
     player.seek(0);
-    SE.render.drawFrame(ctx, video, project, 0, { guides: false, overlayVideo: player.overlay });
+    SE.render.drawFrame(ctx, project, 0, { getSource });
     rec.start(250);
     player.play();
-    raf = requestAnimationFrame(drawLoop);
+    draw();
 
-    /* 안전장치: 길이 + 15초 넘게 끝나지 않으면 중단 */
-    const guard = setTimeout(() => stopAll(), (total + 15) * 1000);
+    const guard = setTimeout(stopAll, (total + 20) * 1000);
+    const tick = setInterval(() => { if (player.currentTime() >= total - 0.02) stopAll(); }, 200);
 
     let blob;
     try {
       blob = await finish;
     } finally {
       clearTimeout(guard);
+      clearInterval(tick);
       stopped = true;
       cancelAnimationFrame(raf);
       if (signal) signal.removeEventListener('abort', onAbort);
@@ -318,7 +476,6 @@
     }
     if (signal && signal.aborted) throw new DOMException('canceled', 'AbortError');
     if (!blob || !blob.size) throw new Error('녹화된 데이터가 없습니다. 다시 시도해 주세요.');
-
     const ext = mime.includes('mp4') ? 'mp4' : 'webm';
     return { blob, filename: `${baseName(project)}_${aspectTag(project)}.${ext}`, mime };
   }
@@ -326,6 +483,8 @@
   SE.exporters = {
     ENGINE_KEY, LOCAL_BASE, baseName, aspectTag, downloadBlob, saveProject, readProjectFile,
     normalizeEngineUrl, engineBase, setEngineBase, resetEngineBase, applyEngineQueryParam,
-    checkEngine, renderLocal, extractAudioLocal, exportBrowser, pickMime, audioTracks,
+    checkEngine, renderLocal, renderLocalMultipart, extractAudioLocal, exportBrowser, pickMime,
+    uploadConfig, uploadFile, fileKey,
+    lastUpload: () => lastUpload,
   };
 })(window);

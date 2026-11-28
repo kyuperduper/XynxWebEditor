@@ -1,15 +1,18 @@
 /* ============================================================
-   state.js — 프로젝트 상태(project.json) 모델
-   모든 편집 값은 이 객체 하나에 모여 있고, 그대로 JSON으로 내보낸다.
+   state.js — 프로젝트(project.json) 모델 · v2 멀티 클립
+   하나의 프로젝트에 여러 영상/사진 클립 + 전환 + 자유 위치 자막 +
+   BGM 트랙을 담는다. 모든 편집 값은 이 객체 하나에 모여 있고,
+   그대로 JSON 으로 내보내 로컬 FFmpeg 엔진에 보낸다.
+
+   v1(단일 영상 + segments) 프로젝트도 그대로 읽는다:
+   segments 하나하나가 같은 원본을 쓰는 클립으로 변환된다.
    ============================================================ */
 (function (global) {
   'use strict';
 
   const SE = (global.SE = global.SE || {});
 
-  /* ---------- 출력 비율 프리셋 ----------
-     9:16(세로·기본) / 4:5(인스타 피드) / 1:1(정사각) / 16:9(가로)
-     output.width·height 는 항상 선택한 비율의 해상도와 같게 유지한다. */
+  /* ---------- 출력 비율 프리셋 ---------- */
   const ASPECTS = [
     { id: '9:16', label: '9:16', name: '세로', note: '쇼츠 · 릴스', width: 1080, height: 1920 },
     { id: '4:5', label: '4:5', name: '피드', note: '인스타 피드', width: 1080, height: 1350 },
@@ -18,30 +21,30 @@
   ];
   const DEFAULT_ASPECT = '9:16';
 
-  const DEFAULT_OUTPUT = ASPECTS[0];
-  const OUT_W = DEFAULT_OUTPUT.width;
-  const OUT_H = DEFAULT_OUTPUT.height;
-
-  /* ---------- 트랜지션 (컷 사이 전환) ----------
-     type     none · fade(검정 경유) · dissolve · wipeleft
-     duration 초 (0.1~1.0). 두 구간 중 짧은 쪽의 절반을 넘지 않게 자동 클램프한다.
-     트랜지션이 있으면 결과 타임라인에서 앞 구간의 꼬리와 다음 구간의 머리가
-     duration 만큼 겹친다 (FFmpeg xfade/acrossfade 와 같은 규칙). */
+  /* ---------- 전환(클립 사이) ---------- */
   const TRANSITION_TYPES = ['none', 'fade', 'dissolve', 'wipeleft'];
   const TRANSITION_LABELS = {
-    none: '없음', fade: '페이드(검정)', dissolve: '디졸브', wipeleft: '와이프 ←',
+    none: '없음', fade: '페이드', dissolve: '디졸브', wipeleft: '와이프',
   };
-  const DEFAULT_TRANSITION = { type: 'none', duration: 0.5 };
   const TRANSITION_MIN = 0.1;
   const TRANSITION_MAX = 1.0;
+  const DEFAULT_TRANSITION = { type: 'none', duration: 0.4 };
 
-  /* ---------- BGM(배경음) ----------
-     파일 자체는 IndexedDB(current-bgm)에, 설정은 프로젝트에 저장한다. */
-  const DEFAULT_BGM = { volume: 0.35, loop: true, muted: false, name: '' };
+  /* ---------- 클립 ---------- */
+  const CLIP_MIN = 0.2;              /* 클립 최소 길이(초) */
+  const IMAGE_DEFAULT_DURATION = 3;  /* 사진 클립 기본 길이 */
+  const IMAGE_MAX_DURATION = 60;
+  const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4];
 
+  /* ---------- 자막 ---------- */
+  /* x, y 는 화면 기준 정규화 좌표(0~1)로, 자막 블록의 '중심'이다.
+     position(top/middle/bottom)은 예전 프로젝트 호환용이며 y 로 변환된다. */
+  const POSITION_Y = { top: 0.16, middle: 0.5, bottom: 0.82 };
   const DEFAULT_SUBTITLE = {
     text: '',
     position: 'bottom',
+    x: 0.5,
+    y: 0.82,
     fontSize: 64,
     color: '#FFFFFF',
     bold: true,
@@ -50,51 +53,34 @@
     bgOpacity: 0.55,
   };
 
+  /* ---------- 색감(필터) ----------
+     프리셋은 밝기·대비·채도 세 값의 묶음이다. 프리뷰는 Canvas ctx.filter,
+     FFmpeg 는 eq=brightness:contrast:saturation 으로 같은 값을 적용한다. */
+  const FILTER_PRESETS = [
+    { id: 'none', label: '기본', brightness: 0, contrast: 1, saturation: 1 },
+    { id: 'vivid', label: '선명', brightness: 0.02, contrast: 1.10, saturation: 1.30 },
+    { id: 'cinema', label: '시네마', brightness: -0.03, contrast: 1.16, saturation: 0.90 },
+    { id: 'mono', label: '흑백', brightness: 0, contrast: 1.08, saturation: 0 },
+    { id: 'soft', label: '소프트', brightness: 0.04, contrast: 0.95, saturation: 0.92 },
+    { id: 'punch', label: '강렬', brightness: 0, contrast: 1.25, saturation: 1.18 },
+  ];
+  const DEFAULT_FILTER = { preset: 'none', brightness: 0, contrast: 1, saturation: 1 };
+
+  /* ---------- BGM ---------- */
+  /* trackStart: 타임라인에서 BGM 블록이 시작하는 시각(초)
+     trimStart / trimEnd: 오디오 파일 안에서 쓰는 구간(초)
+     duration: 오디오 파일 전체 길이 */
+  const DEFAULT_BGM = {
+    volume: 0.35, loop: true, muted: false, name: '',
+    mediaId: '', duration: 0, trackStart: 0, trimStart: 0, trimEnd: 0,
+  };
+
+  const DEFAULT_AUDIO = { volume: 1, muted: false };
+
+  /* ---------------------------------------------------------------- 유틸 */
   function uid(prefix) {
     return (prefix || 'id') + '_' + Math.random().toString(36).slice(2, 9);
   }
-
-  function createProject() {
-    return {
-      app: 'shorts-editor',
-      version: 1,
-      aspect: DEFAULT_ASPECT,
-      source: { name: '', width: 0, height: 0, duration: 0, fps: 30 },
-      output: { width: OUT_W, height: OUT_H, fps: 30, crf: 18, preset: 'medium' },
-      crop: { zoom: 1, panX: 0, panY: 0 },
-      segments: [],
-      transitions: [],
-      audio: { volume: 1, muted: false },
-      bgm: { ...DEFAULT_BGM },
-      subtitles: [],
-    };
-  }
-
-  /* ---------- 비율 ---------- */
-  function aspectById(id) {
-    const s = String(id || '').trim();
-    return ASPECTS.find(a => a.id === s) || null;
-  }
-
-  /* 해상도 -> 비율 id (프리셋과 같은 비율이면 id, 아니면 '') */
-  function aspectByRatio(w, h) {
-    const width = num(w, 0), height = num(h, 0);
-    if (width <= 0 || height <= 0) return '';
-    const r = width / height;
-    const hit = ASPECTS.find(a => Math.abs(a.width / a.height - r) < 0.005);
-    return hit ? hit.id : '';
-  }
-
-  /* 프로젝트에 비율을 적용한다 (해상도까지 함께 맞춘다) */
-  function applyAspect(project, id) {
-    const a = aspectById(id) || aspectById(DEFAULT_ASPECT);
-    project.aspect = a.id;
-    project.output.width = a.width;
-    project.output.height = a.height;
-    return a;
-  }
-
-  /* ---------- 숫자 유틸 ---------- */
   function clamp(v, lo, hi) { return Math.min(hi, Math.max(lo, v)); }
   function num(v, def) {
     const n = typeof v === 'number' ? v : parseFloat(v);
@@ -111,65 +97,166 @@
     return def;
   }
 
-  /* ---------- 파생 값 ---------- */
-  function segmentDuration(seg) {
-    return Math.max(0, (seg.end - seg.start) / Math.max(0.01, seg.speed || 1));
+  /* ---------------------------------------------------------------- 생성 */
+  function createProject() {
+    const a = aspectById(DEFAULT_ASPECT);
+    return {
+      app: 'shorts-editor',
+      version: 2,
+      aspect: a.id,
+      output: { width: a.width, height: a.height, fps: 30, crf: 18, preset: 'medium' },
+      clips: [],
+      audio: { ...DEFAULT_AUDIO },
+      bgm: { ...DEFAULT_BGM },
+      subtitles: [],
+      createdAt: new Date().toISOString(),
+    };
   }
 
-  /* 한 트랜지션의 실제 길이(초). 안전 클램프 결과가 0.1초보다 짧으면 효과를 쓰지 않는다. */
-  function transitionDuration(segA, segB, tr) {
-    if (!segA || !segB || !tr) return 0;
+  function createClip(raw) {
+    return normalizeClip(raw);
+  }
+
+  /* ---------------------------------------------------------------- 비율 */
+  function aspectById(id) {
+    const s = String(id || '').trim();
+    return ASPECTS.find(a => a.id === s) || null;
+  }
+  function aspectByRatio(w, h) {
+    const width = num(w, 0), height = num(h, 0);
+    if (width <= 0 || height <= 0) return '';
+    const r = width / height;
+    const hit = ASPECTS.find(a => Math.abs(a.width / a.height - r) < 0.005);
+    return hit ? hit.id : '';
+  }
+  function applyAspect(project, id) {
+    const a = aspectById(id) || aspectById(DEFAULT_ASPECT);
+    project.aspect = a.id;
+    project.output.width = a.width;
+    project.output.height = a.height;
+    return a;
+  }
+
+  /* ---------------------------------------------------------------- 클립 */
+  function normalizeClip(raw) {
+    const kind = raw && raw.kind === 'image' ? 'image' : 'video';
+    const srcDur = Math.max(0, num(raw && raw.sourceDuration, 0));
+    let start = Math.max(0, num(raw && raw.start, 0));
+    let end = num(raw && raw.end, kind === 'image' ? IMAGE_DEFAULT_DURATION : (srcDur || 1));
+    if (kind === 'video') {
+      if (srcDur > 0) {
+        start = clamp(start, 0, Math.max(0, srcDur - CLIP_MIN));
+        end = clamp(end, 0, srcDur);
+      }
+      if (end - start < CLIP_MIN) end = Math.min(srcDur || start + IMAGE_DEFAULT_DURATION, start + IMAGE_DEFAULT_DURATION);
+    } else {
+      start = 0;
+      end = clamp(end, CLIP_MIN, IMAGE_MAX_DURATION);
+      if (!(end >= CLIP_MIN)) end = IMAGE_DEFAULT_DURATION;
+    }
+    const speed = clamp(num(raw && raw.speed, 1), 0.25, 4);
+    const crop = (raw && raw.crop) || {};
+    const f = (raw && raw.filter) || {};
+    const preset = FILTER_PRESETS.some(x => x.id === f.preset) ? f.preset : 'none';
+    return {
+      id: (raw && raw.id) || uid('clip'),
+      kind,
+      mediaId: String((raw && raw.mediaId) || ''),
+      name: String((raw && raw.name) || '').slice(0, 160),
+      width: Math.max(0, Math.round(num(raw && raw.width, 0))),
+      height: Math.max(0, Math.round(num(raw && raw.height, 0))),
+      sourceDuration: round(srcDur, 3),
+      start: round(start, 3),
+      end: round(end, 3),
+      speed: round(speed, 3),
+      volume: clamp(num(raw && raw.volume, 1), 0, 1),
+      muted: !!(raw && raw.muted),
+      crop: {
+        zoom: clamp(num(crop.zoom, 1), 1, 4),
+        panX: clamp(num(crop.panX, 0), -1, 1),
+        panY: clamp(num(crop.panY, 0), -1, 1),
+      },
+      filter: {
+        preset,
+        brightness: round(clamp(num(f.brightness, 0), -0.5, 0.5), 3),
+        contrast: round(clamp(num(f.contrast, 1), 0.4, 2), 3),
+        saturation: round(clamp(num(f.saturation, 1), 0, 3), 3),
+      },
+      transition: normalizeTransition(raw && raw.transition),
+    };
+  }
+
+  function filterPreset(id) {
+    return FILTER_PRESETS.find(f => f.id === id) || FILTER_PRESETS[0];
+  }
+
+  /* 캔버스(ctx.filter) 와 FFmpeg(eq) 에 함께 쓰는 값 */
+  function filterValues(clip) {
+    const f = (clip && clip.filter) || DEFAULT_FILTER;
+    return {
+      brightness: clamp(num(f.brightness, 0), -0.5, 0.5),
+      contrast: clamp(num(f.contrast, 1), 0.4, 2),
+      saturation: clamp(num(f.saturation, 1), 0, 3),
+    };
+  }
+
+  function clipDuration(clip) {
+    if (!clip) return 0;
+    return Math.max(0, (clip.end - clip.start) / Math.max(0.01, clip.speed || 1));
+  }
+
+  function normalizeTransition(raw) {
+    const t = raw && typeof raw === 'object' ? raw : {};
+    const type = TRANSITION_TYPES.includes(t.type) ? t.type : 'none';
+    const duration = clamp(num(t.duration, DEFAULT_TRANSITION.duration), TRANSITION_MIN, TRANSITION_MAX);
+    return { type, duration: round(duration, 3) };
+  }
+
+  /* 클립 A→B 전환의 실제 길이. 짧은 클립의 절반을 넘지 않고, 0.1초 미만이면 쓰지 않는다. */
+  function transitionDuration(clipA, clipB, tr) {
+    if (!clipA || !clipB || !tr) return 0;
     const type = TRANSITION_TYPES.includes(tr.type) ? tr.type : 'none';
     if (type === 'none') return 0;
-    const max = Math.min(TRANSITION_MAX, segmentDuration(segA) * 0.5, segmentDuration(segB) * 0.5);
-    if (max < TRANSITION_MIN) return 0;            /* 너무 짧은 구간: 그냥 붙인다 */
-    const want = clamp(num(tr.duration, DEFAULT_TRANSITION.duration), TRANSITION_MIN, max);
-    return round(want, 3);
+    const limit = Math.min(TRANSITION_MAX, clipDuration(clipA) * 0.5, clipDuration(clipB) * 0.5);
+    if (limit < TRANSITION_MIN) return 0;
+    return round(clamp(num(tr.duration, DEFAULT_TRANSITION.duration), TRANSITION_MIN, limit), 3);
   }
+  function transitionLabel(type) { return TRANSITION_LABELS[type] || TRANSITION_LABELS.none; }
 
-  function transitionLabel(type) {
-    return TRANSITION_LABELS[type] || TRANSITION_LABELS.none;
-  }
-
-  /* 결과 타임라인 배치.
-     트랜지션이 있으면 outStart(i+1) = outEnd(i) - td 이고,
-     전체 길이 = Σ 구간 길이 - Σ 트랜지션 길이. */
+  /* ---------------------------------------------------------------- 타임라인 */
+  /* 클립을 순서대로 배치한다. 전환이 있으면 앞 클립 꼬리와 다음 클립 머리가
+     전환 길이만큼 겹친다 (FFmpeg xfade 와 같은 규칙). */
   function timeline(project) {
-    const segs = (project && project.segments) || [];
-    const trs = (project && project.transitions) || [];
+    const clips = (project && project.clips) || [];
     const items = [];
     let total = 0;
-    for (let i = 0; i < segs.length; i++) {
-      const dur = segmentDuration(segs[i]);
-      const tdIn = i > 0 ? transitionDuration(segs[i - 1], segs[i], trs[i - 1]) : 0;
+    for (let i = 0; i < clips.length; i++) {
+      const clip = clips[i];
+      const dur = clipDuration(clip);
+      const tdIn = i > 0 ? transitionDuration(clips[i - 1], clip, clips[i - 1].transition) : 0;
       const outStart = i === 0 ? 0 : Math.max(0, total - tdIn);
       const outEnd = outStart + dur;
-      items.push({ index: i, seg: segs[i], dur, tdIn, outStart, outEnd });
+      items.push({ index: i, clip, dur, tdIn, outStart, outEnd });
       total = outEnd;
     }
     return { items, total };
   }
 
-  function duration(project) {
-    return timeline(project).total;
-  }
+  function duration(project) { return timeline(project).total; }
 
-  /* 결과 타임라인 시각(out) -> 원본 타임라인 매핑.
-     겹치는 구간(트랜지션)에서는 나가는 컷을 기준으로 하고,
-     transition = { type, duration, progress(0~1), nextIndex, nextLocal, nextSrcTime } 을 함께 준다. */
   function mapOutputTime(project, tOut) {
     const tl = timeline(project);
-    if (!tl.items.length) return { index: 0, seg: null, local: 0, srcTime: 0, transition: null };
+    if (!tl.items.length) return { index: 0, clip: null, local: 0, srcTime: 0, transition: null };
     const t = clamp(tOut, 0, tl.total);
     let item = tl.items[tl.items.length - 1];
     for (const it of tl.items) {
       if (t < it.outEnd - 1e-6) { item = it; break; }
     }
     const local = clamp(t - item.outStart, 0, item.dur);
-    const speed = item.seg.speed || 1;
+    const speed = item.clip.speed || 1;
     const map = {
-      index: item.index, seg: item.seg, local,
-      srcTime: item.seg.start + local * speed,
+      index: item.index, clip: item.clip, local,
+      srcTime: item.clip.start + local * speed,
       outStart: item.outStart, transition: null,
     };
     const next = tl.items[item.index + 1];
@@ -179,192 +266,211 @@
       if (local >= startTrans - 1e-6) {
         const nextLocal = clamp(t - next.outStart, 0, next.dur);
         map.transition = {
-          type: ((project.transitions || [])[item.index] || DEFAULT_TRANSITION).type || 'none',
+          type: (item.clip.transition && item.clip.transition.type) || 'none',
           duration: td,
           progress: clamp((local - startTrans) / td, 0, 1),
           nextIndex: next.index,
-          nextSeg: next.seg,
+          nextClip: next.clip,
           nextLocal,
-          nextSrcTime: next.seg.start + nextLocal * (next.seg.speed || 1),
+          nextSrcTime: next.clip.start + nextLocal * (next.clip.speed || 1),
         };
       }
     }
     return map;
   }
 
-  /* 원본 시각 -> 결과 타임라인 시각 (자막 '현재 위치' 버튼 등) */
-  function outputTimeOfSegment(project, index, offsetInSeg) {
-    const it = timeline(project).items[index];
-    if (!it) return 0;
-    return it.outStart + Math.max(0, offsetInSeg || 0);
+  /* 클립 하나가 타임라인에서 시작하는 시각 */
+  function clipStart(project, clipId) {
+    const it = timeline(project).items.find(x => x.clip.id === clipId);
+    return it ? it.outStart : 0;
   }
 
-  /* ---------- 정규화 ---------- */
-  function normalizeSegment(raw, sourceDuration) {
-    const start = clamp(num(raw.start, 0), 0, Math.max(0, sourceDuration - 0.05));
-    let end = clamp(num(raw.end, sourceDuration), 0, sourceDuration);
-    if (end <= start) end = Math.min(sourceDuration, start + 0.5);
-    const speed = clamp(num(raw.speed, 1), 0.5, 2);
-    return { id: raw.id || uid('seg'), start: round(start, 3), end: round(end, 3), speed: round(speed, 2) };
+  /* ---------------------------------------------------------------- 자막 */
+  function normalizeSubtitle(raw, project) {
+    const total = Math.max(0.1, duration(project) || num(raw && raw.end, 2));
+    let start = clamp(num(raw && raw.start, 0), 0, total);
+    let end = clamp(num(raw && raw.end, start + 2), 0, total);
+    if (end - start < 0.1) end = Math.min(total, start + 0.5);
+    const bg = ['box', 'outline', 'none'].includes(raw && raw.background) ? raw.background : 'box';
+    const pos = ['top', 'middle', 'bottom'].includes(raw && raw.position) ? raw.position : 'bottom';
+    let x = num(raw && raw.x, 0.5);
+    let y = num(raw && raw.y, POSITION_Y[pos]);
+    return {
+      id: (raw && raw.id) || uid('sub'),
+      start: round(start, 2),
+      end: round(end, 2),
+      text: String((raw && raw.text) || '').slice(0, 240),
+      position: pos,
+      x: round(clamp(x, 0.02, 0.98), 4),
+      y: round(clamp(y, 0.02, 0.98), 4),
+      fontSize: Math.round(clamp(num(raw && raw.fontSize, 64), 20, 180)),
+      color: hex(raw && raw.color, '#FFFFFF'),
+      bold: !(raw && raw.bold === false),
+      background: bg,
+      bgColor: hex(raw && raw.bgColor, '#000000'),
+      bgOpacity: clamp(num(raw && raw.bgOpacity, 0.55), 0, 1),
+    };
   }
 
-  function normalizeTransition(raw, segA, segB) {
-    const type = raw && TRANSITION_TYPES.includes(raw.type) ? raw.type : DEFAULT_TRANSITION.type;
-    let d = clamp(num(raw && raw.duration, DEFAULT_TRANSITION.duration), TRANSITION_MIN, TRANSITION_MAX);
-    if (segA && segB) {
-      const max = Math.min(TRANSITION_MAX, segmentDuration(segA) * 0.5, segmentDuration(segB) * 0.5);
-      d = Math.min(d, Math.max(TRANSITION_MIN, max));
+  function prepareSubtitles(project) {
+    const total = duration(project);
+    const kept = [];
+    for (const s of project.subtitles || []) {
+      if (total <= 0.05 || s.start >= total - 0.05 || !String(s.text || '').trim()) continue;
+      s.start = clamp(s.start, 0, Math.max(0, total - 0.1));
+      s.end = clamp(Math.max(s.end, s.start + 0.2), 0, total);
+      kept.push(s);
     }
-    return { type, duration: round(d, 3) };
+    project.subtitles = kept;
+    return kept;
   }
 
-  /* 구간 수(segments-1)에 맞춰 트랜지션 배열을 정리한다. 기존 값은 순서대로 유지. */
-  function syncTransitions(project) {
-    const n = Math.max(0, (project.segments || []).length - 1);
-    const list = Array.isArray(project.transitions) ? project.transitions.slice(0, n) : [];
-    for (let i = list.length; i < n; i++) list.push({ ...DEFAULT_TRANSITION });
-    project.transitions = list.map((tr, i) =>
-      normalizeTransition(tr, project.segments[i], project.segments[i + 1]));
-    return project.transitions;
+  function activeSubtitles(project, t) {
+    return (project.subtitles || []).filter(s => t >= s.start - 0.001 && t <= s.end + 0.001 && String(s.text || '').trim());
   }
 
+  /* ---------------------------------------------------------------- BGM / 오디오 */
   function normalizeBgm(raw) {
     const b = raw && typeof raw === 'object' ? raw : {};
+    const duration = Math.max(0, num(b.duration, 0));
+    let trimStart = clamp(num(b.trimStart, 0), 0, Math.max(0, duration - 0.1));
+    let trimEnd = clamp(num(b.trimEnd, duration), 0, duration || 0);
+    if (duration > 0 && trimEnd - trimStart < 0.1) { trimStart = 0; trimEnd = duration; }
     return {
       volume: clamp(num(b.volume, DEFAULT_BGM.volume), 0, 1),
       loop: b.loop !== false,
       muted: !!b.muted,
-      name: String(b.name || '').slice(0, 120),
+      name: String(b.name || '').slice(0, 160),
+      mediaId: String(b.mediaId || ''),
+      duration: round(duration, 3),
+      trackStart: Math.max(0, num(b.trackStart, 0)),
+      trimStart: round(trimStart, 3),
+      trimEnd: round(trimEnd, 3),
     };
   }
 
-  function normalizeSubtitle(raw, project) {
-    const total = Math.max(0.1, duration(project) || num(raw.end, 2));
-    let start = clamp(num(raw.start, 0), 0, total);
-    let end = clamp(num(raw.end, start + 2), 0, total);
-    if (end - start < 0.1) end = Math.min(total, start + 0.5);
-    const bg = ['box', 'outline', 'none'].includes(raw.background) ? raw.background : 'box';
-    const pos = ['top', 'middle', 'bottom'].includes(raw.position) ? raw.position : 'bottom';
-    return {
-      id: raw.id || uid('sub'),
-      start: round(start, 2),
-      end: round(end, 2),
-      text: String(raw.text || '').slice(0, 200),
-      position: pos,
-      fontSize: Math.round(clamp(num(raw.fontSize, 64), 24, 140)),
-      color: hex(raw.color, '#FFFFFF'),
-      bold: raw.bold !== false,
-      background: bg,
-      bgColor: hex(raw.bgColor, '#000000'),
-      bgOpacity: clamp(num(raw.bgOpacity, 0.55), 0, 1),
-    };
+  function bgmLength(bgm) {
+    return Math.max(0, (bgm.trimEnd || 0) - (bgm.trimStart || 0));
   }
 
-  /* 외부 JSON(불러오기/로컬 엔진 전송)을 안전한 프로젝트로 변환 */
+  function normalizeAudio(raw) {
+    const a = raw && typeof raw === 'object' ? raw : {};
+    return { volume: clamp(num(a.volume, 1), 0, 1), muted: !!a.muted };
+  }
+
+  /* ---------------------------------------------------------------- 변환 */
+  /* 외부 JSON → v2 프로젝트. v1(segments)도 클립 배열로 옮겨 읽는다. */
   function fromJSON(raw) {
     const base = createProject();
     if (!raw || typeof raw !== 'object') return base;
 
-    const src = raw.source || {};
-    base.source = {
-      name: String(src.name || ''),
-      width: Math.max(0, Math.round(num(src.width, 0))),
-      height: Math.max(0, Math.round(num(src.height, 0))),
-      duration: Math.max(0, num(src.duration, 0)),
-      fps: clamp(num(src.fps, 30), 1, 120),
-    };
-
     const out = raw.output || {};
-    /* 비율(aspect) 우선, 없으면 outputWidth/outputHeight, 그다음 output.*
-       어디에도 비율 정보가 없는 예전 project.json 은 9:16 으로 폴백한다. */
-    let width = Math.round(clamp(num(raw.outputWidth, num(out.width, OUT_W)), 16, 7680));
-    let height = Math.round(clamp(num(raw.outputHeight, num(out.height, OUT_H)), 16, 7680));
     let aspect = aspectById(raw.aspect) || aspectById(out.aspect);
+    let width = Math.round(clamp(num(raw.outputWidth, num(out.width, 0)), 0, 7680));
+    let height = Math.round(clamp(num(raw.outputHeight, num(out.height, 0)), 0, 7680));
     if (aspect) {
       width = aspect.width;
       height = aspect.height;
+    } else if (width > 0 && height > 0) {
+      const id = aspectByRatio(width, height);
+      if (id) aspect = aspectById(id);
     } else {
-      const ratioId = aspectByRatio(width, height);
-      if (ratioId) aspect = aspectById(ratioId);
-      else if (!out.width && !raw.outputWidth && !out.height && !raw.outputHeight) {
-        aspect = aspectById(DEFAULT_ASPECT);      /* 아무 정보도 없으면 기본값 */
-        width = aspect.width;
-        height = aspect.height;
-      }
+      aspect = aspectById(DEFAULT_ASPECT);
+      width = aspect.width;
+      height = aspect.height;
     }
     base.aspect = aspect ? aspect.id : '';
     base.output = {
-      width: width,
-      height: height,
+      width: width || ASPECTS[0].width,
+      height: height || ASPECTS[0].height,
       fps: clamp(num(out.fps, 30), 1, 120),
       crf: Math.round(clamp(num(out.crf, 18), 0, 51)),
       preset: String(out.preset || 'medium'),
     };
 
-    const crop = raw.crop || {};
-    base.crop = {
-      zoom: clamp(num(crop.zoom, 1), 1, 3),
-      panX: clamp(num(crop.panX, 0), -1, 1),
-      panY: clamp(num(crop.panY, 0), -1, 1),
-    };
-
-    const sd = base.source.duration;
-    const segs = Array.isArray(raw.segments) ? raw.segments : [];
-    base.segments = segs
-      .filter(s => s && num(s.end, 0) > num(s.start, 0))
-      .map(s => normalizeSegment(s, sd || num(s.end, 1)));
-    if (!base.segments.length && sd > 0) {
-      base.segments = [normalizeSegment({ start: 0, end: sd, speed: 1 }, sd)];
+    const rawClips = Array.isArray(raw.clips) ? raw.clips : null;
+    if (rawClips && rawClips.length) {
+      base.clips = rawClips.filter(c => c && typeof c === 'object').map(c => normalizeClip(c));
+    } else if (Array.isArray(raw.segments) && raw.segments.length) {
+      /* v1: 한 원본의 구간들 → 같은 원본을 쓰는 클립들 */
+      const src = raw.source || {};
+      const srcDur = Math.max(0, num(src.duration, 0));
+      const crop = raw.crop || {};
+      const trs = Array.isArray(raw.transitions) ? raw.transitions : [];
+      const mediaId = String(raw.mediaId || '');
+      base.clips = raw.segments
+        .filter(s => s && num(s.end, 0) > num(s.start, 0))
+        .map((s, i) => normalizeClip({
+          kind: 'video',
+          mediaId,
+          name: String(src.name || ''),
+          width: Math.round(num(src.width, 0)),
+          height: Math.round(num(src.height, 0)),
+          sourceDuration: srcDur,
+          start: num(s.start, 0),
+          end: num(s.end, srcDur),
+          speed: num(s.speed, 1),
+          crop: { zoom: crop.zoom, panX: crop.panX, panY: crop.panY },
+          transition: trs[i] || null,
+        }));
+      if (base.clips.length) base.clips[base.clips.length - 1].transition = normalizeTransition(null);
     }
 
-    const audio = raw.audio || {};
-    base.audio = {
-      volume: clamp(num(audio.volume, 1), 0, 1),
-      muted: !!audio.muted,
-    };
+    base.audio = normalizeAudio(raw.audio);
 
-    /* 트랜지션: 구간 사이 전환 (없는 예전 project.json 은 '없음'으로 채운다) */
-    base.transitions = Array.isArray(raw.transitions) ? raw.transitions.map(t => t && typeof t === 'object' ? t : null) : [];
-    syncTransitions(base);
-
-    base.bgm = normalizeBgm(raw.bgm);
+    const bgm = normalizeBgm(raw.bgm);
+    /* 예전 v1 저장본은 BGM 파일만 있고 mediaId 가 없다 → 관례 키 'bgm' 으로 연결 */
+    if (!bgm.mediaId && (raw.bgm && (raw.bgm.name || raw.bgm.volume !== undefined))) bgm.mediaId = 'bgm';
+    base.bgm = bgm;
 
     base.subtitles = (Array.isArray(raw.subtitles) ? raw.subtitles : [])
-      .filter(s => s && String(s.text || '').trim())
+      .filter(s => s && typeof s === 'object')
       .map(s => normalizeSubtitle(s, base));
-
+    prepareSubtitles(base);
     return base;
   }
 
-  /* 내보내기용: 화면에 필요한 정보만 담는다 */
+  /* 내보내기용 JSON (IndexedDB 저장 · FFmpeg 엔진 전송 공통) */
   function toJSON(project) {
-    const width = project.output.width;
-    const height = project.output.height;
     return {
       app: 'shorts-editor',
-      version: 1,
+      version: 2,
       exportedAt: new Date().toISOString(),
-      aspect: project.aspect || aspectByRatio(width, height),
-      source: { ...project.source },
-      /* output.width/height 가 정본이고, 외부 도구가 바로 읽기 쉽도록 같은 값을 최상위에도 둔다 */
-      outputWidth: width,
-      outputHeight: height,
+      aspect: project.aspect || aspectByRatio(project.output.width, project.output.height),
+      outputWidth: project.output.width,
+      outputHeight: project.output.height,
       output: { ...project.output },
-      crop: { ...project.crop },
-      segments: project.segments.map(s => ({ start: s.start, end: s.end, speed: s.speed })),
-      /* 트랜지션 i = 구간 i 와 구간 i+1 사이 (길이 = 구간 수 - 1) */
-      transitions: project.segments.slice(1).map((seg, i) => {
-        const tr = normalizeTransition((project.transitions || [])[i], project.segments[i], seg);
-        return { type: tr.type, duration: tr.duration };
-      }),
-      audio: { ...project.audio },
+      audio: normalizeAudio(project.audio),
       bgm: normalizeBgm(project.bgm),
-      subtitles: project.subtitles.map(s => ({
+      clips: (project.clips || []).map(c => ({
+        id: c.id, kind: c.kind, mediaId: c.mediaId, name: c.name,
+        width: c.width, height: c.height, sourceDuration: c.sourceDuration,
+        start: c.start, end: c.end, speed: c.speed,
+        volume: c.volume, muted: c.muted,
+        crop: { zoom: c.crop.zoom, panX: c.crop.panX, panY: c.crop.panY },
+        filter: { ...(c.filter || DEFAULT_FILTER) },
+        transition: normalizeTransition(c.transition),
+      })),
+      subtitles: (project.subtitles || []).map(s => ({
         id: s.id, start: s.start, end: s.end, text: s.text,
-        position: s.position, fontSize: s.fontSize, color: s.color, bold: s.bold,
+        x: s.x, y: s.y, position: s.position,
+        fontSize: s.fontSize, color: s.color, bold: s.bold,
         background: s.background, bgColor: s.bgColor, bgOpacity: s.bgOpacity,
       })),
+      /* 예전 도구가 읽기 쉽도록 첫 클립 정보를 source 로도 남긴다 */
+      source: firstClipSource(project),
     };
+  }
+
+  function firstClipSource(project) {
+    const c = (project.clips || [])[0];
+    if (!c) return { name: '', width: 0, height: 0, duration: 0, fps: 30 };
+    return { name: c.name, width: c.width, height: c.height, duration: c.sourceDuration, fps: 30 };
+  }
+
+  /* 저장/히스토리용 깊은 복사 */
+  function clone(project) {
+    return JSON.parse(JSON.stringify(toJSON(project)));
   }
 
   /* ---------- 포매터 ---------- */
@@ -378,15 +484,18 @@
   }
 
   SE.state = {
-    OUT_W, OUT_H, DEFAULT_SUBTITLE,
     ASPECTS, DEFAULT_ASPECT,
     TRANSITION_TYPES, TRANSITION_LABELS, DEFAULT_TRANSITION, TRANSITION_MIN, TRANSITION_MAX,
-    DEFAULT_BGM,
-    createProject, fromJSON, toJSON,
+    CLIP_MIN, IMAGE_DEFAULT_DURATION, IMAGE_MAX_DURATION, SPEEDS,
+    FILTER_PRESETS, DEFAULT_FILTER, filterPreset, filterValues,
+    POSITION_Y, DEFAULT_SUBTITLE, DEFAULT_BGM, DEFAULT_AUDIO,
+    createProject, createClip, clone,
+    fromJSON, toJSON,
     aspectById, aspectByRatio, applyAspect,
-    duration, segmentDuration, mapOutputTime, outputTimeOfSegment, timeline,
-    transitionDuration, transitionLabel, normalizeTransition, syncTransitions, normalizeBgm,
-    normalizeSegment, normalizeSubtitle,
+    normalizeClip, clipDuration, normalizeTransition, transitionDuration, transitionLabel,
+    timeline, duration, mapOutputTime, clipStart,
+    normalizeSubtitle, prepareSubtitles, activeSubtitles,
+    normalizeBgm, bgmLength, normalizeAudio,
     clamp, num, round, uid, fmtTime,
   };
 })(window);

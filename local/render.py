@@ -1,30 +1,22 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""쇼츠·릴스 편집기 - 로컬 FFmpeg 렌더러 (CLI)
+"""XynxWebEditor — 로컬 FFmpeg 렌더러 (멀티 클립)
 
-project.json(편집 내역)과 원본 영상을 받아 선택한 비율의 H.264/AAC MP4를 만든다.
+project.json 과 미디어 파일들(영상·사진)을 받아 선택한 비율의 H.264/AAC MP4 를 만든다.
 외부 패키지 없이 표준 라이브러리 + ffmpeg 실행 파일만 사용한다.
 
-지원 비율 (project.json 의 aspect / outputWidth / outputHeight)
-  9:16  1080×1920  (기본)
-  4:5   1080×1350  (인스타 피드)
-  1:1   1080×1080  (정사각)
-  16:9  1920×1080  (가로)
+지원
+  · 여러 클립(영상 + 사진)을 순서대로 이어 붙이기
+  · 클립 사이 전환 none / fade(검정 경유) / dissolve / wipeleft  (xfade)
+  · 클립별 트림·배속·볼륨·음소거·크롭(줌/팬)·색감(eq)
+  · 자유 좌표 자막 (\\pos(x,y)) — 웹 프리뷰와 같은 위치
+  · BGM 트랙(시작 위치·트림·반복·볼륨)
 
-사용 예:
-  python3 render.py --video clip.mp4 --project project.json --out out.mp4
-  python3 render.py --video clip.mp4 --project project.json --out out.mp4 --crf 16 --preset slow
-  python3 render.py --video clip.mp4 --project project.json --out out.mp4 --bgm bgm.mp3
-  python3 render.py --video clip.mp4 --extract-audio --audio-format m4a --out audio.m4a
-  python3 render.py --check                     # ffmpeg/폰트 감지 결과만 출력
-
-컷 사이 전환(트랜지션)
-  project.json 의 transitions[i] = {type: none|fade|dissolve|wipeleft, duration: 초}
-  효과가 있는 구간은 xfade + acrossfade 로 이어 붙이고, 없으면 concat 을 쓴다.
-  트랜지션 길이만큼 두 구간이 겹치므로 결과 길이가 그만큼 짧아진다(웹과 같은 규칙).
-
-BGM(배경음)
-  bgm 파일을 추가 입력으로 받고 amix 로 원본 오디오와 섞는다. 볼륨·반복은 project.json 의 bgm.
+사용 예
+  python3 render.py --clip a.mp4 --clip b.mp4 --clip photo.png --project project.json --out out.mp4
+  python3 render.py --clip a.mp4 --project project.json --out out.mp4 --bgm bgm.mp3
+  python3 render.py --video legacy.mp4 --project v1_project.json --out out.mp4   (v1 segments 호환)
+  python3 render.py --check
 """
 
 from __future__ import annotations
@@ -43,12 +35,11 @@ import time
 # 상수 / 기본값
 # ---------------------------------------------------------------------------
 
-OUT_W, OUT_H = 1080, 1920          # 기본 출력 해상도 (9:16)
+OUT_W, OUT_H = 1080, 1920
 DEFAULT_FPS = 30
 DEFAULT_CRF = 18
 DEFAULT_PRESET = "medium"
 
-# 지원 비율 -> 출력 해상도. project.json 의 aspect 가 이 중 하나면 해상도를 이 값으로 맞춘다.
 ASPECTS = {
     "9:16": (OUT_W, OUT_H),
     "4:5": (1080, 1350),
@@ -57,34 +48,28 @@ ASPECTS = {
 }
 DEFAULT_ASPECT = "9:16"
 
-# 컷 사이 전환 효과. 웹(web/js/state.js)과 같은 규칙·같은 기본값을 쓴다.
 TRANSITION_TYPES = ("none", "fade", "dissolve", "wipeleft")
 TRANSITION_MIN = 0.1
 TRANSITION_MAX = 1.0
-DEFAULT_TRANSITION_DURATION = 0.5
-# 우리 타입 -> FFmpeg xfade 전환 이름 (fade 는 검정을 거치는 페이드)
+DEFAULT_TRANSITION_DURATION = 0.4
 XFADE_NAMES = {"fade": "fadeblack", "dissolve": "dissolve", "wipeleft": "wipeleft"}
 
-# BGM 기본값 (project.json 의 bgm)
-DEFAULT_BGM = {"volume": 0.35, "loop": True, "muted": False}
+DEFAULT_BGM = {"volume": 0.35, "loop": True, "muted": False, "trackStart": 0.0,
+               "trimStart": 0.0, "trimEnd": 0.0}
 
-# 자막 세로 위치별 여백 (1080px 짧은 변 기준 px). 실제 값은 출력 비율에 맞게 비례 축소한다.
-MARGIN_V = {"top": 220, "middle": 0, "bottom": 260}
+IMAGE_EXT = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif", ".heic", ".tif", ".tiff")
 
-# libass 의 Fontsize 단위를 브라우저 Canvas 의 px 폰트 크기에 맞추는 보정 계수.
-# (같은 문자열을 78px 로 그리면 Canvas 583px / ASS 398px → 583/398 = 1.4645)
-# PlayRes 와 출력 해상도가 같을 때 해상도와 무관하게 같은 비율을 유지한다.
+# libass Fontsize -> Canvas px 보정 (같은 문자열 78px: Canvas 583 / ASS 398)
 FONT_SCALE = 1.4645
 
 FFMPEG_CANDIDATES = [
     os.environ.get("FFMPEG_BIN", ""),
-    "/opt/homebrew/bin/ffmpeg",           # macOS (Apple Silicon)
-    "/usr/local/bin/ffmpeg",              # macOS (Intel) / 일반 Linux
+    "/opt/homebrew/bin/ffmpeg",
+    "/usr/local/bin/ffmpeg",
     "/usr/bin/ffmpeg",
-    "C:\\ffmpeg\\bin\\ffmpeg.exe",         # Windows 수동 설치
+    "C:\\ffmpeg\\bin\\ffmpeg.exe",
 ]
 
-# 한글 자막용 폰트 후보: (패밀리명, 폰트 디렉터리)
 FONT_CANDIDATES = [
     ("Apple SD Gothic Neo", "/System/Library/Fonts"),
     ("Malgun Gothic", "C:\\Windows\\Fonts"),
@@ -93,8 +78,6 @@ FONT_CANDIDATES = [
     ("NanumGothic", "/usr/share/fonts/truetype/nanum"),
 ]
 
-# 자동 탐색할 폰트 파일 (위에서부터 우선). 있으면 이 파일을 렌더 작업 폴더로 복사해
-# fontsdir로 넘기므로 시스템 fontconfig 설정과 무관하게 동일한 결과가 나온다.
 FONT_FILE_CANDIDATES = [
     "/System/Library/Fonts/AppleSDGothicNeo.ttc",
     "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
@@ -107,6 +90,8 @@ FONT_FILE_CANDIDATES = [
 ]
 FONT_FILE_PATTERNS = ("NotoSansCJK", "NotoSansKR", "NanumGothic", "malgun.ttf",
                       "AppleSDGothic", "AppleGothic", "NotoSansCJKkr")
+
+AUDIO_FORMATS = ("m4a", "mp3", "wav")
 
 
 class RenderError(RuntimeError):
@@ -126,7 +111,6 @@ def find_ffmpeg() -> str:
     found = shutil.which("ffmpeg")
     if found:
         return found
-    # imageio-ffmpeg가 설치되어 있으면 그 정적 바이너리를 사용
     try:
         import imageio_ffmpeg  # type: ignore
         return imageio_ffmpeg.get_ffmpeg_exe()
@@ -139,7 +123,6 @@ def find_ffmpeg() -> str:
 
 
 def find_ffprobe(ffmpeg: str) -> str | None:
-    """ffprobe가 있으면 같은 디렉터리에서 찾고, 없으면 PATH에서 찾는다."""
     d = os.path.dirname(ffmpeg)
     for name in ("ffprobe", "ffprobe.exe"):
         p = os.path.join(d, name)
@@ -167,72 +150,6 @@ def _parse_hms(value: str) -> float:
     return nums[0] * 3600 + nums[1] * 60 + nums[2]
 
 
-def probe_video(video: str, ffmpeg: str) -> dict:
-    """영상 메타데이터(width/height/duration/fps/has_audio)를 구한다.
-    ffprobe가 있으면 JSON으로, 없으면 `ffmpeg -i` 출력을 파싱한다."""
-    if not os.path.isfile(video):
-        raise RenderError(f"원본 영상을 찾을 수 없습니다: {video}")
-
-    ffprobe = find_ffprobe(ffmpeg)
-    if ffprobe:
-        cmd = [ffprobe, "-v", "error", "-print_format", "json",
-               "-show_format", "-show_streams", video]
-        try:
-            raw = subprocess.run(cmd, capture_output=True, text=True, timeout=60).stdout
-            data = json.loads(raw or "{}")
-            streams = data.get("streams", [])
-            v = next((s for s in streams if s.get("codec_type") == "video"), None)
-            a = next((s for s in streams if s.get("codec_type") == "audio"), None)
-            if v:
-                fps = 0.0
-                for key in ("avg_frame_rate", "r_frame_rate"):
-                    r = v.get(key) or ""
-                    if "/" in r:
-                        num, den = r.split("/")[:2]
-                        try:
-                            if float(den) > 0:
-                                fps = float(num) / float(den)
-                                break
-                        except ValueError:
-                            pass
-                duration = 0.0
-                for src in (v.get("duration"), data.get("format", {}).get("duration")):
-                    try:
-                        duration = float(src)
-                        break
-                    except (TypeError, ValueError):
-                        continue
-                return {
-                    "width": int(v.get("width") or 0),
-                    "height": int(v.get("height") or 0),
-                    "duration": round(duration, 3),
-                    "fps": round(fps or DEFAULT_FPS, 3),
-                    "has_audio": a is not None,
-                    "rotation": _rotation_of(v),
-                }
-        except (subprocess.SubprocessError, ValueError, OSError):
-            pass  # ffprobe 실패 시 아래 파싱으로 폴백
-
-    # ffmpeg -i 폴백 파싱
-    proc = subprocess.run([ffmpeg, "-hide_banner", "-i", video],
-                          capture_output=True, text=True, timeout=60)
-    text = proc.stderr or ""
-    vline = next((l for l in text.splitlines() if " Video:" in l), "")
-    m = re.search(r"(\d{2,5})x(\d{2,5})", vline)
-    if not m:
-        raise RenderError("영상 스트림을 읽지 못했습니다. 지원되는 형식인지 확인하세요.")
-    dur_m = re.search(r"Duration:\s*(\d+:\d+:\d+\.?\d*)", text)
-    fps_m = re.search(r"(\d+\.?\d*)\s*fps", vline)
-    return {
-        "width": int(m.group(1)),
-        "height": int(m.group(2)),
-        "duration": round(_parse_hms(dur_m.group(1)) if dur_m else 0.0, 3),
-        "fps": float(fps_m.group(1)) if fps_m else float(DEFAULT_FPS),
-        "has_audio": " Audio:" in text,
-        "rotation": 0,
-    }
-
-
 def _rotation_of(stream: dict) -> int:
     try:
         for sd in stream.get("side_data_list", []) or []:
@@ -246,8 +163,80 @@ def _rotation_of(stream: dict) -> int:
         return 0
 
 
+def probe_media(path: str, ffmpeg: str, kind_hint: str | None = None) -> dict:
+    """영상/사진 메타데이터(width·height·duration·fps·has_audio)를 구한다."""
+    if not os.path.isfile(path):
+        raise RenderError(f"미디어 파일을 찾을 수 없습니다: {path}")
+    ext = os.path.splitext(path)[1].lower()
+    kind = kind_hint or ("image" if ext in IMAGE_EXT else "video")
+
+    ffprobe = find_ffprobe(ffmpeg)
+    if ffprobe:
+        try:
+            cmd = [ffprobe, "-v", "error", "-print_format", "json",
+                   "-show_format", "-show_streams", path]
+            raw = subprocess.run(cmd, capture_output=True, text=True, timeout=60).stdout
+            data = json.loads(raw or "{}")
+            streams = data.get("streams", [])
+            v = next((s for s in streams if s.get("codec_type") == "video"), None)
+            a = next((s for s in streams if s.get("codec_type") == "audio"), None)
+            if v:
+                fps = 0.0
+                for key in ("avg_frame_rate", "r_frame_rate"):
+                    r = str(v.get(key) or "")
+                    if "/" in r:
+                        n, d = (r.split("/") + ["1"])[:2]
+                        try:
+                            if float(d) > 0:
+                                fps = float(n) / float(d)
+                                break
+                        except ValueError:
+                            pass
+                duration = 0.0
+                for src in (v.get("duration"), (data.get("format") or {}).get("duration")):
+                    try:
+                        duration = float(src)
+                        break
+                    except (TypeError, ValueError):
+                        continue
+                if kind == "image" and duration <= 0:
+                    duration = 0.0
+                return {
+                    "kind": kind,
+                    "path": path,
+                    "width": int(v.get("width") or 0),
+                    "height": int(v.get("height") or 0),
+                    "duration": round(duration, 3),
+                    "fps": round(fps or DEFAULT_FPS, 3),
+                    "has_audio": a is not None,
+                    "rotation": _rotation_of(v),
+                }
+        except (subprocess.SubprocessError, ValueError, OSError):
+            pass
+
+    proc = subprocess.run([ffmpeg, "-hide_banner", "-i", path],
+                          capture_output=True, text=True, timeout=60)
+    text = proc.stderr or ""
+    vline = next((l for l in text.splitlines() if " Video:" in l), "")
+    m = re.search(r"(\d{2,5})x(\d{2,5})", vline)
+    if not m:
+        raise RenderError("미디어 스트림을 읽지 못했습니다. 지원되는 형식인지 확인하세요.")
+    dur_m = re.search(r"Duration:\s*(\d+:\d+:\d+\.?\d*)", text)
+    fps_m = re.search(r"(\d+\.?\d*)\s*fps", vline)
+    return {
+        "kind": kind,
+        "path": path,
+        "width": int(m.group(1)),
+        "height": int(m.group(2)),
+        "duration": round(_parse_hms(dur_m.group(1)) if dur_m else 0.0, 3),
+        "fps": float(fps_m.group(1)) if fps_m else float(DEFAULT_FPS),
+        "has_audio": " Audio:" in text,
+        "rotation": 0,
+    }
+
+
 # ---------------------------------------------------------------------------
-# 프로젝트(편집 내역) 정규화
+# 정규화 유틸
 # ---------------------------------------------------------------------------
 
 def _num(value, default: float, lo: float | None = None, hi: float | None = None) -> float:
@@ -255,7 +244,7 @@ def _num(value, default: float, lo: float | None = None, hi: float | None = None
         v = float(value)
     except (TypeError, ValueError):
         return default
-    if v != v:  # NaN
+    if v != v:
         return default
     if lo is not None and v < lo:
         v = lo
@@ -269,8 +258,16 @@ def _even(n: float) -> int:
     return n if n % 2 == 0 else n + 1
 
 
+def _hex_color(value, default: str) -> str:
+    s = str(value or "").strip()
+    if re.fullmatch(r"#[0-9a-fA-F]{6}", s):
+        return s.upper()
+    if re.fullmatch(r"#[0-9a-fA-F]{3}", s):
+        return ("#" + "".join(c * 2 for c in s[1:])).upper()
+    return default
+
+
 def aspect_by_ratio(width: int, height: int) -> str:
-    """해상도가 프리셋과 같은 비율이면 그 id, 아니면 빈 문자열."""
     if width <= 0 or height <= 0:
         return ""
     r = width / height
@@ -281,13 +278,6 @@ def aspect_by_ratio(width: int, height: int) -> str:
 
 
 def resolve_output(project: dict) -> tuple[str, int, int]:
-    """project.json 에서 (비율 id, 출력 폭, 출력 높이)를 정한다.
-
-    - `aspect` 가 프리셋이면 그 해상도를 그대로 쓴다 (비율이 정본)
-    - 없으면 `outputWidth`/`outputHeight` → `output.width`/`output.height` 순으로 읽고,
-      그 해상도가 프리셋과 같은 비율이면 해당 id 를 붙인다(임의 해상도는 그대로 유지)
-    - 아무 크기 정보도 없으면 9:16(1080×1920)으로 폴백한다
-    """
     out = project.get("output") or {}
     raw_aspect = str(project.get("aspect") or out.get("aspect") or "").strip()
     width = project.get("outputWidth", out.get("width"))
@@ -306,28 +296,73 @@ def resolve_output(project: dict) -> tuple[str, int, int]:
 
 
 def design_scale(ow: int, oh: int) -> float:
-    """1080px 짧은 변 기준 스케일. 자막 크기·여백을 모든 비율에서 같게 보이게 한다."""
     short = min(int(ow), int(oh))
     return short / 1080.0 if short > 0 else 1.0
 
 
-def margins(ow: int, oh: int) -> dict[str, int]:
-    """출력 비율에 맞춘 자막 세로 여백 (PlayRes px)."""
-    s = design_scale(ow, oh)
-    return {k: (0 if not v else int(round(v * s))) for k, v in MARGIN_V.items()}
+def compute_crop(vw: int, vh: int, ow: int, oh: int, zoom: float,
+                 pan_x: float, pan_y: float) -> dict:
+    """cover 로 채운 뒤 zoom/pan 을 적용한 그리기 사각형 (웹 render-core.js 와 동일)."""
+    if vw <= 0 or vh <= 0:
+        raise RenderError("원본 미디어 크기를 알 수 없습니다.")
+    base = max(ow / vw, oh / vh)
+    scale = base * max(1.0, min(8.0, zoom))
+    dw = max(_even(vw * scale), ow)
+    dh = max(_even(vh * scale), oh)
+    over_x = dw - ow
+    over_y = dh - oh
+    cx = _even(over_x / 2 - pan_x * over_x / 2)
+    cy = _even(over_y / 2 - pan_y * over_y / 2)
+    cx = int(max(0, min(cx, over_x)))
+    cy = int(max(0, min(cy, over_y)))
+    return {"dw": dw, "dh": dh, "cx": cx, "cy": cy}
 
 
-def normalize_project(project: dict, meta: dict | None = None) -> dict:
-    """project.json을 안전한 값으로 정규화한다. 누락 필드는 기본값을 채운다."""
+def atempo_chain(speed: float) -> str:
+    """atempo 는 0.5~2.0 범위만 받으므로 필요한 만큼 이어 붙인다."""
+    s = max(0.25, min(4.0, float(speed or 1.0)))
+    parts: list[str] = []
+    while s > 2.0 + 1e-9:
+        parts.append("atempo=2.0")
+        s /= 2.0
+    while s < 0.5 - 1e-9:
+        parts.append("atempo=0.5")
+        s *= 2.0
+    parts.append(f"atempo={s:.4f}")
+    return ",".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# 프로젝트 정규화
+# ---------------------------------------------------------------------------
+
+def _normalize_transition(raw, dur_a: float, dur_b: float) -> dict:
+    raw = raw if isinstance(raw, dict) else {}
+    ttype = str(raw.get("type") or "none").strip().lower()
+    if ttype not in TRANSITION_TYPES:
+        ttype = "none"
+    want = _num(raw.get("duration"), DEFAULT_TRANSITION_DURATION, TRANSITION_MIN, TRANSITION_MAX)
+    limit = min(TRANSITION_MAX, dur_a * 0.5, dur_b * 0.5)
+    eff = 0.0 if (ttype == "none" or limit < TRANSITION_MIN) else min(want, limit)
+    return {"type": ttype, "duration": round(eff, 3)}
+
+
+def _normalize_filter(raw) -> dict:
+    f = raw if isinstance(raw, dict) else {}
+    return {
+        "brightness": round(_num(f.get("brightness"), 0.0, -0.5, 0.5), 3),
+        "contrast": round(_num(f.get("contrast"), 1.0, 0.4, 2.0), 3),
+        "saturation": round(_num(f.get("saturation"), 1.0, 0.0, 3.0), 3),
+    }
+
+
+def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dict:
+    """project.json + 미디어 메타 → 렌더에 필요한 정규화 구조."""
     if not isinstance(project, dict):
         raise RenderError("project.json 형식이 올바르지 않습니다 (JSON 객체가 아님).")
 
-    meta = meta or {}
-    src_dur = _num((project.get("source") or {}).get("duration"),
-                   _num(meta.get("duration"), 0.0), 0.0)
-
-    out = project.get("output") or {}
     aspect, ow, oh = resolve_output(project)
+    out = project.get("output") or {}
     fps = _num(out.get("fps"), DEFAULT_FPS, 1, 120)
     crf = int(_num(out.get("crf"), DEFAULT_CRF, 0, 51))
     preset = str(out.get("preset") or DEFAULT_PRESET)
@@ -335,48 +370,90 @@ def normalize_project(project: dict, meta: dict | None = None) -> dict:
                       "medium", "slow", "slower", "veryslow"):
         preset = DEFAULT_PRESET
 
-    crop = project.get("crop") or {}
-    zoom = _num(crop.get("zoom"), 1.0, 1.0, 8.0)
-    pan_x = _num(crop.get("panX"), 0.0, -1.0, 1.0)
-    pan_y = _num(crop.get("panY"), 0.0, -1.0, 1.0)
-
-    raw_segments = project.get("segments") or []
-    segments: list[dict] = []
-    for seg in raw_segments:
-        if not isinstance(seg, dict):
-            continue
-        start = _num(seg.get("start"), 0.0, 0.0)
-        end = _num(seg.get("end"), src_dur, 0.0)
-        speed = _num(seg.get("speed"), 1.0, 0.25, 4.0)
-        if src_dur:
-            start = min(start, max(0.0, src_dur - 0.05))
-            end = min(end, src_dur)
-        if end - start < 0.05:
-            continue
-        segments.append({"start": round(start, 3), "end": round(end, 3),
-                         "speed": round(speed, 3)})
-    if not segments:
-        segments = [{"start": 0.0, "end": round(src_dur, 3), "speed": 1.0}]
-
-    # 트랜지션: 구간 사이(길이 = 구간 수 - 1) 목록. 실제 길이는 구간 길이의 절반으로 제한한다.
-    raw_trs = project.get("transitions") or []
-    transitions: list[dict] = []
-    for i in range(len(segments) - 1):
-        raw = raw_trs[i] if i < len(raw_trs) and isinstance(raw_trs[i], dict) else {}
-        ttype = str(raw.get("type") or "none").strip().lower()
-        if ttype not in TRANSITION_TYPES:
-            ttype = "none"
-        want = _num(raw.get("duration"), DEFAULT_TRANSITION_DURATION,
-                    TRANSITION_MIN, TRANSITION_MAX)
-        seg_a, seg_b = segments[i], segments[i + 1]
-        dur_a = max(0.0, seg_a["end"] - seg_a["start"]) / max(0.001, seg_a["speed"])
-        dur_b = max(0.0, seg_b["end"] - seg_b["start"]) / max(0.001, seg_b["speed"])
-        limit = min(TRANSITION_MAX, dur_a * 0.5, dur_b * 0.5)
-        eff = 0.0 if (ttype == "none" or limit < TRANSITION_MIN) else min(want, limit)
-        transitions.append({"type": ttype, "duration": round(eff, 3)})
-
     audio = project.get("audio") or {}
-    volume = 0.0 if audio.get("muted") else _num(audio.get("volume"), 1.0, 0.0, 3.0)
+    master_volume = 0.0 if audio.get("muted") else _num(audio.get("volume"), 1.0, 0.0, 2.0)
+
+    raw_clips = project.get("clips")
+    clips: list[dict] = []
+
+    if not raw_clips and project.get("segments"):
+        # v1: 한 원본의 구간 목록 → 같은 파일을 쓰는 클립들
+        meta = metas[0] if metas else {"width": 0, "height": 0, "duration": 0, "has_audio": True}
+        src_dur = _num((project.get("source") or {}).get("duration"), _num(meta.get("duration"), 0.0))
+        crop = project.get("crop") or {}
+        trs = project.get("transitions") or []
+        for i, seg in enumerate(project["segments"]):
+            seg = seg if isinstance(seg, dict) else {}
+            start = _num(seg.get("start"), 0.0, 0.0)
+            end = _num(seg.get("end"), src_dur, 0.0)
+            if src_dur:
+                start = min(start, max(0.0, src_dur - 0.05))
+                end = min(end, src_dur)
+            if end - start < 0.05:
+                continue
+            clips.append({
+                "index": len(clips), "kind": "video", "path": paths[0] if paths else meta.get("path", ""),
+                "width": meta.get("width", 0), "height": meta.get("height", 0),
+                "has_audio": bool(meta.get("has_audio")),
+                "start": start, "end": end, "speed": _num(seg.get("speed"), 1.0, 0.25, 4.0),
+                "volume": 1.0, "muted": False,
+                "zoom": _num(crop.get("zoom"), 1.0, 1.0, 4.0),
+                "pan_x": _num(crop.get("panX"), 0.0, -1.0, 1.0),
+                "pan_y": _num(crop.get("panY"), 0.0, -1.0, 1.0),
+                "filter": _normalize_filter(None),
+                "transition_raw": trs[i] if i < len(trs) else None,
+            })
+    else:
+        for i, raw in enumerate(raw_clips or []):
+            if not isinstance(raw, dict):
+                continue
+            meta = metas[i] if i < len(metas) else {}
+            kind = "image" if str(raw.get("kind") or meta.get("kind")) == "image" else "video"
+            src_dur = _num(meta.get("duration"), _num(raw.get("sourceDuration"), 0.0), 0.0)
+            start = _num(raw.get("start"), 0.0, 0.0)
+            end = _num(raw.get("end"), src_dur if kind == "video" else 3.0, 0.0)
+            if kind == "video" and src_dur > 0:
+                start = min(start, max(0.0, src_dur - 0.05))
+                end = min(end, src_dur)
+            if kind == "image":
+                start = 0.0
+                end = max(0.2, min(60.0, end))
+            if end - start < 0.05:
+                continue
+            crop = raw.get("crop") or {}
+            clips.append({
+                "index": len(clips), "kind": kind,
+                "path": paths[i] if i < len(paths) else meta.get("path", ""),
+                "width": int(meta.get("width") or raw.get("width") or 0),
+                "height": int(meta.get("height") or raw.get("height") or 0),
+                "has_audio": bool(meta.get("has_audio")) and kind == "video",
+                "start": start, "end": end, "speed": _num(raw.get("speed"), 1.0, 0.25, 4.0),
+                "volume": _num(raw.get("volume"), 1.0, 0.0, 1.0),
+                "muted": bool(raw.get("muted")),
+                "zoom": _num(crop.get("zoom"), 1.0, 1.0, 4.0),
+                "pan_x": _num(crop.get("panX"), 0.0, -1.0, 1.0),
+                "pan_y": _num(crop.get("panY"), 0.0, -1.0, 1.0),
+                "filter": _normalize_filter(raw.get("filter")),
+                "transition_raw": raw.get("transition"),
+            })
+
+    if not clips:
+        raise RenderError("렌더할 클립이 없습니다. 편집기에 미디어를 추가하세요.")
+
+    for c in clips:
+        c["duration"] = round(max(0.05, (c["end"] - c["start"]) / max(0.001, c["speed"])), 4)
+        c["volume"] = round(c["volume"] * master_volume, 4)
+        if not c["has_audio"]:
+            c["volume"] = 0.0
+
+    for i, c in enumerate(clips):
+        c["transition"] = _normalize_transition(
+            c.pop("transition_raw", None),
+            c["duration"],
+            clips[i + 1]["duration"] if i + 1 < len(clips) else 0.0,
+        )
+    if clips:
+        clips[-1]["transition"] = {"type": "none", "duration": 0.0}
 
     bgm_raw = project.get("bgm") or {}
     bgm = {
@@ -384,7 +461,13 @@ def normalize_project(project: dict, meta: dict | None = None) -> dict:
         "loop": bool(bgm_raw.get("loop", DEFAULT_BGM["loop"])),
         "muted": bool(bgm_raw.get("muted", False)),
         "name": str(bgm_raw.get("name") or "")[:120],
+        "track_start": max(0.0, _num(bgm_raw.get("trackStart"), 0.0)),
+        "trim_start": max(0.0, _num(bgm_raw.get("trimStart"), 0.0)),
+        "trim_end": max(0.0, _num(bgm_raw.get("trimEnd"), 0.0)),
+        "duration": max(0.0, _num(bgm_raw.get("duration"), 0.0)),
     }
+    if bgm["trim_end"] <= bgm["trim_start"]:
+        bgm["trim_end"] = 0.0
 
     subs: list[dict] = []
     for idx, s in enumerate(project.get("subtitles") or []):
@@ -400,6 +483,7 @@ def normalize_project(project: dict, meta: dict | None = None) -> dict:
         pos = str(s.get("position") or "bottom").lower()
         if pos not in ("top", "middle", "bottom"):
             pos = "bottom"
+        default_y = {"top": 0.16, "middle": 0.5, "bottom": 0.82}[pos]
         bg = str(s.get("background") or "box").lower()
         if bg not in ("none", "box", "outline"):
             bg = "box"
@@ -408,7 +492,8 @@ def normalize_project(project: dict, meta: dict | None = None) -> dict:
             "start": round(st, 3),
             "end": round(en, 3),
             "text": text,
-            "position": pos,
+            "x": _num(s.get("x"), 0.5, 0.0, 1.0),
+            "y": _num(s.get("y"), default_y, 0.0, 1.0),
             "fontSize": int(_num(s.get("fontSize"), 64, 16, 200)),
             "color": _hex_color(s.get("color"), "#FFFFFF"),
             "bold": bool(s.get("bold", True)),
@@ -420,78 +505,36 @@ def normalize_project(project: dict, meta: dict | None = None) -> dict:
     return {
         "aspect": aspect,
         "output": {"width": ow, "height": oh, "fps": fps, "crf": crf, "preset": preset},
-        "crop": {"zoom": zoom, "panX": pan_x, "panY": pan_y},
-        "segments": segments,
-        "transitions": transitions,
-        "audio": {"volume": volume, "muted": bool(audio.get("muted", False))},
+        "clips": clips,
+        "audio": {"volume": master_volume, "muted": bool(audio.get("muted"))},
         "bgm": bgm,
         "subtitles": subs,
-        "source": {"duration": src_dur},
     }
 
 
-def _hex_color(value, default: str) -> str:
-    s = str(value or "").strip()
-    if re.fullmatch(r"#[0-9a-fA-F]{6}", s):
-        return s.upper()
-    if re.fullmatch(r"#[0-9a-fA-F]{3}", s):
-        return ("#" + "".join(c * 2 for c in s[1:])).upper()
-    return default
-
-
 def timeline_duration(project: dict) -> float:
-    """결과 길이 = Σ 구간 길이 - Σ 트랜지션 길이 (겹치는 만큼 짧아진다)."""
+    """결과 길이 = Σ 클립 길이 - Σ 전환 길이 (겹치는 만큼 짧아진다)."""
     total = 0.0
-    trs = project.get("transitions") or []
-    for i, seg in enumerate(project["segments"]):
-        total += max(0.0, seg["end"] - seg["start"]) / max(0.001, seg["speed"])
+    clips = project.get("clips") or []
+    for i, c in enumerate(clips):
+        total += c["duration"]
         if i > 0:
-            total -= trs[i - 1]["duration"] if i - 1 < len(trs) else 0.0
+            total -= clips[i - 1]["transition"]["duration"]
     return max(0.0, total)
 
 
 # ---------------------------------------------------------------------------
-# 크롭 계산 (웹 프리뷰와 동일한 수식)
-# ---------------------------------------------------------------------------
-
-def compute_crop(vw: int, vh: int, ow: int, oh: int, zoom: float,
-                 pan_x: float, pan_y: float) -> dict:
-    """cover 방식으로 채운 뒤 zoom/pan을 적용한 그리기 사각형을 계산한다.
-
-    반환: scaled width/height, 그리고 좌상단 crop 오프셋(cx, cy).
-    웹 프리뷰(web/js/render-core.js)의 computeCrop과 같은 결과를 내야 한다.
-    """
-    if vw <= 0 or vh <= 0:
-        raise RenderError("원본 영상 크기를 알 수 없습니다.")
-    base = max(ow / vw, oh / vh)
-    scale = base * zoom
-    dw = _even(vw * scale)
-    dh = _even(vh * scale)
-    dw = max(dw, ow)
-    dh = max(dh, oh)
-    over_x = dw - ow
-    over_y = dh - oh
-    cx = _even(over_x / 2 - pan_x * over_x / 2)
-    cy = _even(over_y / 2 - pan_y * over_y / 2)
-    cx = int(max(0, min(cx, over_x)))
-    cy = int(max(0, min(cy, over_y)))
-    return {"dw": dw, "dh": dh, "cx": cx, "cy": cy}
-
-
-# ---------------------------------------------------------------------------
-# 자막(ASS) 파일 생성
+# 자막(ASS)
 # ---------------------------------------------------------------------------
 
 def detect_font(font_family: str | None = None, font_dir: str | None = None) -> tuple[str, str | None]:
-    """자막에 쓸 폰트 패밀리와 폰트 디렉터리를 정한다.
-    시스템에 설치된 한글 폰트 중 산세리프 계열을 우선 선택한다."""
     if font_family:
         return font_family, font_dir
-    file_path = find_font_file()
-    if file_path:
-        family = _font_family_from_file(file_path)
+    path = find_font_file()
+    if path:
+        family = _font_family_from_file(path)
         if family:
-            return family, font_dir or os.path.dirname(file_path)
+            return family, font_dir or os.path.dirname(path)
     fc = shutil.which("fc-list")
     if fc:
         try:
@@ -524,17 +567,15 @@ def detect_font(font_family: str | None = None, font_dir: str | None = None) -> 
 
 
 def find_font_file(explicit: str | None = None) -> str | None:
-    """한글을 그릴 수 있는 폰트 파일 경로를 찾는다."""
     if explicit:
         return explicit if os.path.isfile(explicit) else None
     for cand in FONT_FILE_CANDIDATES:
         if os.path.isfile(cand):
             return cand
-    search_roots = ["/usr/share/fonts", "/usr/local/share/fonts",
-                    os.path.expanduser("~/.fonts"),
-                    os.path.expanduser("~/Library/Fonts"),
-                    "/Library/Fonts", "C:/Windows/Fonts", "/System/Library/Fonts"]
-    for root in search_roots:
+    roots = ["/usr/share/fonts", "/usr/local/share/fonts", os.path.expanduser("~/.fonts"),
+             os.path.expanduser("~/Library/Fonts"), "/Library/Fonts", "C:/Windows/Fonts",
+             "/System/Library/Fonts"]
+    for root in roots:
         if not os.path.isdir(root):
             continue
         for dirpath, _dirs, files in os.walk(root):
@@ -549,7 +590,6 @@ _font_family_cache: dict[str, str | None] = {}
 
 
 def _font_family_from_file(path: str) -> str | None:
-    """TTF/OTF/TTC의 name 테이블에서 패밀리명을 읽는다 (표준 라이브러리만 사용)."""
     if path in _font_family_cache:
         return _font_family_cache[path]
     result: str | None = None
@@ -557,14 +597,13 @@ def _font_family_from_file(path: str) -> str | None:
         with open(path, "rb") as fh:
             data = fh.read()
         base = 0
-        if data[:4] == b"ttcf":  # 폰트 모음: 첫 번째 폰트 사용
+        if data[:4] == b"ttcf":
             base = int.from_bytes(data[12:16], "big")
         num_tables = int.from_bytes(data[base + 4:base + 6], "big")
         name_off = name_len = 0
         for i in range(num_tables):
             rec = base + 12 + i * 16
-            tag = data[rec:rec + 4]
-            if tag == b"name":
+            if data[rec:rec + 4] == b"name":
                 name_off = int.from_bytes(data[rec + 8:rec + 12], "big")
                 name_len = int.from_bytes(data[rec + 12:rec + 16], "big")
                 break
@@ -576,7 +615,6 @@ def _font_family_from_file(path: str) -> str | None:
             for i in range(count):
                 rec = 6 + i * 12
                 platform = int.from_bytes(table[rec:rec + 2], "big")
-                encoding = int.from_bytes(table[rec + 2:rec + 4], "big")
                 name_id = int.from_bytes(table[rec + 6:rec + 8], "big")
                 length = int.from_bytes(table[rec + 8:rec + 10], "big")
                 offset = int.from_bytes(table[rec + 10:rec + 12], "big")
@@ -590,7 +628,6 @@ def _font_family_from_file(path: str) -> str | None:
                 text = text.strip("\x00").strip()
                 if not text:
                     continue
-                # typographic family(16) > family(1), Windows(3) > Mac(1)
                 weight = (10 if name_id == 16 else 0) + (5 if platform == 3 else 0)
                 if best is None or weight > best[0]:
                     best = (weight, text)
@@ -603,7 +640,6 @@ def _font_family_from_file(path: str) -> str | None:
 
 
 def _ass_color(hex_color: str, opacity: float = 1.0) -> str:
-    """#RRGGBB + 불투명도 -> &HAABBGGRR (ASS는 알파 00=불투명)."""
     h = _hex_color(hex_color, "#FFFFFF").lstrip("#")
     r, g, b = h[0:2], h[2:4], h[4:6]
     alpha = int(round((1.0 - max(0.0, min(1.0, opacity))) * 255))
@@ -618,11 +654,8 @@ def _ass_escape(text: str) -> str:
 
 
 def build_ass(subtitles: list[dict], ow: int, oh: int, font_family: str) -> str:
-    """자막 목록을 ASS 문서로 만든다 (libass가 렌더링).
-    PlayRes 를 출력 해상도와 같게 두고, 글자 크기·여백은 짧은 변 기준으로 비례시켜
-    웹 프리뷰(render-core.js)와 같은 비율로 보이게 한다."""
+    """자유 좌표 자막을 ASS 로. PlayRes = 출력 해상도, \\an5\\pos(x,y) 로 중심을 맞춘다."""
     scale = design_scale(ow, oh)
-    mv = margins(ow, oh)
     head = [
         "[Script Info]",
         "ScriptType: v4.00+",
@@ -636,33 +669,29 @@ def build_ass(subtitles: list[dict], ow: int, oh: int, font_family: str) -> str:
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, "
         "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
         "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-        # 기본 스타일(자막별 스타일을 쓰지 않는 도구 호환용)
         f"Style: Default,{font_family},{round(64 * scale)},&H00FFFFFF,&H000000FF,&H00000000,&H00000000,"
-        f"-1,0,0,0,100,100,0,0,1,4,0,2,70,70,{mv['bottom']},1",
+        f"-1,0,0,0,100,100,0,0,1,4,0,5,0,0,0,1",
     ]
     events: list[str] = []
 
     for idx, sub in enumerate(subtitles, start=1):
-        align = {"bottom": 2, "middle": 5, "top": 8}[sub["position"]]
         boxed = sub["background"] == "box"
         border_style = 3 if boxed else 1
-        # ASS Fontsize 는 Canvas px 와 단위가 달라 보정하고, 비율에 맞춰 짧은 변 기준으로 축소한다
         size = max(1, round(sub["fontSize"] * scale * FONT_SCALE))
-        outline = (max(6.0, size * 0.22) if boxed
-                   else max(2.0, size * 0.06))
-        outline_colour = (_ass_color(sub["bgColor"], sub["bgOpacity"]) if boxed
-                          else "&H00000000")
+        outline = max(6.0, size * 0.22) if boxed else max(2.0, size * 0.06)
+        outline_colour = _ass_color(sub["bgColor"], sub["bgOpacity"]) if boxed else "&H00000000"
         shadow = 0 if boxed else round(size * 0.03)
         style = f"S{idx}"
         head.append(
             f"Style: {style},{font_family},{size},{_ass_color(sub['color'])},"
             f"&H000000FF,{outline_colour},&H00000000,{-1 if sub['bold'] else 0},0,0,0,"
-            f"100,100,0,0,{border_style},{outline:.1f},{shadow},{align},70,70,"
-            f"{mv[sub['position']]},1"
+            f"100,100,0,0,{border_style},{outline:.1f},{shadow},5,0,0,0,1"
         )
+        px = max(0, min(ow, round(sub["x"] * ow)))
+        py = max(0, min(oh, round(sub["y"] * oh)))
         events.append(
             f"Dialogue: 0,{_ass_time(sub['start'])},{_ass_time(sub['end'])},{style},,0,0,0,,"
-            f"{_ass_escape(sub['text'])}"
+            f"{{\\an5\\pos({px},{py})}}{_ass_escape(sub['text'])}"
         )
 
     tail = ["", "[Events]",
@@ -679,22 +708,20 @@ def _ass_time(seconds: float) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 필터 그래프 / 렌더 실행
+# 필터 그래프
 # ---------------------------------------------------------------------------
 
 def _escape_filter_path(path: str) -> str:
-    """filtergraph 안의 파일 경로 이스케이프."""
-    p = path.replace("\\", "/") if os.name != "nt" else path.replace("\\", "/")
+    p = path.replace("\\", "/")
     p = p.replace(":", "\\:").replace("'", "\\'").replace("[", "\\[").replace("]", "\\]")
     p = p.replace(",", "\\,").replace(";", "\\;")
     return p
 
 
-def _transition_groups(transitions: list[dict], count: int) -> list[list[int]]:
-    """전환 효과로 이어진 구간끼리 묶는다. 효과가 없는 경계는 concat 으로 이어 붙인다."""
+def _transition_groups(clips: list[dict]) -> list[list[int]]:
     groups: list[list[int]] = [[0]]
-    for i in range(1, count):
-        td = transitions[i - 1]["duration"] if i - 1 < len(transitions) else 0.0
+    for i in range(1, len(clips)):
+        td = clips[i - 1]["transition"]["duration"] if i - 1 < len(clips) else 0.0
         if td > 0:
             groups[-1].append(i)
         else:
@@ -702,80 +729,98 @@ def _transition_groups(transitions: list[dict], count: int) -> list[list[int]]:
     return groups
 
 
-def _segment_durations(project: dict) -> list[float]:
-    return [max(0.0, s["end"] - s["start"]) / max(0.001, s["speed"])
-            for s in project["segments"]]
+def _clip_video_filter(clip: dict, ow: int, oh: int, fps: float) -> str:
+    dur = clip["duration"]
+    f = clip["filter"]
+    crop = compute_crop(clip["width"], clip["height"], ow, oh,
+                        clip["zoom"], clip["pan_x"], clip["pan_y"])
+    vf: list[str] = []
+    if clip["kind"] == "image":
+        vf.append("setpts=PTS-STARTPTS")
+    else:
+        vf.append(f"trim=start={clip['start']:.3f}:end={clip['end']:.3f}")
+        vf.append(f"setpts=(PTS-STARTPTS)/{clip['speed']:.4f}")
+    vf.append(f"scale={crop['dw']}:{crop['dh']}:flags=lanczos")
+    vf.append("setsar=1")
+    vf.append(f"crop={ow}:{oh}:{crop['cx']}:{crop['cy']}")
+    if abs(f["brightness"]) > 1e-6 or abs(f["contrast"] - 1.0) > 1e-6 or abs(f["saturation"] - 1.0) > 1e-6:
+        vf.append(f"eq=brightness={f['brightness']:.3f}:contrast={f['contrast']:.3f}:saturation={f['saturation']:.3f}")
+    vf.append(f"fps={fps:g}")
+    vf.append(f"trim=duration={dur:.4f}")
+    vf.append("setpts=PTS-STARTPTS")
+    vf.append("format=yuv420p")
+    return ",".join(vf)
 
 
-def build_command(ffmpeg: str, video: str, project: dict, probe: dict,
-                  out_path: str, ass_name: str | None,
-                  font_dir: str | None, bgm_path: str | None = None) -> list[str]:
+def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | None,
+                  font_dir: str | None, bgm_path: str | None = None,
+                  workdir: str | None = None, keep_source_audio: bool = True) -> list[str]:
     ow = project["output"]["width"]
     oh = project["output"]["height"]
     fps = project["output"]["fps"]
-    crop = compute_crop(probe["width"], probe["height"], ow, oh,
-                        project["crop"]["zoom"], project["crop"]["panX"], project["crop"]["panY"])
+    clips = project["clips"]
     total = timeline_duration(project)
-    durations = _segment_durations(project)
-    transitions = project.get("transitions") or []
 
+    inputs: list[str] = []
     parts: list[str] = []
-    inputs: list[str] = ["-i", video]
-    next_input = 1
-    has_audio = bool(probe.get("has_audio"))
-    silence_input = None
-    if not has_audio:
-        silence_input = next_input
-        inputs += ["-f", "lavfi", "-t", f"{total:.3f}", "-i",
-                   "anullsrc=channel_layout=stereo:sample_rate=48000"]
+    next_input = 0
+    video_index: list[int] = []
+    audio_index: list[int] = []
+    silence_indexes: list[int | None] = []
+
+    for c in clips:
+        dur = c["duration"]
+        if c["kind"] == "image":
+            inputs += ["-loop", "1", "-framerate", f"{fps:g}", "-t", f"{dur + 0.5:.3f}", "-i", c["path"]]
+        else:
+            inputs += ["-i", c["path"]]
+        video_index.append(next_input)
         next_input += 1
 
-    bgm_input = None
-    if bgm_path:
-        if project["bgm"]["loop"]:
-            inputs += ["-stream_loop", "-1", "-i", bgm_path]
+    # 클립별 무음 소스 (소리가 없는 클립/사진)
+    for c in clips:
+        if c["has_audio"] and keep_source_audio:
+            silence_indexes.append(None)
         else:
-            inputs += ["-i", bgm_path]
-        bgm_input = next_input
-        next_input += 1
+            inputs += ["-f", "lavfi", "-t", f"{c['duration'] + 0.3:.3f}", "-i",
+                       "anullsrc=channel_layout=stereo:sample_rate=48000"]
+            silence_indexes.append(next_input)
+            next_input += 1
 
-    audio_src_index = 0 if has_audio else silence_input
-    for i, seg in enumerate(project["segments"]):
-        start, end, speed = seg["start"], seg["end"], seg["speed"]
-        parts.append(
-            f"[0:v]trim=start={start:.3f}:end={end:.3f},setpts=(PTS-STARTPTS)/{speed:.4f},"
-            f"fps={fps},settb=AVTB[v{i}]")
-        if has_audio:
+    for i, c in enumerate(clips):
+        vi = video_index[i]
+        parts.append(f"[{vi}:v]{_clip_video_filter(c, ow, oh, fps)}[v{i}]")
+        if silence_indexes[i] is None:
             parts.append(
-                f"[0:a]atrim=start={start:.3f}:end={end:.3f},asetpts=PTS-STARTPTS,"
-                f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-                f"atempo={speed:.4f}[a{i}]"
+                f"[{vi}:a]atrim=start={c['start']:.3f}:end={c['end']:.3f},asetpts=PTS-STARTPTS,"
+                f"{atempo_chain(c['speed'])},aresample=48000,"
+                f"aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                f"volume={c['volume']:.4f},atrim=duration={c['duration']:.4f},asetpts=PTS-STARTPTS[a{i}]"
             )
         else:
+            si = silence_indexes[i]
             parts.append(
-                f"[{silence_input}:a]atrim=start=0:end={(end - start) / speed:.3f},"
-                f"asetpts=PTS-STARTPTS,"
-                f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}]"
+                f"[{si}:a]atrim=duration={c['duration']:.4f},asetpts=PTS-STARTPTS,"
+                f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0[a{i}]"
             )
 
-    # 전환으로 이어진 구간 묶음: 묶음 안은 xfade/acrossfade, 묶음 사이는 concat
-    groups = _transition_groups(transitions, len(project["segments"]))
+    groups = _transition_groups(clips)
     group_v: list[str] = []
     group_a: list[str] = []
     for gi, group in enumerate(groups):
         cur_v, cur_a = f"v{group[0]}", f"a{group[0]}"
-        acc = durations[group[0]]
+        acc = clips[group[0]]["duration"]
         for k in range(1, len(group)):
             idx = group[k]
-            td = transitions[idx - 1]["duration"]
-            xname = XFADE_NAMES.get(transitions[idx - 1]["type"], "fadeblack")
+            tr = clips[idx - 1]["transition"]
+            td = tr["duration"]
+            xname = XFADE_NAMES.get(tr["type"], "fadeblack")
             offset = max(0.0, acc - td)
             nv, na = f"vx{gi}_{k}", f"ax{gi}_{k}"
-            parts.append(
-                f"[{cur_v}][v{idx}]xfade=transition={xname}:duration={td:.3f}:offset={offset:.3f}[{nv}]")
+            parts.append(f"[{cur_v}][v{idx}]xfade=transition={xname}:duration={td:.3f}:offset={offset:.3f}[{nv}]")
             parts.append(f"[{cur_a}][a{idx}]acrossfade=d={td:.3f}:c1=tri:c2=tri[{na}]")
             cur_v, cur_a = nv, na
-            acc = acc + durations[idx] - td
+            acc = acc + clips[idx]["duration"] - td
         group_v.append(cur_v)
         group_a.append(cur_a)
 
@@ -786,26 +831,35 @@ def build_command(ffmpeg: str, video: str, project: dict, probe: dict,
     else:
         vsrc, asrc = group_v[0], group_a[0]
 
-    vf = (f"[{vsrc}]scale={crop['dw']}:{crop['dh']}:flags=lanczos,setsar=1,"
-          f"crop={ow}:{oh}:{crop['cx']}:{crop['cy']}")
+    vf = f"[{vsrc}]"
     if ass_name:
-        sub_filter = f"subtitles={ass_name}"
+        sub_filter = f"ass={ass_name}"
         if font_dir:
-            sub_filter += f":fontsdir={_escape_filter_path(font_dir)}"
-        vf += f",{sub_filter}"
-    vf += ",format=yuv420p[vout]"
+            sub_filter += f":fontsdir={font_dir}"
+        vf += f"{sub_filter},"
+    vf += "format=yuv420p[vout]"
     parts.append(vf)
 
-    vol = project["audio"]["volume"]
-    parts.append(f"[{asrc}]volume={vol:.3f}[amain]")
+    parts.append(f"[{asrc}]volume=1.0[amain]")
 
-    # BGM 믹싱: 원본 오디오와 amix (볼륨은 각자 적용, normalize=0 으로 합산)
     bgm = project["bgm"]
-    if bgm_input is not None and not bgm["muted"] and bgm["volume"] > 0:
+    if bgm_path and not bgm["muted"] and bgm["volume"] > 0:
+        if bgm["loop"]:
+            inputs += ["-stream_loop", "-1", "-i", bgm_path]
+        else:
+            inputs += ["-i", bgm_path]
+        bi = next_input
+        next_input += 1
+        t_start = bgm["trim_start"]
+        t_end = bgm["trim_end"] if bgm["trim_end"] > bgm["trim_start"] else total + t_start
+        delay_ms = int(round(bgm["track_start"] * 1000))
         parts.append(
-            f"[{bgm_input}:a]atrim=start=0:end={total:.3f},asetpts=PTS-STARTPTS,"
+            f"[{bi}:a]atrim=start={t_start:.3f}:end={t_end:.3f},asetpts=PTS-STARTPTS,"
             f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-            f"volume={bgm['volume']:.3f}[bgm]")
+            f"volume={bgm['volume']:.4f},"
+            + (f"adelay=delays={delay_ms}:all=1," if delay_ms > 0 else "")
+            + f"apad,atrim=duration={total:.4f}[bgm]"
+        )
         parts.append("[amain][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[amixed]")
         parts.append("[amixed]alimiter=limit=0.98,aresample=48000[aout]")
     else:
@@ -820,6 +874,7 @@ def build_command(ffmpeg: str, video: str, project: dict, probe: dict,
            "-pix_fmt", "yuv420p", "-g", str(int(fps) * 2),
            "-r", f"{fps:g}", "-fps_mode", "cfr",
            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+           "-t", f"{total:.3f}",
            "-movflags", "+faststart",
            "-progress", "pipe:1", "-nostats", "-loglevel", "error",
            out_path]
@@ -827,7 +882,6 @@ def build_command(ffmpeg: str, video: str, project: dict, probe: dict,
 
 
 def parse_progress(line: str, total: float) -> float | None:
-    """ffmpeg -progress 출력에서 진행률(0~1)을 계산한다."""
     if not line.startswith("out_time="):
         return None
     raw = line.split("=", 1)[1].strip()
@@ -841,8 +895,6 @@ def parse_progress(line: str, total: float) -> float | None:
 
 def _prepare_fonts(workdir: str, font_family: str | None, font_dir: str | None,
                    font_file: str | None) -> tuple[str, str | None]:
-    """렌더 작업 폴더 안에 폰트를 준비하고 (패밀리명, fontsdir)를 돌려준다.
-    fontsdir는 ffmpeg의 cwd(작업 폴더) 기준 경로다."""
     def _place(path: str) -> tuple[str, str | None]:
         family = _font_family_from_file(path) or os.path.splitext(os.path.basename(path))[0]
         sub = os.path.join(workdir, "fonts")
@@ -850,7 +902,7 @@ def _prepare_fonts(workdir: str, font_family: str | None, font_dir: str | None,
         target = os.path.join(sub, os.path.basename(path))
         if not os.path.exists(target):
             try:
-                os.link(path, target)          # 같은 파일시스템이면 하드링크(복사 없음)
+                os.link(path, target)
             except OSError:
                 shutil.copy2(path, target)
         return family, "fonts"
@@ -865,30 +917,45 @@ def _prepare_fonts(workdir: str, font_family: str | None, font_dir: str | None,
     return detect_font(font_family, None)
 
 
-def render(video: str, project: dict, out_path: str | None = None,
+# ---------------------------------------------------------------------------
+# 렌더 실행
+# ---------------------------------------------------------------------------
+
+def render(media_paths: list[str], project: dict, out_path: str | None = None,
            ffmpeg: str | None = None, font_family: str | None = None,
            font_dir: str | None = None, font_file: str | None = None,
            progress_cb=None, keep_workdir: bool = False,
            bgm: str | None = None) -> dict:
-    """원본 영상 + 프로젝트를 선택한 비율(9:16·4:5·1:1·16:9)의 MP4로 렌더링한다.
+    """클립 파일들(프로젝트 클립 순서) + 프로젝트 → MP4.
 
-    bgm: 배경음 파일 경로(선택). project['bgm'] 의 볼륨·반복 설정으로 원본 오디오와 섞는다.
+    media_paths: 클립 순서대로의 파일 경로. v1(segments) 프로젝트는 1개면 된다.
+    bgm: 배경음 파일 경로(선택).
     """
     ffmpeg = ffmpeg or find_ffmpeg()
-    video = os.path.abspath(video)
+    paths = [os.path.abspath(p) for p in (media_paths or []) if p]
+    if not paths:
+        raise RenderError("미디어 파일이 없습니다.")
     if bgm:
         bgm = os.path.abspath(bgm)
-    probe = probe_video(video, ffmpeg)
-    norm = normalize_project(project, probe)
+
+    raw_clips = project.get("clips") or []
+    metas: list[dict] = []
+    for i, p in enumerate(paths):
+        hint = None
+        if i < len(raw_clips) and isinstance(raw_clips[i], dict):
+            hint = "image" if str(raw_clips[i].get("kind")) == "image" else "video"
+        metas.append(probe_media(p, ffmpeg, hint))
+
+    norm = normalize_project(project, metas, paths)
     total = timeline_duration(norm)
 
     if out_path is None:
-        base = os.path.splitext(os.path.basename(video))[0] or "shorts"
-        out_path = os.path.join(os.path.dirname(video), f"{base}_shorts.mp4")
+        base = os.path.splitext(os.path.basename(paths[0]))[0] or "shorts"
+        out_path = os.path.join(os.path.dirname(paths[0]), f"{base}_shorts.mp4")
     out_path = os.path.abspath(out_path)
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
 
-    workdir = tempfile.mkdtemp(prefix="shorts_render_")
+    workdir = tempfile.mkdtemp(prefix="xynx_render_")
     ass_name = None
     family = "sans-serif"
     fontsdir_arg: str | None = None
@@ -900,13 +967,13 @@ def render(video: str, project: dict, out_path: str | None = None,
                 fh.write(build_ass(norm["subtitles"], norm["output"]["width"],
                                    norm["output"]["height"], family))
 
-        cmd = build_command(ffmpeg, video, norm, probe, out_path, ass_name, fontsdir_arg,
-                            bgm_path=bgm if (bgm and os.path.isfile(bgm)) else None)
+        cmd = build_command(ffmpeg, norm, out_path, ass_name, fontsdir_arg,
+                            bgm_path=bgm if (bgm and os.path.isfile(bgm)) else None,
+                            workdir=workdir)
         started = time.time()
         proc = subprocess.Popen(cmd, cwd=workdir, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, bufsize=1)
         assert proc.stdout is not None and proc.stderr is not None
-        stderr_tail: list[str] = []
         for line in proc.stdout:
             pct = parse_progress(line, total)
             if pct is not None and progress_cb:
@@ -915,7 +982,7 @@ def render(video: str, project: dict, out_path: str | None = None,
         code = proc.wait()
         if code != 0:
             raise RenderError("ffmpeg 렌더링 실패 (exit {code})\n{err}".format(
-                code=code, err=(err or "").strip()[-1500:]))
+                code=code, err=(err or "").strip()[-1800:]))
         if progress_cb:
             progress_cb(1.0)
         return {
@@ -927,8 +994,9 @@ def render(video: str, project: dict, out_path: str | None = None,
             "height": norm["output"]["height"],
             "fps": norm["output"]["fps"],
             "duration": round(total, 3),
-            "segments": len(norm["segments"]),
-            "transitions": sum(1 for t in norm.get("transitions", []) if t["duration"] > 0),
+            "clips": len(norm["clips"]),
+            "images": sum(1 for c in norm["clips"] if c["kind"] == "image"),
+            "transitions": sum(1 for c in norm["clips"] if c["transition"]["duration"] > 0),
             "bgm": bool(bgm and os.path.isfile(bgm)),
             "subtitles": len(norm["subtitles"]),
             "font": family,
@@ -949,29 +1017,21 @@ def load_project(path_or_obj) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# 오디오 추출 (음성 분리)
+# 오디오 추출
 # ---------------------------------------------------------------------------
-
-AUDIO_FORMATS = ("m4a", "mp3", "wav")
-
 
 def extract_audio(video: str, out_path: str | None = None, start: float = 0.0,
                   end: float | None = None, fmt: str = "m4a",
                   ffmpeg: str | None = None) -> dict:
-    """원본 영상에서 소리만 뽑아 오디오 파일로 저장한다.
-
-    start/end 는 원본 시간(초) 기준 선택 구간이다. end 가 없으면 영상 끝까지.
-    m4a(AAC 192k) · mp3(192k VBR) · wav(PCM 16bit) 를 지원한다.
-    """
     ffmpeg = ffmpeg or find_ffmpeg()
     video = os.path.abspath(video)
-    probe = probe_video(video, ffmpeg)
+    probe = probe_media(video, ffmpeg, "video")
     if not probe.get("has_audio"):
-        raise RenderError("원본 영상에 오디오 트랙이 없습니다.")
+        raise RenderError("원본에 오디오 트랙이 없습니다.")
 
     src_dur = float(probe.get("duration") or 0.0)
     begin = max(0.0, _num(start, 0.0))
-    finish = src_dur if end is None else min(_num(end, src_dur), src_dur)
+    finish = src_dur if end is None else min(_num(end, src_dur), src_dur or _num(end, 0.0))
     if finish - begin < 0.05:
         raise RenderError(f"추출 구간이 올바르지 않습니다 ({begin:.2f}~{finish:.2f}초).")
 
@@ -1018,24 +1078,24 @@ def extract_audio(video: str, out_path: str | None = None, start: float = 0.0,
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
-        description="쇼츠·릴스 편집기 로컬 렌더러: project.json + 영상 -> 선택 비율 MP4 (기본 1080x1920)")
-    ap.add_argument("--video", help="원본 영상 경로")
+        description="XynxWebEditor 로컬 렌더러: project.json + 미디어 → 선택 비율 MP4")
+    ap.add_argument("--clip", action="append", default=[], help="클립 미디어 경로 (순서대로 반복)")
+    ap.add_argument("--video", help="v1 단일 원본 경로 (segments 호환)")
     ap.add_argument("--project", help="project.json 경로")
-    ap.add_argument("--out", help="출력 MP4 경로 (기본: <원본>_shorts.mp4)")
+    ap.add_argument("--out", help="출력 MP4 경로")
     ap.add_argument("--ffmpeg", help="ffmpeg 실행 파일 경로")
-    ap.add_argument("--font-family", help="자막 폰트 패밀리 (기본: 시스템 한글 폰트 자동)")
+    ap.add_argument("--font-family", help="자막 폰트 패밀리")
     ap.add_argument("--font-dir", help="폰트 디렉터리 (libass fontsdir)")
-    ap.add_argument("--font-file", help="자막용 폰트 파일(.ttf/.otf/.ttc) 경로")
-    ap.add_argument("--crf", type=int, help="화질(낮을수록 고화질, 기본 18)")
+    ap.add_argument("--font-file", help="자막용 폰트 파일 경로")
+    ap.add_argument("--crf", type=int, help="화질 (낮을수록 고화질, 기본 18)")
     ap.add_argument("--preset", help="x264 프리셋 (기본 medium)")
-    ap.add_argument("--check", action="store_true", help="ffmpeg/폰트 감지만 수행")
-    ap.add_argument("--bgm", help="BGM(배경음) 파일 경로 (project.json 의 bgm 설정으로 믹싱)")
-    ap.add_argument("--extract-audio", action="store_true", help="오디오만 추출 (렌더 대신)")
-    ap.add_argument("--audio-format", default="m4a", choices=list(AUDIO_FORMATS),
-                    help="추출 오디오 포맷 (기본 m4a)")
-    ap.add_argument("--start", type=float, default=0.0, help="추출 시작 초 (기본 0)")
-    ap.add_argument("--end", type=float, default=None, help="추출 끝 초 (기본 영상 끝)")
-    ap.add_argument("--json", action="store_true", help="결과를 JSON으로 출력")
+    ap.add_argument("--check", action="store_true", help="ffmpeg/폰트 감지")
+    ap.add_argument("--bgm", help="BGM 파일 경로")
+    ap.add_argument("--extract-audio", action="store_true", help="오디오만 추출")
+    ap.add_argument("--audio-format", default="m4a", choices=list(AUDIO_FORMATS))
+    ap.add_argument("--start", type=float, default=0.0, help="추출 시작 초")
+    ap.add_argument("--end", type=float, default=None, help="추출 끝 초")
+    ap.add_argument("--json", action="store_true", help="결과를 JSON 으로 출력")
     args = ap.parse_args(argv)
 
     try:
@@ -1048,17 +1108,23 @@ def main(argv=None) -> int:
         family, fdir = detect_font(args.font_family, args.font_dir)
         info = {"ok": True, "ffmpeg": ffmpeg, "version": ffmpeg_version(ffmpeg),
                 "ffprobe": find_ffprobe(ffmpeg), "font_family": family,
-                "font_file": find_font_file(args.font_file), "font_dir": fdir}
+                "font_file": find_font_file(args.font_file), "font_dir": fdir,
+                "features": {"multiClip": True, "transitions": list(TRANSITION_TYPES),
+                             "filters": ["eq"], "freeSubtitlePos": True, "bgm": True}}
         print(json.dumps(info, ensure_ascii=False, indent=2))
         return 0
 
-    if not args.video or (not args.project and not args.extract_audio):
+    paths = list(args.clip or [])
+    if not paths and args.video:
+        paths = [args.video]
+
+    if not paths or (not args.project and not args.extract_audio):
         ap.print_help()
         return 2
 
     if args.extract_audio:
         try:
-            result = extract_audio(args.video, args.out, args.start, args.end,
+            result = extract_audio(paths[0], args.out, args.start, args.end,
                                    args.audio_format, ffmpeg=ffmpeg)
         except RenderError as exc:
             print(f"\n오류: {exc}", file=sys.stderr)
@@ -1085,7 +1151,7 @@ def main(argv=None) -> int:
             sys.stdout.write(f"\r렌더링 중 [{'#' * bar}{'.' * (28 - bar)}] {pct * 100:5.1f}%")
             sys.stdout.flush()
 
-        result = render(args.video, project, args.out, ffmpeg=ffmpeg,
+        result = render(paths, project, args.out, ffmpeg=ffmpeg,
                         font_family=args.font_family, font_dir=args.font_dir,
                         font_file=args.font_file, progress_cb=on_progress,
                         bgm=args.bgm)
@@ -1094,10 +1160,11 @@ def main(argv=None) -> int:
             print(json.dumps(result, ensure_ascii=False, indent=2))
         else:
             print(f"완료: {result['out']}")
-            print(f"  해상도 {result['width']}x{result['height']}" +
-                  (f" ({result['aspect']})" if result.get("aspect") else "") +
-                  f" · {result['duration']}초 · {result['bytes'] / 1_048_576:.2f}MB · {result['elapsed']}초 소요")
-            print(f"  구간 {result['segments']}개 · 자막 {result['subtitles']}개 · 폰트 {result['font']}"
+            print(f"  해상도 {result['width']}x{result['height']}"
+                  + (f" ({result['aspect']})" if result.get("aspect") else "")
+                  + f" · {result['duration']}초 · {result['bytes'] / 1_048_576:.2f}MB · {result['elapsed']}초 소요")
+            print(f"  클립 {result['clips']}개(사진 {result['images']}개) · 자막 {result['subtitles']}개"
+                  f" · 폰트 {result['font']}"
                   + (f" · 전환 {result['transitions']}개" if result.get("transitions") else "")
                   + (" · BGM 믹싱" if result.get("bgm") else ""))
         return 0

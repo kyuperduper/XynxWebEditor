@@ -1,17 +1,25 @@
 {
   "name": "XynxWebEditor",
   "short_name": "XynxWebEditor",
-  "description": "쇼츠·릴스·피드·정사각·가로 영상 편집기 — 브라우저에서 비율 선택·트림·자막·크롭 후 로컬 FFmpeg로 고화질 MP4 렌더링",
+  "description": "캡컷 스타일 멀티트랙 영상 편집기 — 영상·사진 여러 개, 전환, 자유 위치 자막, 색감, BGM 을 브라우저에서 편집하고 로컬 FFmpeg 로 고화질 MP4 렌더",
   "lang": "ko",
   "dir": "ltr",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
-  "display_override": ["standalone", "minimal-ui", "browser"],
+  "display_override": [
+    "standalone",
+    "minimal-ui",
+    "browser"
+  ],
   "orientation": "any",
   "theme_color": "#0a0c12",
   "background_color": "#0a0c12",
-  "categories": ["video", "productivity", "photo"],
+  "categories": [
+    "video",
+    "productivity",
+    "photo"
+  ],
   "prefer_related_applications": false,
   "icons": [
     {
@@ -45,7 +53,13 @@
       "short_name": "새 편집",
       "description": "저장된 영상·편집 내용을 지우고 빈 편집기로 시작",
       "url": "./?new=1",
-      "icons": [{ "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+      "icons": [
+        {
+          "src": "icons/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
     }
   ]
 }

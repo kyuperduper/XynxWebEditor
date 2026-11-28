@@ -1,29 +1,33 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""쇼츠·릴스 편집기 - 로컬 FFmpeg 렌더 서버
+"""XynxWebEditor — 로컬 FFmpeg 렌더 서버
 
-127.0.0.1:4789 에서만 열리는 HTTP 서버. GitHub Pages 등 외부에 올린 웹 편집기에서
+127.0.0.1:4789 에서 열리는 HTTP 서버. GitHub Pages 등 외부에 올린 웹 편집기에서
 fetch 로 호출할 수 있도록 CORS 를 허용한다.
 
 엔드포인트
-  GET  /health                      상태/ffmpeg/폰트/기능 정보
+  GET  /health                       상태/ffmpeg/폰트/업로드 캐시 정보
+  GET  /upload/check?key=&name=&size=  이미 올린 미디어인지 확인 (해시 키)
+  POST /upload/chunk                4MB 청크 업로드 (헤더 X-Upload-*)
+       → 마지막 조각이 도착하면 서버가 조립하고 mediaId 를 돌려준다
   POST /render                      렌더링
-       - multipart/form-data: video(파일) + project(JSON 문자열) [+ bgm(파일)]
-       - application/json : {"videoPath": "...", "project": {...}}
+       - application/json: {project, media:{clip.mediaId: uploadMediaId}, bgm, name}
+       - multipart/form-data: project + clip_0..clip_N [+ bgm] (업로드 API 없는 클라이언트)
        - ?async=1 : 즉시 {"job": "..."} 반환 후 진행률 조회
-  POST /extract-audio               오디오만 추출 (multipart: video + project + format)
+  POST /extract-audio               오디오만 추출 (multipart: video + start + end + format)
   GET  /render?job=<id>             진행률/결과 상태
   GET  /render?job=<id>&download=1  완성된 MP4 다운로드
-  GET  /                            간단한 사용 안내 페이지
+  GET  /                            사용 안내
 
-사용 예:
-  python3 server.py                 # 기본 127.0.0.1:4789
-  python3 server.py --port 5000 --font-file /경로/NotoSansKR-Regular.ttf
+사용 예
+  python3 server.py
+  python3 server.py --port 5000 --cache-dir ~/.cache/xynx-media
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -36,11 +40,11 @@ import traceback
 import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from render import (  # noqa: E402  (같은 폴더 모듈)
+from render import (  # noqa: E402
     ASPECTS,
     AUDIO_FORMATS,
     DEFAULT_ASPECT,
@@ -54,33 +58,233 @@ from render import (  # noqa: E402  (같은 폴더 모듈)
     render,
 )
 
-SERVICE = "shorts-editor-renderer"
-VERSION = "1.2.0"
+SERVICE = "xynx-editor-renderer"
+VERSION = "1.3.0"
 HOST_DEFAULT = "127.0.0.1"
 PORT_DEFAULT = 4789
-MAX_UPLOAD_BYTES = 4 * 1024 * 1024 * 1024  # 4GB
-JOB_TTL_SECONDS = 60 * 60                   # 완료된 작업 결과 보관 시간
+MAX_UPLOAD_BYTES = 8 * 1024 * 1024 * 1024   # 8GB
+MAX_JSON_BYTES = 16 * 1024 * 1024
+JOB_TTL_SECONDS = 60 * 60
+CHUNK_MAX_BYTES = 64 * 1024 * 1024          # 청크 한 개 상한
 
 STATE = {
     "ffmpeg": None,
     "ffmpeg_version": "unknown",
+    "ffprobe": None,
     "font_family": "sans-serif",
     "font_file": None,
     "started_at": time.time(),
     "renders": 0,
     "extracts": 0,
+    "uploads": 0,
+    "uploadBytes": 0,
+    "uploadHits": 0,
+    "lastUpload": None,
+    "cacheDir": "",
+    "cacheCount": 0,
 }
 JOBS: dict[str, dict] = {}
 JOBS_LOCK = threading.Lock()
-RENDER_SLOTS = threading.Semaphore(2)       # 동시 렌더 2개까지
+RENDER_SLOTS = threading.Semaphore(2)
+
+# ---------------------------------------------------------------------------
+# 미디어 캐시 (Cyberduck 식 청크 업로드)
+# ---------------------------------------------------------------------------
+
+CACHE_LOCK = threading.RLock()
+CACHE_INDEX: dict[str, dict] = {}
+PARTS: dict[str, set[int]] = {}
+
+
+def init_cache(cache_dir: str) -> None:
+    """캐시 폴더를 준비한다. 쓸 수 없으면 홈/임시 폴더로 자동 폴백."""
+    global CACHE_INDEX
+    candidates = [cache_dir,
+                  os.path.join(os.path.expanduser("~"), ".cache", "xynx-editor"),
+                  os.path.join(tempfile.gettempdir(), "xynx-editor-cache")]
+    chosen = None
+    for cand in candidates:
+        try:
+            os.makedirs(cand, exist_ok=True)
+            probe = os.path.join(cand, ".write-test")
+            with open(probe, "w") as fh:
+                fh.write("ok")
+            os.remove(probe)
+            chosen = cand
+            break
+        except OSError:
+            continue
+    if not chosen:
+        raise RenderError("미디어 캐시 폴더를 만들 수 없습니다. --cache-dir 로 쓰기 가능한 경로를 지정하세요.")
+    os.makedirs(os.path.join(chosen, "parts"), exist_ok=True)
+    os.makedirs(os.path.join(chosen, "media"), exist_ok=True)
+    STATE["cacheDir"] = chosen
+    index_path = os.path.join(chosen, "index.json")
+    try:
+        with open(index_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            CACHE_INDEX = data
+    except (OSError, json.JSONDecodeError):
+        CACHE_INDEX = {}
+    # 사라진 파일 정리
+    for key in list(CACHE_INDEX.keys()):
+        entry = CACHE_INDEX[key]
+        if not entry.get("path") or not os.path.isfile(entry["path"]):
+            CACHE_INDEX.pop(key, None)
+    STATE["cacheCount"] = len(CACHE_INDEX)
+
+
+def _save_index() -> None:
+    path = os.path.join(STATE["cacheDir"], "index.json")
+    tmp = path + ".tmp"
+    try:
+        makedirs = os.path.dirname(path)
+        if makedirs:
+            os.makedirs(makedirs, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(CACHE_INDEX, fh, ensure_ascii=False)
+        os.replace(tmp, path)
+        STATE["cacheCount"] = len(CACHE_INDEX)
+    except OSError:
+        traceback.print_exc()
+
+
+def _key_id(key: str) -> str:
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
+
+
+def _media_id(key: str) -> str:
+    return "up_" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
+
+
+def _safe_name(name: str) -> str:
+    base = os.path.basename(name or "media.bin")
+    return re.sub(r"[^\w.\-가-힣]+", "_", base)[:80] or "media.bin"
+
+
+def cache_lookup(key: str) -> dict | None:
+    with CACHE_LOCK:
+        entry = CACHE_INDEX.get(key)
+        if not entry:
+            return None
+        if not entry.get("path") or not os.path.isfile(entry["path"]):
+            CACHE_INDEX.pop(key, None)
+            _save_index()
+            return None
+        return dict(entry)
+
+
+def cache_by_media_id(media_id: str) -> dict | None:
+    with CACHE_LOCK:
+        for entry in CACHE_INDEX.values():
+            if entry.get("mediaId") == media_id and os.path.isfile(entry.get("path") or ""):
+                return dict(entry)
+    return None
+
+
+def _write_part(key: str, index: int, data_path: str, size: int) -> bool:
+    """청크 하나를 저장한다. 조립은 바깥에서 (락을 잡고) 한다."""
+    part_dir = os.path.join(STATE["cacheDir"], "parts", _key_id(key))
+    os.makedirs(part_dir, exist_ok=True)
+    part_path = os.path.join(part_dir, f"{index:05d}.part")
+    tmp = part_path + ".tmp"
+    shutil.move(data_path, tmp)
+    os.replace(tmp, part_path)
+    with CACHE_LOCK:
+        PARTS.setdefault(_key_id(key), set()).add(index)
+    return True
+
+
+def _part_dir(key: str) -> str:
+    return os.path.join(STATE["cacheDir"], "parts", _key_id(key))
+
+
+def _existing_parts(key: str, total: int) -> set[int]:
+    d = _part_dir(key)
+    found: set[int] = set()
+    if not os.path.isdir(d):
+        return found
+    for name in os.listdir(d):
+        if name.endswith(".part"):
+            try:
+                idx = int(name.split(".")[0])
+            except ValueError:
+                continue
+            if 0 <= idx < total:
+                found.add(idx)
+    return found
+
+
+def assemble_if_ready(key: str, total: int, expected_size: int, name: str) -> dict | None:
+    """모든 조각이 모였으면 하나의 파일로 조립하고 색인에 등록한다."""
+    with CACHE_LOCK:
+        existing = cache_lookup(key)
+        if existing:
+            return existing
+        have = _existing_parts(key, total)
+        if len(have) < total:
+            return None
+        d = _part_dir(key)
+        media_id = _media_id(key)
+        target = os.path.join(STATE["cacheDir"], "media", f"{media_id}_{_safe_name(name)}")
+        tmp = target + ".assembling"
+        written = 0
+        try:
+            with open(tmp, "wb") as out:
+                for i in range(total):
+                    part = os.path.join(d, f"{i:05d}.part")
+                    if not os.path.isfile(part):
+                        raise RenderError(f"청크 {i} 가 없습니다.")
+                    with open(part, "rb") as fh:
+                        shutil.copyfileobj(fh, out, length=1024 * 1024)
+                    written += os.path.getsize(part)
+            if expected_size and written != expected_size:
+                raise RenderError(f"조립된 크기가 다릅니다 ({written} != {expected_size}).")
+            os.replace(tmp, target)
+        except Exception:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+            raise
+        entry = {
+            "mediaId": media_id,
+            "path": target,
+            "name": _safe_name(name),
+            "size": written,
+            "total": total,
+            "created": time.time(),
+        }
+        CACHE_INDEX[key] = entry
+        _save_index()
+        shutil.rmtree(d, ignore_errors=True)
+        PARTS.pop(_key_id(key), None)
+        return entry
+
+
+def resolve_uploads(project: dict, media_map: dict) -> tuple[list[str], str | None]:
+    """project.clips 순서대로 업로드된 파일 경로를 찾는다."""
+    clips = project.get("clips") or []
+    paths: list[str] = []
+    for i, clip in enumerate(clips):
+        mid = str((clip or {}).get("mediaId") or "")
+        up_id = media_map.get(mid) or media_map.get(str(i)) or mid
+        entry = cache_by_media_id(str(up_id)) if up_id else None
+        if not entry:
+            raise RenderError(f"클립 {i + 1} 의 업로드된 미디어를 찾을 수 없습니다 ({mid or 'mediaId 없음'}).")
+        paths.append(entry["path"])
+    bgm_id = str(media_map.get("__bgm__") or "")
+    bgm_entry = cache_by_media_id(bgm_id) if bgm_id else None
+    return paths, (bgm_entry["path"] if bgm_entry else None)
 
 
 # ---------------------------------------------------------------------------
-# 멀티파트 파싱 (표준 라이브러리만 사용, 대용량 파일은 디스크로 스풀)
+# 멀티파트 파싱 (표준 라이브러리만, 대용량은 디스크로 스풀)
 # ---------------------------------------------------------------------------
 
 def _scan_boundaries(path: str, boundary: bytes) -> list[int]:
-    """파일에서 boundary 마커의 시작 오프셋들을 찾는다."""
     marker = b"--" + boundary
     positions: list[int] = []
     overlap = len(marker) + 4
@@ -98,7 +302,6 @@ def _scan_boundaries(path: str, boundary: bytes) -> list[int]:
                 if idx < 0:
                     break
                 absolute = pos - len(tail) + idx
-                # 앞이 CRLF 이거나 파일 시작이어야 실제 구분자
                 if absolute == 0 or buf[max(0, idx - 2):idx] == b"\r\n":
                     positions.append(absolute)
                 start = idx + len(marker)
@@ -123,23 +326,18 @@ def _disposition_param(value: str, name: str) -> str | None:
 
 
 def parse_multipart_file(path: str, boundary: bytes, dest_dir: str) -> dict:
-    """스풀된 멀티파트 본문을 필드/파일로 나눈다.
-    반환: {"fields": {name: str}, "files": {name: (filename, path)}}"""
     positions = _scan_boundaries(path, boundary)
     if len(positions) < 2:
         raise RenderError("멀티파트 본문을 해석하지 못했습니다 (boundary 없음).")
 
     fields: dict[str, str] = {}
     files: dict[str, tuple[str, str]] = {}
-    size = os.path.getsize(path)
-
     for i in range(len(positions) - 1):
         start = positions[i]
         end = positions[i + 1]
         with open(path, "rb") as fh:
             fh.seek(start)
             head = fh.read(min(8192, end - start))
-        # "--boundary\r\n" 이후 헤더 블록
         if head.startswith(b"--"):
             nl = head.find(b"\r\n")
             head = head[nl + 2:] if nl >= 0 else b""
@@ -153,7 +351,6 @@ def parse_multipart_file(path: str, boundary: bytes, dest_dir: str) -> dict:
             continue
         filename = _disposition_param(disp, "filename")
 
-        # 본문 범위: 마커 라인 + 헤더 + 빈 줄 이후 ~ 다음 마커 앞 CRLF 전까지
         with open(path, "rb") as fh:
             fh.seek(start)
             prefix = fh.read(max(0, min(end - start, 16384)))
@@ -183,7 +380,7 @@ def parse_multipart_file(path: str, boundary: bytes, dest_dir: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# 작업(Job) 관리
+# 작업(Job)
 # ---------------------------------------------------------------------------
 
 def _cleanup_jobs() -> None:
@@ -192,13 +389,9 @@ def _cleanup_jobs() -> None:
         for job_id in [j for j, v in JOBS.items() if now - v.get("updated", now) > JOB_TTL_SECONDS]:
             info = JOBS.pop(job_id, None)
             if info:
-                _purge_job_files(info)
-
-
-def _purge_job_files(info: dict) -> None:
-    workdir = info.get("workdir")
-    if workdir and os.path.isdir(workdir):
-        shutil.rmtree(workdir, ignore_errors=True)
+                workdir = info.get("workdir")
+                if workdir and os.path.isdir(workdir):
+                    shutil.rmtree(workdir, ignore_errors=True)
 
 
 def _new_job() -> str:
@@ -216,7 +409,7 @@ def _set_job(job_id: str, **kwargs) -> None:
             JOBS[job_id]["updated"] = time.time()
 
 
-def _run_job(job_id: str, video_path: str, project: dict, out_path: str,
+def _run_job(job_id: str, media_paths: list[str], project: dict, out_path: str,
              font_family: str | None, font_dir: str | None, font_file: str | None,
              bgm_path: str | None = None) -> None:
     with RENDER_SLOTS:
@@ -226,7 +419,7 @@ def _run_job(job_id: str, video_path: str, project: dict, out_path: str,
             _set_job(job_id, progress=round(min(0.99, max(0.01, pct)), 3))
 
         try:
-            result = render(video_path, project, out_path, ffmpeg=STATE["ffmpeg"],
+            result = render(media_paths, project, out_path, ffmpeg=STATE["ffmpeg"],
                             font_family=font_family, font_dir=font_dir,
                             font_file=font_file, progress_cb=on_progress,
                             bgm=bgm_path)
@@ -236,7 +429,7 @@ def _run_job(job_id: str, video_path: str, project: dict, out_path: str,
                 STATE["renders"] += 1
         except RenderError as exc:
             _set_job(job_id, state="error", message=str(exc), error=str(exc))
-        except Exception as exc:  # noqa: BLE001 - 예기치 못한 오류도 사용자에게 전달
+        except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
             _set_job(job_id, state="error", message=f"렌더 실패: {exc}", error=str(exc))
 
@@ -249,8 +442,7 @@ class Handler(BaseHTTPRequestHandler):
     server_version = f"{SERVICE}/{VERSION}"
     protocol_version = "HTTP/1.1"
 
-    # --- 공통 -------------------------------------------------------------
-    def log_message(self, fmt, *args):  # 기본 로그를 간단히
+    def log_message(self, fmt, *args):
         sys.stderr.write("[%s] %s\n" % (time.strftime("%H:%M:%S"), fmt % args))
 
     def _cors(self) -> None:
@@ -258,10 +450,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", origin)
         self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept, Range, Origin, X-Requested-With")
-        self.send_header("Access-Control-Expose-Headers", "Content-Disposition, Content-Length, Content-Type, X-Render-Info")
+        self.send_header(
+            "Access-Control-Allow-Headers",
+            "Content-Type, Accept, Range, Origin, X-Requested-With, "
+            "X-Upload-Key, X-Upload-Name, X-Upload-Index, X-Upload-Total, X-Upload-Size",
+        )
+        self.send_header("Access-Control-Expose-Headers",
+                         "Content-Disposition, Content-Length, Content-Type, X-Render-Info")
         self.send_header("Access-Control-Max-Age", "86400")
-        # 공개 페이지(HTTPS) → 127.0.0.1 요청 시 Chromium 의 프라이빗 네트워크 사전요청 허용
         if (self.headers.get("Access-Control-Request-Private-Network") or "").lower() == "true":
             self.send_header("Access-Control-Allow-Private-Network", "true")
 
@@ -315,32 +511,36 @@ class Handler(BaseHTTPRequestHandler):
 
         if parsed.path in ("/health", "/api/health"):
             return self._health()
+        if parsed.path == "/upload/check":
+            return self._upload_check(query)
+        if parsed.path == "/upload/stats":
+            return self._send_json({"ok": True, "stats": self._upload_stats()})
         if parsed.path == "/render":
             job_id = (query.get("job") or [""])[0]
             if not job_id:
                 return self._send_json(
-                    {"ok": False, "error": "GET /render 는 job 파라미터가 필요합니다."},
-                    status=400)
+                    {"ok": False, "error": "GET /render 는 job 파라미터가 필요합니다."}, status=400)
             return self._job_status(job_id, download=bool(query.get("download")))
         if parsed.path in ("/", "/index.html"):
             return self._help_page()
-        return self._send_json({"ok": False, "error": "not found", "path": parsed.path},
-                               status=404)
+        return self._send_json({"ok": False, "error": "not found", "path": parsed.path}, status=404)
 
     def do_POST(self):  # noqa: N802
         parsed = urlparse(self.path)
         query = parse_qs(parsed.query)
         route = parsed.path
-        if route in ("/api/render", "/api/extract-audio"):
+        if route.startswith("/api/"):
             route = route[4:]
-        if route not in ("/render", "/extract-audio"):
-            return self._send_json({"ok": False, "error": "not found"}, status=404)
         try:
+            if route == "/upload/chunk":
+                return self._upload_chunk()
+            if route not in ("/render", "/extract-audio"):
+                return self._send_json({"ok": False, "error": "not found"}, status=404)
             ctype = (self.headers.get("Content-Type") or "").lower()
             if route == "/extract-audio":
                 if not ctype.startswith("multipart/form-data"):
                     return self._send_json(
-                        {"ok": False, "error": "extract-audio 는 multipart/form-data 만 지원합니다 (video, project, format)."},
+                        {"ok": False, "error": "extract-audio 는 multipart/form-data 만 지원합니다."},
                         status=415)
                 return self._extract_audio_multipart(query)
             if ctype.startswith("application/json"):
@@ -348,7 +548,7 @@ class Handler(BaseHTTPRequestHandler):
             if ctype.startswith("multipart/form-data"):
                 return self._render_multipart(query)
             return self._send_json(
-                {"ok": False, "error": "Content-Type 은 multipart/form-data 또는 application/json 이어야 합니다."},
+                {"ok": False, "error": "Content-Type 은 application/json 또는 multipart/form-data 여야 합니다."},
                 status=415)
         except RenderError as exc:
             return self._send_json({"ok": False, "error": str(exc)}, status=400)
@@ -356,7 +556,16 @@ class Handler(BaseHTTPRequestHandler):
             traceback.print_exc()
             return self._send_json({"ok": False, "error": f"서버 오류: {exc}"}, status=500)
 
-    # --- 엔드포인트 -------------------------------------------------------
+    # --- 공통 ------------------------------------------------------------
+    def _upload_stats(self) -> dict:
+        return {
+            "uploads": STATE["uploads"],
+            "bytes": STATE["uploadBytes"],
+            "hits": STATE["uploadHits"],
+            "cachedFiles": STATE["cacheCount"],
+            "lastUpload": STATE["lastUpload"],
+        }
+
     def _health(self) -> None:
         _cleanup_jobs()
         with JOBS_LOCK:
@@ -371,10 +580,17 @@ class Handler(BaseHTTPRequestHandler):
             "ffprobe": STATE.get("ffprobe"),
             "font": {"family": STATE["font_family"], "file": STATE["font_file"]},
             "features": {
+                "multiClip": True,
+                "clips": "영상 + 사진",
                 "transitions": ["none", "fade", "dissolve", "wipeleft"],
+                "filters": ["eq"],
+                "freeSubtitlePos": True,
                 "bgm": True,
                 "extractAudio": list(AUDIO_FORMATS),
+                "chunkedUpload": True,
+                "chunkSizeHint": 4 * 1024 * 1024,
             },
+            "upload": self._upload_stats(),
             "output": {"width": ASPECTS[DEFAULT_ASPECT][0], "height": ASPECTS[DEFAULT_ASPECT][1],
                        "aspect": DEFAULT_ASPECT, "fps": 30,
                        "aspects": [{"id": k, "width": v[0], "height": v[1]} for k, v in ASPECTS.items()],
@@ -384,6 +600,81 @@ class Handler(BaseHTTPRequestHandler):
         }
         self._send_json(payload)
 
+    # --- 업로드 -----------------------------------------------------------
+    def _upload_check(self, query: dict) -> None:
+        key = unquote((query.get("key") or [""])[0])
+        name = unquote((query.get("name") or [""])[0])
+        size = int((query.get("size") or ["0"])[0] or 0)
+        if not key:
+            return self._send_json({"ok": False, "error": "key 가 필요합니다."}, status=400)
+        entry = cache_lookup(key)
+        if entry and (not size or int(entry.get("size") or 0) == size):
+            STATE["uploadHits"] += 1
+            return self._send_json({
+                "ok": True, "cached": True, "mediaId": entry["mediaId"],
+                "name": entry.get("name") or name, "size": entry.get("size") or size,
+                "chunks": entry.get("total") or 1,
+            })
+        # 이어올리기: 이미 받은 조각이 있으면 알려준다
+        total = 0
+        if size > 0:
+            total = max(1, (size + 4 * 1024 * 1024 - 1) // (4 * 1024 * 1024))
+        with CACHE_LOCK:
+            have = sorted(_existing_parts(key, total)) if total else []
+        return self._send_json({"ok": True, "cached": False, "haveParts": have,
+                                "mediaId": "", "name": name, "size": size})
+
+    def _upload_chunk(self) -> None:
+        key = unquote(self.headers.get("X-Upload-Key") or "")
+        if not key:
+            return self._send_json({"ok": False, "error": "X-Upload-Key 헤더가 필요합니다."}, status=400)
+        try:
+            index = int(self.headers.get("X-Upload-Index") or "0")
+            total = int(self.headers.get("X-Upload-Total") or "1")
+            file_size = int(self.headers.get("X-Upload-Size") or "0")
+        except ValueError:
+            return self._send_json({"ok": False, "error": "X-Upload-Index/Total/Size 가 숫자가 아닙니다."},
+                                   status=400)
+        name = unquote(self.headers.get("X-Upload-Name") or "media.bin")
+        length = int(self.headers.get("Content-Length") or 0)
+        if length < 0 or length > CHUNK_MAX_BYTES:
+            return self._send_json({"ok": False, "error": "청크 크기가 허용 범위를 벗어났습니다."}, status=413)
+        if total <= 0 or index < 0 or index >= total:
+            return self._send_json({"ok": False, "error": "청크 번호가 잘못되었습니다."}, status=400)
+
+        tmp_dir = tempfile.mkdtemp(prefix="xynx_chunk_")
+        try:
+            body_path = os.path.join(tmp_dir, "chunk.bin")
+            remaining = length
+            with open(body_path, "wb") as fh:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    remaining -= len(chunk)
+            if remaining > 0:
+                raise RenderError("청크 본문이 중간에 끊겼습니다.")
+            _write_part(key, index, body_path, length)
+            STATE["uploads"] += 1
+            STATE["uploadBytes"] += length
+            STATE["lastUpload"] = {"key": key[:80], "name": _safe_name(name), "index": index,
+                                   "total": total, "bytes": length, "at": time.time()}
+            entry = assemble_if_ready(key, total, file_size, name)
+            with CACHE_LOCK:
+                received = len(_existing_parts(key, total)) if not entry else total
+            return self._send_json({
+                "ok": True,
+                "done": bool(entry),
+                "mediaId": entry["mediaId"] if entry else "",
+                "received": received,
+                "total": total,
+                "cached": bool(entry),
+            })
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    # --- 렌더 ------------------------------------------------------------
     def _job_status(self, job_id: str, download: bool = False) -> None:
         _cleanup_jobs()
         with JOBS_LOCK:
@@ -408,34 +699,47 @@ class Handler(BaseHTTPRequestHandler):
 
     def _render_json(self, query: dict) -> None:
         length = int(self.headers.get("Content-Length") or 0)
-        body = self.rfile.read(length) if length else b"{}"
+        if length <= 0 or length > MAX_JSON_BYTES:
+            raise RenderError("요청 본문이 비었거나 너무 큽니다.")
+        body = self.rfile.read(length)
         try:
             data = json.loads(body.decode("utf-8"))
         except json.JSONDecodeError as exc:
             raise RenderError(f"JSON 본문을 해석하지 못했습니다: {exc}") from exc
-        video_path = data.get("videoPath") or data.get("video")
-        if not video_path:
-            raise RenderError("videoPath 가 필요합니다 (로컬 파일 경로).")
-        if not os.path.isfile(video_path):
-            raise RenderError(f"파일이 없습니다: {video_path}")
+
         project = data.get("project")
         if not isinstance(project, dict):
             raise RenderError("project(편집 내역 JSON)가 필요합니다.")
-        self._start_render(query, video_path, project, os.path.basename(video_path))
+
+        if data.get("media"):
+            media_map = dict(data.get("media") or {})
+            media_map["__bgm__"] = data.get("bgm") or ""
+            paths, bgm_path = resolve_uploads(project, media_map)
+            name = str(data.get("name") or "shorts")
+            return self._start_render(query, paths, project, name, workdir=None, bgm_path=bgm_path)
+
+        video_path = data.get("videoPath") or data.get("video")
+        if not video_path:
+            raise RenderError("media(업로드 mediaId 매핑) 또는 videoPath 가 필요합니다.")
+        if not os.path.isfile(video_path):
+            raise RenderError(f"파일이 없습니다: {video_path}")
+        bgm_path = data.get("bgmPath")
+        self._start_render(query, [video_path], project, os.path.basename(video_path),
+                           bgm_path=bgm_path)
 
     def _render_multipart(self, query: dict) -> None:
         length = int(self.headers.get("Content-Length") or 0)
         if length <= 0:
             raise RenderError("본문이 비어 있습니다.")
         if length > MAX_UPLOAD_BYTES:
-            raise RenderError("업로드가 너무 큽니다 (최대 4GB).")
+            raise RenderError("업로드가 너무 큽니다.")
         ctype = self.headers.get("Content-Type") or ""
         m = re.search(r'boundary="?([^";]+)"?', ctype)
         if not m:
             raise RenderError("multipart boundary 를 찾지 못했습니다.")
         boundary = m.group(1).encode("latin-1")
 
-        workdir = tempfile.mkdtemp(prefix="shorts_upload_")
+        workdir = tempfile.mkdtemp(prefix="xynx_upload_")
         try:
             body_path = os.path.join(workdir, "_body.bin")
             remaining = length
@@ -451,9 +755,6 @@ class Handler(BaseHTTPRequestHandler):
             parsed = parse_multipart_file(body_path, boundary, workdir)
             files = parsed["files"]
             fields = parsed["fields"]
-            if "video" not in files:
-                raise RenderError("video 파일 필드가 필요합니다.")
-            original_name, video_path = files["video"]
             project_raw = fields.get("project") or fields.get("projectJson")
             if not project_raw:
                 raise RenderError("project(편집 내역 JSON 문자열) 필드가 필요합니다.")
@@ -461,30 +762,41 @@ class Handler(BaseHTTPRequestHandler):
                 project = json.loads(project_raw)
             except json.JSONDecodeError as exc:
                 raise RenderError(f"project JSON 해석 실패: {exc}") from exc
+
+            count = int(fields.get("clipCount") or 0)
+            paths: list[str] = []
+            if count > 0:
+                for i in range(count):
+                    key = f"clip_{i}"
+                    if key not in files:
+                        raise RenderError(f"{key} 파일이 없습니다.")
+                    paths.append(files[key][1])
+            elif "video" in files:
+                paths = [files["video"][1]]
+            else:
+                raise RenderError("clip_0… 또는 video 파일 필드가 필요합니다.")
             os.remove(body_path)
             bgm_file = files.get("bgm")
             bgm_path = bgm_file[1] if bgm_file else None
-            self._start_render(query, video_path, project, original_name, workdir=workdir,
+            self._start_render(query, paths, project, os.path.basename(paths[0]), workdir=workdir,
                                bgm_path=bgm_path)
         except Exception:
             shutil.rmtree(workdir, ignore_errors=True)
             raise
 
     def _extract_audio_multipart(self, query: dict) -> None:
-        """원본 영상에서 오디오만 추출해 바로 돌려준다 (동기).
-        project 가 있으면 첫 구간 시작~마지막 구간 끝을 잘라낸다."""
         length = int(self.headers.get("Content-Length") or 0)
         if length <= 0:
             raise RenderError("본문이 비었습니다.")
         if length > MAX_UPLOAD_BYTES:
-            raise RenderError("업로드가 너무 큽니다 (최대 4GB).")
+            raise RenderError("업로드가 너무 큽니다.")
         ctype = self.headers.get("Content-Type") or ""
         m = re.search(r'boundary="?([^";]+)"?', ctype)
         if not m:
             raise RenderError("multipart boundary 를 찾지 못했습니다.")
         boundary = m.group(1).encode("latin-1")
 
-        workdir = tempfile.mkdtemp(prefix="shorts_audio_")
+        workdir = tempfile.mkdtemp(prefix="xynx_audio_")
         try:
             body_path = os.path.join(workdir, "_body.bin")
             remaining = length
@@ -505,24 +817,28 @@ class Handler(BaseHTTPRequestHandler):
             os.remove(body_path)
 
             fmt = str(fields.get("format") or (query.get("format") or ["m4a"])[0]).lower()
-            start, end = 0.0, None
-            project_raw = fields.get("project") or fields.get("projectJson")
-            if project_raw:
-                try:
-                    project = json.loads(project_raw)
-                except json.JSONDecodeError as exc:
-                    raise RenderError(f"project JSON 해석 실패: {exc}") from exc
-                segs = [s for s in (project.get("segments") or []) if isinstance(s, dict)]
-                if segs:
-                    start = min(float(s.get("start") or 0) for s in segs)
-                    last = max(float(s.get("end") or 0) for s in segs)
-                    end = last if last > start else None
+            start = fields.get("start")
+            end = fields.get("end")
+            s_val = float(start) if start not in (None, "") else 0.0
+            e_val = float(end) if end not in (None, "") else None
+            if start is None:
+                project_raw = fields.get("project") or fields.get("projectJson")
+                if project_raw:
+                    try:
+                        project = json.loads(project_raw)
+                    except json.JSONDecodeError as exc:
+                        raise RenderError(f"project JSON 해석 실패: {exc}") from exc
+                    clips = project.get("clips") or []
+                    if clips:
+                        s_val = min(float((c or {}).get("start") or 0) for c in clips)
+                        e_val = max(float((c or {}).get("end") or 0) for c in clips) or None
 
-            out_path = os.path.join(workdir, f"audio.{'mp3' if fmt == 'mp3' else 'm4a'}")
-            result = extract_audio(video_path, out_path, start, end, fmt, ffmpeg=STATE["ffmpeg"])
+            out_path = os.path.join(workdir, f"audio.{fmt if fmt in AUDIO_FORMATS else 'm4a'}")
+            result = extract_audio(video_path, out_path, s_val, e_val, fmt, ffmpeg=STATE["ffmpeg"])
             with JOBS_LOCK:
                 STATE["extracts"] = STATE.get("extracts", 0) + 1
-            ctype_out = "audio/mpeg" if result["format"] == "mp3" else "audio/mp4"
+            ctype_out = "audio/mpeg" if result["format"] == "mp3" else (
+                "audio/wav" if result["format"] == "wav" else "audio/mp4")
             with open(out_path, "rb") as fh:
                 data = fh.read()
             name = f"{os.path.splitext(os.path.basename(original_name))[0] or 'audio'}_audio.{result['format']}"
@@ -534,15 +850,11 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
 
-    def _read_body(self):
-        return self.rfile
-
-
-    def _start_render(self, query: dict, video_path: str, project: dict,
+    def _start_render(self, query: dict, media_paths: list[str], project: dict,
                       original_name: str, workdir: str | None = None,
                       bgm_path: str | None = None) -> None:
         base = os.path.splitext(os.path.basename(original_name))[0] or "shorts"
-        out_dir = workdir or tempfile.mkdtemp(prefix="shorts_out_")
+        out_dir = workdir or tempfile.mkdtemp(prefix="xynx_out_")
         out_path = os.path.join(out_dir, f"{base}_shorts.mp4")
         font_family = (query.get("fontFamily") or [None])[0]
         font_dir = (query.get("fontDir") or [None])[0]
@@ -555,7 +867,7 @@ class Handler(BaseHTTPRequestHandler):
                 JOBS[job_id].update({"out": out_path, "workdir": out_dir})
             thread = threading.Thread(
                 target=_run_job,
-                args=(job_id, video_path, project, out_path, font_family, font_dir, font_file,
+                args=(job_id, media_paths, project, out_path, font_family, font_dir, font_file,
                       bgm_path),
                 daemon=True)
             thread.start()
@@ -563,14 +875,11 @@ class Handler(BaseHTTPRequestHandler):
                                     "poll": f"/render?job={job_id}"}, status=202)
 
         with RENDER_SLOTS:
-            try:
-                result = render(video_path, project, out_path, ffmpeg=STATE["ffmpeg"],
-                                font_family=font_family, font_dir=font_dir,
-                                font_file=font_file, bgm=bgm_path)
-                with JOBS_LOCK:
-                    STATE["renders"] += 1
-            finally:
-                pass
+            result = render(media_paths, project, out_path, ffmpeg=STATE["ffmpeg"],
+                            font_family=font_family, font_dir=font_dir,
+                            font_file=font_file, bgm=bgm_path)
+            with JOBS_LOCK:
+                STATE["renders"] += 1
         try:
             self._send_file(out_path, os.path.basename(out_path), extra={
                 "X-Render-Info": json.dumps(result, ensure_ascii=False)
@@ -580,17 +889,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def _help_page(self) -> None:
         html = """<!doctype html><html lang="ko"><meta charset="utf-8">
-<title>쇼츠·릴스 로컬 렌더러</title>
+<title>XynxWebEditor 로컬 렌더러</title>
 <style>body{font-family:system-ui,-apple-system,'Malgun Gothic',sans-serif;background:#0e0f13;
 color:#e7e9ee;margin:0;padding:48px;line-height:1.7}code{background:#1b1e26;padding:2px 6px;
 border-radius:6px}a{color:#7cd8ff}h1{font-size:22px}li{margin:4px 0}</style>
-<h1>쇼츠·릴스 로컬 렌더러가 실행 중입니다</h1>
+<h1>XynxWebEditor 로컬 렌더러가 실행 중입니다</h1>
 <p>이 서버는 이 컴퓨터(127.0.0.1)에서만 열려 있습니다.</p>
 <ul>
-<li><code>GET /health</code> — 상태 확인</li>
-<li><code>POST /render</code> — multipart(video, project[, bgm]) 또는 JSON(videoPath, project)<br>
-project.json 의 <code>aspect</code>(9:16·4:5·1:1·16:9)·<code>transitions</code>·<code>bgm</code> 대로 렌더링합니다.</li>
-<li><code>POST /extract-audio</code> — multipart(video, project, format=m4a|mp3) → 오디오만 추출</li>
+<li><code>GET /health</code> — 상태 확인 (업로드 캐시 통계 포함)</li>
+<li><code>GET /upload/check?key=…</code> — 이미 올린 미디어인지 확인</li>
+<li><code>POST /upload/chunk</code> — 4MB 청크 업로드 (헤더 X-Upload-*)</li>
+<li><code>POST /render</code> — JSON(media 매핑) 또는 multipart(clip_0…)</li>
+<li><code>POST /extract-audio</code> — 오디오만 추출</li>
 <li><code>GET /render?job=ID</code> — 진행률, <code>&amp;download=1</code> — 결과 다운로드</li>
 </ul>
 <p>웹 편집기를 열고 상단 배지가 <b>FFmpeg 연결됨</b>으로 바뀌는지 확인하세요.</p>
@@ -604,31 +914,36 @@ project.json 의 <code>aspect</code>(9:16·4:5·1:1·16:9)·<code>transitions</c
 
 def build_server(host: str = HOST_DEFAULT, port: int = PORT_DEFAULT,
                  ffmpeg: str | None = None, font_family: str | None = None,
-                 font_dir: str | None = None, font_file: str | None = None) -> ThreadingHTTPServer:
+                 font_dir: str | None = None, font_file: str | None = None,
+                 cache_dir: str | None = None) -> ThreadingHTTPServer:
     STATE["ffmpeg"] = ffmpeg or find_ffmpeg()
     STATE["ffmpeg_version"] = ffmpeg_version(STATE["ffmpeg"])
     STATE["ffprobe"] = find_ffprobe(STATE["ffmpeg"])
     family, _fdir = detect_font(font_family, font_dir)
     STATE["font_family"] = family
     STATE["font_file"] = find_font_file(font_file)
+    default_cache = os.environ.get("XYNX_CACHE_DIR") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), ".media_cache")
+    init_cache(os.path.abspath(cache_dir or default_cache))
     httpd = ThreadingHTTPServer((host, port), Handler)
     httpd.daemon_threads = True
     return httpd
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="쇼츠·릴스 편집기 로컬 렌더 서버")
+    ap = argparse.ArgumentParser(description="XynxWebEditor 로컬 렌더 서버")
     ap.add_argument("--host", default=HOST_DEFAULT, help="바인드 주소 (기본 127.0.0.1)")
     ap.add_argument("--port", type=int, default=PORT_DEFAULT, help=f"포트 (기본 {PORT_DEFAULT})")
     ap.add_argument("--ffmpeg", help="ffmpeg 실행 파일 경로")
     ap.add_argument("--font-family", help="자막 폰트 패밀리")
     ap.add_argument("--font-dir", help="폰트 디렉터리")
     ap.add_argument("--font-file", help="자막용 폰트 파일 경로")
+    ap.add_argument("--cache-dir", help="업로드 미디어 캐시 폴더 (기본 local/.media_cache)")
     args = ap.parse_args(argv)
 
     try:
         httpd = build_server(args.host, args.port, args.ffmpeg,
-                             args.font_family, args.font_dir, args.font_file)
+                             args.font_family, args.font_dir, args.font_file, args.cache_dir)
     except RenderError as exc:
         print(f"오류: {exc}", file=sys.stderr)
         return 2
@@ -640,10 +955,11 @@ def main(argv=None) -> int:
         return 1
 
     host, port = httpd.server_address[0], httpd.server_address[1]
-    print(f"쇼츠·릴스 로컬 렌더러 v{VERSION}")
+    print(f"XynxWebEditor 로컬 렌더러 v{VERSION}")
     print(f"  주소: http://{host}:{port}/   (health: /health)")
     print(f"  ffmpeg: {STATE['ffmpeg']}")
     print(f"  자막 폰트: {STATE['font_family']} ({STATE['font_file'] or '시스템 기본'})")
+    print(f"  미디어 캐시: {STATE['cacheDir']} ({STATE['cacheCount']}개)")
     print("  중지: Ctrl+C")
     try:
         httpd.serve_forever()

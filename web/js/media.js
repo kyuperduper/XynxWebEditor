@@ -1,0 +1,264 @@
+/* ============================================================
+   media.js — 미디어 라이브러리
+   영상·사진·BGM 파일을 Blob URL 로 열고, 재생용 <video> 요소·썸네일·
+   필름스트립·오디오 파형(peaks)을 준비한다. 파일은 이 브라우저 안에서만
+   다뤄지고 IndexedDB(storage)에 자동 보존된다.
+   ============================================================ */
+(function (global) {
+  'use strict';
+
+  const SE = (global.SE = global.SE || {});
+  const S = SE.state;
+
+  const FILM_FRAMES = 6;
+  const FILM_H = 72;
+
+  function kindOf(file) {
+    const name = String(file && file.name || '').toLowerCase();
+    const type = String(file && file.type || '').toLowerCase();
+    if (type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp|avif|heic)$/.test(name)) return 'image';
+    if (type.startsWith('audio/') || /\.(mp3|wav|m4a|aac|ogg|flac|opus|weba)$/.test(name)) return 'audio';
+    return 'video';
+  }
+
+  function waitEvent(el, ok, timeout, setup) {
+    return new Promise((resolve, reject) => {
+      let done = false;
+      const clean = () => {
+        done = true;
+        global.clearTimeout(timer);
+        el.removeEventListener(ok, onOk);
+        el.removeEventListener('error', onErr);
+      };
+      const onOk = () => { if (!done) { clean(); resolve(el); } };
+      const onErr = () => { if (!done) { clean(); reject(new Error('미디어를 읽지 못했습니다.')); } };
+      const timer = global.setTimeout(() => {
+        if (!done) { clean(); reject(new Error('미디어 응답이 없습니다.')); }
+      }, timeout || 12000);
+      el.addEventListener(ok, onOk, { once: true });
+      el.addEventListener('error', onErr, { once: true });
+      try { if (setup) setup(); } catch (e) { /* ignore */ }
+    });
+  }
+
+  class MediaLibrary {
+    constructor() {
+      this.items = new Map();     /* mediaId -> item */
+      this.listeners = new Set();
+    }
+
+    onChange(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
+    _emit() { this.listeners.forEach(fn => { try { fn(); } catch (e) { /* ignore */ } }); }
+
+    get(id) { return (id && this.items.get(id)) || null; }
+    has(id) { return !!(id && this.items.has(id)); }
+    list() { return Array.from(this.items.values()); }
+
+    /* 파일을 라이브러리에 연다. persist=true 면 IndexedDB 에도 저장한다. */
+    async add(file, opts) {
+      opts = opts || {};
+      if (!file) throw new Error('파일이 없습니다.');
+      const id = opts.id || ('m_' + Math.random().toString(36).slice(2, 10));
+      const existing = this.items.get(id);
+      if (existing) this.dispose(id);
+
+      const kind = opts.kind || kindOf(file);
+      const url = URL.createObjectURL(file);
+      const item = {
+        id, kind, file, url,
+        name: file.name || (kind === 'image' ? 'image' : kind === 'audio' ? 'bgm' : 'clip'),
+        size: file.size || 0,
+        width: 0, height: 0, duration: 0, hasAudio: kind !== 'image',
+        video: null, image: null, thumb: '', strip: '', peaks: null,
+        ready: false, error: '',
+      };
+      this.items.set(id, item);
+
+      try {
+        if (kind === 'video') await this._prepareVideo(item);
+        else if (kind === 'image') await this._prepareImage(item);
+        else await this._prepareAudio(item);
+      } catch (err) {
+        item.error = err.message || String(err);
+      }
+
+      if (opts.persist !== false) {
+        try { await SE.storage.saveMedia(id, file); } catch (e) { /* 저장 실패는 편집을 막지 않는다 */ }
+      }
+      this._emit();
+      return item;
+    }
+
+    async _prepareVideo(item) {
+      const el = global.document.createElement('video');
+      el.playsInline = true;
+      el.preload = 'auto';
+      el.crossOrigin = 'anonymous';
+      el.muted = true;
+      elsHost(el);
+      el.src = item.url;
+      await waitEvent(el, 'loadedmetadata', 15000, () => el.load());
+      item.video = el;
+      item.width = el.videoWidth || 0;
+      item.height = el.videoHeight || 0;
+      item.duration = Number.isFinite(el.duration) ? el.duration : 0;
+      item.hasAudio = true;   /* 브라우저는 오디오 유무를 바로 알려주지 않는다: FFmpeg 쪽에서 판단 */
+      item.ready = item.width > 0;
+      /* 첫 프레임 썸네일 */
+      try { item.thumb = await this._grabFrame(el, Math.min(0.1, item.duration * 0.05)); } catch (e) { /* ignore */ }
+      this._filmstrip(item);
+    }
+
+    async _prepareImage(item) {
+      const img = new global.Image();
+      img.decoding = 'async';
+      img.src = item.url;
+      await waitEvent(img, 'load', 15000);
+      item.image = img;
+      item.width = img.naturalWidth || 0;
+      item.height = img.naturalHeight || 0;
+      item.duration = 0;
+      item.hasAudio = false;
+      item.thumb = this._imageThumb(img);
+      item.strip = item.thumb;
+      item.ready = item.width > 0;
+    }
+
+    async _prepareAudio(item) {
+      const el = global.document.createElement('audio');
+      el.preload = 'auto';
+      elsHost(el, true);
+      el.src = item.url;
+      try {
+        await waitEvent(el, 'loadedmetadata', 12000, () => el.load());
+        item.audioEl = el;
+        item.duration = Number.isFinite(el.duration) ? el.duration : 0;
+      } catch (e) { /* 디코딩으로 다시 시도 */ }
+      item.ready = true;
+      this._peaks(item);
+    }
+
+    /* 오디오 파형(peaks) — 백그라운드에서 계산해 준비되면 알린다 */
+    async _peaks(item) {
+      try {
+        const buf = await SE.audio.decodeFile(item.file);
+        item.audioBuffer = buf;
+        item.duration = buf.duration || item.duration;
+        item.peaks = SE.audio.computePeaks(buf, 1600);
+      } catch (e) { /* 파형 없이 진행 */ }
+      this._emit();
+    }
+
+    async _filmstrip(item) {
+      const el = item.video;
+      if (!el || !item.ready) return;
+      const count = FILM_FRAMES;
+      const dur = item.duration || 0;
+      const cellW = Math.max(24, Math.round(FILM_H * (item.width / Math.max(1, item.height))));
+      const canvas = global.document.createElement('canvas');
+      canvas.width = cellW * count;
+      canvas.height = FILM_H;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#0d111a';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      const temp = global.document.createElement('video');
+      temp.playsInline = true; temp.muted = true; temp.preload = 'auto';
+      elsHost(temp);
+      temp.src = item.url;
+      try {
+        await waitEvent(temp, 'loadedmetadata', 12000, () => temp.load());
+        for (let i = 0; i < count; i++) {
+          const at = dur > 0 ? (dur * (i + 0.5) / count) : 0;
+          try {
+            await seekTo(temp, at);
+            ctx.drawImage(temp, i * cellW, 0, cellW, FILM_H);
+          } catch (e) { /* 프레임 하나 실패는 넘어간다 */ }
+        }
+        item.strip = canvas.toDataURL('image/jpeg', 0.62);
+      } catch (e) { /* 필름스트립 없이 썸네일만 */ }
+      finally {
+        temp.removeAttribute('src');
+        try { temp.load(); } catch (e) { /* ignore */ }
+        temp.remove();
+      }
+      this._emit();
+    }
+
+    async _grabFrame(el, at) {
+      await seekTo(el, at);
+      const canvas = global.document.createElement('canvas');
+      const w = 160, h = Math.max(1, Math.round(160 * (el.videoHeight / Math.max(1, el.videoWidth))));
+      canvas.width = w; canvas.height = h;
+      canvas.getContext('2d').drawImage(el, 0, 0, w, h);
+      return canvas.toDataURL('image/jpeg', 0.7);
+    }
+
+    _imageThumb(img) {
+      const canvas = global.document.createElement('canvas');
+      const w = 160, h = Math.max(1, Math.round(160 * (img.naturalHeight / Math.max(1, img.naturalWidth))));
+      canvas.width = w; canvas.height = h;
+      canvas.getContext('2d').drawImage(img, 0, 0, w, h);
+      return canvas.toDataURL('image/jpeg', 0.7);
+    }
+
+    /* 저장된 미디어를 라이브러리에 올린다 (새로고침 복원) */
+    async restore(id) {
+      if (!id) return null;
+      if (this.items.has(id)) return this.items.get(id);
+      const rec = await SE.storage.loadMedia(id);
+      if (!rec || !rec.file) return null;
+      return this.add(rec.file, { id, persist: false });
+    }
+
+    dispose(id) {
+      const item = this.items.get(id);
+      if (!item) return;
+      this.items.delete(id);
+      try { if (item.url) URL.revokeObjectURL(item.url); } catch (e) { /* ignore */ }
+      if (item.video) {
+        try { item.video.pause(); } catch (e) { /* ignore */ }
+        item.video.removeAttribute('src');
+        try { item.video.load(); } catch (e) { /* ignore */ }
+        item.video.remove();
+      }
+      if (item.audioEl) { try { item.audioEl.pause(); } catch (e) { /* ignore */ } item.audioEl.remove(); }
+      this._emit();
+    }
+
+    disposeAll() {
+      Array.from(this.items.keys()).forEach(id => this.dispose(id));
+    }
+  }
+
+  /* 오프스크린 재생 요소: display:none 이면 일부 브라우저가 프레임을 그리지 않는다 */
+  function elsHost(el, audio) {
+    const d = global.document;
+    if (!d || !d.body) return;
+    el.style.cssText = audio
+      ? 'position:fixed;left:-4px;top:-4px;width:1px;height:1px;opacity:0;pointer-events:none;z-index:-1'
+      : 'position:fixed;left:0;top:0;width:2px;height:2px;opacity:0.001;pointer-events:none;z-index:-1';
+    d.body.appendChild(el);
+  }
+
+  function seekTo(el, at) {
+    return new Promise((resolve, reject) => {
+      if (Math.abs((el.currentTime || 0) - at) < 0.01 && el.readyState >= 2) { resolve(); return; }
+      const timer = global.setTimeout(() => { cleanup(); resolve(); }, 4000);
+      const onSeeked = () => { cleanup(); resolve(); };
+      const onError = () => { cleanup(); reject(new Error('seek 실패')); };
+      function cleanup() {
+        global.clearTimeout(timer);
+        el.removeEventListener('seeked', onSeeked);
+        el.removeEventListener('error', onError);
+      }
+      el.addEventListener('seeked', onSeeked, { once: true });
+      el.addEventListener('error', onError, { once: true });
+      try { el.currentTime = Math.max(0, at); } catch (e) { cleanup(); resolve(); }
+    });
+  }
+
+  SE.media = { MediaLibrary, kindOf, seekTo };
+
+  /* 미디어 라이브러리 단일 인스턴스 */
+  SE.library = new MediaLibrary();
+})(window);
