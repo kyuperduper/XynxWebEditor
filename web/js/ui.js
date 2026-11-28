@@ -157,7 +157,7 @@
         pvSel.style.top = (cr.top - wr.top + L.box.y * sc) + 'px';
         pvSel.style.width = (L.box.w * sc) + 'px';
         pvSel.style.height = (L.box.h * sc) + 'px';
-        $('pvTag').textContent = '자막 · 드래그해서 이동';
+        $('pvTag').textContent = '자막 · 탭 편집 · 드래그 이동';
         show = true;
       }
     }
@@ -1039,7 +1039,11 @@
     app.gesture = null;
     if (!g) return;
     if (g.moved) { SE.history.end(); commit(); }
-    else { SE.history.abort(); }
+    else {
+      SE.history.abort();
+      /* 움직이지 않고 탭만 했다면: 자막은 바로 편집 시트를 연다 */
+      if (g.kind === 'sub') { $('pvGuide').hidden = true; openSubSheet(g.sub.id); return; }
+    }
     if ($('pvGuide')) $('pvGuide').hidden = true;
     requestDraw();
   }
