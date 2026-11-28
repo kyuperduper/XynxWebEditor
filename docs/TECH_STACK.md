@@ -87,6 +87,7 @@ video/webm
 | `web/js/history.js` | 실행취소/다시실행 |
 | `web/js/storage.js` | IndexedDB 프로젝트·미디어·엔진 주소 |
 | `web/js/media.js` | 미디어 라이브러리(요소·필름스트립·파형) |
+| `web/js/progress.js` | 미디어 임포트 로딩 바(단계·%·파일명/용량·오류 정리) |
 | `web/js/render-core.js` | 크롭·색감·전환·자막·누끼 그리기 (공용) |
 | `web/js/segment.js` | 브라우저 AI 누끼 마스크(MediaPipe) · 폴백 상태 |
 | `web/js/ai.js` | 엔진 AI 호출(자동 자막·누끼 마스크) · 자막 시각 환산 |
