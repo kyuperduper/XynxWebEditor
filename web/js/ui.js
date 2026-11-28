@@ -857,15 +857,29 @@
       e.target.value = '';
     });
 
-    /* 저장된 작업 초기화: 실수 방지를 위해 두 번 눌러야 실행 */
+    /* 저장된 작업 초기화: 실수 방지를 위해 두 번 눌러야 실행 (6초 안) */
+    const CLEAR_ARM_MS = 6000;
     let clearArmedAt = 0;
-    $('btnClearSaved').addEventListener('click', () => {
+    let clearArmTimer = null;
+    const clearBtn = $('btnClearSaved');
+    const clearLabel = clearBtn.textContent;
+    function disarmClear() {
+      clearArmedAt = 0;
+      clearBtn.textContent = clearLabel;
+      clearBtn.classList.remove('danger');
+      if (clearArmTimer) { global.clearTimeout(clearArmTimer); clearArmTimer = null; }
+    }
+    clearBtn.addEventListener('click', () => {
       const now = Date.now();
-      if (now - clearArmedAt < 3500) {
-        clearArmedAt = 0;
+      if (clearArmedAt && now - clearArmedAt < CLEAR_ARM_MS) {
+        disarmClear();
         clearSavedState();
       } else {
         clearArmedAt = now;
+        clearBtn.textContent = '정말 지울까요? (다시 누르기)';
+        clearBtn.classList.add('danger');
+        if (clearArmTimer) global.clearTimeout(clearArmTimer);
+        clearArmTimer = global.setTimeout(disarmClear, CLEAR_ARM_MS);
         toast('한 번 더 누르면 이 기기에 저장된 영상·편집 내용을 지웁니다.', '', 3200);
       }
     });
