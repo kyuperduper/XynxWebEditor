@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""CLI 렌더 검증 — 영상 2개 + 사진 1개 + 전환 + 자유 위치 자막 + BGM → MP4.
+"""CLI 렌더 검증 — 기본(전환·자막·BGM) + 1차 확장(이펙트·크로마키·PIP·키프레임·SFX·페이드·역재생·프리즈·자막 애니메이션).
 
-`local/render.py` 를 브라우저 없이 실행해 결과 규격(해상도·길이·오디오)을 확인한다.
+`local/render.py` 를 브라우저 없이 실행해 결과 규격(해상도·길이·오디오)과
+**실제 픽셀**(비네트·크로마키·PIP·키프레임)을 확인한다.
 
 사용:
   python3 tests/render_check.py [--keep]
@@ -23,6 +24,7 @@ OUT_DIR = os.path.join(ROOT, "tests", "out")
 CLIP_L = os.path.join(MEDIA, "clip_landscape.mp4")
 CLIP_P = os.path.join(MEDIA, "clip_portrait.mp4")
 PHOTO = os.path.join(MEDIA, "photo_portrait.png")
+GREEN = os.path.join(MEDIA, "clip_green.mp4")
 BGM = os.path.join(MEDIA, "bgm_loop.m4a")
 
 PASS, FAIL = [], []
@@ -58,14 +60,64 @@ def probe(path):
             "height": int(size.group(2)) if size else 0, "audio": bool(aud)}
 
 
+def make_media():
+    """검증용 영상/사진/BGM + 초록 배경(크로마키) 클립"""
+    ff = ffmpeg_bin()
+    os.makedirs(MEDIA, exist_ok=True)
+    if not os.path.isfile(CLIP_L) or os.path.getsize(CLIP_L) < 10000:
+        subprocess.run([ff, "-hide_banner", "-y", "-f", "lavfi",
+                        "-i", "testsrc2=size=1280x720:rate=30:duration=6",
+                        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=6",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k",
+                        "-shortest", CLIP_L], check=True, capture_output=True)
+    if not os.path.isfile(CLIP_P):
+        subprocess.run([ff, "-hide_banner", "-y", "-f", "lavfi",
+                        "-i", "testsrc2=size=720x1280:rate=30:duration=4",
+                        "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000:duration=4",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k",
+                        "-shortest", CLIP_P], check=True, capture_output=True)
+    if not os.path.isfile(PHOTO):
+        subprocess.run([ff, "-hide_banner", "-y", "-f", "lavfi",
+                        "-i", "testsrc2=size=1080x1920:rate=30:duration=1",
+                        "-frames:v", "1", PHOTO], check=True, capture_output=True)
+    if not os.path.isfile(GREEN) or os.path.getsize(GREEN) < 5000:
+        subprocess.run([ff, "-hide_banner", "-y", "-f", "lavfi",
+                        "-i", "color=c=0x00FF00:s=720x1280:r=30:d=3",
+                        "-vf", "drawbox=x=260:y=200:w=200:h=200:color=red@1:t=fill",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", GREEN],
+                       check=True, capture_output=True)
+    if not os.path.isfile(BGM):
+        subprocess.run([ff, "-hide_banner", "-y", "-f", "lavfi",
+                        "-i", "sine=frequency=330:sample_rate=48000:duration=6",
+                        "-af", "volume=6,tremolo=f=2:d=0.85",
+                        "-c:a", "aac", "-b:a", "128k", BGM], check=True, capture_output=True)
+
+
+def frame_at(path, t, dest):
+    subprocess.run([ffmpeg_bin(), "-hide_banner", "-y", "-ss", f"{t:.3f}", "-i", path,
+                    "-frames:v", "1", dest], capture_output=True)
+    return dest if os.path.isfile(dest) else None
+
+
+def px(path, x, y):
+    from PIL import Image
+    im = Image.open(path).convert("RGB")
+    w, h = im.size
+    x = max(0, min(w - 1, int(x)))
+    y = max(0, min(h - 1, int(y)))
+    return im.getpixel((x, y))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--keep", action="store_true")
     args = ap.parse_args()
     os.makedirs(OUT_DIR, exist_ok=True)
+    make_media()
 
+    # ------------------------------------------------------------------ 1) 기본
     project = {
-        "app": "shorts-editor", "version": 2, "aspect": "9:16",
+        "app": "shorts-editor", "version": 3, "aspect": "9:16",
         "output": {"width": 1080, "height": 1920, "fps": 30, "crf": 22, "preset": "veryfast"},
         "audio": {"volume": 0.9, "muted": False},
         "bgm": {"volume": 0.3, "loop": True, "muted": False, "name": "bgm_loop.m4a",
@@ -121,9 +173,147 @@ def main() -> int:
     check("길이 일치", abs(pr["duration"] - expected) < 0.5, f"{pr['duration']}s vs {expected:.2f}s")
     check("오디오 트랙", pr["audio"])
     check("파일 크기 > 0", os.path.getsize(out) > 10000, f"{os.path.getsize(out) / 1048576:.2f}MB")
-    print(f"\n결과: {len(PASS)} 통과 · {len(FAIL)} 실패 → {out}")
-    if not args.keep:
-        pass
+
+    # ------------------------------------------------------------------ 2) 1차 확장
+    print("\n· 1차 확장 렌더 (이펙트·크로마키·PIP·키프레임·SFX·페이드·역재생·프리즈·자막 애니메이션)")
+    ext = {
+        "app": "shorts-editor", "version": 3, "aspect": "9:16",
+        "output": {"width": 1080, "height": 1920, "fps": 30, "crf": 23, "preset": "veryfast"},
+        "audio": {"volume": 1, "muted": False},
+        "bgm": {"volume": 0, "loop": False, "muted": True, "name": "", "mediaId": "",
+                "duration": 0, "trackStart": 0, "trimStart": 0, "trimEnd": 0},
+        "clips": [
+            # 비네트 + 키프레임(줌 1→1.7) + 페이드 + 음성 프리셋 + 노이즈 감소
+            {"id": "e1", "kind": "video", "mediaId": "m1", "name": "clip_landscape.mp4",
+             "start": 0.2, "end": 2.0, "speed": 1,
+             "crop": {"zoom": 1, "panX": 0, "panY": 0},
+             "filter": {"preset": "none", "brightness": 0, "contrast": 1, "saturation": 1},
+             "visual": {"effect": "vignette", "intensity": 1},
+             "fadeIn": 0.6, "fadeOut": 0.4, "voice": "high", "denoise": True,
+             "keyframes": [
+                 {"t": 0, "x": -0.4, "y": 0, "scale": 1.0, "opacity": 1},
+                 {"t": 1.6, "x": 0.4, "y": 0, "scale": 1.7, "opacity": 1},
+             ],
+             "transition": {"type": "none", "duration": 0.4}},
+            # 크로마키 (초록 → 검정)
+            {"id": "e2", "kind": "video", "mediaId": "m4", "name": "clip_green.mp4",
+             "start": 0, "end": 1.6, "speed": 1,
+             "crop": {"zoom": 1, "panX": 0, "panY": 0},
+             "filter": {"preset": "none", "brightness": 0, "contrast": 1, "saturation": 1},
+             "chroma": {"enabled": True, "color": "#00FF00", "similarity": 0.35, "blend": 0.1},
+             "transition": {"type": "none", "duration": 0.4}},
+            # 프리즈 프레임 1.2초
+            {"id": "e3", "kind": "freeze", "mediaId": "m1", "name": "freeze",
+             "start": 0, "end": 1.2, "speed": 1, "freezeAt": 1.0,
+             "crop": {"zoom": 1, "panX": 0, "panY": 0},
+             "filter": {"preset": "none", "brightness": 0, "contrast": 1, "saturation": 1},
+             "transition": {"type": "none", "duration": 0.4}},
+            # 역재생
+            {"id": "e4", "kind": "video", "mediaId": "m2", "name": "clip_portrait.mp4",
+             "start": 0, "end": 1.2, "speed": 1, "reverse": True,
+             "crop": {"zoom": 1, "panX": 0, "panY": 0},
+             "filter": {"preset": "none", "brightness": 0, "contrast": 1, "saturation": 1},
+             "transition": {"type": "none", "duration": 0.4}},
+        ],
+        "pips": [
+            {"id": "p1", "mediaId": "m3", "name": "photo_portrait.png", "kind": "image",
+             "start": 0.4, "duration": 3.0, "x": 0.74, "y": 0.24, "scale": 0.3,
+             "opacity": 0.95, "chroma": {"enabled": False}},
+        ],
+        "sfx": [
+            {"id": "f1", "kind": "pop", "name": "팝", "start": 0.3, "duration": 0.16, "volume": 0.9},
+            {"id": "f2", "kind": "whoosh", "name": "슈웅", "start": 2.0, "duration": 0.55, "volume": 0.8},
+        ],
+        "subtitles": [
+            {"id": "a1", "start": 2.2, "end": 4.0, "text": "팝 자막", "x": 0.5, "y": 0.2,
+             "fontSize": 72, "color": "#FFFFFF", "bold": True, "background": "box",
+             "bgColor": "#000000", "bgOpacity": 0.5, "anim": "pop"},
+            {"id": "a2", "start": 4.1, "end": 6.0, "text": "타이핑 자막", "x": 0.5, "y": 0.8,
+             "fontSize": 64, "color": "#FFE066", "bold": True, "background": "outline",
+             "bgColor": "#000000", "bgOpacity": 0.9, "anim": "typewriter"},
+        ],
+    }
+    extj = os.path.join(OUT_DIR, "render-check-extension.json")
+    with open(extj, "w", encoding="utf-8") as fh:
+        json.dump(ext, fh, ensure_ascii=False, indent=2)
+    out2 = os.path.join(OUT_DIR, "render-check-extension.mp4")
+    proc = subprocess.run([sys.executable, os.path.join(ROOT, "local", "render.py"),
+                           "--clip", CLIP_L, "--clip", GREEN, "--clip", PHOTO, "--clip", CLIP_P,
+                           "--project", extj, "--pip", f"m3={PHOTO}", "--out", out2, "--json"],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        print(proc.stdout[-2500:], proc.stderr[-2500:])
+        check("확장 렌더 성공", False, f"exit {proc.returncode}")
+        print(f"\n결과: {len(PASS)} 통과 · {len(FAIL)} 실패")
+        return 1
+    res2 = json.loads(proc.stdout[proc.stdout.index("{"):])
+    check("확장 렌더 성공", res2.get("ok") is True)
+    check("PIP 1개 인식", res2.get("pips") == 1, str(res2.get("pips")))
+    check("효과음 2개 인식", res2.get("sfx") == 2, str(res2.get("sfx")))
+    pr2 = probe(out2)
+    total2 = 1.8 + 1.6 + 1.2 + 1.2
+    check("확장 렌더 해상도", pr2["width"] == 1080 and pr2["height"] == 1920, f"{pr2['width']}x{pr2['height']}")
+    check("확장 렌더 길이", abs(pr2["duration"] - total2) < 0.4, f"{pr2['duration']}s vs {total2}s")
+    check("확장 렌더 오디오", pr2["audio"])
+
+    # --- 픽셀 검증 -------------------------------------------------------
+    # 비네트: 같은 클립의 중앙과 모서리 밝기 차이
+    f1 = frame_at(out2, 0.9, os.path.join(OUT_DIR, "ext-f1.png"))
+    if f1:
+        center = px(f1, 540, 960)
+        corner = px(f1, 30, 30)
+        cb = sum(center) / 3
+        kb = sum(corner) / 3
+        check("비네트: 모서리가 중앙보다 어둡다", kb + 8 < cb, f"corner {kb:.0f} < center {cb:.0f}")
+    else:
+        check("비네트 프레임 추출", False)
+
+    # 키프레임: 시작(줌 1.0)과 끝(줌 1.7)에서 화면 내용이 달라야 한다
+    fa = frame_at(out2, 0.35, os.path.join(OUT_DIR, "ext-kf-a.png"))
+    fb = frame_at(out2, 1.6, os.path.join(OUT_DIR, "ext-kf-b.png"))
+    if fa and fb:
+        from PIL import Image, ImageChops
+        a = Image.open(fa).convert("L").resize((64, 64))
+        b = Image.open(fb).convert("L").resize((64, 64))
+        diff = ImageChops.difference(a, b)
+        mean = sum(diff.getdata()) / (64 * 64)
+        check("키프레임: 줌·팬이 시간에 따라 변한다", mean > 6, f"mean diff {mean:.1f}")
+    else:
+        check("키프레임 프레임 추출", False)
+
+    # 크로마키: 초록 영역이 검정으로 (초록 클립 구간 1.8~3.4초)
+    fc = frame_at(out2, 2.6, os.path.join(OUT_DIR, "ext-chroma.png"))
+    if fc:
+        g = px(fc, 140, 300)
+        check("크로마키: 초록 → 검정", g[1] < 70 and g[0] < 70 and g[2] < 70, str(g))
+    else:
+        check("크로마키 프레임 추출", False)
+
+    # PIP: 오른쪽 위 영역에 사진이 얹혀 있다 (검정이 아님)
+    fp = frame_at(out2, 2.2, os.path.join(OUT_DIR, "ext-pip.png"))
+    if fp:
+        pip_px = px(fp, int(0.74 * 1080), int(0.24 * 1920))
+        check("PIP: 오버레이 영역에 내용이 있다", sum(pip_px) > 45, str(pip_px))
+    else:
+        check("PIP 프레임 추출", False)
+
+    # 자막 애니메이션: 팝 자막 시작 직후와 중간의 픽셀이 다르다
+    s1 = frame_at(out2, 2.24, os.path.join(OUT_DIR, "ext-sub-a.png"))
+    s2 = frame_at(out2, 2.9, os.path.join(OUT_DIR, "ext-sub-b.png"))
+    if s1 and s2:
+        from PIL import Image, ImageChops
+        a = Image.open(s1).convert("L").crop((0, 250, 1080, 600)).resize((96, 32))
+        b = Image.open(s2).convert("L").crop((0, 250, 1080, 600)).resize((96, 32))
+        mean = sum(ImageChops.difference(a, b).getdata()) / (96 * 32)
+        check("자막 애니메이션(팝): 시간에 따라 변한다", mean > 1.5, f"mean diff {mean:.2f}")
+    else:
+        check("자막 애니메이션 프레임 추출", False)
+
+    print(f"\n결과: {len(PASS)} 통과 · {len(FAIL)} 실패 → {out2}")
+    if FAIL:
+        print("실패 항목:")
+        for f in FAIL:
+            print("  -", f)
     return 1 if FAIL else 0
 
 

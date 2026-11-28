@@ -1,4 +1,4 @@
-# 아키텍처 — XynxWebEditor v2 (멀티트랙)
+# 아키텍처 — XynxWebEditor v3 (멀티트랙 · 1차 캡컷 패리티)
 
 ## 1. 한눈에 보기
 
@@ -252,20 +252,38 @@ cy    = even((dh−H)/2 − panY·(dh−H)/2)
 - multipart 는 디스크로 스풀한 뒤 boundary 를 스캔(메모리에 영상 전체를 올리지 않음).
 - CORS: Origin 반사 + `X-Upload-*` 헤더 허용 + Private Network Access 프리플라이트 허용.
 
-## 14. 검증
+## 14. 1차 캡컷 패리티 레이어
 
-`tests/e2e_web.py` 가 실제 Chromium 으로 웹 + 엔진을 함께 검증합니다(77 체크).
+| 레이어 | 웹 | FFmpeg |
+|---|---|---|
+| 효과음 | `sfx.js` PCM 합성 → `AudioBufferSourceNode`(미리보기) / `createExportMix` 예약 재생 | `sfx.py` WAV → 각 블록 `adelay+apad` → `amix inputs=N` |
+| 오디오 페이드 | `player.fadeFactor` → 요소 볼륨 엔벨로프(내보내기 gain 도 동일) | `afade=t=in/out` |
+| 음성/노이즈 | `audio.voiceApply` — MediaElementSource → biquad 체인(+45Hz AM) | `equalizer`·`lowshelf`·`tremolo`·`highpass`·`afftdn` |
+| 비주얼 이펙트 | `render-core.postEffects` + 스크래치 캔버스(글리치·거울·크로마) | `_visual_filters` (`vignette`·`gblur`·`rgbashift`·`noise`·crop 지터·`split/hflip/hstack`) |
+| 크로마키 | `applyChromaKey` — 제곱거리 임계 + blend 구간 + spill 억제 | `chromakey` + 검정 오버레이 |
+| PIP | `drawPips` — `pipMotion`(키프레임) → `drawImage` | `_pip_stage` — `scale` + `overlay(enable=between)` |
+| 자막 애니메이션 | `subtitleAnim` — alpha/scale/dy/reveal | ASS `\fad`·`\t`·`\move`·문자 단위 Dialogue |
+| 키프레임 | `keyframeAt` 선형 보간 → 크롭/투명도 | `scale eval=frame` + `crop` x/y 식 + `blend all_expr` |
+| 프리즈/역재생 | `kind='freeze'`(요소를 freezeAt 에 멈춤) / `reverse` | `tpad=stop_mode=clone` / `reverse`·`areverse` |
+
+**일관성 규칙**: 웹과 FFmpeg 는 같은 상수(`state.js` ↔ `render.py`)를 쓰고,
+`tests/render_check.py` 가 실제 MP4 픽셀(비네트·크로마키·PIP·키프레임)로 확인합니다.
+
+## 15. 검증
+
+`tests/e2e_web.py` 가 실제 Chromium 으로 웹 + 엔진을 함께 검증합니다(118 체크).
 레이아웃(1440×900·390×844), 멀티 클립, 분할/트림/자막 드래그/팬/줌, 순서·복제·색감,
 파형, 전환, 비율 4종, JSON 왕복, v1 호환, **청크 업로드·캐시 히트**, 복원, PWA, 콘솔 오류 0.
 렌더 결과는 ffmpeg 로 해상도·길이·오디오를 확인합니다.
 
-## 15. 확장 지점
+## 16. 확장 지점
 
 | 하고 싶은 것 | 손볼 곳 |
 |---|---|
 | 비율 추가 | `state.ASPECTS`, `render.ASPECTS`, `render-core.SAFE_ZONES`, `index.html` 칩 |
 | 필터 프리셋 추가 | `state.FILTER_PRESETS` (eq 값만 쓰므로 양쪽 자동 반영) |
-| 클립 효과(애니메이션·마스크) | `render-core.drawClipFrame`, `render._clip_video_filter` |
+| 비주얼 이펙트 추가 | `state.VISUAL_EFFECTS` + `render-core.postEffects` + `render._visual_filters` |
+| 효과음 추가 | `state.SFX_KINDS` + `sfx.js`/`sfx.py` 의 같은 수식 분기 |
 | 다중 오디오 트랙 | `bgm` 을 `audios[]` 로 확장, 타임라인 lane 추가, `amix inputs=N` |
 | 자막 프리셋 | `subtitles[]` 를 JSON 으로 저장/적용 |
 | WebCodecs 내보내기 | `export.exportBrowser` 대체 (실시간 녹화 → 프레임 단위 인코딩) |

@@ -100,8 +100,8 @@ if [ "$(id -u)" -eq 0 ]; then
   SUDO=""
   RUN_USER="${SUDO_USER:-$(default_user)}"
 else
-  command -v sudo >/dev/null 2>&1 || die "sudo 가 없습니다. root 로 실행하거나 sudo 를 설치하세요."
-  SUDO="sudo"
+  # sudo 는 필요한 단계(apt·systemd)에서만 요구한다 — 파이프 실행·no-apt 모드는 없어도 된다.
+  SUDO="$(command -v sudo 2>/dev/null || true)"
   RUN_USER="${SUDO_USER:-$(default_user)}"
 fi
 RUN_HOME="$(getent passwd "$RUN_USER" 2>/dev/null | cut -d: -f6 || true)"
@@ -124,12 +124,15 @@ else
   LOCAL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo "")"
 fi
 
+# 엔진이 필요로 하는 모든 파이썬 모듈 — 하나라도 빠지면 ImportError 로 서비스가 죽는다.
+ENGINE_FILES="${ENGINE_FILES:-server.py render.py mcp_server.py sfx.py README.md}"
+
 if [ -z "$LOCAL_DIR" ] || [ ! -f "$LOCAL_DIR/server.py" ]; then
-  step "렌더 엔진 파일 내려받기 (server.py · render.py)"
+  step "렌더 엔진 파일 내려받기 (server.py · render.py · mcp_server.py · sfx.py)"
   DATA_DIR="${XDG_DATA_HOME:-$RUN_HOME/.local/share}/xynx-render"
   mkdir -p "$DATA_DIR"
   command -v curl >/dev/null 2>&1 || die "curl 이 필요합니다: sudo apt-get install -y curl"
-  for f in server.py render.py README.md; do
+  for f in $ENGINE_FILES; do
     info "· $RAW_BASE/$f"
     curl -fsSL --retry 3 "$RAW_BASE/$f" -o "$DATA_DIR/$f" \
       || die "내려받기 실패: $RAW_BASE/$f (네트워크·저장소 공개 여부 확인)"
@@ -140,6 +143,19 @@ else
   ok "엔진 폴더: $LOCAL_DIR"
 fi
 [ -f "$LOCAL_DIR/server.py" ] || die "server.py 를 찾을 수 없습니다: $LOCAL_DIR"
+
+# 파이프(curl | bash) 실행도 같은 폴더에 모듈이 다 있는지 여기서 한 번 더 확인한다.
+missing=""
+for f in $ENGINE_FILES; do
+  case "$f" in *.py) [ -f "$LOCAL_DIR/$f" ] || missing="$missing $f" ;; esac
+done
+if [ -n "$missing" ]; then
+  warn "다음 모듈이 없습니다:$missing → 다시 내려받습니다"
+  for f in $missing; do
+    curl -fsSL --retry 3 "$RAW_BASE/$f" -o "$LOCAL_DIR/$f" \
+      || die "모듈 내려받기 실패: $RAW_BASE/$f"
+  done
+fi
 
 # ── 1) python3 ────────────────────────────────────────────────────────────
 step "1/4  python3 확인 (3.7 이상 필요)"
@@ -153,6 +169,7 @@ else
     if command -v "$cand" >/dev/null 2>&1 && py_ok "$cand"; then PYTHON_BIN="$(command -v "$cand")"; break; fi
   done
   if [ -z "$PYTHON_BIN" ] && [ "$DO_APT" -eq 1 ]; then
+    [ -n "$SUDO" ] || die "python3.7+ 가 없고 sudo 도 없습니다. 파이썬을 직접 설치하거나 --python 으로 지정하세요."
     info "python3(3.7+) 가 없습니다 → apt 로 설치 시도"
     $SUDO apt-get update -y
     DEBIAN_FRONTEND=noninteractive $SUDO apt-get install -y python3
@@ -168,17 +185,49 @@ else
 fi
 ok "python: $PYTHON_BIN ($("$PYTHON_BIN" -V 2>&1))"
 
+step "1b/4  엔진 모듈 임포트 검사"
+if ! "$PYTHON_BIN" - "$LOCAL_DIR" <<'PYCHECK'
+import importlib, sys, traceback
+sys.path.insert(0, sys.argv[1])
+failed = []
+for name in ("render", "sfx", "mcp_server", "server"):
+    try:
+        importlib.import_module(name)
+    except Exception:
+        failed.append(name)
+        traceback.print_exc()
+print("modules ok" if not failed else "missing: " + ",".join(failed))
+sys.exit(0 if not failed else 1)
+PYCHECK
+then
+  die "엔진 모듈을 불러오지 못했습니다. $LOCAL_DIR 의 파일을 확인하세요 (mcp_server.py · sfx.py 포함)."
+fi
+ok "server · render · mcp_server · sfx 모듈 확인"
+
 # ── 2) ffmpeg · 한글 폰트 ─────────────────────────────────────────────────
 step "2/4  ffmpeg · 한글 폰트 확인"
 need_apt=0
-command -v ffmpeg >/dev/null 2>&1 && ok "ffmpeg: $(ffmpeg -version 2>/dev/null | head -1)" || { warn "ffmpeg 없음"; need_apt=1; }
+# FFMPEG_BIN 이 있으면 그 경로를 쓰고, 없으면 PATH 에서 찾는다 (render.py 와 같은 규칙)
+ff_ok() {
+  if [ -n "${FFMPEG_BIN:-}" ] && [ -x "${FFMPEG_BIN}" ]; then return 0; fi
+  command -v ffmpeg >/dev/null 2>&1
+}
+ff_desc() {
+  if [ -n "${FFMPEG_BIN:-}" ] && [ -x "${FFMPEG_BIN}" ]; then
+    printf '%s %s' "$FFMPEG_BIN" "$("$FFMPEG_BIN" -version 2>/dev/null | head -1)"
+  else
+    printf '%s %s' "$(command -v ffmpeg)" "$(ffmpeg -version 2>/dev/null | head -1)"
+  fi
+}
+if ff_ok; then ok "ffmpeg: $(ff_desc)"; else warn "ffmpeg 없음"; need_apt=1; fi
 if [ "$need_apt" -eq 1 ]; then
   [ "$DO_APT" -eq 1 ] || die "ffmpeg 가 없습니다. sudo apt-get install -y ffmpeg 후 다시 실행하세요."
+  [ -n "$SUDO" ] || die "ffmpeg 설치에는 sudo 가 필요합니다. 직접 설치 후 --no-apt 로 다시 실행하세요."
   info "apt 로 ffmpeg 설치 (몇 분 걸릴 수 있습니다)"
   $SUDO apt-get update -y
   DEBIAN_FRONTEND=noninteractive $SUDO apt-get install -y ffmpeg
-  command -v ffmpeg >/dev/null 2>&1 || die "ffmpeg 설치에 실패했습니다."
-  ok "ffmpeg: $(ffmpeg -version 2>/dev/null | head -1)"
+  ff_ok || die "ffmpeg 설치에 실패했습니다."
+  ok "ffmpeg: $(ff_desc)"
 fi
 
 if fc-list :lang=ko 2>/dev/null | grep -q .; then
@@ -196,6 +245,44 @@ else
 fi
 
 # ── 3) systemd 서비스 ─────────────────────────────────────────────────────
+HAS_SYSTEMD=0
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then HAS_SYSTEMD=1; fi
+
+if [ "$HAS_SYSTEMD" -eq 0 ]; then
+  step "3/4  백그라운드 실행 (systemd 없음)"
+  LOG_FILE="${LOCAL_DIR}/xynx-render.log"
+  PID_FILE="${LOCAL_DIR}/xynx-render.pid"
+  info "systemd 가 없어 nohup 으로 띄웁니다 (Docker·WSL·CI 등)"
+  if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
+    kill "$(cat "$PID_FILE")" 2>/dev/null || true
+    sleep 1
+  fi
+  if [ -n "${FFMPEG_BIN:-}" ]; then export FFMPEG_BIN; fi
+  nohup "$PYTHON_BIN" "$LOCAL_DIR/server.py" --host 127.0.0.1 --port "$PORT" >> "$LOG_FILE" 2>&1 &
+  echo $! > "$PID_FILE"
+  ok "실행 중 (pid $(cat "$PID_FILE")) · 로그 ${LOG_FILE}"
+  info "127.0.0.1:${PORT}/health 대기 중…"
+  healthy=0
+  for _ in $(seq 1 30); do
+    if curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then healthy=1; break; fi
+    sleep 1
+  done
+  if [ "$healthy" -ne 1 ]; then
+    warn "엔진이 응답하지 않습니다. 최근 로그:"
+    tail -n 25 "$LOG_FILE" 2>/dev/null || true
+    die "서비스 시작 실패 — 위 로그를 확인하세요."
+  fi
+  ok "로컬 엔진 응답: http://127.0.0.1:${PORT}/health"
+  if [ "$DO_TAILSCALE" -eq 1 ] && command -v tailscale >/dev/null 2>&1; then
+    if tailscale serve --bg "$PORT" >/dev/null 2>&1; then
+      ok "tailscale serve --bg ${PORT} 설정 완료"
+    fi
+  fi
+  printf '\n  중지: kill $(cat %s)\n  다시 실행: 같은 설치 명령을 다시 실행하면 새 프로세스로 교체됩니다.\n\n' "$PID_FILE"
+  exit 0
+fi
+
+[ -n "$SUDO" ] || die "systemd 서비스 등록에는 root 권한이 필요합니다 (sudo 없음)."
 step "3/4  systemd 서비스 등록 (${SERVICE_NAME})"
 UNIT="${UNIT_DIR}/${SERVICE_NAME}.service"
 TMP_UNIT="$(mktemp)"
@@ -213,6 +300,7 @@ WorkingDirectory=${LOCAL_DIR}
 Environment=HOME=${RUN_HOME}
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
+$( [ -n "${FFMPEG_BIN:-}" ] && printf 'Environment=FFMPEG_BIN=%s\n' "$FFMPEG_BIN" )
 ExecStart=${PYTHON_BIN} ${LOCAL_DIR}/server.py --host 127.0.0.1 --port ${PORT}
 Restart=always
 RestartSec=3

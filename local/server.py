@@ -63,7 +63,7 @@ from render import (  # noqa: E402
 )
 
 SERVICE = "xynx-editor-renderer"
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 HOST_DEFAULT = "127.0.0.1"
 PORT_DEFAULT = 4789
 
@@ -284,8 +284,8 @@ def assemble_if_ready(key: str, total: int, expected_size: int, name: str) -> di
         return entry
 
 
-def resolve_uploads(project: dict, media_map: dict) -> tuple[list[str], str | None]:
-    """project.clips 순서대로 업로드된 파일 경로를 찾는다."""
+def resolve_uploads(project: dict, media_map: dict) -> tuple[list[str], str | None, dict]:
+    """project.clips 순서대로 업로드된 파일 경로 + BGM + PIP 경로를 찾는다."""
     clips = project.get("clips") or []
     paths: list[str] = []
     for i, clip in enumerate(clips):
@@ -297,7 +297,18 @@ def resolve_uploads(project: dict, media_map: dict) -> tuple[list[str], str | No
         paths.append(entry["path"])
     bgm_id = str(media_map.get("__bgm__") or "")
     bgm_entry = cache_by_media_id(bgm_id) if bgm_id else None
-    return paths, (bgm_entry["path"] if bgm_entry else None)
+    pip_paths: dict[str, str] = {}
+    for pip in project.get("pips") or []:
+        if not isinstance(pip, dict):
+            continue
+        mid = str(pip.get("mediaId") or "")
+        if not mid:
+            continue
+        up_id = media_map.get(mid) or mid
+        entry = cache_by_media_id(str(up_id)) if up_id else None
+        if entry:
+            pip_paths[mid] = entry["path"]
+    return paths, (bgm_entry["path"] if bgm_entry else None), pip_paths
 
 
 # ---------------------------------------------------------------------------
@@ -431,7 +442,7 @@ def _set_job(job_id: str, **kwargs) -> None:
 
 def _run_job(job_id: str, media_paths: list[str], project: dict, out_path: str,
              font_family: str | None, font_dir: str | None, font_file: str | None,
-             bgm_path: str | None = None) -> None:
+             bgm_path: str | None = None, pip_paths: dict | None = None) -> None:
     with RENDER_SLOTS:
         _set_job(job_id, state="running", message="렌더링 중", progress=0.01)
 
@@ -442,7 +453,7 @@ def _run_job(job_id: str, media_paths: list[str], project: dict, out_path: str,
             result = render(media_paths, project, out_path, ffmpeg=STATE["ffmpeg"],
                             font_family=font_family, font_dir=font_dir,
                             font_file=font_file, progress_cb=on_progress,
-                            bgm=bgm_path)
+                            bgm=bgm_path, pip_paths=pip_paths or {})
             _set_job(job_id, state="done", progress=1.0, message="완료",
                      result=result, out=out_path)
             with JOBS_LOCK:
@@ -619,6 +630,18 @@ class Handler(BaseHTTPRequestHandler):
                 "filters": ["eq"],
                 "freeSubtitlePos": True,
                 "bgm": True,
+                "visualEffects": ["none", "vignette", "blur", "glitch", "grain", "shake", "retro", "mirror"],
+                "chromaKey": True,
+                "pip": True,
+                "sfx": ["whoosh", "pop", "click", "dingdong", "boing", "dun",
+                        "glitch", "sparkle", "ring", "thud", "swish", "notify"],
+                "keyframes": True,
+                "subtitleAnim": ["none", "fade", "pop", "slideUp", "typewriter"],
+                "audioFade": True,
+                "voicePresets": ["none", "high", "low", "robot"],
+                "denoise": True,
+                "reverse": True,
+                "freezeFrame": True,
                 "extractAudio": list(AUDIO_FORMATS),
                 "chunkedUpload": True,
                 "chunkSizeHint": 4 * 1024 * 1024,
@@ -817,9 +840,10 @@ class Handler(BaseHTTPRequestHandler):
         if data.get("media"):
             media_map = dict(data.get("media") or {})
             media_map["__bgm__"] = data.get("bgm") or ""
-            paths, bgm_path = resolve_uploads(project, media_map)
+            paths, bgm_path, pip_paths = resolve_uploads(project, media_map)
             name = str(data.get("name") or "shorts")
-            return self._start_render(query, paths, project, name, workdir=None, bgm_path=bgm_path)
+            return self._start_render(query, paths, project, name, workdir=None,
+                                      bgm_path=bgm_path, pip_paths=pip_paths)
 
         video_path = data.get("videoPath") or data.get("video")
         if not video_path:
@@ -881,8 +905,15 @@ class Handler(BaseHTTPRequestHandler):
             os.remove(body_path)
             bgm_file = files.get("bgm")
             bgm_path = bgm_file[1] if bgm_file else None
+            pip_paths: dict[str, str] = {}
+            for pip in project.get("pips") or []:
+                if not isinstance(pip, dict):
+                    continue
+                key = f"pip_{len(pip_paths)}"
+                if key in files:
+                    pip_paths[str(pip.get("mediaId") or "")] = files[key][1]
             self._start_render(query, paths, project, os.path.basename(paths[0]), workdir=workdir,
-                               bgm_path=bgm_path)
+                               bgm_path=bgm_path, pip_paths=pip_paths)
         except Exception:
             shutil.rmtree(workdir, ignore_errors=True)
             raise
@@ -955,7 +986,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _start_render(self, query: dict, media_paths: list[str], project: dict,
                       original_name: str, workdir: str | None = None,
-                      bgm_path: str | None = None) -> None:
+                      bgm_path: str | None = None, pip_paths: dict | None = None) -> None:
         base = os.path.splitext(os.path.basename(original_name))[0] or "shorts"
         out_dir = workdir or tempfile.mkdtemp(prefix="xynx_out_")
         out_path = os.path.join(out_dir, f"{base}_shorts.mp4")
@@ -971,7 +1002,7 @@ class Handler(BaseHTTPRequestHandler):
             thread = threading.Thread(
                 target=_run_job,
                 args=(job_id, media_paths, project, out_path, font_family, font_dir, font_file,
-                      bgm_path),
+                      bgm_path, pip_paths),
                 daemon=True)
             thread.start()
             return self._send_json({"ok": True, "job": job_id, "state": "queued",
@@ -980,7 +1011,7 @@ class Handler(BaseHTTPRequestHandler):
         with RENDER_SLOTS:
             result = render(media_paths, project, out_path, ffmpeg=STATE["ffmpeg"],
                             font_family=font_family, font_dir=font_dir,
-                            font_file=font_file, bgm=bgm_path)
+                            font_file=font_file, bgm=bgm_path, pip_paths=pip_paths or {})
             with JOBS_LOCK:
                 STATE["renders"] += 1
         try:

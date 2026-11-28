@@ -219,11 +219,77 @@
     pause() { if (this.el && !this.el.paused) this.el.pause(); }
   }
 
+  /* ---------------------------------------------------------------- 음성 변조 */
+  /* 미리보기에서 클립 소리를 WebAudio 필터 그래프로 보낸다.
+     높은톤/저음은 톤(필터)로, 로봇은 45Hz 진폭 변조로 만든다.
+     FFmpeg 쪽은 equalizer/lowshelf/tremolo 로 같은 느낌을 낸다. */
+  const voiceChains = new WeakMap();
+
+  function buildVoiceChain(ctx, el) {
+    const src = ctx.createMediaElementSource(el);
+    const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 30; hp.Q.value = 0.7;
+    const ls = ctx.createBiquadFilter(); ls.type = 'lowshelf'; ls.frequency.value = 160; ls.gain.value = 0;
+    const pk = ctx.createBiquadFilter(); pk.type = 'peaking'; pk.frequency.value = 2800; pk.Q.value = 1.1; pk.gain.value = 0;
+    const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 18000; lp.Q.value = 0.7;
+    const out = ctx.createGain(); out.gain.value = 1;
+    const osc = ctx.createOscillator(); osc.type = 'sine'; osc.frequency.value = 45;
+    const depth = ctx.createGain(); depth.gain.value = 0;
+    src.connect(hp); hp.connect(ls); ls.connect(pk); pk.connect(lp); lp.connect(out); out.connect(ctx.destination);
+    osc.connect(depth); depth.connect(out.gain);
+    try { osc.start(); } catch (e) { /* ignore */ }
+    return {
+      apply(voice, denoise) {
+        const v = voice || 'none';
+        hp.frequency.value = 30;
+        ls.gain.value = 0;
+        pk.gain.value = 0;
+        pk.frequency.value = 2800;
+        lp.frequency.value = 18000;
+        out.gain.value = 1;
+        depth.gain.value = 0;
+        osc.frequency.value = 45;
+        if (denoise) { hp.frequency.value = 120; lp.frequency.value = 7600; }
+        if (v === 'high') {
+          hp.frequency.value = Math.max(hp.frequency.value, 260);
+          pk.frequency.value = 3000; pk.gain.value = 7;
+          lp.frequency.value = Math.min(lp.frequency.value, 12000);
+        } else if (v === 'low') {
+          ls.frequency.value = 150; ls.gain.value = 8;
+          lp.frequency.value = Math.min(lp.frequency.value, 2600);
+        } else if (v === 'robot') {
+          hp.frequency.value = Math.max(hp.frequency.value, 200);
+          lp.frequency.value = Math.min(lp.frequency.value, 3200);
+          out.gain.value = 0.5;
+          depth.gain.value = 0.5;
+          osc.frequency.value = 45;
+        }
+      },
+    };
+  }
+
+  function voiceApply(el, voice, denoise) {
+    if (!el) return;
+    if (!voice || voice === 'none') {
+      if (!denoise) {
+        const c = voiceChains.get(el);
+        if (c) c.apply('none', false);
+        return;
+      }
+    }
+    let chain = voiceChains.get(el);
+    if (!chain) {
+      const ctx = (SE.sfx && SE.sfx.sharedContext) ? SE.sfx.sharedContext() : null;
+      if (!ctx) return;
+      try { chain = buildVoiceChain(ctx, el); } catch (e) { return; }
+      voiceChains.set(el, chain);
+    }
+    chain.apply(voice || 'none', !!denoise);
+  }
+
   /* ---------------------------------------------------------------- 내보내기 믹싱 */
   /* 영상 요소 여러 개 + BGM 을 WebAudio 로 섞어 MediaRecorder 용 트랙 하나를 만든다.
      클립 볼륨·전환 크로스페이드는 export 루프가 setClipGain 으로 매 프레임 갱신한다. */
-  async function createExportMix({ videos, bgmEl }) {
-    const ctx = audioContext();
+  async function createExportMix({ videos, bgmEl }) {    const ctx = audioContext();
     if (ctx.state === 'suspended') { try { await ctx.resume(); } catch (e) { /* ignore */ } }
     const dest = ctx.createMediaStreamDestination();
     const nodes = [];
@@ -274,6 +340,12 @@
         if (g) g.gain.value = clamp(value, 0, 1);
       },
       setBgmGain(value) { if (bgmGain) bgmGain.gain.value = clamp(value, 0, 1); },
+      /* 효과음은 녹화 시작 시점의 ctx 시간을 기준으로 한 번에 예약한다 */
+      scheduleSfx(project, at) {
+        if (!SE.sfx || !project) return { stop() {} };
+        const when = (at === undefined ? ctx.currentTime + 0.04 : at);
+        return SE.sfx.scheduleAll(ctx, dest, project, when);
+      },
       stop() {
         nodes.forEach(n => { try { n.disconnect(); } catch (e) { /* ignore */ } });
         taps.forEach(s => { try { s.getTracks().forEach(t => t.stop()); } catch (e) { /* ignore */ } });
@@ -284,6 +356,6 @@
 
   SE.audio = {
     audioContext, encodeWav, decodeFile, extractRangeToWav, computePeaks,
-    BgmController, createExportMix,
+    BgmController, createExportMix, voiceApply,
   };
 })(window);

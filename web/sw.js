@@ -9,7 +9,7 @@
    ============================================================ */
 'use strict';
 
-const CACHE_NAME = 'xynx-studio-shell-v4';
+const CACHE_NAME = 'xynx-studio-shell-v5';
 const SHELL = [
   './',
   './index.html',
@@ -17,6 +17,7 @@ const SHELL = [
   './css/style.css',
   './js/icons.js',
   './js/state.js',
+  './js/sfx.js',
   './js/storage.js',
   './js/history.js',
   './js/audio.js',

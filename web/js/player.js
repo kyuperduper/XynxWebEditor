@@ -4,6 +4,8 @@
      · 마스터 클록: requestAnimationFrame + performance.now (사진 클립도 자연스럽게)
      · 활성 클립의 <video> 는 playbackRate(클립 속도)·currentTime 으로 동기화
      · 전환 구간에서는 두 클립을 동시에 재생하고 소리를 크로스페이드
+     · 페이드 인/아웃 · 음성 프리셋 · 노이즈 감소 · 효과음 재생
+     · 프리즈 프레임(정지 클립) · PIP 영상 오버레이 동기화
    ============================================================ */
 (function (global) {
   'use strict';
@@ -13,15 +15,27 @@
 
   function clamp(v, lo, hi) { return Math.min(hi, Math.max(lo, v)); }
 
+  /* 페이드 인/아웃 계수 (로컬 시간 기준) */
+  function fadeFactor(clip, local) {
+    if (!clip) return 1;
+    const dur = S.clipDuration(clip);
+    let g = 1;
+    if (clip.fadeIn > 0) g = Math.min(g, clamp(local / clip.fadeIn, 0, 1));
+    if (clip.fadeOut > 0) g = Math.min(g, clamp((dur - local) / clip.fadeOut, 0, 1));
+    return g;
+  }
+
   class Player {
     constructor(getProject, getSource, onChange) {
       this.getProject = getProject;
       this.getSource = getSource || function () { return null; };
+      this.getPipSource = getSource;
       this.onChange = onChange || function () {};
       this.t = 0;
       this.playing = false;
       this.loop = false;
       this.bgm = null;
+      this.sfx = null;
       this._raf = null;
       this._last = 0;
       this._bound = new WeakSet();
@@ -29,6 +43,8 @@
     }
 
     setBgm(ctrl) { this.bgm = ctrl || null; }
+    setSfx(ctrl) { this.sfx = ctrl || null; }
+    setPipSource(fn) { this.getPipSource = fn || this.getSource; }
 
     duration() { return S.duration(this.getProject()); }
     currentTime() { return this.t; }
@@ -36,7 +52,6 @@
 
     _project() { return this.getProject(); }
 
-    /* 결과 타임라인 시각 t 에 해당하는 클립/원본 시각 */
     map(t) { return S.mapOutputTime(this.getProject(), t); }
 
     /* ---------- 이동 ---------- */
@@ -71,6 +86,7 @@
       this._stopLoop();
       this.sync(true);
       if (this.bgm) this.bgm.pause();
+      if (this.sfx) this.sfx.stopAll();
       this.onChange(this.t);
     }
 
@@ -84,20 +100,21 @@
       ['seeked', 'loadeddata', 'canplay', 'pause'].forEach(ev => el.addEventListener(ev, redraw));
     }
 
-    /* 클립별 소리 크기: 마스터 × 클립 볼륨 (전환 중이면 크로스페이드) */
+    /* 클립별 소리 크기: 마스터 × 클립 볼륨 × 페이드 (전환 중이면 크로스페이드) */
     gains(map) {
       const p = this._project();
       const master = p.audio.muted ? 0 : clamp(p.audio.volume, 0, 1);
       const out = new Map();
       if (!map || !map.clip) return out;
+      const fadeA = fadeFactor(map.clip, map.local);
       const baseA = map.clip.muted ? 0 : clamp(map.clip.volume, 0, 1);
       if (map.transition && map.transition.type !== 'none') {
         const pr = clamp(map.transition.progress, 0, 1);
-        out.set(map.clip.mediaId, master * baseA * (1 - pr));
+        out.set(map.clip.mediaId, master * baseA * (1 - pr) * fadeA);
         const nb = map.transition.nextClip;
-        out.set(nb.mediaId, master * (nb.muted ? 0 : clamp(nb.volume, 0, 1)) * pr);
+        out.set(nb.mediaId, master * (nb.muted ? 0 : clamp(nb.volume, 0, 1)) * pr * fadeFactor(nb, map.transition.nextLocal));
       } else {
-        out.set(map.clip.mediaId, master * baseA);
+        out.set(map.clip.mediaId, master * baseA * fadeA);
       }
       return out;
     }
@@ -109,33 +126,37 @@
       const playing = this.playing;
       const gains = this.gains(map);
 
-      /* 이번 프레임에 쓰는 요소 */
       const used = new Set();
-      if (map.clip && map.clip.kind === 'video') {
+      let freezeEl = null;
+      if (map.clip && map.clip.mediaId) {
         const el = this.getSource(map.clip);
-        if (el) used.add(el);
+        if (el && map.clip.kind !== 'image') used.add(el);
+        if (el && map.clip.kind === 'freeze') freezeEl = el;
       }
       let nextEl = null;
-      if (map.transition && map.transition.type !== 'none' && map.transition.nextClip.kind === 'video') {
+      if (map.transition && map.transition.type !== 'none' && map.transition.nextClip.mediaId
+        && map.transition.nextClip.kind !== 'image') {
         nextEl = this.getSource(map.transition.nextClip);
         if (nextEl) used.add(nextEl);
       }
 
       /* 활성 클립 */
-      if (map.clip && map.clip.kind === 'video') {
+      if (map.clip && map.clip.mediaId && map.clip.kind !== 'image') {
         const el = this.getSource(map.clip);
         const g = gains.has(map.clip.mediaId) ? gains.get(map.clip.mediaId) : 0;
-        this._apply(el, map.clip, map.srcTime, playing, g, scrubbing);
+        if (map.clip.kind === 'freeze') this._applyFreeze(el, map.clip, g);
+        else this._apply(el, map.clip, map.srcTime, playing, g, scrubbing);
       }
       /* 들어오는 클립 (전환) */
       if (nextEl && map.transition) {
         const nc = map.transition.nextClip;
         const g = gains.has(nc.mediaId) ? gains.get(nc.mediaId) : 0;
-        this._apply(nextEl, nc, map.transition.nextSrcTime, playing, g, scrubbing);
+        if (nc.kind === 'freeze') this._applyFreeze(nextEl, nc, g);
+        else this._apply(nextEl, nc, map.transition.nextSrcTime, playing, g, scrubbing);
       }
       /* 안 쓰는 요소는 멈춘다 */
       for (const clip of p.clips || []) {
-        if (clip.kind !== 'video') continue;
+        if (clip.kind === 'image') continue;
         const el = this.getSource(clip);
         if (!el || used.has(el)) continue;
         try {
@@ -144,12 +165,46 @@
           if (!el.paused) el.pause();
         } catch (e) { /* ignore */ }
       }
+      void freezeEl;
+
+      /* PIP 영상 오버레이 */
+      const pips = S.activePips ? S.activePips(p, this.t) : [];
+      for (const pip of pips) {
+        if (pip.kind !== 'video') continue;
+        const el = this.getPipSource(pip);
+        if (!el) continue;
+        this._bind(el);
+        el.volume = 0;
+        el.muted = true;
+        el.playbackRate = 1;
+        const at = clamp(this.t - pip.start, 0, Math.max(0, (el.duration || pip.duration) - 0.05));
+        if (Math.abs((el.currentTime || 0) - at) > (playing ? 0.22 : 0.05)) {
+          try { el.currentTime = at; } catch (e) { /* ignore */ }
+        }
+        if (playing) {
+          if (el.paused) { const pr = el.play(); if (pr && pr.catch) pr.catch(() => {}); }
+        } else if (!el.paused) el.pause();
+      }
 
       if (this.bgm) {
         this.bgm.apply(p);
         this.bgm.syncTo(this.t, playing);
       }
+      if (this.sfx) this.sfx.sync(p, this.t, playing);
       return map;
+    }
+
+    /* 프리즈 프레임: 원본의 한 프레임에 멈춘다 */
+    _applyFreeze(el, clip, gain) {
+      if (!el) return;
+      this._bind(el);
+      el.volume = clamp(gain, 0, 1);
+      el.muted = clamp(gain, 0, 1) <= 0.001;
+      const at = clamp(clip.freezeAt || clip.start || 0, 0, Math.max(0, (el.duration || clip.sourceDuration || 0) - 0.03));
+      if (Math.abs((el.currentTime || 0) - at) > 0.02) {
+        try { el.currentTime = at; } catch (e) { /* ignore */ }
+      }
+      if (!el.paused) el.pause();
     }
 
     _apply(el, clip, srcTime, playing, gain, scrubbing) {
@@ -162,6 +217,10 @@
       const g = clamp(gain, 0, 1);
       el.volume = g;
       el.muted = g <= 0.001;
+      /* 음성 변조 · 노이즈 감소 (WebAudio 필터) */
+      if ((clip.voice && clip.voice !== 'none') || clip.denoise) {
+        try { SE.audio.voiceApply(el, clip.voice, clip.denoise); } catch (e) { /* ignore */ }
+      }
       if (!Number.isFinite(el.duration) && el.readyState < 1) return;
       const at = clamp(srcTime, 0, Math.max(0, (el.duration || clip.sourceDuration || srcTime) - 0.02));
       const drift = Math.abs((el.currentTime || 0) - at);
@@ -210,6 +269,7 @@
           this._raf = null;
           this.sync(true);
           if (this.bgm) this.bgm.pause();
+          if (this.sfx) this.sfx.stopAll();
           this.onChange(this.t);
           return;
         }
@@ -221,4 +281,5 @@
   }
 
   SE.Player = Player;
+  SE.playerFade = fadeFactor;
 })(window);

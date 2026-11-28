@@ -102,7 +102,10 @@
       <span class="dock-title">타임라인</span>
       <span class="dock-total" id="dockTotal">00:00.0</span>
       <span class="spacer"></span>
-      <span class="zoom-wrap" title="타임라인 줌">
+      <button id="btnSnap" class="snap-btn on" type="button" aria-pressed="true" title="자석 스냅 켜짐 — 눌러서 끄기">
+        <svg class="ico" width="13" height="13" aria-hidden="true" focusable="false"><use href="#i-magnet"/></svg><span>자석</span>
+      </button>
+      <span class="zoom-wrap" title="타임라인 줌 (Ctrl+휠 · 두 손가락)">
         <span class="zoom-ico">
           <svg class="ico" width="13" height="13" aria-hidden="true" focusable="false"><use href="#i-zoom-in"/></svg>
         </span>
@@ -118,22 +121,31 @@
         <div class="head ruler-head">
           <svg class="ico" width="13" height="13" aria-hidden="true" focusable="false"><use href="#i-ruler"/></svg>
         </div>
-        <div class="head" title="영상/사진 트랙">
+        <div class="head head-video" title="영상/사진 트랙">
           <svg class="ico" width="14" height="14" aria-hidden="true" focusable="false"><use href="#i-film"/></svg>
         </div>
-        <div class="head" title="자막 트랙">
+        <div class="head head-pip" title="PIP 오버레이 트랙">
+          <svg class="ico" width="13" height="13" aria-hidden="true" focusable="false"><use href="#i-pip"/></svg>
+        </div>
+        <div class="head head-subs" title="자막 트랙">
           <svg class="ico" width="13" height="13" aria-hidden="true" focusable="false"><use href="#i-captions"/></svg>
         </div>
-        <div class="head" title="오디오/BGM 트랙">
+        <div class="head head-audio" title="오디오/BGM 트랙">
           <svg class="ico" width="13" height="13" aria-hidden="true" focusable="false"><use href="#i-music"/></svg>
+        </div>
+        <div class="head head-sfx" title="효과음 트랙">
+          <svg class="ico" width="13" height="13" aria-hidden="true" focusable="false"><use href="#i-sparkle"/></svg>
         </div>
       </div>
       <div class="tl-scroll" id="tlScroll">
         <div class="tl-content" id="tlContent">
           <div class="tl-ruler" id="tlRuler"></div>
           <div class="tl-lane lane-video" id="laneVideo" data-lane="video"></div>
+          <div class="tl-lane lane-pip" id="lanePip" data-lane="pip"></div>
           <div class="tl-lane lane-subs" id="laneSubs" data-lane="subs"></div>
           <div class="tl-lane lane-audio" id="laneAudio" data-lane="audio"></div>
+          <div class="tl-lane lane-sfx" id="laneSfx" data-lane="sfx"></div>
+          <div class="tl-snapline" id="snapLine" hidden></div>
           <div class="tl-playhead" id="playhead"><span></span></div>
         </div>
       </div>
@@ -231,11 +243,13 @@
 <div class="toast-wrap" id="toastWrap"></div>
 
 <input type="file" id="fileMedia" accept="video/*,image/*,.mp4,.mov,.webm,.mkv,.m4v,.png,.jpg,.jpeg,.webp" multiple hidden>
+<input type="file" id="filePip" accept="image/*,video/*,.png,.jpg,.jpeg,.webp,.mp4,.mov,.webm" hidden>
 <input type="file" id="fileBgm" accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg,.flac" hidden>
 <input type="file" id="fileProject" accept="application/json,.json" hidden>
 
 <script src="js/icons.js"></script>
 <script src="js/state.js"></script>
+<script src="js/sfx.js"></script>
 <script src="js/storage.js"></script>
 <script src="js/history.js"></script>
 <script src="js/audio.js"></script>

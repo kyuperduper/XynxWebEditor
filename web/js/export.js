@@ -221,15 +221,18 @@
 
   /* ---------- FFmpeg 렌더 (멀티 클립) ---------- */
   /* files: [{file, name}] (클립 순서) · bgmFile · onProgress(p, info) */
-  async function renderLocal({ files, project, onProgress, signal, bgmFile }) {
+  async function renderLocal({ files, project, onProgress, signal, bgmFile, pipFiles }) {
     const list = (files || []).filter(Boolean);
     if (!list.length) throw new Error('내보낼 클립의 미디어가 없습니다.');
     if (list.some(f => !f.file)) throw new Error('일부 클립의 원본 파일이 없습니다. 미디어를 다시 추가해 주세요.');
+    const pips = (pipFiles || []).filter(p => p && p.file);
 
     const base = engineBase();
     const started = (global.performance ? performance.now() : Date.now());
     lastUpload = { files: 0, cached: 0, bytes: 0, parts: 0, ms: 0 };
-    const totalBytes = list.reduce((n, f) => n + (f.file.size || 0), 0) + (bgmFile ? bgmFile.size || 0 : 0);
+    const totalBytes = list.reduce((n, f) => n + (f.file.size || 0), 0)
+      + pips.reduce((n, p) => n + (p.file.size || 0), 0)
+      + (bgmFile ? bgmFile.size || 0 : 0);
     const ctx = {
       bytes: 0, cached: 0, cachedBytes: 0, parts: 0, totalBytes,
       onBytes(c) {
@@ -250,16 +253,20 @@
         const id = await uploadFile(base, f.file, ctx);
         if (f.mediaId) media[f.mediaId] = id;
       }
+      for (const p of pips) {
+        const id = await uploadFile(base, p.file, ctx);
+        if (p.mediaId) media[p.mediaId] = id;
+      }
       if (bgmFile) bgmId = await uploadFile(base, bgmFile, ctx);
     } catch (err) {
       if (err && (err.code === 404 || err.message === 'no-upload-api')) {
-        return renderLocalMultipart({ files, project, onProgress, signal, bgmFile, base });
+        return renderLocalMultipart({ files, project, onProgress, signal, bgmFile, base, pipFiles: pips });
       }
       throw err;
     }
 
     lastUpload = {
-      files: list.length + (bgmFile ? 1 : 0),
+      files: list.length + pips.length + (bgmFile ? 1 : 0),
       cached: ctx.cached,
       bytes: ctx.bytes,
       parts: ctx.parts,
@@ -311,12 +318,13 @@
   }
 
   /* 업로드 API 가 없는 예전 엔진: 파일을 통째로 multipart 로 보낸다 */
-  async function renderLocalMultipart({ files, project, onProgress, signal, bgmFile, base }) {
+  async function renderLocalMultipart({ files, project, onProgress, signal, bgmFile, base, pipFiles }) {
     const form = new FormData();
     form.append('project', JSON.stringify(S.toJSON(project)));
     form.append('name', baseName(project));
     form.append('clipCount', String(files.length));
     files.forEach((f, i) => form.append(`clip_${i}`, f.file, f.file.name || `clip_${i}.mp4`));
+    (pipFiles || []).forEach((p, i) => form.append(`pip_${i}`, p.file, p.file.name || `pip_${i}.png`));
     if (bgmFile) form.append('bgm', bgmFile, bgmFile.name || 'bgm.mp3');
 
     onProgress && onProgress(0.05, { phase: 'upload' });
@@ -426,11 +434,17 @@
       const item = SE.library.get(clip.mediaId);
       return item ? (clip.kind === 'image' ? item.image : item.video) : null;
     };
+    const getPipSource = (pip) => {
+      const item = SE.library.get(pip.mediaId);
+      if (!item) return null;
+      return pip.kind === 'video' ? item.video : item.image;
+    };
+    let sfxHandle = null;
 
     const draw = () => {
       if (stopped) return;
       const t = player.currentTime();
-      SE.render.drawFrame(ctx, project, t, { getSource });
+      SE.render.drawFrame(ctx, project, t, { getSource, getPipSource });
       if (mix) {
         const gains = player.gains(player.map(t));
         for (const clip of project.clips || []) mix.setClipGain(clip.mediaId, gains.get(clip.mediaId) || 0);
@@ -454,8 +468,9 @@
 
     player.pause();
     player.seek(0);
-    SE.render.drawFrame(ctx, project, 0, { getSource });
+    SE.render.drawFrame(ctx, project, 0, { getSource, getPipSource });
     rec.start(250);
+    if (mix && project.sfx && project.sfx.length) sfxHandle = mix.scheduleSfx(project);
     player.play();
     draw();
 
@@ -471,6 +486,7 @@
       stopped = true;
       cancelAnimationFrame(raf);
       if (signal) signal.removeEventListener('abort', onAbort);
+      if (sfxHandle) { try { sfxHandle.stop(); } catch (e) { /* ignore */ } }
       stream.getTracks().forEach(t => t.stop());
       if (mix) { try { mix.stop(); } catch (e) { /* ignore */ } }
     }

@@ -356,6 +356,91 @@ def _normalize_filter(raw) -> dict:
     }
 
 
+VISUAL_EFFECTS = ("none", "vignette", "blur", "glitch", "grain", "shake", "retro", "mirror")
+VOICE_PRESETS = ("none", "high", "low", "robot")
+SUB_ANIMS = ("none", "fade", "pop", "slideUp", "typewriter")
+SFX_KINDS = ("whoosh", "pop", "click", "dingdong", "boing", "dun",
+             "glitch", "sparkle", "ring", "thud", "swish", "notify")
+CHROMA_DEFAULT = {"enabled": False, "color": "#00FF00", "similarity": 0.32, "blend": 0.12}
+
+
+def _normalize_visual(raw) -> dict:
+    v = raw if isinstance(raw, dict) else {}
+    effect = str(v.get("effect") or "none").lower()
+    if effect not in VISUAL_EFFECTS:
+        effect = "none"
+    return {"effect": effect, "intensity": round(_num(v.get("intensity"), 1.0, 0.0, 2.0), 2)}
+
+
+def _normalize_chroma(raw) -> dict:
+    c = raw if isinstance(raw, dict) else {}
+    return {
+        "enabled": bool(c.get("enabled")),
+        "color": _hex_color(c.get("color"), CHROMA_DEFAULT["color"]),
+        "similarity": round(_num(c.get("similarity"), CHROMA_DEFAULT["similarity"], 0.01, 1.0), 3),
+        "blend": round(_num(c.get("blend"), CHROMA_DEFAULT["blend"], 0.0, 1.0), 3),
+    }
+
+
+def _normalize_keyframes(raw, dur: float) -> list[dict]:
+    if not isinstance(raw, list):
+        return []
+    limit = max(0.1, dur)
+    out = []
+    for k in raw[:24]:
+        if not isinstance(k, dict):
+            continue
+        out.append({
+            "t": round(_num(k.get("t"), 0.0, 0.0, limit), 3),
+            "x": round(_num(k.get("x"), 0.0, -1.0, 1.0), 3),
+            "y": round(_num(k.get("y"), 0.0, -1.0, 1.0), 3),
+            "scale": round(_num(k.get("scale"), 1.0, 1.0, 4.0), 3),
+            "opacity": round(_num(k.get("opacity"), 1.0, 0.0, 1.0), 3),
+        })
+    out.sort(key=lambda k: k["t"])
+    return out
+
+
+def keyframe_at(list_: list[dict], t: float) -> dict | None:
+    """웹 state.keyframeAt 과 같은 선형 보간"""
+    if not list_:
+        return None
+    if t <= list_[0]["t"]:
+        return dict(list_[0])
+    last = list_[-1]
+    if t >= last["t"]:
+        return dict(last)
+    for i in range(1, len(list_)):
+        a, b = list_[i - 1], list_[i]
+        if t <= b["t"]:
+            u = (t - a["t"]) / max(1e-6, b["t"] - a["t"])
+            return {
+                "t": t,
+                "x": a["x"] + (b["x"] - a["x"]) * u,
+                "y": a["y"] + (b["y"] - a["y"]) * u,
+                "scale": a["scale"] + (b["scale"] - a["scale"]) * u,
+                "opacity": a["opacity"] + (b["opacity"] - a["opacity"]) * u,
+            }
+    return dict(last)
+
+
+def _piecewise_expr(points: list[tuple[float, float]], var: str = "t") -> str:
+    """[(t0,v0),(t1,v1)...] → ffmpeg 식 (선형 보간, t 는 초)"""
+    if not points:
+        return "0"
+    pts = sorted(points)
+    if len(pts) == 1:
+        return f"{pts[0][1]:.4f}"
+    expr = f"{pts[-1][1]:.4f}"
+    for i in range(len(pts) - 2, -1, -1):
+        t0, v0 = pts[i]
+        t1, v1 = pts[i + 1]
+        span = max(1e-4, t1 - t0)
+        seg = f"({v0:.4f}+({v1 - v0:.4f})*({var}-{t0:.4f})/{span:.4f})"
+        expr = f"if(lt({var},{t1:.4f}),{seg},{expr})"
+    return expr
+
+
 def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dict:
     """project.json + 미디어 메타 → 렌더에 필요한 정규화 구조."""
     if not isinstance(project, dict):
@@ -409,6 +494,8 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
                 continue
             meta = metas[i] if i < len(metas) else {}
             kind = "image" if str(raw.get("kind") or meta.get("kind")) == "image" else "video"
+            if str(raw.get("kind")) == "freeze":
+                kind = "freeze"
             src_dur = _num(meta.get("duration"), _num(raw.get("sourceDuration"), 0.0), 0.0)
             start = _num(raw.get("start"), 0.0, 0.0)
             end = _num(raw.get("end"), src_dur if kind == "video" else 3.0, 0.0)
@@ -435,6 +522,16 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
                 "pan_y": _num(crop.get("panY"), 0.0, -1.0, 1.0),
                 "filter": _normalize_filter(raw.get("filter")),
                 "transition_raw": raw.get("transition"),
+                "visual": _normalize_visual(raw.get("visual")),
+                "chroma": _normalize_chroma(raw.get("chroma")),
+                "fade_in": _num(raw.get("fadeIn"), 0.0, 0.0, 5.0),
+                "fade_out": _num(raw.get("fadeOut"), 0.0, 0.0, 5.0),
+                "voice": str(raw.get("voice") or "none").lower(),
+                "denoise": bool(raw.get("denoise")),
+                "reverse": bool(raw.get("reverse")),
+                "freeze_at": _num(raw.get("freezeAt"), start, 0.0),
+                "opacity": _num(raw.get("opacity"), 1.0, 0.0, 1.0),
+                "keyframes": _normalize_keyframes(raw.get("keyframes"), 1.0),
             })
 
     if not clips:
@@ -445,6 +542,23 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
         c["volume"] = round(c["volume"] * master_volume, 4)
         if not c["has_audio"]:
             c["volume"] = 0.0
+        if c["kind"] in ("image", "freeze"):
+            c["duration"] = round(max(0.05, c["duration"]), 4)
+        c.setdefault("visual", _normalize_visual(None))
+        c.setdefault("chroma", _normalize_chroma(None))
+        c.setdefault("fade_in", 0.0)
+        c.setdefault("fade_out", 0.0)
+        c.setdefault("voice", "none")
+        if c["voice"] not in VOICE_PRESETS:
+            c["voice"] = "none"
+        c.setdefault("denoise", False)
+        c.setdefault("reverse", False)
+        c.setdefault("freeze_at", c["start"])
+        c.setdefault("opacity", 1.0)
+        c.setdefault("keyframes", [])
+        c["keyframes"] = _normalize_keyframes(c["keyframes"], c["duration"])
+        if c["kind"] == "freeze":
+            c["speed"] = 1.0
 
     for i, c in enumerate(clips):
         c["transition"] = _normalize_transition(
@@ -500,6 +614,47 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
             "background": bg,
             "bgColor": _hex_color(s.get("bgColor"), "#000000"),
             "bgOpacity": _num(s.get("bgOpacity"), 0.55, 0.0, 1.0),
+            "anim": str(s.get("anim") or "none").lower() if str(s.get("anim") or "none").lower() in SUB_ANIMS else "none",
+        })
+
+    total = timeline_duration({"clips": clips})
+
+    pips: list[dict] = []
+    for idx, p in enumerate(project.get("pips") or []):
+        if not isinstance(p, dict):
+            continue
+        mid = str(p.get("mediaId") or "")
+        if not mid:
+            continue
+        dur = _num(p.get("duration"), 3.0, 0.3, 60.0)
+        pips.append({
+            "id": str(p.get("id") or f"pip{idx + 1}"),
+            "mediaId": mid,
+            "kind": "video" if str(p.get("kind")) == "video" else "image",
+            "start": round(_num(p.get("start"), 0.0, 0.0, max(0.0, total)), 3),
+            "duration": round(dur, 3),
+            "x": _num(p.get("x"), 0.72, -0.5, 1.5),
+            "y": _num(p.get("y"), 0.28, -0.5, 1.5),
+            "scale": _num(p.get("scale"), 0.3, 0.05, 1.5),
+            "opacity": _num(p.get("opacity"), 1.0, 0.0, 1.0),
+            "chroma": _normalize_chroma(p.get("chroma")),
+            "keyframes": _normalize_keyframes(p.get("keyframes"), dur),
+        })
+
+    sfx: list[dict] = []
+    for idx, b in enumerate(project.get("sfx") or []):
+        if not isinstance(b, dict):
+            continue
+        kind = str(b.get("kind") or "pop").lower()
+        if kind not in SFX_KINDS:
+            kind = "pop"
+        dur = _num(b.get("duration"), 0.5, 0.05, 4.0)
+        sfx.append({
+            "id": str(b.get("id") or f"sfx{idx + 1}"),
+            "kind": kind,
+            "start": round(max(0.0, _num(b.get("start"), 0.0)), 3),
+            "duration": round(dur, 3),
+            "volume": _num(b.get("volume"), 0.8, 0.0, 1.0),
         })
 
     return {
@@ -509,6 +664,9 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
         "audio": {"volume": master_volume, "muted": bool(audio.get("muted"))},
         "bgm": bgm,
         "subtitles": subs,
+        "pips": pips,
+        "sfx": sfx,
+        "total": total,
     }
 
 
@@ -654,7 +812,14 @@ def _ass_escape(text: str) -> str:
 
 
 def build_ass(subtitles: list[dict], ow: int, oh: int, font_family: str) -> str:
-    """자유 좌표 자막을 ASS 로. PlayRes = 출력 해상도, \\an5\\pos(x,y) 로 중심을 맞춘다."""
+    """자유 좌표 자막을 ASS 로. PlayRes = 출력 해상도, \\an5\\pos(x,y) 로 중심을 맞춘다.
+
+    애니메이션은 web/render-core.js 의 subtitleAnim 과 같은 곡선을 쓴다.
+      fade       → \\fad(300,240)
+      pop        → 66% → 108% → 100% 스케일 + \\fad(100,0)
+      slideUp    → 아래 5.5% 높이에서 올라오며 \\fad(240,200)
+      typewriter → 글자 수만큼 Dialogue 를 나눠 한 자씩 나타낸다
+    """
     scale = design_scale(ow, oh)
     head = [
         "[Script Info]",
@@ -689,10 +854,42 @@ def build_ass(subtitles: list[dict], ow: int, oh: int, font_family: str) -> str:
         )
         px = max(0, min(ow, round(sub["x"] * ow)))
         py = max(0, min(oh, round(sub["y"] * oh)))
-        events.append(
-            f"Dialogue: 0,{_ass_time(sub['start'])},{_ass_time(sub['end'])},{style},,0,0,0,,"
-            f"{{\\an5\\pos({px},{py})}}{_ass_escape(sub['text'])}"
-        )
+        anim = sub.get("anim") or "none"
+        st, en = sub["start"], sub["end"]
+        text = _ass_escape(sub["text"])
+
+        def ev(start: float, end: float, body: str, tags: str) -> str:
+            return (f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},{style},,0,0,0,,"
+                    f"{{{tags}}}{body}")
+
+        base = f"\\an5\\pos({px},{py})"
+        if anim == "fade":
+            events.append(ev(st, en, text, base + "\\fad(300,240)"))
+        elif anim == "pop":
+            tags = (base + "\\fad(100,0)\\fscx66\\fscy66"
+                    "\\t(0,180,\\fscx108\\fscy108)\\t(180,320,\\fscx100\\fscy100)")
+            events.append(ev(st, en, text, tags))
+        elif anim == "slideUp":
+            dy = round(oh * 0.055)
+            tags = base + f"\\move({px},{py + dy},{px},{py},0,300)\\fad(240,200)"
+            events.append(ev(st, en, text, tags))
+        elif anim == "typewriter":
+            plain = sub["text"]
+            chars = list(plain)
+            per = max(0.012, min(0.055, ((en - st) * 0.55) / max(1, len(chars))))
+            t = st
+            k = 1
+            while t < en - 0.01:
+                shown = "".join(chars[:min(len(chars), k)])
+                nxt = min(en, t + per)
+                body = _ass_escape(shown + ("▌" if k < len(chars) else ""))
+                events.append(ev(t, nxt, body, base))
+                t = nxt
+                k += 1
+                if k > len(chars) + 1:
+                    break
+        else:
+            events.append(ev(st, en, text, base))
 
     tail = ["", "[Events]",
             "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
@@ -729,86 +926,351 @@ def _transition_groups(clips: list[dict]) -> list[list[int]]:
     return groups
 
 
-def _clip_video_filter(clip: dict, ow: int, oh: int, fps: float) -> str:
+def _alpha_expr(clip: dict) -> str:
+    """클립 불투명도 식 (T = 로컬 초). 키프레임 opacity 가 있으면 보간식."""
+    kfs = clip.get("keyframes") or []
+    base = clip.get("opacity", 1.0)
+    if not kfs:
+        return f"{base:.4f}"
+    pts = [(0.0, _num(kfs[0].get("opacity"), 1.0) * base)]
+    pts += [(k["t"], _num(k.get("opacity"), 1.0) * base) for k in kfs]
+    pts.append((clip["duration"], _num(kfs[-1].get("opacity"), 1.0) * base))
+    return _piecewise_expr(pts, "T")
+
+
+def _motion_exprs(clip: dict) -> tuple[str, str, str]:
+    """키프레임 → (zoom, panx, pany) ffmpeg 식 (변수 t)"""
+    kfs = clip.get("keyframes") or []
+    zs = [(0.0, kfs[0]["scale"])] + [(k["t"], k["scale"]) for k in kfs] + [(clip["duration"], kfs[-1]["scale"])]
+    xs = [(0.0, kfs[0]["x"])] + [(k["t"], k["x"]) for k in kfs] + [(clip["duration"], kfs[-1]["x"])]
+    ys = [(0.0, kfs[0]["y"])] + [(k["t"], k["y"]) for k in kfs] + [(clip["duration"], kfs[-1]["y"])]
+    return _piecewise_expr(zs, "t"), _piecewise_expr(xs, "t"), _piecewise_expr(ys, "t")
+
+
+def _geometry_filters(clip: dict, ow: int, oh: int) -> list[str]:
+    """cover 크롭 + 줌/팬 (키프레임이 있으면 시간에 따라 변한다)."""
+    kfs = clip.get("keyframes") or []
+    if not kfs:
+        crop = compute_crop(clip["width"], clip["height"], ow, oh,
+                            clip["zoom"], clip["pan_x"], clip["pan_y"])
+        return [
+            f"scale={crop['dw']}:{crop['dh']}:flags=lanczos",
+            "setsar=1",
+            f"crop={ow}:{oh}:{crop['cx']}:{crop['cy']}",
+        ]
+    zexpr, px, py = _motion_exprs(clip)
+    return [
+        f"scale={ow}:{oh}:force_original_aspect_ratio=increase:flags=lanczos",
+        f"crop={ow}:{oh}",
+        f"scale=w='{ow}*({zexpr})':h='{oh}*({zexpr})':eval=frame:flags=bicubic",
+        "setsar=1",
+        f"crop={ow}:{oh}:x='clip((in_w-{ow})/2-({px})*(in_w-{ow})/2,0,in_w-{ow})'"
+        f":y='clip((in_h-{oh})/2-({py})*(in_h-{oh})/2,0,in_h-{oh})'",
+    ]
+
+
+def _visual_filters(clip: dict, ow: int, oh: int) -> list[str]:
+    v = clip.get("visual") or {"effect": "none", "intensity": 1.0}
+    effect = v.get("effect") or "none"
+    k = _num(v.get("intensity"), 1.0, 0.0, 2.0)
+    if effect == "none" or k <= 0.001:
+        return []
+    if effect == "vignette":
+        return [f"vignette=angle=PI/{max(3.2, 6.0 - 1.4 * k):.2f}"]
+    if effect == "blur":
+        return [f"gblur=sigma={max(0.5, 7.0 * k):.2f}"]
+    if effect == "grain":
+        return [f"noise=alls={int(max(2, round(20 * k)))}:allf=t+u"]
+    if effect == "glitch":
+        d = int(max(2, round(7 * k)))
+        return [f"rgbashift=rh={-d}:bh={d}", "noise=alls=8:allf=t"]
+    if effect == "shake":
+        d = int(max(4, round(10 * k)))
+        w = max(16, (ow // 2) * 2 - 2 * d)
+        h = max(16, (oh // 2) * 2 - 2 * d)
+        return [
+            f"crop={w}:{h}:x='{d}+{max(1, d // 2)}*sin(t*23)':y='{d}+{max(1, d // 2)}*cos(t*19)'",
+            f"scale={ow}:{oh}:flags=bicubic",
+        ]
+    if effect == "retro":
+        return [
+            "colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131",
+            "eq=contrast=1.08:saturation=0.9",
+            "vignette=angle=PI/4.4",
+            "noise=alls=6:allf=t",
+        ]
+    return []
+
+
+def _clip_video_stage(clip: dict, ow: int, oh: int, fps: float, pfx: str,
+                      add_black, src_label: str) -> tuple[list[str], str]:
+    """클립 하나의 비디오 체인 → (필터 문장들, 출력 라벨)
+
+    트림/역재생/배속 → fps → 크롭·줌·팬(키프레임) → 색감 → 비주얼 이펙트
+    → 거울(좌우) → 크로마키 → 불투명도(검정과 합성)
+    """
+    stmts: list[str] = []
+    parts: list[str] = []
+    cur = src_label
+
+    def flush(suffix: str) -> None:
+        nonlocal cur, parts
+        if not parts:
+            return
+        nxt = f"{pfx}{suffix}"
+        stmts.append(f"[{cur}]{','.join(parts)}[{nxt}]")
+        cur = nxt
+        parts = []
+
     dur = clip["duration"]
-    f = clip["filter"]
-    crop = compute_crop(clip["width"], clip["height"], ow, oh,
-                        clip["zoom"], clip["pan_x"], clip["pan_y"])
-    vf: list[str] = []
-    if clip["kind"] == "image":
-        vf.append("setpts=PTS-STARTPTS")
+    kind = clip["kind"]
+    if kind == "image":
+        parts.append("setpts=PTS-STARTPTS")
+    elif kind == "freeze":
+        at = clip.get("freeze_at", 0.0)
+        parts.append(f"trim=start={at:.3f}:end={at + 0.12:.3f}")
+        parts.append("setpts=PTS-STARTPTS")
+        parts.append(f"tpad=stop_mode=clone:stop_duration={dur + 0.3:.3f}")
+        parts.append(f"trim=duration={dur:.4f}")
+        parts.append("setpts=PTS-STARTPTS")
     else:
-        vf.append(f"trim=start={clip['start']:.3f}:end={clip['end']:.3f}")
-        vf.append(f"setpts=(PTS-STARTPTS)/{clip['speed']:.4f}")
-    vf.append(f"scale={crop['dw']}:{crop['dh']}:flags=lanczos")
-    vf.append("setsar=1")
-    vf.append(f"crop={ow}:{oh}:{crop['cx']}:{crop['cy']}")
+        parts.append(f"trim=start={clip['start']:.3f}:end={clip['end']:.3f}")
+        parts.append("setpts=PTS-STARTPTS")
+        if clip.get("reverse"):
+            parts.append("reverse")
+        parts.append(f"setpts=(PTS-STARTPTS)/{clip['speed']:.4f}")
+
+    parts.append(f"fps={fps:g}")
+    parts.extend(_geometry_filters(clip, ow, oh))
+
+    f = clip["filter"]
     if abs(f["brightness"]) > 1e-6 or abs(f["contrast"] - 1.0) > 1e-6 or abs(f["saturation"] - 1.0) > 1e-6:
-        vf.append(f"eq=brightness={f['brightness']:.3f}:contrast={f['contrast']:.3f}:saturation={f['saturation']:.3f}")
-    vf.append(f"fps={fps:g}")
-    vf.append(f"trim=duration={dur:.4f}")
-    vf.append("setpts=PTS-STARTPTS")
-    vf.append("format=yuv420p")
-    return ",".join(vf)
+        parts.append(f"eq=brightness={f['brightness']:.3f}:contrast={f['contrast']:.3f}:saturation={f['saturation']:.3f}")
+
+    visual = (clip.get("visual") or {}).get("effect") or "none"
+    parts.extend(_visual_filters(clip, ow, oh))
+
+    if visual == "mirror":
+        flush("m0")
+        half = max(2, ((ow // 2) // 2) * 2)
+        stmts.append(f"[{cur}]crop={half}:{oh}:0:0,split=2[{pfx}mL][{pfx}mR]")
+        stmts.append(f"[{pfx}mR]hflip[{pfx}mRh]")
+        stmts.append(f"[{pfx}mL][{pfx}mRh]hstack=inputs=2[{pfx}m]")
+        cur = f"{pfx}m"
+
+    parts.append(f"trim=duration={dur:.4f}")
+    parts.append("setpts=PTS-STARTPTS")
+
+    chroma = clip.get("chroma") or {}
+    alpha = _alpha_expr(clip)
+    const_alpha = (not clip.get("keyframes")) and clip.get("opacity", 1.0) < 0.999
+
+    if chroma.get("enabled"):
+        color = str(chroma.get("color") or "#00FF00").lstrip("#").upper()
+        parts.append(f"chromakey=color=0x{color}:similarity={chroma['similarity']:.3f}:blend={chroma['blend']:.3f}")
+        parts.append("format=rgba")
+        if const_alpha:
+            parts.append(f"colorchannelmixer=aa={clip.get('opacity', 1.0):.3f}")
+        flush("k")
+        bi = add_black()
+        stmts.append(f"[{bi}:v][{pfx}k]overlay=0:0:shortest=1:format=auto[{pfx}ko]")
+        cur = f"{pfx}ko"
+        if not const_alpha and clip.get("keyframes"):
+            # 키프레임 불투명도는 검정 합성으로 한 번 더 처리
+            flush("ke")
+            bi2 = add_black()
+            expr = alpha.replace("T", "T")
+            stmts.append(f"[{cur}]format=yuv420p[{pfx}kf]")
+            stmts.append(f"[{bi2}:v]format=yuv420p[{pfx}kb]")
+            stmts.append(f"[{pfx}kf][{pfx}kb]blend=all_expr='A*({expr})+B*(1-({expr}))'[{pfx}kfin]")
+            cur = f"{pfx}kfin"
+    else:
+        if const_alpha:
+            parts.append("format=yuv420p")
+            flush("a0")
+            bi = add_black()
+            expr = f"{clip.get('opacity', 1.0):.4f}"
+            stmts.append(f"[{cur}]format=yuv420p[{pfx}af]")
+            stmts.append(f"[{bi}:v]format=yuv420p[{pfx}ab]")
+            stmts.append(f"[{pfx}af][{pfx}ab]blend=all_expr='A*{expr}+B*(1-{expr})'[{pfx}ao]")
+            cur = f"{pfx}ao"
+        elif clip.get("keyframes") and any(k.get("opacity", 1.0) < 0.999 for k in clip["keyframes"]):
+            flush("a0")
+            bi = add_black()
+            stmts.append(f"[{cur}]format=yuv420p[{pfx}af]")
+            stmts.append(f"[{bi}:v]format=yuv420p[{pfx}ab]")
+            stmts.append(f"[{pfx}af][{pfx}ab]blend=all_expr='A*({alpha})+B*(1-({alpha}))'[{pfx}ao]")
+            cur = f"{pfx}ao"
+
+    parts.append("format=yuv420p")
+    flush("v")
+    return stmts, cur
+
+
+def _clip_audio_stage(clip: dict, pfx: str, src_label: str | None) -> tuple[list[str], str | None]:
+    """클립 하나의 오디오 체인. src_label 이 None 이면 무음."""
+    dur = clip["duration"]
+    if src_label is None:
+        return [], None
+
+    parts = [f"atrim=start={clip['start']:.3f}:end={clip['end']:.3f}", "asetpts=PTS-STARTPTS"]
+    if clip.get("reverse"):
+        parts.append("areverse")
+    parts.append(atempo_chain(clip["speed"]))
+    parts.append("aresample=48000")
+    parts.append("aformat=sample_fmts=fltp:channel_layouts=stereo")
+    parts.append(f"volume={clip['volume']:.4f}")
+
+    voice = clip.get("voice") or "none"
+    if voice == "high":
+        parts.append("highpass=f=260")
+        parts.append("equalizer=f=3000:t=q:w=1.0:g=7")
+        parts.append("lowpass=f=12000")
+    elif voice == "low":
+        parts.append("lowshelf=f=150:g=8")
+        parts.append("lowpass=f=2600")
+    elif voice == "robot":
+        parts.append("highpass=f=200")
+        parts.append("lowpass=f=3200")
+        parts.append("tremolo=f=45:d=1")
+    if clip.get("denoise"):
+        parts.append("highpass=f=120")
+        parts.append("afftdn=nr=12")
+    fi = _num(clip.get("fade_in"), 0.0, 0.0, 5.0)
+    fo = _num(clip.get("fade_out"), 0.0, 0.0, 5.0)
+    if fi > 0.02:
+        parts.append(f"afade=t=in:st=0:d={min(fi, dur):.3f}")
+    if fo > 0.02:
+        parts.append(f"afade=t=out:st={max(0.0, dur - fo):.4f}:d={min(fo, dur):.3f}")
+    parts.append(f"atrim=duration={dur:.4f}")
+    parts.append("asetpts=PTS-STARTPTS")
+
+    outp = f"{pfx}a"
+    return [f"[{src_label}]{','.join(parts)}[{outp}]"], outp
+
+
+def _sfx_filter(block: dict, in_label: str, total: float, out_label: str) -> str:
+    delay = int(round(block["start"] * 1000))
+    return (
+        f"[{in_label}:a]atrim=duration={block['duration']:.3f},asetpts=PTS-STARTPTS,"
+        f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+        f"volume={block['volume']:.4f},"
+        + (f"adelay=delays={delay}:all=1," if delay > 0 else "")
+        + f"apad,atrim=duration={total:.4f}[{out_label}]"
+    )
+
+
+def _pip_stage(pip: dict, meta: dict, ow: int, oh: int, fps: float, pfx: str,
+               in_label: str, out_label: str) -> list[str]:
+    """PIP 오버레이: 크기·위치·투명도·크로마키 (키프레임 보간 포함)"""
+    src_w = int(meta.get("width") or 0)
+    src_h = int(meta.get("height") or 0)
+    w = max(8, int(round(ow * pip["scale"])))
+    ratio = (src_h / src_w) if (src_w > 0 and src_h > 0) else (oh / ow)
+    h = max(8, int(round(w * ratio)))
+    dur = pip["duration"]
+
+    kfs = pip.get("keyframes") or []
+    if kfs:
+        zpts = [(0.0, pip["scale"] * kfs[0]["scale"])] + [(k["t"], pip["scale"] * k["scale"]) for k in kfs]
+        w_expr = _piecewise_expr([(t, ow * v) for t, v in zpts], "t")
+        # PIP 키프레임: x·y 는 중심 오프셋(-1~1 → ±화면 절반)
+        xpts = [(0.0, pip["x"])] + [(k["t"], min(1.5, max(-0.5, pip["x"] + k["x"] * 0.5))) for k in kfs]
+        ypts = [(0.0, pip["y"])] + [(k["t"], min(1.5, max(-0.5, pip["y"] + k["y"] * 0.5))) for k in kfs]
+        x_expr = _piecewise_expr([(t, ow * v) for t, v in xpts], "t")
+        y_expr = _piecewise_expr([(t, oh * v) for t, v in ypts], "t")
+        x_expr = f"({x_expr})-w/2"
+        y_expr = f"({y_expr})-h/2"
+        scale_part = (f"scale=w='{w_expr}':h='-2':eval=frame:flags=lanczos")
+    else:
+        x_expr = f"{pip['x'] * ow - w / 2:.1f}"
+        y_expr = f"{pip['y'] * oh - h / 2:.1f}"
+        scale_part = f"scale={w}:{h}:flags=lanczos"
+
+    parts = []
+    if pip["kind"] == "video":
+        parts.append(f"trim=duration={dur:.3f}")
+        parts.append(f"setpts=PTS-STARTPTS+{pip['start']:.3f}/TB")
+    else:
+        parts.append("setpts=PTS-STARTPTS")
+    parts.append(scale_part)
+    parts.append("setsar=1")
+    parts.append("format=rgba")
+    chroma = pip.get("chroma") or {}
+    if chroma.get("enabled"):
+        color = str(chroma.get("color") or "#00FF00").lstrip("#").upper()
+        parts.append(f"chromakey=color=0x{color}:similarity={chroma['similarity']:.3f}:blend={chroma['blend']:.3f}")
+    if pip.get("opacity", 1.0) < 0.999:
+        parts.append(f"colorchannelmixer=aa={pip['opacity']:.3f}")
+
+    start = pip["start"]
+    end = min(pip["start"] + dur, max(0.05, start + dur))
+    enable = f"between(t,{start:.3f},{end:.3f})"
+    return [
+        f"[{in_label}:v]{','.join(parts)}[{pfx}p]",
+        f"[{out_label}][{pfx}p]overlay=x='{x_expr}':y='{y_expr}':enable='{enable}'"
+        f":eof_action=pass:format=auto[{pfx}o]",
+    ]
 
 
 def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | None,
                   font_dir: str | None, bgm_path: str | None = None,
-                  workdir: str | None = None, keep_source_audio: bool = True) -> list[str]:
+                  workdir: str | None = None, keep_source_audio: bool = True,
+                  pip_paths: dict | None = None, sfx_dir: str | None = None) -> list[str]:
     ow = project["output"]["width"]
     oh = project["output"]["height"]
     fps = project["output"]["fps"]
     clips = project["clips"]
     total = timeline_duration(project)
+    pip_paths = pip_paths or {}
 
     inputs: list[str] = []
     parts: list[str] = []
     next_input = 0
-    video_index: list[int] = []
-    audio_index: list[int] = []
-    silence_indexes: list[int | None] = []
 
-    for c in clips:
-        dur = c["duration"]
+    def add_black() -> int:
+        nonlocal next_input
+        inputs.extend(["-f", "lavfi", "-i", f"color=c=black:s={ow}x{oh}:r={fps:g}"])
+        idx = next_input
+        next_input += 1
+        return idx
+
+    video_labels: list[str] = []
+    audio_labels: list[str | None] = []
+
+    for i, c in enumerate(clips):
         if c["kind"] == "image":
-            inputs += ["-loop", "1", "-framerate", f"{fps:g}", "-t", f"{dur + 0.5:.3f}", "-i", c["path"]]
+            inputs += ["-loop", "1", "-framerate", f"{fps:g}", "-t", f"{c['duration'] + 0.6:.3f}", "-i", c["path"]]
         else:
             inputs += ["-i", c["path"]]
-        video_index.append(next_input)
+        vi = next_input
         next_input += 1
 
-    # 클립별 무음 소스 (소리가 없는 클립/사진)
-    for c in clips:
+        pfx = f"c{i}_"
+        st, vlabel = _clip_video_stage(c, ow, oh, fps, pfx, add_black, f"{vi}:v")
+        parts.extend(st)
+        video_labels.append(vlabel)
+
         if c["has_audio"] and keep_source_audio:
-            silence_indexes.append(None)
+            ast, alabel = _clip_audio_stage(c, pfx, f"{vi}:a")
+            parts.extend(ast)
+            audio_labels.append(alabel)
         else:
             inputs += ["-f", "lavfi", "-t", f"{c['duration'] + 0.3:.3f}", "-i",
                        "anullsrc=channel_layout=stereo:sample_rate=48000"]
-            silence_indexes.append(next_input)
+            si = next_input
             next_input += 1
-
-    for i, c in enumerate(clips):
-        vi = video_index[i]
-        parts.append(f"[{vi}:v]{_clip_video_filter(c, ow, oh, fps)}[v{i}]")
-        if silence_indexes[i] is None:
-            parts.append(
-                f"[{vi}:a]atrim=start={c['start']:.3f}:end={c['end']:.3f},asetpts=PTS-STARTPTS,"
-                f"{atempo_chain(c['speed'])},aresample=48000,"
-                f"aformat=sample_fmts=fltp:channel_layouts=stereo,"
-                f"volume={c['volume']:.4f},atrim=duration={c['duration']:.4f},asetpts=PTS-STARTPTS[a{i}]"
-            )
-        else:
-            si = silence_indexes[i]
             parts.append(
                 f"[{si}:a]atrim=duration={c['duration']:.4f},asetpts=PTS-STARTPTS,"
-                f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0[a{i}]"
+                f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0[{pfx}a]"
             )
+            audio_labels.append(f"{pfx}a")
 
     groups = _transition_groups(clips)
     group_v: list[str] = []
     group_a: list[str] = []
     for gi, group in enumerate(groups):
-        cur_v, cur_a = f"v{group[0]}", f"a{group[0]}"
+        cur_v, cur_a = video_labels[group[0]], audio_labels[group[0]] or ""
         acc = clips[group[0]]["duration"]
         for k in range(1, len(group)):
             idx = group[k]
@@ -817,8 +1279,8 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
             xname = XFADE_NAMES.get(tr["type"], "fadeblack")
             offset = max(0.0, acc - td)
             nv, na = f"vx{gi}_{k}", f"ax{gi}_{k}"
-            parts.append(f"[{cur_v}][v{idx}]xfade=transition={xname}:duration={td:.3f}:offset={offset:.3f}[{nv}]")
-            parts.append(f"[{cur_a}][a{idx}]acrossfade=d={td:.3f}:c1=tri:c2=tri[{na}]")
+            parts.append(f"[{cur_v}][{video_labels[idx]}]xfade=transition={xname}:duration={td:.3f}:offset={offset:.3f}[{nv}]")
+            parts.append(f"[{cur_a}][{audio_labels[idx]}]acrossfade=d={td:.3f}:c1=tri:c2=tri[{na}]")
             cur_v, cur_a = nv, na
             acc = acc + clips[idx]["duration"] - td
         group_v.append(cur_v)
@@ -831,7 +1293,25 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
     else:
         vsrc, asrc = group_v[0], group_a[0]
 
-    vf = f"[{vsrc}]"
+    # PIP 오버레이
+    cur_v = vsrc
+    for pi, pip in enumerate(project.get("pips") or []):
+        path = pip_paths.get(pip["mediaId"])
+        if not path or not os.path.isfile(path):
+            continue
+        meta = probe_media(path, ffmpeg, "image" if pip["kind"] == "image" else "video")
+        if pip["kind"] == "image":
+            inputs += ["-loop", "1", "-framerate", f"{fps:g}", "-t", f"{pip['duration'] + 0.6:.3f}", "-i", path]
+        else:
+            inputs += ["-i", path]
+        idx = next_input
+        next_input += 1
+        pfx = f"p{pi}_"
+        st = _pip_stage(pip, meta, ow, oh, fps, pfx, str(idx), cur_v)
+        parts.extend(st)
+        cur_v = f"{pfx}o"
+
+    vf = f"[{cur_v}]"
     if ass_name:
         sub_filter = f"ass={ass_name}"
         if font_dir:
@@ -840,7 +1320,11 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
     vf += "format=yuv420p[vout]"
     parts.append(vf)
 
+    # ---------- 오디오 믹스 ----------
     parts.append(f"[{asrc}]volume=1.0[amain]")
+
+    mix_inputs = ["amain"]
+    mix_parts = []
 
     bgm = project["bgm"]
     if bgm_path and not bgm["muted"] and bgm["volume"] > 0:
@@ -860,10 +1344,29 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
             + (f"adelay=delays={delay_ms}:all=1," if delay_ms > 0 else "")
             + f"apad,atrim=duration={total:.4f}[bgm]"
         )
-        parts.append("[amain][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[amixed]")
-        parts.append("[amixed]alimiter=limit=0.98,aresample=48000[aout]")
-    else:
+        mix_inputs.append("bgm")
+
+    for si, block in enumerate(project.get("sfx") or []):
+        if sfx_dir is None:
+            break
+        try:
+            from sfx import sfx_path  # 같은 폴더의 모듈
+            path = sfx_path(block["kind"], sfx_dir)
+        except Exception:
+            continue
+        inputs += ["-i", path]
+        idx = next_input
+        next_input += 1
+        label = f"sfx{si}"
+        parts.append(_sfx_filter(block, str(idx), total, label))
+        mix_inputs.append(label)
+
+    if len(mix_inputs) == 1:
         parts.append("[amain]alimiter=limit=0.98,aresample=48000[aout]")
+    else:
+        pairs = "".join(f"[{m}]" for m in mix_inputs)
+        parts.append(f"{pairs}amix=inputs={len(mix_inputs)}:duration=first:dropout_transition=0:normalize=0[amixed]")
+        parts.append("[amixed]alimiter=limit=0.98,aresample=48000[aout]")
 
     cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", *inputs,
            "-filter_complex", ";".join(parts),
@@ -925,7 +1428,7 @@ def render(media_paths: list[str], project: dict, out_path: str | None = None,
            ffmpeg: str | None = None, font_family: str | None = None,
            font_dir: str | None = None, font_file: str | None = None,
            progress_cb=None, keep_workdir: bool = False,
-           bgm: str | None = None) -> dict:
+           bgm: str | None = None, pip_paths: dict | None = None) -> dict:
     """클립 파일들(프로젝트 클립 순서) + 프로젝트 → MP4.
 
     media_paths: 클립 순서대로의 파일 경로. v1(segments) 프로젝트는 1개면 된다.
@@ -969,7 +1472,7 @@ def render(media_paths: list[str], project: dict, out_path: str | None = None,
 
         cmd = build_command(ffmpeg, norm, out_path, ass_name, fontsdir_arg,
                             bgm_path=bgm if (bgm and os.path.isfile(bgm)) else None,
-                            workdir=workdir)
+                            workdir=workdir, pip_paths=pip_paths or {}, sfx_dir=workdir)
         started = time.time()
         proc = subprocess.Popen(cmd, cwd=workdir, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, bufsize=1)
@@ -999,6 +1502,8 @@ def render(media_paths: list[str], project: dict, out_path: str | None = None,
             "transitions": sum(1 for c in norm["clips"] if c["transition"]["duration"] > 0),
             "bgm": bool(bgm and os.path.isfile(bgm)),
             "subtitles": len(norm["subtitles"]),
+            "pips": len(norm.get("pips") or []),
+            "sfx": len(norm.get("sfx") or []),
             "font": family,
             "elapsed": round(time.time() - started, 2),
         }
@@ -1014,6 +1519,20 @@ def load_project(path_or_obj) -> dict:
         return path_or_obj
     with open(path_or_obj, "r", encoding="utf-8") as fh:
         return json.load(fh)
+
+
+def parse_pip_args(items: list[str] | None) -> dict:
+    """["mediaId=경로", ...] → {mediaId: 경로}"""
+    out: dict[str, str] = {}
+    for raw in items or []:
+        if not raw or "=" not in raw:
+            continue
+        mid, path = raw.split("=", 1)
+        mid = mid.strip()
+        path = path.strip()
+        if mid and path and os.path.isfile(path):
+            out[mid] = os.path.abspath(path)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1091,6 +1610,7 @@ def main(argv=None) -> int:
     ap.add_argument("--preset", help="x264 프리셋 (기본 medium)")
     ap.add_argument("--check", action="store_true", help="ffmpeg/폰트 감지")
     ap.add_argument("--bgm", help="BGM 파일 경로")
+    ap.add_argument("--pip", action="append", default=[], help="PIP 미디어 mediaId=경로 (반복)")
     ap.add_argument("--extract-audio", action="store_true", help="오디오만 추출")
     ap.add_argument("--audio-format", default="m4a", choices=list(AUDIO_FORMATS))
     ap.add_argument("--start", type=float, default=0.0, help="추출 시작 초")
@@ -1110,7 +1630,12 @@ def main(argv=None) -> int:
                 "ffprobe": find_ffprobe(ffmpeg), "font_family": family,
                 "font_file": find_font_file(args.font_file), "font_dir": fdir,
                 "features": {"multiClip": True, "transitions": list(TRANSITION_TYPES),
-                             "filters": ["eq"], "freeSubtitlePos": True, "bgm": True}}
+                             "filters": ["eq"], "freeSubtitlePos": True, "bgm": True,
+                             "visualEffects": list(VISUAL_EFFECTS), "chromaKey": True,
+                             "pip": True, "sfx": list(SFX_KINDS), "keyframes": True,
+                             "subtitleAnim": list(SUB_ANIMS), "audioFade": True,
+                             "voicePresets": list(VOICE_PRESETS), "denoise": True,
+                             "reverse": True, "freezeFrame": True}}
         print(json.dumps(info, ensure_ascii=False, indent=2))
         return 0
 
@@ -1154,7 +1679,7 @@ def main(argv=None) -> int:
         result = render(paths, project, args.out, ffmpeg=ffmpeg,
                         font_family=args.font_family, font_dir=args.font_dir,
                         font_file=args.font_file, progress_cb=on_progress,
-                        bgm=args.bgm)
+                        bgm=args.bgm, pip_paths=parse_pip_args(args.pip))
         sys.stdout.write("\n")
         if args.json:
             print(json.dumps(result, ensure_ascii=False, indent=2))

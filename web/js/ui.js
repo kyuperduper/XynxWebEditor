@@ -19,6 +19,7 @@
     selection: { kind: null, id: null },
     player: null,
     bgm: null,
+    sfx: null,
     timeline: null,
     engine: { ok: false, info: null },
     exporting: false,
@@ -70,6 +71,12 @@
     return clip.kind === 'image' ? item.image : item.video;
   }
 
+  function getPipSource(pip) {
+    const item = SE.library.get(pip && pip.mediaId);
+    if (!item) return null;
+    return pip.kind === 'video' ? item.video : item.image;
+  }
+
   function selectedClip() {
     if (app.selection.kind !== 'clip') return null;
     return (app.project.clips || []).find(c => c.id === app.selection.id) || null;
@@ -80,6 +87,14 @@
   function selectedSub() {
     if (app.selection.kind !== 'sub') return null;
     return (app.project.subtitles || []).find(s => s.id === app.selection.id) || null;
+  }
+  function selectedPip() {
+    if (app.selection.kind !== 'pip') return null;
+    return (app.project.pips || []).find(p => p.id === app.selection.id) || null;
+  }
+  function selectedSfx() {
+    if (app.selection.kind !== 'sfx') return null;
+    return (app.project.sfx || []).find(s => s.id === app.selection.id) || null;
   }
   function select(kind, id) {
     app.selection = { kind: kind || null, id: id || null };
@@ -131,12 +146,13 @@
     const t = app.player ? app.player.currentTime() : 0;
     R.drawFrame(ctx, app.project, t, {
       getSource,
+      getPipSource,
       guides: $('safeZone') ? $('safeZone').checked : false,
     });
     updateOverlay();
   }
 
-  /* 선택한 자막의 점선 박스 + 중앙 스냅 가이드 (캔버스 위 좌표 → 화면 좌표) */
+  /* 선택한 자막/PIP 의 점선 박스 + 중앙 스냅 가이드 (캔버스 위 좌표 → 화면 좌표) */
   function updateOverlay() {
     const pvSel = $('pvSel');
     const pvGuide = $('pvGuide');
@@ -144,6 +160,7 @@
     const canvas = $('preview');
     const wrap = $('previewWrap');
     const sub = selectedSub();
+    const pip = selectedPip();
     let show = false;
     if (sub && String(sub.text || '').trim()) {
       const t = app.player.currentTime();
@@ -158,6 +175,21 @@
         pvSel.style.width = (L.box.w * sc) + 'px';
         pvSel.style.height = (L.box.h * sc) + 'px';
         $('pvTag').textContent = '자막 · 탭 편집 · 드래그 이동';
+        show = true;
+      }
+    } else if (pip) {
+      const t = app.player.currentTime();
+      const src = getPipSource(pip);
+      if (src && t >= pip.start - 0.001 && t <= pip.start + pip.duration + 0.001) {
+        const r = R.pipRect(pip, canvas.width, canvas.height, src, t);
+        const cr = canvas.getBoundingClientRect();
+        const wr = wrap.getBoundingClientRect();
+        const sc = cr.width / (canvas.width || 1);
+        pvSel.style.left = (cr.left - wr.left + r.x * sc) + 'px';
+        pvSel.style.top = (cr.top - wr.top + r.y * sc) + 'px';
+        pvSel.style.width = (r.w * sc) + 'px';
+        pvSel.style.height = (r.h * sc) + 'px';
+        $('pvTag').textContent = 'PIP · 드래그 이동 · 핀치 크기';
         show = true;
       }
     }
@@ -199,6 +231,8 @@
   }
 
   function commit() {
+    if (S.preparePips) S.preparePips(app.project);
+    if (S.prepareSfx) S.prepareSfx(app.project);
     markDirty();
     requestDraw();
     updateTransport();
@@ -369,6 +403,26 @@
       clearBgm();
       return;
     }
+    if (sel.kind === 'pip') {
+      const i = (app.project.pips || []).findIndex(p => p.id === sel.id);
+      if (i < 0) return;
+      SE.history.before('PIP 삭제');
+      app.project.pips.splice(i, 1);
+      app.selection = { kind: null, id: null };
+      commit();
+      toast('PIP 오버레이를 삭제했습니다.');
+      return;
+    }
+    if (sel.kind === 'sfx') {
+      const i = (app.project.sfx || []).findIndex(s => s.id === sel.id);
+      if (i < 0) return;
+      SE.history.before('효과음 삭제');
+      app.project.sfx.splice(i, 1);
+      app.selection = { kind: null, id: null };
+      commit();
+      toast('효과음을 삭제했습니다.');
+      return;
+    }
     toast('삭제할 항목을 먼저 선택하세요.', 'err');
   }
 
@@ -403,6 +457,195 @@
     app.selection = { kind: 'clip', id: copy.id };
     commit();
     toast('클립을 복제했습니다.', 'ok');
+  }
+
+  /* ---------------------------------------------------------------- PIP */
+  /* 사진·스티커·영상을 타임라인 위에 얹는다. 시작은 플레이헤드. */
+  async function addPipFiles(fileList) {
+    const files = Array.from(fileList || []).filter(f => SE.media.kindOf(f) !== 'audio');
+    if (!files.length) return 0;
+    if (!(app.project.clips || []).length) { toast('PIP 를 얹으려면 먼저 영상을 추가하세요.', 'err'); return 0; }
+    SE.history.before('PIP 추가');
+    let added = 0;
+    const total = S.duration(app.project);
+    const start = S.clamp(app.player.currentTime(), 0, Math.max(0, total - S.PIP_MIN));
+    for (const file of files.slice(0, 4)) {
+      try {
+        const item = await SE.library.add(file);
+        if (item.error) { toast(`'${file.name}' 을(를) 열지 못했습니다: ${item.error}`, 'err', 4200); continue; }
+        const dur = item.kind === 'video' ? Math.min(item.duration || 3, 5) : 3;
+        const pip = S.normalizePip({
+          mediaId: item.id, name: item.name, kind: item.kind === 'video' ? 'video' : 'image',
+          start, duration: Math.min(dur, Math.max(S.PIP_MIN, total - start)),
+          x: 0.72, y: 0.28, scale: 0.32, opacity: 1,
+        });
+        app.project.pips.push(pip);
+        app.selection = { kind: 'pip', id: pip.id };
+        added += 1;
+      } catch (err) {
+        toast(`'${file.name}' 을(를) 열지 못했습니다: ${err.message}`, 'err', 4200);
+      }
+    }
+    if (added) {
+      commit();
+      toast(added === 1 ? 'PIP 오버레이를 추가했습니다.' : `PIP ${added}개를 추가했습니다.`, 'ok');
+    }
+    return added;
+  }
+
+  function addPipFile() {
+    if ($('filePip')) $('filePip').click();
+  }
+
+  /* ---------------------------------------------------------------- SFX */
+  function addSfx(kind, at) {
+    const meta = S.sfxKind(kind);
+    const total = S.duration(app.project);
+    if (total <= 0.1) { toast('먼저 영상을 추가하세요.', 'err'); return null; }
+    SE.history.before('효과음 추가');
+    const start = S.clamp(at === undefined ? app.player.currentTime() : at, 0, Math.max(0, total - 0.1));
+    const block = S.normalizeSfx({ kind: meta.id, name: meta.label, start, duration: meta.duration, volume: 0.8 });
+    app.project.sfx.push(block);
+    app.selection = { kind: 'sfx', id: block.id };
+    commit();
+    toast(`효과음 '${meta.label}' 을(를) ${start.toFixed(1)}초에 놓았습니다.`, 'ok', 2400);
+    return block;
+  }
+
+  /* ---------------------------------------------------------------- 프리즈 프레임 */
+  /* 현재 프레임을 1.5초 정지 클립으로 끼워 넣는다 */
+  function freezeFrame() {
+    const t = app.player.currentTime();
+    const map = S.mapOutputTime(app.project, t);
+    const clip = map.clip;
+    if (!clip || clip.kind === 'image') { toast('영상 클립 위에서 프리즈 프레임을 만들 수 있습니다.', 'err'); return null; }
+    if (!clip.mediaId) { toast('미디어가 연결되지 않은 클립입니다.', 'err'); return null; }
+    const tl = S.timeline(app.project);
+    const it = tl.items[map.index];
+    const local = S.clamp(t - it.outStart, 0, it.dur);
+    const srcAt = clip.kind === 'freeze' ? clip.freezeAt : (clip.start + local * (clip.speed || 1));
+    SE.history.before('프리즈 프레임');
+    const still = S.normalizeClip({
+      kind: 'freeze', mediaId: clip.mediaId, name: (clip.name || '영상') + ' · 프리즈',
+      width: clip.width, height: clip.height, sourceDuration: clip.sourceDuration,
+      start: 0, end: 1.5, speed: 1, freezeAt: srcAt,
+      crop: { ...clip.crop }, filter: { ...clip.filter }, visual: { ...clip.visual },
+      transition: { type: 'none', duration: S.DEFAULT_TRANSITION.duration },
+    });
+    app.project.clips.splice(map.index + 1, 0, still);
+    app.selection = { kind: 'clip', id: still.id };
+    commit();
+    app.player.seek(S.clipStart(app.project, still.id) + 0.02);
+    toast('현재 프레임을 1.5초 프리즈 클립으로 넣었습니다.', 'ok');
+    return still;
+  }
+
+  /* ---------------------------------------------------------------- 속도 커브 */
+  /* 같은 원본 구간을 여러 조각으로 나눠 서로 다른 배속을 준다.
+     각 조각은 평범한 클립이라 프리뷰·브라우저 내보내기·FFmpeg 결과가 같다. */
+  function setSpeedCurve(clip, preset) {
+    if (!clip) return false;
+    const curve = S.SPEED_CURVES.find(c => c.id === preset) || S.SPEED_CURVES[0];
+    const clips = app.project.clips;
+    const idx = clips.findIndex(c => c.id === clip.id);
+    if (idx < 0) return false;
+
+    /* 커브 묶음의 원본 구간·기본 배속 구하기 */
+    let group = clip.speedCurve;
+    let srcStart = group ? group.srcStart : clip.start;
+    let srcEnd = group ? group.srcEnd : clip.end;
+    let base = group ? group.base : clip.speed;
+    let from = idx;
+    let count = 1;
+    if (group) {
+      from = idx - (group.index || 0);
+      count = group.count || 1;
+      from = Math.max(0, from);
+    }
+    if (srcEnd - srcStart < S.CLIP_MIN) return false;
+
+    SE.history.before('속도 커브');
+    const template = JSON.parse(JSON.stringify(S.toJSON(app.project).clips[from] || clip));
+    const steps = curve.steps;
+    const pieces = [];
+    let consumed = 0;
+    for (let i = 0; i < steps.length; i++) {
+      const isLast = i === steps.length - 1;
+      const span = isLast ? (srcEnd - srcStart) - consumed : (srcEnd - srcStart) * (1 / steps.length);
+      const s = S.round(srcStart + consumed, 3);
+      const e = S.round(Math.min(srcEnd, s + span), 3);
+      consumed += span;
+      if (e - s < 0.05) continue;
+      const piece = S.normalizeClip(Object.assign({}, template, {
+        id: null, start: s, end: e, speed: S.round(base * steps[i], 3),
+        transition: i === 0 ? template.transition : { type: 'none', duration: S.DEFAULT_TRANSITION.duration },
+        keyframes: [], speedCurve: null,
+      }));
+      pieces.push(piece);
+    }
+    if (!pieces.length) return false;
+    const gid = 'cg_' + Math.random().toString(36).slice(2, 8);
+    pieces.forEach((p, i) => {
+      p.speedCurve = preset === 'none' ? null : {
+        preset, group: gid, index: i, count: pieces.length,
+        srcStart: S.round(srcStart, 3), srcEnd: S.round(srcEnd, 3), base: S.round(base, 3),
+      };
+    });
+    clips.splice(from, count, ...pieces);
+    const lastClip = clips[clips.length - 1];
+    if (lastClip) lastClip.transition = { type: 'none', duration: S.DEFAULT_TRANSITION.duration };
+    app.selection = { kind: 'clip', id: pieces[0].id };
+    commit();
+    toast(preset === 'none'
+      ? `커브를 풀었습니다 (${base}× 단일 클립).`
+      : `속도 커브 '${curve.label}' — ${pieces.length}조각으로 나눴습니다.`, 'ok');
+    return true;
+  }
+
+  function applyReverse(clip, on) {
+    if (!clip) return;
+    SE.history.before('역재생');
+    clip.reverse = !!on;
+    commit();
+    toast(on ? '이 클립을 거꾸로 재생합니다.' : '정방향 재생으로 되돌렸습니다.', '', 2200);
+  }
+
+  /* ---------------------------------------------------------------- 키프레임 */
+  function clipLocalTime(clip) {
+    const t = app.player ? app.player.currentTime() : 0;
+    const map = S.mapOutputTime(app.project, t);
+    if (map.clip && map.clip.id === clip.id) return S.clamp(map.local, 0, S.clipDuration(clip));
+    return 0;
+  }
+
+  function addKeyframe(clip) {
+    if (!clip) return null;
+    const local = clipLocalTime(clip);
+    const cur = S.keyframeAt(clip.keyframes, local) || {
+      x: clip.crop.panX, y: clip.crop.panY, scale: clip.crop.zoom,
+      opacity: clip.opacity === undefined ? 1 : clip.opacity,
+    };
+    SE.history.before('키프레임');
+    const list = (clip.keyframes || []).filter(k => Math.abs(k.t - local) > 0.08);
+    list.push({ t: S.round(local, 3), x: cur.x, y: cur.y, scale: cur.scale, opacity: cur.opacity });
+    clip.keyframes = S.normalizeKeyframes(list, S.clipDuration(clip));
+    commit();
+    toast(`키프레임 추가 — ${local.toFixed(2)}초`, 'ok', 1800);
+    return clip.keyframes;
+  }
+
+  /* 플레이헤드 근처 키프레임을 고치거나, 없으면 하나 만들어 돌려준다 */
+  function keyframeSlot(list, local, limit, fallback) {
+    if (!list || !list.length) return null;
+    const t = Math.max(0, local);
+    let best = -1, bd = 1e9;
+    list.forEach((k, i) => { const d = Math.abs(k.t - t); if (d < bd) { bd = d; best = i; } });
+    if (best >= 0 && bd <= limit) return list[best];
+    const cur = S.keyframeAt(list, t) || fallback;
+    const k = { t: S.round(t, 3), x: cur.x, y: cur.y, scale: cur.scale, opacity: cur.opacity };
+    list.push(k);
+    list.sort((a, b) => a.t - b.t);
+    return k;
   }
 
   function addSubtitleAtPlayhead() {
@@ -493,6 +736,8 @@
     else if (s.kind === 'aspect') renderAspectSheet();
     else if (s.kind === 'export') renderExportSheet();
     else if (s.kind === 'transition') renderTransitionSheet(s.id);
+    else if (s.kind === 'pip') renderPipSheet(s.id);
+    else if (s.kind === 'sfx') renderSfxSheet(s.id);
   }
 
   function openClipSheet(id, focus) {
@@ -512,6 +757,21 @@
     openSheet('sub', sub.id);
   }
   function openAudioSheet() { openSheet('audio'); }
+  function openPipSheet(id) {
+    const pip = (app.project.pips || []).find(p => p.id === id) || selectedPip();
+    if (!pip) { toast('PIP 를 먼저 선택하세요.', 'err'); return; }
+    app.selection = { kind: 'pip', id: pip.id };
+    if (app.player.currentTime() < pip.start || app.player.currentTime() > pip.start + pip.duration) {
+      app.player.seek(pip.start + 0.02);
+    }
+    refreshToolbar();
+    openSheet('pip', pip.id);
+  }
+  function openSfxSheet(id) {
+    const sfx = id ? (app.project.sfx || []).find(s => s.id === id) : selectedSfx();
+    if (sfx) app.selection = { kind: 'sfx', id: sfx.id };
+    openSheet('sfx', sfx ? sfx.id : null);
+  }
   function openAspectSheet() { openSheet('aspect'); }
   function openExportSheet() { openSheet('export'); }
   function openTransitionSheet(index) {
@@ -552,6 +812,19 @@
         <p class="hint">배속을 바꾸면 클립 길이와 소리 속도가 함께 바뀝니다.</p>
       </div>
 
+      <div class="section" id="sec-curve">
+        <p class="section-title">속도 커브</p>
+        <div class="chip-row">
+          ${S.SPEED_CURVES.map(cv => `<button class="chip-btn${(c.speedCurve ? c.speedCurve.preset : 'none') === cv.id ? ' sel' : ''}" data-curve="${cv.id}" type="button">${cv.label}</button>`).join('')}
+        </div>
+        <p class="hint">가속·감속·점프는 구간을 조각내 각기 다른 배속을 줍니다. 프리뷰·내보내기·FFmpeg 결과가 같습니다.</p>
+        <div class="row wrap" style="margin-top:8px">
+          <label class="switch"><input type="checkbox" id="clipReverse" ${c.reverse ? 'checked' : ''}><span>역재생</span></label>
+          <span class="spacer"></span>
+          <button class="btn ghost tiny" id="btnFreeze" type="button">${SE.icons.icon('freeze', '', 12)}<span>프리즈 프레임</span></button>
+        </div>
+      </div>
+
       <div class="section" id="sec-color">
         <p class="section-title">색감 · 필터</p>
         <div class="chip-row">
@@ -579,6 +852,51 @@
           <input type="range" id="clipVol" min="0" max="100" step="1" value="${Math.round(c.volume * 100)}">
         </div>
         <label class="switch"><input type="checkbox" id="clipMute" ${c.muted ? 'checked' : ''}><span>이 클립 음소거</span></label>
+        <div class="grid2" style="margin-top:10px">
+          <label class="field"><span>페이드 인 <b id="fadeInVal">${c.fadeIn.toFixed(1)}</b>초</span><input type="range" id="clipFadeIn" min="0" max="5" step="0.1" value="${c.fadeIn}"></label>
+          <label class="field"><span>페이드 아웃 <b id="fadeOutVal">${c.fadeOut.toFixed(1)}</b>초</span><input type="range" id="clipFadeOut" min="0" max="5" step="0.1" value="${c.fadeOut}"></label>
+        </div>
+        <p class="section-title" style="margin-top:12px">음성 프리셋</p>
+        <div class="chip-row">
+          ${S.VOICE_PRESETS.map(v => `<button class="chip-btn${(c.voice || 'none') === v.id ? ' sel' : ''}" data-voice="${v.id}" type="button">${v.label}</button>`).join('')}
+        </div>
+        <label class="switch" style="margin-top:10px"><input type="checkbox" id="clipDenoise" ${c.denoise ? 'checked' : ''}><span>노이즈 감소 (highpass·afftdn)</span></label>
+      </div>
+
+      <div class="section" id="sec-keyframe">
+        <p class="section-title">키프레임 (위치·크기·투명도)</p>
+        <div class="row wrap">
+          <button class="btn small" id="btnKfAdd" type="button">${SE.icons.icon('keyframe', '', 13)}<span>현재 위치에 키프레임</span></button>
+          ${(c.keyframes || []).length ? `<button class="btn ghost small" id="btnKfClear" type="button">모두 지우기</button>` : ''}
+        </div>
+        ${(c.keyframes || []).length ? `<div class="kf-list">${c.keyframes.map((k, i) => `<span class="kf-chip">${k.t.toFixed(2)}s <b>×${k.scale.toFixed(2)}</b> <em>${Math.round(k.opacity * 100)}%</em><button type="button" data-kf-del="${i}" aria-label="키프레임 삭제">×</button></span>`).join('')}</div>` : '<p class="hint">키프레임이 없으면 화면 맞춤(줌·위치) 값이 그대로 쓰입니다.</p>'}
+        <p class="hint">키프레임이 있으면 프리뷰 드래그·휠 줌이 플레이헤드와 가장 가까운 키프레임에 기록됩니다.</p>
+      </div>
+
+      <div class="section" id="sec-visual">
+        <p class="section-title">비주얼 이펙트</p>
+        <div class="chip-row">
+          ${S.VISUAL_EFFECTS.map(v => `<button class="chip-btn${(c.visual.effect || 'none') === v.id ? ' sel' : ''}" data-visual="${v.id}" type="button">${v.label}</button>`).join('')}
+        </div>
+        <div class="field" style="margin-top:10px">
+          <div class="field-head"><label for="visPower">강도</label><output id="visPowerVal">${Math.round((c.visual.intensity === undefined ? 1 : c.visual.intensity) * 100)}</output></div>
+          <input type="range" id="visPower" min="0" max="200" step="5" value="${Math.round((c.visual.intensity === undefined ? 1 : c.visual.intensity) * 100)}" ${c.visual.effect === 'none' ? 'disabled' : ''}>
+        </div>
+        <p class="hint">비네트·블러·글리치(RGB 시프트)·그레인·흔들림·레트로·거울 — FFmpeg 렌더에도 같은 이펙트가 들어갑니다.</p>
+      </div>
+
+      <div class="section" id="sec-chroma">
+        <p class="section-title">크로마키</p>
+        <label class="switch"><input type="checkbox" id="chromaOn" ${c.chroma.enabled ? 'checked' : ''}><span>크로마키 사용 (초록 배경 지우기)</span></label>
+        <div class="grid2" style="margin-top:10px">
+          <label class="field"><span>키 색상</span><input type="color" id="chromaColor" value="${(c.chroma.color || '#00FF00').toLowerCase()}"></label>
+          <label class="field"><span>유사도 <b id="chromaSimVal">${Math.round(c.chroma.similarity * 100)}</b></span><input type="range" id="chromaSim" min="1" max="100" step="1" value="${Math.round(c.chroma.similarity * 100)}"></label>
+        </div>
+        <div class="field">
+          <div class="field-head"><label for="chromaBlend">경계 부드러움</label><output id="chromaBlendVal">${Math.round(c.chroma.blend * 100)}</output></div>
+          <input type="range" id="chromaBlend" min="0" max="100" step="1" value="${Math.round(c.chroma.blend * 100)}">
+        </div>
+        <p class="hint">키 색과 가까운 픽셀을 투명하게 만듭니다 (웹 픽셀 키잉 = FFmpeg chromakey).</p>
       </div>
 
       <div class="section" id="sec-frame">
@@ -604,6 +922,78 @@
       btn.addEventListener('click', () => {
         SE.history.before('속도');
         c.speed = S.num(btn.dataset.speed, 1);
+        if (c.speedCurve) c.speedCurve = null;
+        commit();
+        renderClipSheet(c.id);
+      });
+    });
+    $('sheetBody').querySelectorAll('[data-curve]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const ok = setSpeedCurve(c, btn.dataset.curve);
+        if (ok) renderClipSheet(app.selection.id);
+      });
+    });
+    $('sheetBody').querySelectorAll('[data-visual]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        SE.history.before('비주얼 이펙트');
+        c.visual = S.normalizeVisual({ ...(c.visual || {}), effect: btn.dataset.visual });
+        commit();
+        renderClipSheet(c.id);
+      });
+    });
+    liveRange($('visPower'), '이펙트 강도', (v) => {
+      c.visual = S.normalizeVisual({ ...(c.visual || {}), intensity: v / 100 });
+      $('visPowerVal').textContent = Math.round(v);
+    });
+    $('sheetBody').querySelectorAll('[data-voice]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        SE.history.before('음성 프리셋');
+        c.voice = btn.dataset.voice;
+        commit();
+        renderClipSheet(c.id);
+        toast(`음성: ${(S.VOICE_PRESETS.find(v => v.id === c.voice) || {}).label || '기본'}`, '', 1800);
+      });
+    });
+    if ($('clipReverse')) $('clipReverse').addEventListener('change', (e) => {
+      applyReverse(c, e.target.checked);
+      renderClipSheet(c.id);
+    });
+    if ($('btnFreeze')) $('btnFreeze').addEventListener('click', () => { closeSheet(); freezeFrame(); });
+    liveRange($('clipFadeIn'), '페이드 인', (v) => { c.fadeIn = S.round(S.clamp(v, 0, 5), 2); $('fadeInVal').textContent = c.fadeIn.toFixed(1); });
+    liveRange($('clipFadeOut'), '페이드 아웃', (v) => { c.fadeOut = S.round(S.clamp(v, 0, 5), 2); $('fadeOutVal').textContent = c.fadeOut.toFixed(1); });
+    $('clipDenoise').addEventListener('change', (e) => {
+      SE.history.before('노이즈 감소');
+      c.denoise = e.target.checked;
+      commit();
+      if (app.player) app.player.sync(true);
+    });
+    $('chromaOn').addEventListener('change', (e) => {
+      SE.history.before('크로마키');
+      c.chroma = S.normalizeChroma({ ...(c.chroma || {}), enabled: e.target.checked });
+      commit();
+      renderClipSheet(c.id);
+    });
+    $('chromaColor').addEventListener('input', (e) => { SE.history.begin('키 색상'); c.chroma = S.normalizeChroma({ ...c.chroma, color: e.target.value }); touch(); });
+    $('chromaColor').addEventListener('change', () => { SE.history.end(); commit(); });
+    liveRange($('chromaSim'), '크로마 유사도', (v) => {
+      c.chroma = S.normalizeChroma({ ...c.chroma, similarity: v / 100 });
+      $('chromaSimVal').textContent = Math.round(v);
+    });
+    liveRange($('chromaBlend'), '크로마 블렌드', (v) => {
+      c.chroma = S.normalizeChroma({ ...c.chroma, blend: v / 100 });
+      $('chromaBlendVal').textContent = Math.round(v);
+    });
+    if ($('btnKfAdd')) $('btnKfAdd').addEventListener('click', () => { addKeyframe(c); renderClipSheet(c.id); });
+    if ($('btnKfClear')) $('btnKfClear').addEventListener('click', () => {
+      SE.history.before('키프레임');
+      c.keyframes = [];
+      commit();
+      renderClipSheet(c.id);
+    });
+    $('sheetBody').querySelectorAll('[data-kf-del]').forEach(b => {
+      b.addEventListener('click', () => {
+        SE.history.before('키프레임');
+        c.keyframes.splice(Number(b.dataset.kfDel), 1);
         commit();
         renderClipSheet(c.id);
       });
@@ -672,6 +1062,13 @@
         <button class="btn ghost tiny" id="subCenter" type="button">가운데로</button>
       </div>
       <div class="section">
+        <p class="section-title">애니메이션</p>
+        <div class="chip-row">
+          ${S.SUB_ANIMS.map(a => `<button class="chip-btn${(sub.anim || 'none') === a.id ? ' sel' : ''}" data-anim="${a.id}" type="button">${a.label}</button>`).join('')}
+        </div>
+        <p class="hint">페이드·팝·슬라이드·타이핑 — 프리뷰와 FFmpeg(ASS) 렌더가 같은 곡선을 씁니다.</p>
+      </div>
+      <div class="section">
         <p class="section-title">모양</p>
         <div class="field">
           <div class="field-head"><label for="subSize">글자 크기</label><output id="subSizeVal">${sub.fontSize}px</output></div>
@@ -705,8 +1102,8 @@
     const beginText = () => SE.history.begin('자막 문구');
     ta.addEventListener('focus', beginText, { once: true });
     ta.addEventListener('input', () => { sub.text = ta.value.slice(0, 240); touch(); });
-    ta.addEventListener('blur', () => { SE.history.end(); commit(); });
-    ta.addEventListener('change', () => { SE.history.end(); commit(); });
+    ta.addEventListener('blur', () => { SE.history.end(); setTimeout(commit, 0); });
+    ta.addEventListener('change', () => { SE.history.end(); setTimeout(commit, 0); });
 
     const clampTime = () => {
       const len = sub.end - sub.start;
@@ -733,6 +1130,15 @@
     $('subColor').addEventListener('change', () => { SE.history.end(); commit(); });
     $('subBg').addEventListener('change', (e) => {
       SE.history.before('자막 배경'); sub.background = e.target.value; commit(); renderSubSheet(sub.id);
+    });
+    $('sheetBody').querySelectorAll('[data-anim]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        SE.history.before('자막 애니메이션');
+        sub.anim = btn.dataset.anim;
+        commit();
+        renderSubSheet(sub.id);
+        toast(`자막 애니메이션: ${(S.SUB_ANIMS.find(a => a.id === sub.anim) || {}).label || '없음'}`, '', 1700);
+      });
     });
     $('subBgColor').addEventListener('input', (e) => { SE.history.begin('자막 배경색'); sub.bgColor = e.target.value; touch(); });
     $('subBgColor').addEventListener('change', () => { SE.history.end(); commit(); });
@@ -784,6 +1190,13 @@
       </div>
 
       <div class="section">
+        <p class="section-title">효과음 (SFX)</p>
+        <div class="sheet-note" style="margin-bottom:8px">내장 효과음 ${(p.sfx || []).length}개 배치됨 — 12종을 외부 파일 없이 씁니다.</div>
+        <button class="btn small" id="btnSfxOpen" type="button">${SE.icons.icon('sparkle', '', 14)}<span>효과음 넣기</span></button>
+        <p class="hint">타임라인 효과음 트랙에서 블록을 끌어 위치를 옮깁니다.</p>
+      </div>
+
+      <div class="section">
         <p class="section-title">오디오만 추출</p>
         <div class="row wrap">
           <button class="btn small" id="btnExtractWeb" type="button">WAV (웹)</button>
@@ -816,6 +1229,203 @@
     });
     $('btnExtractWeb').addEventListener('click', () => runExtractAudio('web'));
     $('btnExtractLocal').addEventListener('click', () => runExtractAudio('local'));
+    if ($('btnSfxOpen')) $('btnSfxOpen').addEventListener('click', () => openSfxSheet(null));
+  }
+
+  /* ---------- PIP 시트 ---------- */
+  function renderPipSheet(id) {
+    const pip = (app.project.pips || []).find(p => p.id === id) || selectedPip();
+    if (!pip) { closeSheet(); return; }
+    const total = S.duration(app.project);
+    const item = SE.library.get(pip.mediaId);
+    $('sheetTitle').textContent = 'PIP 오버라이';
+    $('sheetBody').innerHTML = `
+      <div class="sheet-note">${esc(pip.name || '오버레이')} · ${pip.kind === 'image' ? '사진' : '영상'}
+        ${item ? '' : ' · <b style="color:#ff9db5">미디어를 다시 열 수 없습니다</b>'}<br>
+        ${pip.start.toFixed(2)}초 ~ ${(pip.start + pip.duration).toFixed(2)}초 (${pip.duration.toFixed(2)}초)</div>
+      <div class="grid2">
+        <label class="field"><span>시작 (초)</span><input type="number" id="pipStart" min="0" max="${total.toFixed(2)}" step="0.1" value="${pip.start.toFixed(1)}"></label>
+        <label class="field"><span>길이 (초)</span><input type="number" id="pipDur" min="${S.PIP_MIN}" max="${S.PIP_MAX}" step="0.1" value="${pip.duration.toFixed(1)}"></label>
+      </div>
+      <div class="row" style="margin:-4px 0 12px">
+        <button class="btn ghost tiny" id="pipStartHere" type="button">시작 ← 현재</button>
+        <span class="spacer"></span>
+        <button class="btn ghost tiny" id="pipCenter" type="button">가운데로</button>
+      </div>
+      <div class="section">
+        <p class="section-title">위치 · 크기</p>
+        <div class="field">
+          <div class="field-head"><label for="pipScale">크기 (화면 폭 대비)</label><output id="pipScaleVal">${Math.round(pip.scale * 100)}%</output></div>
+          <input type="range" id="pipScale" min="5" max="150" step="1" value="${Math.round(pip.scale * 100)}">
+        </div>
+        <div class="grid2">
+          <div class="field">
+            <div class="field-head"><label for="pipX">가로</label><output id="pipXVal">${Math.round(pip.x * 100)}</output></div>
+            <input type="range" id="pipX" min="0" max="100" step="1" value="${Math.round(pip.x * 100)}">
+          </div>
+          <div class="field">
+            <div class="field-head"><label for="pipY">세로</label><output id="pipYVal">${Math.round(pip.y * 100)}</output></div>
+            <input type="range" id="pipY" min="0" max="100" step="1" value="${Math.round(pip.y * 100)}">
+          </div>
+        </div>
+        <div class="field">
+          <div class="field-head"><label for="pipOpacity">투명도</label><output id="pipOpacityVal">${Math.round(pip.opacity * 100)}%</output></div>
+          <input type="range" id="pipOpacity" min="0" max="100" step="1" value="${Math.round(pip.opacity * 100)}">
+        </div>
+        <p class="hint">프리뷰에서 직접 끌어 옮기고, 두 손가락(또는 휠)로 크기를 바꿉니다.</p>
+      </div>
+      <div class="section">
+        <p class="section-title">크로마키</p>
+        <label class="switch"><input type="checkbox" id="pipChromaOn" ${pip.chroma.enabled ? 'checked' : ''}><span>크로마키 사용</span></label>
+        <div class="grid2" style="margin-top:10px">
+          <label class="field"><span>키 색상</span><input type="color" id="pipChromaColor" value="${(pip.chroma.color || '#00FF00').toLowerCase()}"></label>
+          <label class="field"><span>유사도 <b id="pipChromaSimVal">${Math.round(pip.chroma.similarity * 100)}</b></span><input type="range" id="pipChromaSim" min="1" max="100" step="1" value="${Math.round(pip.chroma.similarity * 100)}"></label>
+        </div>
+      </div>
+      <div class="section">
+        <p class="section-title">키프레임 (위치·크기·투명도)</p>
+        <div class="row wrap">
+          <button class="btn small" id="pipKfAdd" type="button">${SE.icons.icon('keyframe', '', 13)}<span>현재 위치에 키프레임</span></button>
+          ${(pip.keyframes || []).length ? `<button class="btn ghost small" id="pipKfClear" type="button">모두 지우기</button>` : ''}
+        </div>
+        ${(pip.keyframes || []).length ? `<div class="kf-list">${pip.keyframes.map((k, i) => `<span class="kf-chip">${k.t.toFixed(2)}s <b>×${k.scale.toFixed(2)}</b><button type="button" data-pkf-del="${i}" aria-label="키프레임 삭제">×</button></span>`).join('')}</div>` : ''}
+      </div>
+      <div class="section">
+        <div class="row">
+          <span class="spacer"></span>
+          <button class="btn danger small" id="btnPipDel" type="button">${SE.icons.icon('trash', '', 14)}<span>삭제</span></button>
+        </div>
+      </div>`;
+
+    liveRange($('pipScale'), 'PIP 크기', (v) => {
+      pip.scale = S.round(S.clamp(v / 100, 0.05, 1.5), 3);
+      $('pipScaleVal').textContent = Math.round(v) + '%';
+    });
+    liveRange($('pipX'), 'PIP 가로', (v) => { pip.x = S.round(v / 100, 4); $('pipXVal').textContent = Math.round(v); });
+    liveRange($('pipY'), 'PIP 세로', (v) => { pip.y = S.round(v / 100, 4); $('pipYVal').textContent = Math.round(v); });
+    liveRange($('pipOpacity'), 'PIP 투명도', (v) => {
+      pip.opacity = S.round(S.clamp(v / 100, 0, 1), 3);
+      $('pipOpacityVal').textContent = Math.round(v) + '%';
+    });
+    $('pipStart').addEventListener('change', (e) => {
+      SE.history.before('PIP 시간');
+      pip.start = S.round(S.clamp(S.num(e.target.value, pip.start), 0, Math.max(0, total - 0.2)), 2);
+      commit(); renderPipSheet(pip.id);
+    });
+    $('pipDur').addEventListener('change', (e) => {
+      SE.history.before('PIP 길이');
+      pip.duration = S.round(S.clamp(S.num(e.target.value, pip.duration), S.PIP_MIN, S.PIP_MAX), 2);
+      commit(); renderPipSheet(pip.id);
+    });
+    $('pipStartHere').addEventListener('click', () => {
+      SE.history.before('PIP 시간');
+      pip.start = S.round(app.player.currentTime(), 2);
+      commit(); renderPipSheet(pip.id);
+    });
+    $('pipCenter').addEventListener('click', () => {
+      SE.history.before('PIP 위치');
+      pip.x = 0.5; pip.y = 0.5;
+      commit(); renderPipSheet(pip.id);
+    });
+    $('pipChromaOn').addEventListener('change', (e) => {
+      SE.history.before('크로마키');
+      pip.chroma = S.normalizeChroma({ ...pip.chroma, enabled: e.target.checked });
+      commit(); renderPipSheet(pip.id);
+    });
+    $('pipChromaColor').addEventListener('input', (e) => { SE.history.begin('키 색상'); pip.chroma = S.normalizeChroma({ ...pip.chroma, color: e.target.value }); touch(); });
+    $('pipChromaColor').addEventListener('change', () => { SE.history.end(); commit(); });
+    liveRange($('pipChromaSim'), '크로마 유사도', (v) => {
+      pip.chroma = S.normalizeChroma({ ...pip.chroma, similarity: v / 100 });
+      $('pipChromaSimVal').textContent = Math.round(v);
+    });
+    $('pipKfAdd').addEventListener('click', () => {
+      SE.history.before('키프레임');
+      const local = Math.max(0, app.player.currentTime() - pip.start);
+      const list = (pip.keyframes || []).filter(k => Math.abs(k.t - local) > 0.08);
+      list.push({ t: S.round(local, 3), x: 0, y: 0, scale: 1, opacity: pip.opacity });
+      pip.keyframes = S.normalizeKeyframes(list, pip.duration);
+      commit(); renderPipSheet(pip.id);
+    });
+    if ($('pipKfClear')) $('pipKfClear').addEventListener('click', () => {
+      SE.history.before('키프레임'); pip.keyframes = []; commit(); renderPipSheet(pip.id);
+    });
+    $('sheetBody').querySelectorAll('[data-pkf-del]').forEach(b => {
+      b.addEventListener('click', () => {
+        SE.history.before('키프레임');
+        pip.keyframes.splice(Number(b.dataset.pkfDel), 1);
+        commit(); renderPipSheet(pip.id);
+      });
+    });
+    $('btnPipDel').addEventListener('click', () => { deleteSelection(); closeSheet(); });
+  }
+
+  /* ---------- 효과음 시트 ---------- */
+  function renderSfxSheet(id) {
+    const total = S.duration(app.project);
+    const block = id ? (app.project.sfx || []).find(s => s.id === id) : null;
+    $('sheetTitle').textContent = '효과음';
+    const at = S.round(app.player.currentTime(), 2);
+    $('sheetBody').innerHTML = `
+      <div class="sheet-note">플레이헤드 <b>${at.toFixed(2)}초</b> 에 놓을 효과음을 고르세요. 12가지는 브라우저와 FFmpeg 가 같은 수식으로 만들어 외부 파일이 필요 없습니다.</div>
+      <div class="sfx-grid">
+        ${S.SFX_KINDS.map(k => `<button class="sfx-pick" type="button" data-sfx="${k.id}">
+          <span class="sfx-ico">${SE.icons.icon('sparkle', '', 15)}</span>
+          <b>${k.label}</b><small>${k.duration.toFixed(2)}초</small></button>`).join('')}
+      </div>
+      ${block ? `
+      <div class="section" style="margin-top:16px">
+        <p class="section-title">선택한 효과음</p>
+        <div class="grid2">
+          <label class="field"><span>시작 (초)</span><input type="number" id="sfxStart" min="0" max="${Math.max(0, total).toFixed(2)}" step="0.1" value="${block.start.toFixed(1)}"></label>
+          <label class="field"><span>길이 (초)</span><input type="number" id="sfxDur" min="0.05" max="${S.sfxKind(block.kind).duration}" step="0.05" value="${block.duration.toFixed(2)}"></label>
+        </div>
+        <div class="field">
+          <div class="field-head"><label for="sfxVol">볼륨</label><output id="sfxVolVal">${Math.round(block.volume * 100)}%</output></div>
+          <input type="range" id="sfxVol" min="0" max="100" step="1" value="${Math.round(block.volume * 100)}">
+        </div>
+        <button class="btn ghost small" id="sfxPreview" type="button">${SE.icons.icon('play', '', 12)}<span>미리 듣기</span></button>
+      </div>` : ''}
+      <p class="hint">타임라인 효과음 트랙에서 블록을 끌어 위치를 옮기고, 양끝을 끌어 길이를 줄일 수 있습니다.</p>`;
+
+    $('sheetBody').querySelectorAll('[data-sfx]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const made = addSfx(btn.dataset.sfx);
+        if (made) renderSfxSheet(made.id);
+      });
+    });
+    if (block) {
+      $('sfxStart').addEventListener('change', (e) => {
+        SE.history.before('효과음 위치');
+        block.start = S.round(S.clamp(S.num(e.target.value, block.start), 0, Math.max(0, total - 0.1)), 3);
+        commit(); renderSfxSheet(block.id);
+      });
+      $('sfxDur').addEventListener('change', (e) => {
+        SE.history.before('효과음 길이');
+        block.duration = S.round(S.clamp(S.num(e.target.value, block.duration), 0.05, S.sfxKind(block.kind).duration), 3);
+        commit(); renderSfxSheet(block.id);
+      });
+      liveRange($('sfxVol'), '효과음 볼륨', (v) => {
+        block.volume = S.round(S.clamp(v / 100, 0, 1), 3);
+        $('sfxVolVal').textContent = Math.round(v) + '%';
+      });
+      $('sfxPreview').addEventListener('click', () => previewSfx(block));
+    }
+  }
+
+  function previewSfx(block) {
+    try {
+      const ctx = SE.sfx.sharedContext();
+      if (!ctx) { toast('이 브라우저에서는 미리 듣기를 지원하지 않습니다.', 'err'); return; }
+      const buf = SE.sfx.buffer(block.kind, ctx);
+      if (!buf) return;
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.loop = true;
+      const gain = ctx.createGain();
+      gain.gain.value = block.volume;
+      src.connect(gain); gain.connect(ctx.destination);
+      src.start(0, 0, Math.max(0.05, block.duration));
+    } catch (e) { /* ignore */ }
   }
 
   /* ---------- 비율 시트 ---------- */
@@ -991,6 +1601,19 @@
     return null;
   }
 
+  function hitPip(pt) {
+    const canvas = $('preview');
+    const t = app.player.currentTime();
+    const list = S.activePips(app.project, t).slice().reverse();
+    for (const pip of list) {
+      const src = getPipSource(pip);
+      if (!src) continue;
+      const r = R.pipRect(pip, canvas.width, canvas.height, src, t);
+      if (pt.x >= r.x - 6 && pt.x <= r.x + r.w + 6 && pt.y >= r.y - 6 && pt.y <= r.y + r.h + 6) return pip;
+    }
+    return null;
+  }
+
   function startGesture(e, data) {
     app.gesture = data;
     data.startX = e.clientX;
@@ -1025,15 +1648,42 @@
       touch();
       return;
     }
+    if (g.kind === 'pip') {
+      const pip = g.pip;
+      const local = Math.max(0, app.player.currentTime() - pip.start);
+      const slot = keyframeSlot(pip.keyframes, local, 0.35, { x: 0, y: 0, scale: 1, opacity: 1 });
+      const nx = S.clamp(g.origX + dx / canvas.width, 0, 1);
+      const ny = S.clamp(g.origY + dy / canvas.height, 0, 1);
+      g.snapX = Math.abs(nx - 0.5) < 0.02;
+      if (slot) {
+        slot.x = S.round(S.clamp((g.snapX ? 0.5 : nx) - pip.x, -1, 1) * 2, 3);
+        slot.y = S.round(S.clamp(ny - pip.y, -1, 1) * 2, 3);
+        pip.keyframes = S.normalizeKeyframes(pip.keyframes, pip.duration);
+      } else {
+        pip.x = S.round(g.snapX ? 0.5 : nx, 4);
+        pip.y = S.round(ny, 4);
+      }
+      touch();
+      return;
+    }
     if (g.kind === 'pan') {
       const clip = g.clip;
       const item = SE.library.get(clip.mediaId);
       if (!item) return;
-      const c = R.computeCrop(item.width, item.height, canvas.width, canvas.height, clip.crop.zoom, clip.crop.panX, clip.crop.panY);
+      const c = R.computeCrop(item.width, item.height, canvas.width, canvas.height, g.origZoom, g.origPanX, g.origPanY);
       const overX = c.dw - canvas.width;
       const overY = c.dh - canvas.height;
-      if (overX > 2) clip.crop.panX = S.clamp(g.origPanX + (dx * 2) / overX, -1, 1);
-      if (overY > 2) clip.crop.panY = S.clamp(g.origPanY + (dy * 2) / overY, -1, 1);
+      const nx = overX > 2 ? S.clamp(g.origPanX + (dx * 2) / overX, -1, 1) : g.origPanX;
+      const ny = overY > 2 ? S.clamp(g.origPanY + (dy * 2) / overY, -1, 1) : g.origPanY;
+      const slot = keyframeSlot(clip.keyframes, g.local, 0.35, { x: g.origPanX, y: g.origPanY, scale: g.origZoom, opacity: 1 });
+      if (slot) {
+        slot.x = S.round(nx, 3);
+        slot.y = S.round(ny, 3);
+        clip.keyframes = S.normalizeKeyframes(clip.keyframes, S.clipDuration(clip));
+      } else {
+        clip.crop.panX = nx;
+        clip.crop.panY = ny;
+      }
       touch();
     }
   }
@@ -1045,8 +1695,9 @@
     if (g.moved) { SE.history.end(); commit(); }
     else {
       SE.history.abort();
-      /* 움직이지 않고 탭만 했다면: 자막은 바로 편집 시트를 연다 */
+      /* 움직이지 않고 탭만 했다면: 자막/PIP 는 바로 편집 시트를 연다 */
       if (g.kind === 'sub') { $('pvGuide').hidden = true; openSubSheet(g.sub.id); return; }
+      if (g.kind === 'pip') { $('pvGuide').hidden = true; openPipSheet(g.pip.id); return; }
     }
     if ($('pvGuide')) $('pvGuide').hidden = true;
     requestDraw();
@@ -1063,7 +1714,13 @@
       pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (pointers.size === 2) {
         const [a, b] = Array.from(pointers.values());
-        pinch = { dist: Math.hypot(a.x - b.x, a.y - b.y), zoom: (selectedClip() || {}).crop ? selectedClip().crop.zoom : 1 };
+        const selPip = selectedPip();
+        pinch = {
+          dist: Math.hypot(a.x - b.x, a.y - b.y),
+          zoom: (selectedClip() || {}).crop ? selectedClip().crop.zoom : 1,
+          pipScale: selPip ? selPip.scale : 0.3,
+          pip: selPip,
+        };
         return;
       }
       if (pointers.size > 2) return;
@@ -1077,11 +1734,26 @@
         requestDraw();
         return;
       }
+      const pip = hitPip(pt);
+      if (pip) {
+        select('pip', pip.id);
+        SE.history.begin('PIP 위치');
+        startGesture(e, { kind: 'pip', pip, origX: pip.x, origY: pip.y });
+        requestDraw();
+        return;
+      }
       const clip = clipAt(app.player.currentTime());
       if (!clip) return;
       if (app.selection.kind !== 'clip' || app.selection.id !== clip.id) select('clip', clip.id);
       SE.history.begin('화면 이동');
-      startGesture(e, { kind: 'pan', clip, origPanX: clip.crop.panX, origPanY: clip.crop.panY });
+      const local = clipLocalTime(clip);
+      const cur = S.keyframeAt(clip.keyframes, local);
+      startGesture(e, {
+        kind: 'pan', clip, local,
+        origPanX: cur ? cur.x : clip.crop.panX,
+        origPanY: cur ? cur.y : clip.crop.panY,
+        origZoom: cur ? cur.scale : clip.crop.zoom,
+      });
     });
 
     canvas.addEventListener('pointerup', (e) => {
@@ -1096,21 +1768,52 @@
       if (pointers.size === 2 && pinch) {
         const [a, b] = Array.from(pointers.values());
         const dist = Math.hypot(a.x - b.x, a.y - b.y);
+        if (pinch.pip && pinch.dist > 4) {
+          const ratio = dist / pinch.dist;
+          const pip = pinch.pip;
+          const local = Math.max(0, app.player.currentTime() - pip.start);
+          const slot = keyframeSlot(pip.keyframes, local, 0.35, { x: 0, y: 0, scale: 1, opacity: 1 });
+          const next = S.clamp(pinch.pipScale * ratio, 0.05, 1.5);
+          if (slot) { slot.scale = S.round(S.clamp(next / Math.max(0.02, pip.scale), 1, 4), 3); pip.keyframes = S.normalizeKeyframes(pip.keyframes, pip.duration); }
+          else pip.scale = S.round(next, 3);
+          touch();
+          return;
+        }
         const clip = selectedClip();
         if (clip && pinch.dist > 4) {
-          clip.crop.zoom = S.clamp(pinch.zoom * (dist / pinch.dist), 1, 4);
+          const local = clipLocalTime(clip);
+          const slot = keyframeSlot(clip.keyframes, local, 0.35, { x: 0, y: 0, scale: pinch.zoom, opacity: 1 });
+          const next = S.clamp(pinch.zoom * (dist / pinch.dist), 1, 4);
+          if (slot) { slot.scale = S.round(next, 3); clip.keyframes = S.normalizeKeyframes(clip.keyframes, S.clipDuration(clip)); }
+          else clip.crop.zoom = next;
           touch();
         }
       }
     });
 
     canvas.addEventListener('wheel', (e) => {
+      const pip = selectedPip();
+      if (pip) {
+        e.preventDefault();
+        SE.history.begin('PIP 크기');
+        const factor = Math.exp(-e.deltaY * 0.0015);
+        const local = Math.max(0, app.player.currentTime() - pip.start);
+        const slot = keyframeSlot(pip.keyframes, local, 0.35, { x: 0, y: 0, scale: 1, opacity: 1 });
+        if (slot) { slot.scale = S.round(S.clamp(((slot.scale || 1) * factor), 1, 4), 3); pip.keyframes = S.normalizeKeyframes(pip.keyframes, pip.duration); }
+        else pip.scale = S.round(S.clamp((pip.scale || 0.3) * factor, 0.05, 1.5), 3);
+        touch();
+        SE.history.end();
+        return;
+      }
       const clip = selectedClip();
       if (!clip) return;
       e.preventDefault();
       SE.history.begin('확대');
       const factor = Math.exp(-e.deltaY * 0.0015);
-      clip.crop.zoom = S.clamp((clip.crop.zoom || 1) * factor, 1, 4);
+      const local = clipLocalTime(clip);
+      const slot = keyframeSlot(clip.keyframes, local, 0.35, { x: 0, y: 0, scale: clip.crop.zoom, opacity: 1 });
+      if (slot) { slot.scale = S.round(S.clamp((slot.scale || 1) * factor, 1, 4), 3); clip.keyframes = S.normalizeKeyframes(clip.keyframes, S.clipDuration(clip)); }
+      else clip.crop.zoom = S.clamp((clip.crop.zoom || 1) * factor, 1, 4);
       touch();
       SE.history.end();
     }, { passive: false });
@@ -1121,8 +1824,7 @@
       e.preventDefault();
       $('dropHint').classList.remove('drag');
       if (e.dataTransfer && e.dataTransfer.files) addFiles(e.dataTransfer.files);
-    });
-    $('dropHint').addEventListener('click', () => $('fileMedia').click());
+    });    $('dropHint').addEventListener('click', () => $('fileMedia').click());
   }
 
   /* ---------------------------------------------------------------- 내보내기 실행 */
@@ -1150,9 +1852,11 @@
     if (!(app.project.clips || []).length) { toast('먼저 미디어를 추가하세요.', 'err'); return; }
     const files = app.project.clips.map(c => ({ mediaId: c.mediaId, file: (SE.library.get(c.mediaId) || {}).file, name: c.name }));
     const bgmItem = app.project.bgm.mediaId ? SE.library.get(app.project.bgm.mediaId) : null;
+    const pipFiles = (app.project.pips || []).map(p => ({ mediaId: p.mediaId, file: (SE.library.get(p.mediaId) || {}).file, name: p.name }));
 
     if (kind === 'local') {
       if (files.some(f => !f.file)) { toast('원본 파일이 없는 클립이 있습니다. 미디어를 다시 추가해 주세요.', 'err', 4800); return; }
+      if (pipFiles.some(f => !f.file)) { toast('원본 파일이 없는 PIP 가 있습니다. 다시 추가해 주세요.', 'err', 4800); return; }
       if (!app.engine.ok) {
         const eng = await refreshEngine(true);
         if (!eng.ok) { toast('FFmpeg 엔진에 연결할 수 없습니다. 엔진 배지에서 주소를 확인하세요.', 'err', 5000); return; }
@@ -1187,6 +1891,7 @@
         result = await X.renderLocal({
           files, project: app.project, onProgress, signal: app.abortCtrl.signal,
           bgmFile: bgmItem ? bgmItem.file : null,
+          pipFiles,
         });
       } else {
         app.player.pause();
@@ -1348,6 +2053,8 @@
     if (app.selection.kind === 'clip' && !project.clips.some(c => c.id === app.selection.id)) app.selection = { kind: null, id: null };
     if (app.selection.kind === 'sub' && !project.subtitles.some(s => s.id === app.selection.id)) app.selection = { kind: null, id: null };
     if (app.selection.kind === 'bgm' && !project.bgm.mediaId) app.selection = { kind: null, id: null };
+    if (app.selection.kind === 'pip' && !(project.pips || []).some(p => p.id === app.selection.id)) app.selection = { kind: null, id: null };
+    if (app.selection.kind === 'sfx' && !(project.sfx || []).some(s => s.id === app.selection.id)) app.selection = { kind: null, id: null };
     syncCanvas();
     const total = S.duration(project);
     app.player.t = S.clamp(app.player.t, 0, Math.max(0, total));
@@ -1402,6 +2109,7 @@
       /* 미디어 복원 */
       const ids = new Set();
       for (const c of app.project.clips || []) if (c.mediaId) ids.add(c.mediaId);
+      for (const p of app.project.pips || []) if (p.mediaId) ids.add(p.mediaId);
       if (app.project.bgm.mediaId && app.project.bgm.mediaId !== 'bgm') ids.add(app.project.bgm.mediaId);
       for (const id of ids) {
         try { const it = await SE.library.restore(id); if (it) out.media += 1; } catch (e) { /* ignore */ }
@@ -1495,11 +2203,14 @@
     });
 
     app.bgm = new SE.audio.BgmController();
+    app.sfx = new SE.sfx.SfxController();
     app.player = new SE.Player(() => app.project, getSource, () => {
       updateTransport();
       requestDraw();
     });
     app.player.setBgm(app.bgm);
+    app.player.setSfx(app.sfx);
+    app.player.setPipSource(getPipSource);
 
     SE.history.bind(() => app.project, applyProject, () => { refreshUndo(); });
 
@@ -1523,6 +2234,9 @@
       openClip: (id) => openClipSheet(id),
       openSub: (id) => openSubSheet(id),
       openAudio: () => openAudioSheet(),
+      openPip: (id) => openPipSheet(id),
+      openSfx: (id) => openSfxSheet(id),
+      addPip: () => addPipFile(),
       toast,
     });
 
@@ -1557,6 +2271,11 @@
       const files = Array.from(e.target.files || []);
       e.target.value = '';
       if (files.length) addFiles(files);
+    });
+    if ($('filePip')) $('filePip').addEventListener('change', (e) => {
+      const files = Array.from(e.target.files || []);
+      e.target.value = '';
+      if (files.length) addPipFiles(files).then(n => { if (n) openPipSheet(app.selection.id); });
     });
     $('fileBgm').addEventListener('change', (e) => {
       const f = e.target.files && e.target.files[0];
@@ -1617,6 +2336,7 @@
       else if (e.code === 'ArrowLeft') { e.preventDefault(); app.player.seek(app.player.currentTime() - (e.shiftKey ? 5 : 1)); }
       else if (e.code === 'ArrowRight') { e.preventDefault(); app.player.seek(app.player.currentTime() + (e.shiftKey ? 5 : 1)); }
       else if (e.key === 'n' || e.key === 'N') { addSubtitleAtPlayhead(); }
+      else if (e.key === 'f' || e.key === 'F') { freezeFrame(); }
       else if (e.key === 'Delete' || e.key === 'Backspace') { deleteSelection(); }
       else if (e.key === 's' || e.key === 'S') { splitAtPlayhead(); }
     });
@@ -1674,5 +2394,7 @@
     refreshEngine, openEngineSettings, closeEngineSettings, probeEngineInput, saveEngineInput,
     resetEngineInput, restoreSession, clearSavedState, applyProject, markDirty, flushSave,
     select, selectedClip, activeClip, updateTransport,
+    addPipFiles, addPipFile, addSfx, openPipSheet, openSfxSheet, previewSfx,
+    freezeFrame, setSpeedCurve, applyReverse, addKeyframe, keyframeSlot, getPipSource,
   };
 })(window);

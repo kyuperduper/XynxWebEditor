@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import http.server
+import json
 import os
 import shutil
 import socket
@@ -119,11 +120,25 @@ def main() -> int:
               p.clips[1].transition = { type: 'fade', duration: 0.4 };
               p.clips[1].filter = { preset: 'cinema', brightness: -0.03, contrast: 1.16, saturation: 0.9 };
               p.clips[2].crop = { zoom: 1.2, panX: 0.2, panY: 0 };
+              p.clips[1].visual = { effect: 'vignette', intensity: 0.9 };
+              p.clips[0].keyframes = [
+                { t: 0, x: 0, y: 0, scale: 1, opacity: 1 },
+                { t: 2.0, x: 0.2, y: 0, scale: 1.25, opacity: 1 },
+              ];
+              p.pips = [{ id: 'pip1', mediaId: p.clips[1].mediaId, name: '로고 · 오버레이', kind: 'image',
+                          start: 1.2, duration: 5.0, x: 0.76, y: 0.22, scale: 0.26, opacity: 0.95,
+                          chroma: { enabled: false, color: '#00FF00', similarity: 0.32, blend: 0.12 } }];
+              p.sfx = [
+                { id: 'sfx1', kind: 'whoosh', name: '슈웅', start: 0.5, duration: 0.55, volume: 0.8 },
+                { id: 'sfx2', kind: 'dingdong', name: '딩동', start: 4.0, duration: 0.85, volume: 0.75 },
+              ];
               p.subtitles = [
                 { id:'s1', start: 0.6, end: 3.4, text:'오늘의 꿀팁 3가지', x:0.5, y:0.2,
-                  fontSize: 76, color:'#FFFFFF', bold:true, background:'box', bgColor:'#000000', bgOpacity:0.5 },
+                  fontSize: 76, color:'#FFFFFF', bold:true, background:'box', bgColor:'#000000', bgOpacity:0.5,
+                  anim: 'pop' },
                 { id:'s2', start: 4.0, end: 8.0, text:'화면 어디든 끌어다 놓는 자막', x:0.42, y:0.62,
-                  fontSize: 54, color:'#FFE066', bold:true, background:'outline', bgColor:'#000000', bgOpacity:0.9 },
+                  fontSize: 54, color:'#FFE066', bold:true, background:'outline', bgColor:'#000000', bgOpacity:0.9,
+                  anim: 'typewriter' },
               ];
               p.bgm.volume = 0.35; p.bgm.trackStart = 0.4; p.bgm.trimEnd = p.bgm.duration;
               SE.ui.select('clip', p.clips[0].id);
@@ -209,6 +224,50 @@ def main() -> int:
             shot(page, "12-모바일-자막-시트.png")
             page.evaluate("SE.ui.closeSheet()")
 
+            # ── 1차 확장 화면 ───────────────────────────────────────
+            page.set_viewport_size({"width": 1440, "height": 900})
+            page.evaluate("window.__shorts.player.seek(2.2)")
+            page.evaluate("""() => {
+              const c = window.__shorts.project.clips[0];
+              SE.ui.select('clip', c.id);
+              SE.ui.openClipSheet(c.id, 'visual');
+            }""")
+            page.wait_for_timeout(900)
+            shot(page, "17-비주얼이펙트-시트.png")
+            page.evaluate("SE.ui.closeSheet()")
+
+            page.evaluate("SE.ui.openSfxSheet(null)")
+            page.wait_for_timeout(900)
+            shot(page, "18-효과음-시트.png")
+            page.evaluate("SE.ui.closeSheet()")
+
+            page.evaluate("""() => {
+              const p = window.__shorts.project.pips[0];
+              SE.ui.select('pip', p.id);
+              window.__shorts.player.seek(p.start + 0.6);
+              SE.ui.openPipSheet(p.id);
+            }""")
+            page.wait_for_timeout(900)
+            shot(page, "19-PIP-오버레이-시트.png")
+            page.evaluate("SE.ui.closeSheet()")
+
+            page.evaluate("""() => {
+              const s = window.__shorts.project.subtitles[1];
+              window.__shorts.player.seek(s.start + 0.4);
+              SE.ui.openSubSheet(s.id);
+            }""")
+            page.wait_for_timeout(900)
+            shot(page, "20-자막-애니메이션.png")
+            page.evaluate("SE.ui.closeSheet()")
+
+            page.set_viewport_size({"width": 390, "height": 844})
+            page.wait_for_timeout(700)
+            page.evaluate("window.__shorts.player.seek(2.2)")
+            page.wait_for_timeout(600)
+            shot(page, "21-모바일-확장타임라인.png")
+            page.set_viewport_size({"width": 1440, "height": 900})
+            page.wait_for_timeout(500)
+
             # 결과 프레임용 프로젝트 저장
             project_json = page.evaluate("JSON.stringify(SE.state.toJSON(window.__shorts.project))")
             os.makedirs(os.path.join(ROOT, "tests", "out"), exist_ok=True)
@@ -231,10 +290,21 @@ def main() -> int:
         ff = imageio_ffmpeg.get_ffmpeg_exe()
         out_mp4 = os.path.join(ROOT, "tests", "out", "shot-render.mp4")
         project = os.path.join(ROOT, "tests", "out", "shot-project.json")
-        subprocess.run([sys.executable, os.path.join(ROOT, "local", "render.py"),
-                        "--clip", CLIP_L, "--clip", PHOTO, "--clip", CLIP_P,
-                        "--project", project, "--bgm", BGM, "--out", out_mp4,
-                        "--preset", "veryfast"], check=True, capture_output=True)
+        pip_id = ""
+        try:
+            with open(project, encoding="utf-8") as fh:
+                pj = json.load(fh)
+            if pj.get("pips"):
+                pip_id = pj["pips"][0].get("mediaId") or ""
+        except Exception:
+            pip_id = ""
+        cmd = [sys.executable, os.path.join(ROOT, "local", "render.py"),
+               "--clip", CLIP_L, "--clip", PHOTO, "--clip", CLIP_P,
+               "--project", project, "--bgm", BGM, "--out", out_mp4,
+               "--preset", "veryfast"]
+        if pip_id:
+            cmd += ["--pip", f"{pip_id}={PHOTO}"]
+        subprocess.run(cmd, check=True, capture_output=True)
         subprocess.run([ff, "-y", "-ss", "2.2", "-i", out_mp4, "-frames:v", "1",
                         os.path.join(OUT, "13-렌더-결과-프레임.png")], check=True, capture_output=True)
         print("  · 13-렌더-결과-프레임.png")

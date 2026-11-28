@@ -66,6 +66,75 @@
   ];
   const DEFAULT_FILTER = { preset: 'none', brightness: 0, contrast: 1, saturation: 1 };
 
+  /* ---------- 비주얼 이펙트 ----------
+     캔버스(render-core.js)와 FFmpeg(local/render.py)가 같은 이름을 같은 뜻으로 적용한다. */
+  const VISUAL_EFFECTS = [
+    { id: 'none', label: '없음' },
+    { id: 'vignette', label: '비네트' },
+    { id: 'blur', label: '블러' },
+    { id: 'glitch', label: '글리치' },
+    { id: 'grain', label: '그레인' },
+    { id: 'shake', label: '흔들림' },
+    { id: 'retro', label: '레트로' },
+    { id: 'mirror', label: '거울' },
+  ];
+  const VISUAL_IDS = VISUAL_EFFECTS.map(v => v.id);
+
+  /* ---------- 음성 변조 프리셋 (웹 필터 + FFmpeg equalizer/tremolo) ---------- */
+  const VOICE_PRESETS = [
+    { id: 'none', label: '기본' },
+    { id: 'high', label: '높은톤' },
+    { id: 'low', label: '저음' },
+    { id: 'robot', label: '로봇' },
+  ];
+  const VOICE_IDS = VOICE_PRESETS.map(v => v.id);
+
+  /* ---------- 자막 애니메이션 ---------- */
+  const SUB_ANIMS = [
+    { id: 'none', label: '없음' },
+    { id: 'fade', label: '페이드' },
+    { id: 'pop', label: '팝' },
+    { id: 'slideUp', label: '슬라이드' },
+    { id: 'typewriter', label: '타이핑' },
+  ];
+  const SUB_ANIM_IDS = SUB_ANIMS.map(s => s.id);
+
+  /* ---------- 속도 커브 ----------
+     커브는 같은 원본 구간을 여러 조각(클립)으로 나눠 각기 다른 배속을 주는 방식이다.
+     웹 재생·브라우저 내보내기·FFmpeg 렌더가 모두 '상수 배속 클립'만 다루므로 결과가 같다. */
+  const SPEED_CURVES = [
+    { id: 'none', label: '기본', steps: [1] },
+    { id: 'accel', label: '가속', steps: [0.55, 1.0, 1.75] },
+    { id: 'decel', label: '감속', steps: [1.75, 1.0, 0.55] },
+    { id: 'jump', label: '점프', steps: [2.6, 0.55] },
+  ];
+  const SPEED_CURVE_IDS = SPEED_CURVES.map(c => c.id);
+
+  /* ---------- 효과음(SFX) 12종 ----------
+     외부 파일 없이 브라우저(WebAudio PCM)와 FFmpeg(local/sfx.py)가 같은 수식으로 만든다. */
+  const SFX_KINDS = [
+    { id: 'whoosh', label: '슈웅', duration: 0.55 },
+    { id: 'pop', label: '팝', duration: 0.16 },
+    { id: 'click', label: '찰칵', duration: 0.18 },
+    { id: 'dingdong', label: '딩동', duration: 0.85 },
+    { id: 'boing', label: '뿅', duration: 0.42 },
+    { id: 'dun', label: '두둥', duration: 1.1 },
+    { id: 'glitch', label: '글리치', duration: 0.45 },
+    { id: 'sparkle', label: '반짝', duration: 0.8 },
+    { id: 'ring', label: '띠링', duration: 0.6 },
+    { id: 'thud', label: '쿵', duration: 0.3 },
+    { id: 'swish', label: '스위시', duration: 0.34 },
+    { id: 'notify', label: '알림', duration: 0.9 },
+  ];
+  const SFX_IDS = SFX_KINDS.map(s => s.id);
+  function sfxKind(id) { return SFX_KINDS.find(s => s.id === id) || SFX_KINDS[0]; }
+
+  const DEFAULT_CHROMA = { enabled: false, color: '#00FF00', similarity: 0.32, blend: 0.12 };
+  const DEFAULT_VISUAL = { effect: 'none', intensity: 1 };
+  const CLIP_FADE_MAX = 5;
+  const PIP_MIN = 0.3;
+  const PIP_MAX = 60;
+
   /* ---------- BGM ---------- */
   /* trackStart: 타임라인에서 BGM 블록이 시작하는 시각(초)
      trimStart / trimEnd: 오디오 파일 안에서 쓰는 구간(초)
@@ -102,13 +171,15 @@
     const a = aspectById(DEFAULT_ASPECT);
     return {
       app: 'shorts-editor',
-      version: 2,
+      version: 3,
       aspect: a.id,
       output: { width: a.width, height: a.height, fps: 30, crf: 18, preset: 'medium' },
       clips: [],
       audio: { ...DEFAULT_AUDIO },
       bgm: { ...DEFAULT_BGM },
       subtitles: [],
+      pips: [],
+      sfx: [],
       createdAt: new Date().toISOString(),
     };
   }
@@ -139,10 +210,12 @@
 
   /* ---------------------------------------------------------------- 클립 */
   function normalizeClip(raw) {
-    const kind = raw && raw.kind === 'image' ? 'image' : 'video';
+    const rawKind = String((raw && raw.kind) || 'video');
+    const kind = rawKind === 'image' ? 'image' : (rawKind === 'freeze' ? 'freeze' : 'video');
     const srcDur = Math.max(0, num(raw && raw.sourceDuration, 0));
     let start = Math.max(0, num(raw && raw.start, 0));
-    let end = num(raw && raw.end, kind === 'image' ? IMAGE_DEFAULT_DURATION : (srcDur || 1));
+    const stillKind = kind === 'image' || kind === 'freeze';
+    let end = num(raw && raw.end, stillKind ? (kind === 'freeze' ? 1.5 : IMAGE_DEFAULT_DURATION) : (srcDur || 1));
     if (kind === 'video') {
       if (srcDur > 0) {
         start = clamp(start, 0, Math.max(0, srcDur - CLIP_MIN));
@@ -158,6 +231,7 @@
     const crop = (raw && raw.crop) || {};
     const f = (raw && raw.filter) || {};
     const preset = FILTER_PRESETS.some(x => x.id === f.preset) ? f.preset : 'none';
+    const durForClip = kind === 'image' || kind === 'freeze' ? end : Math.max(0.01, (end - start) / speed);
     return {
       id: (raw && raw.id) || uid('clip'),
       kind,
@@ -183,7 +257,88 @@
         saturation: round(clamp(num(f.saturation, 1), 0, 3), 3),
       },
       transition: normalizeTransition(raw && raw.transition),
+      visual: normalizeVisual(raw && raw.visual),
+      chroma: normalizeChroma(raw && raw.chroma),
+      fadeIn: round(clamp(num(raw && raw.fadeIn, 0), 0, CLIP_FADE_MAX), 2),
+      fadeOut: round(clamp(num(raw && raw.fadeOut, 0), 0, CLIP_FADE_MAX), 2),
+      voice: VOICE_IDS.includes(raw && raw.voice) ? raw.voice : 'none',
+      denoise: !!(raw && raw.denoise),
+      reverse: !!(raw && raw.reverse),
+      freezeAt: round(Math.max(0, num(raw && raw.freezeAt, start)), 3),
+      opacity: round(clamp(num(raw && raw.opacity, 1), 0, 1), 3),
+      keyframes: normalizeKeyframes(raw && raw.keyframes, durForClip),
+      speedCurve: normalizeSpeedCurve(raw && raw.speedCurve),
     };
+  }
+
+  /* ---------- 이펙트 · 크로마키 · 키프레임 ---------- */
+  function normalizeVisual(raw) {
+    const v = raw && typeof raw === 'object' ? raw : {};
+    const effect = VISUAL_IDS.includes(v.effect) ? v.effect : 'none';
+    return { effect, intensity: round(clamp(num(v.intensity, 1), 0, 2), 2) };
+  }
+
+  function normalizeChroma(raw) {
+    const c = raw && typeof raw === 'object' ? raw : {};
+    return {
+      enabled: !!c.enabled,
+      color: hex(c.color, DEFAULT_CHROMA.color),
+      similarity: round(clamp(num(c.similarity, DEFAULT_CHROMA.similarity), 0.01, 1), 3),
+      blend: round(clamp(num(c.blend, DEFAULT_CHROMA.blend), 0, 1), 3),
+    };
+  }
+
+  /* 키프레임: t 는 클립 로컬(결과) 시간(초), x·y 는 팬(-1~1), scale 은 줌(1~4), opacity 0~1 */
+  function normalizeKeyframes(raw, dur) {
+    if (!Array.isArray(raw)) return [];
+    const limit = Math.max(0.1, num(dur, 1));
+    const list = raw
+      .filter(k => k && typeof k === 'object')
+      .map(k => ({
+        t: round(clamp(num(k.t, 0), 0, limit), 3),
+        x: round(clamp(num(k.x, 0), -1, 1), 3),
+        y: round(clamp(num(k.y, 0), -1, 1), 3),
+        scale: round(clamp(num(k.scale, 1), 1, 4), 3),
+        opacity: round(clamp(num(k.opacity, 1), 0, 1), 3),
+      }))
+      .sort((a, b) => a.t - b.t);
+    return list.slice(0, 24);
+  }
+
+  function normalizeSpeedCurve(raw) {
+    const c = raw && typeof raw === 'object' ? raw : null;
+    if (!c || !SPEED_CURVE_IDS.includes(c.preset) || c.preset === 'none') return null;
+    return {
+      preset: c.preset,
+      group: String(c.group || ''),
+      index: Math.max(0, Math.round(num(c.index, 0))),
+      count: Math.max(1, Math.round(num(c.count, 1))),
+      srcStart: round(num(c.srcStart, 0), 3),
+      srcEnd: round(num(c.srcEnd, 0), 3),
+      base: round(clamp(num(c.base, 1), 0.25, 4), 3),
+    };
+  }
+
+  /* 시간 t 에서의 키프레임 보간값 (없으면 null) */
+  function keyframeAt(list, t) {
+    if (!list || !list.length) return null;
+    if (t <= list[0].t) return { ...list[0] };
+    const last = list[list.length - 1];
+    if (t >= last.t) return { ...last };
+    for (let i = 1; i < list.length; i++) {
+      const a = list[i - 1], b = list[i];
+      if (t <= b.t) {
+        const u = (t - a.t) / Math.max(1e-6, b.t - a.t);
+        return {
+          t,
+          x: a.x + (b.x - a.x) * u,
+          y: a.y + (b.y - a.y) * u,
+          scale: a.scale + (b.scale - a.scale) * u,
+          opacity: a.opacity + (b.opacity - a.opacity) * u,
+        };
+      }
+    }
+    return { ...last };
   }
 
   function filterPreset(id) {
@@ -309,6 +464,7 @@
       background: bg,
       bgColor: hex(raw && raw.bgColor, '#000000'),
       bgOpacity: clamp(num(raw && raw.bgOpacity, 0.55), 0, 1),
+      anim: SUB_ANIM_IDS.includes(raw && raw.anim) ? raw.anim : 'none',
     };
   }
 
@@ -356,6 +512,73 @@
   function normalizeAudio(raw) {
     const a = raw && typeof raw === 'object' ? raw : {};
     return { volume: clamp(num(a.volume, 1), 0, 1), muted: !!a.muted };
+  }
+
+  /* ---------------------------------------------------------------- PIP 오버레이 */
+  /* start: 타임라인 시작 시각(초) · duration: 길이(초)
+     x·y: 화면 중심(0~1) · scale: 화면 가로 대비 폭(0.05~1.5) · opacity 0~1 */
+  function normalizePip(raw) {
+    const p = raw && typeof raw === 'object' ? raw : {};
+    const duration = clamp(num(p.duration, 3), PIP_MIN, PIP_MAX);
+    return {
+      id: (p.id) || uid('pip'),
+      mediaId: String(p.mediaId || ''),
+      name: String(p.name || '').slice(0, 160),
+      kind: p.kind === 'video' ? 'video' : 'image',
+      start: round(Math.max(0, num(p.start, 0)), 3),
+      duration: round(duration, 3),
+      x: round(clamp(num(p.x, 0.72), 0, 1), 4),
+      y: round(clamp(num(p.y, 0.28), 0, 1), 4),
+      scale: round(clamp(num(p.scale, 0.3), 0.05, 1.5), 3),
+      opacity: round(clamp(num(p.opacity, 1), 0, 1), 3),
+      chroma: normalizeChroma(p.chroma),
+      keyframes: normalizeKeyframes(p.keyframes, duration),
+    };
+  }
+
+  function pipEnd(pip) { return (pip.start || 0) + (pip.duration || 0); }
+
+  function activePips(project, t) {
+    return (project.pips || []).filter(p => p.mediaId && t >= p.start - 0.001 && t <= pipEnd(p) + 0.001);
+  }
+
+  function preparePips(project) {
+    const total = duration(project);
+    const kept = [];
+    for (const p of project.pips || []) {
+      if (total <= 0.05 || !p.mediaId) continue;
+      if (p.start >= total - 0.05) continue;
+      p.duration = clamp(p.duration, PIP_MIN, Math.max(PIP_MIN, total - p.start));
+      kept.push(p);
+    }
+    project.pips = kept;
+    return kept;
+  }
+
+  /* ---------------------------------------------------------------- 효과음(SFX) */
+  /* start: 타임라인 시작 시각(초) · duration: 소리 길이(초, 최대 그 효과음 길이) */
+  function normalizeSfx(raw) {
+    const s = raw && typeof raw === 'object' ? raw : {};
+    const kind = sfxKind(s.kind);
+    const duration = clamp(num(s.duration, kind.duration), 0.05, kind.duration);
+    return {
+      id: (s.id) || uid('sfx'),
+      kind: kind.id,
+      name: String(s.name || kind.label).slice(0, 60),
+      start: round(Math.max(0, num(s.start, 0)), 3),
+      duration: round(duration, 3),
+      volume: round(clamp(num(s.volume, 0.8), 0, 1), 3),
+    };
+  }
+
+  function activeSfx(project, t) {
+    return (project.sfx || []).filter(s => t >= s.start - 0.001 && t < s.start + s.duration - 0.001);
+  }
+
+  function prepareSfx(project) {
+    const total = duration(project);
+    project.sfx = (project.sfx || []).filter(s => s && total > 0.05 && s.start < total - 0.02);
+    return project.sfx;
   }
 
   /* ---------------------------------------------------------------- 변환 */
@@ -426,7 +649,15 @@
     base.subtitles = (Array.isArray(raw.subtitles) ? raw.subtitles : [])
       .filter(s => s && typeof s === 'object')
       .map(s => normalizeSubtitle(s, base));
+    base.pips = (Array.isArray(raw.pips) ? raw.pips : [])
+      .filter(p => p && typeof p === 'object' && p.mediaId)
+      .map(p => normalizePip(p));
+    base.sfx = (Array.isArray(raw.sfx) ? raw.sfx : [])
+      .filter(s => s && typeof s === 'object')
+      .map(s => normalizeSfx(s));
     prepareSubtitles(base);
+    preparePips(base);
+    prepareSfx(base);
     return base;
   }
 
@@ -434,7 +665,7 @@
   function toJSON(project) {
     return {
       app: 'shorts-editor',
-      version: 2,
+      version: 3,
       exportedAt: new Date().toISOString(),
       aspect: project.aspect || aspectByRatio(project.output.width, project.output.height),
       outputWidth: project.output.width,
@@ -450,12 +681,34 @@
         crop: { zoom: c.crop.zoom, panX: c.crop.panX, panY: c.crop.panY },
         filter: { ...(c.filter || DEFAULT_FILTER) },
         transition: normalizeTransition(c.transition),
+        visual: { ...(c.visual || DEFAULT_VISUAL) },
+        chroma: { ...(c.chroma || DEFAULT_CHROMA) },
+        fadeIn: c.fadeIn || 0,
+        fadeOut: c.fadeOut || 0,
+        voice: c.voice || 'none',
+        denoise: !!c.denoise,
+        reverse: !!c.reverse,
+        freezeAt: c.freezeAt || 0,
+        opacity: c.opacity === undefined ? 1 : c.opacity,
+        keyframes: (c.keyframes || []).map(k => ({ t: k.t, x: k.x, y: k.y, scale: k.scale, opacity: k.opacity })),
+        speedCurve: c.speedCurve ? { ...c.speedCurve } : null,
+      })),
+      pips: (project.pips || []).map(p => ({
+        id: p.id, mediaId: p.mediaId, name: p.name, kind: p.kind,
+        start: p.start, duration: p.duration, x: p.x, y: p.y,
+        scale: p.scale, opacity: p.opacity,
+        chroma: { ...(p.chroma || DEFAULT_CHROMA) },
+        keyframes: (p.keyframes || []).map(k => ({ t: k.t, x: k.x, y: k.y, scale: k.scale, opacity: k.opacity })),
+      })),
+      sfx: (project.sfx || []).map(s => ({
+        id: s.id, kind: s.kind, name: s.name, start: s.start, duration: s.duration, volume: s.volume,
       })),
       subtitles: (project.subtitles || []).map(s => ({
         id: s.id, start: s.start, end: s.end, text: s.text,
         x: s.x, y: s.y, position: s.position,
         fontSize: s.fontSize, color: s.color, bold: s.bold,
         background: s.background, bgColor: s.bgColor, bgOpacity: s.bgOpacity,
+        anim: s.anim || 'none',
       })),
       /* 예전 도구가 읽기 쉽도록 첫 클립 정보를 source 로도 남긴다 */
       source: firstClipSource(project),
@@ -489,12 +742,20 @@
     CLIP_MIN, IMAGE_DEFAULT_DURATION, IMAGE_MAX_DURATION, SPEEDS,
     FILTER_PRESETS, DEFAULT_FILTER, filterPreset, filterValues,
     POSITION_Y, DEFAULT_SUBTITLE, DEFAULT_BGM, DEFAULT_AUDIO,
+    VISUAL_EFFECTS, VISUAL_IDS, DEFAULT_VISUAL,
+    VOICE_PRESETS, VOICE_IDS, SUB_ANIMS, SUB_ANIM_IDS,
+    SPEED_CURVES, SPEED_CURVE_IDS,
+    SFX_KINDS, SFX_IDS, sfxKind,
+    DEFAULT_CHROMA, CLIP_FADE_MAX, PIP_MIN, PIP_MAX,
     createProject, createClip, clone,
     fromJSON, toJSON,
     aspectById, aspectByRatio, applyAspect,
     normalizeClip, clipDuration, normalizeTransition, transitionDuration, transitionLabel,
+    normalizeVisual, normalizeChroma, normalizeKeyframes, normalizeSpeedCurve, keyframeAt,
     timeline, duration, mapOutputTime, clipStart,
     normalizeSubtitle, prepareSubtitles, activeSubtitles,
+    normalizePip, preparePips, activePips, pipEnd,
+    normalizeSfx, prepareSfx, activeSfx,
     normalizeBgm, bgmLength, normalizeAudio,
     clamp, num, round, uid, fmtTime,
   };

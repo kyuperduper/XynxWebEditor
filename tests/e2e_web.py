@@ -17,7 +17,10 @@
  12.  v1(segments) 프로젝트 호환
  13.  모바일 390×844 레이아웃 · 컨텍스트 툴바 11개
  14.  PWA(manifest·sw·아이콘) · ?engine= · 엔진 설정 팝오버
- 15.  콘솔 오류 0
+ 15.  1차 확장 — SFX 12종·비주얼 이펙트·크로마키·PIP·키프레임·자막 애니메이션·
+      속도 커브·프리즈 프레임·역재생·오디오 페이드·자석 스냅·Ctrl+휠 줌·확장 FFmpeg 렌더
+ 16.  브라우저 내보내기(MediaRecorder)
+ 17.  콘솔 오류 0
 
 사용:
   python3 tests/e2e_web.py [--skip-browser-export] [--keep]
@@ -48,6 +51,7 @@ MEDIA = os.path.join(ROOT, "tests", "media")
 CLIP_L = os.path.join(MEDIA, "clip_landscape.mp4")
 CLIP_P = os.path.join(MEDIA, "clip_portrait.mp4")
 PHOTO = os.path.join(MEDIA, "photo_portrait.png")
+GREEN = os.path.join(MEDIA, "clip_green.mp4")
 BGM = os.path.join(MEDIA, "bgm_loop.m4a")
 SAMPLE_V1 = os.path.join(ROOT, "tests", "sample-project.json")
 STATIC_PORT = 8123
@@ -100,6 +104,12 @@ def make_media() -> None:
         subprocess.run([ff, "-hide_banner", "-y", "-f", "lavfi",
                         "-i", "testsrc2=size=1080x1920:rate=30:duration=1",
                         "-frames:v", "1", PHOTO], check=True, capture_output=True)
+    if not os.path.isfile(GREEN) or os.path.getsize(GREEN) < 5000:
+        subprocess.run([ff, "-hide_banner", "-y", "-f", "lavfi",
+                        "-i", "color=c=0x00FF00:s=720x1280:r=30:d=3",
+                        "-vf", "drawbox=x=260:y=200:w=200:h=200:color=red@1:t=fill",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", GREEN],
+                       check=True, capture_output=True)
     subprocess.run([ff, "-hide_banner", "-y", "-f", "lavfi",
                     "-i", "sine=frequency=330:sample_rate=48000:duration=6",
                     "-af", "volume=6,tremolo=f=2:d=0.85",
@@ -526,7 +536,7 @@ def main() -> int:
             copy_path = os.path.join(OUT_DIR, "exported-project.json")
             shutil.copyfile(saved, copy_path)
             pj = json.load(open(copy_path, encoding="utf-8"))
-            check("project.json 저장", pj.get("version") == 2 and len(pj.get("clips", [])) == 3, str(len(pj.get("clips", []))))
+            check("project.json 저장", pj.get("version") >= 2 and len(pj.get("clips", [])) == 3, str(len(pj.get("clips", []))))
             check("자유 좌표 자막 저장", all("x" in s and "y" in s for s in pj.get("subtitles", [])))
             check("색감·전환·BGM 저장",
                   pj["clips"][0]["filter"]["preset"] == "vivid" and pj["clips"][0]["transition"]["type"] == "dissolve"
@@ -695,7 +705,318 @@ def main() -> int:
 
             check("엔진 연결(배지 OK)", page.evaluate("window.__shorts.engine.ok === true"))
 
-            print("\n[15] 브라우저 내보내기(MediaRecorder)")
+            # ---------------------------------------------------------- 15
+            print("\n[15] 1차 확장 — SFX · 이펙트 · 크로마키 · PIP · 키프레임 · 자막 애니메이션 · 커브 · 프리즈")
+            page.evaluate("async () => { await SE.ui.clearSavedState(); }")
+            page.evaluate("""async () => { try { await SE.storage.clearAll(); } catch (e) {} }""")
+            page.wait_for_timeout(300)
+            page.set_input_files("#fileMedia", [CLIP_L, PHOTO, GREEN, CLIP_P])
+            page.wait_for_function("window.__shorts.project.clips.length === 4", timeout=40000)
+            page.wait_for_timeout(1500)
+            check("확장: 클립 4개 준비", state(page)["clips"] == 4, str(state(page)["clips"]))
+
+            # --- SFX (효과음) ---
+            page.evaluate("SE.ui.openSfxSheet(null)")
+            page.wait_for_timeout(350)
+            check("효과음 시트 12종", page.locator(".sfx-pick").count() == 12,
+                  str(page.locator(".sfx-pick").count()))
+            page.evaluate("window.__shorts.player.seek(1.0)")
+            page.wait_for_timeout(150)
+            page.click('[data-sfx="whoosh"]')
+            page.wait_for_timeout(400)
+            sfx0 = page.evaluate("window.__shorts.project.sfx[0]")
+            check("효과음 블록 생성", page.evaluate("window.__shorts.project.sfx.length") == 1 and abs(sfx0["start"] - 1.0) < 0.2,
+                  str(sfx0))
+            check("효과음 타임라인 블록", page.locator('[data-block="sfx"]').count() == 1)
+            page.evaluate("SE.ui.closeSheet()")
+            page.wait_for_timeout(200)
+            sb = page.locator('[data-block="sfx"]').bounding_box()
+            before_start = page.evaluate("window.__shorts.project.sfx[0].start")
+            drag(page, sb, 70)
+            after_start = page.evaluate("window.__shorts.project.sfx[0].start")
+            check("효과음 블록 드래그 이동", after_start > before_start + 0.3, f"{before_start} → {after_start}")
+            page.evaluate("window.__shorts.player.seek(window.__shorts.project.sfx[0].start + 0.05)")
+            page.evaluate("window.__shorts.player.play()")
+            page.wait_for_timeout(320)
+            live_sfx = page.evaluate("window.__shorts.sfx.playing.size")
+            page.evaluate("window.__shorts.player.pause()")
+            check("효과음이 재생 중 소리로 올라간다", live_sfx >= 1, str(live_sfx))
+            # 블록 선택 → 삭제 → 다시 추가
+            page.evaluate("SE.ui.select('sfx', window.__shorts.project.sfx[0].id)")
+            page.wait_for_timeout(200)
+            page.click('[data-cmd="delete"]')
+            page.wait_for_timeout(350)
+            check("효과음 블록 삭제", page.evaluate("window.__shorts.project.sfx.length") == 0)
+            page.evaluate("SE.ui.addSfx('pop', 1.0)")
+            page.wait_for_timeout(300)
+            check("효과음 다시 추가", page.evaluate("window.__shorts.project.sfx.length") == 1)
+
+            # --- 비주얼 이펙트 ---
+            page.evaluate("""() => {
+              const c = window.__shorts.project.clips[0];
+              SE.ui.select('clip', c.id); SE.ui.openClipSheet(c.id);
+            }""")
+            page.wait_for_timeout(350)
+            page.click('[data-visual="vignette"]')
+            page.wait_for_timeout(450)
+            check("비주얼 이펙트(비네트) 적용",
+                  page.evaluate("window.__shorts.project.clips[0].visual.effect") == "vignette")
+            page.evaluate("window.__shorts.player.seek(0.5)")
+            page.wait_for_timeout(350)
+            vpx = page.evaluate("""() => {
+              const c = document.getElementById('preview');
+              const g = c.getContext('2d');
+              const at = (x, y) => { const d = g.getImageData(x, y, 1, 1).data; return (d[0]+d[1]+d[2])/3; };
+              return {center: at(Math.round(c.width*0.5), Math.round(c.height*0.5)),
+                      corner: at(8, 8)};
+            }""")
+            check("비네트 프리뷰: 모서리가 더 어둡다", vpx["corner"] + 6 < vpx["center"], str(vpx))
+            for eff in ("blur", "glitch", "grain", "shake", "retro", "mirror"):
+                page.click(f'[data-visual="{eff}"]')
+                page.wait_for_timeout(180)
+            check("비주얼 이펙트 6종 전환",
+                  page.evaluate("window.__shorts.project.clips[0].visual.effect") == "mirror")
+            page.click('[data-visual="none"]')
+            page.wait_for_timeout(200)
+
+            # --- 크로마키 (초록 클립) ---
+            page.evaluate("""() => {
+              const c = window.__shorts.project.clips[2];
+              SE.ui.select('clip', c.id); SE.ui.openClipSheet(c.id);
+            }""")
+            page.wait_for_timeout(350)
+            page.click("#chromaOn")
+            page.wait_for_timeout(450)
+            check("크로마키 사용 설정",
+                  page.evaluate("window.__shorts.project.clips[2].chroma.enabled") is True)
+            green_start = page.evaluate("SE.state.clipStart(window.__shorts.project, window.__shorts.project.clips[2].id)")
+            page.evaluate(f"window.__shorts.player.seek({green_start} + 0.6)")
+            page.wait_for_timeout(450)
+            cpx = page.evaluate("""() => {
+              const c = document.getElementById('preview');
+              const g = c.getContext('2d');
+              const d = g.getImageData(Math.round(c.width*0.2), Math.round(c.height*0.2), 1, 1).data;
+              return [d[0], d[1], d[2]];
+            }""")
+            check("크로마키 프리뷰: 초록이 검정으로", max(cpx) < 90, str(cpx))
+            page.evaluate("SE.ui.closeSheet()")
+            page.wait_for_timeout(200)
+
+            # --- PIP 오버레이 ---
+            page.set_input_files("#filePip", PHOTO)
+            page.wait_for_function("window.__shorts.project.pips.length === 1", timeout=20000)
+            page.wait_for_timeout(600)
+            check("PIP 오버레이 추가", page.evaluate("window.__shorts.project.pips.length") == 1)
+            check("PIP 타임라인 블록", page.locator('[data-block="pip"]').count() == 1)
+            page.evaluate("SE.ui.closeSheet()")
+            page.evaluate("SE.ui.select('pip', window.__shorts.project.pips[0].id)")
+            page.wait_for_timeout(350)
+            ph = page.locator('[data-block="pip"] .h.r').bounding_box()
+            dur_before = page.evaluate("window.__shorts.project.pips[0].duration")
+            drag(page, ph, -40)
+            dur_after = page.evaluate("window.__shorts.project.pips[0].duration")
+            check("PIP 타임라인 핸들 트림", dur_after < dur_before - 0.2, f"{dur_before} → {dur_after}")
+            pip0 = page.evaluate("window.__shorts.project.pips[0]")
+            page.evaluate("SE.ui.closeSheet(); window.__shorts.player.seek(window.__shorts.project.pips[0].start + 0.3)")
+            page.wait_for_timeout(500)
+            pv = page.evaluate("""() => {
+              const p = window.__shorts.project.pips[0];
+              const c = document.getElementById('preview');
+              const d = c.getContext('2d').getImageData(Math.round(p.x*c.width), Math.round(p.y*c.height), 1, 1).data;
+              return [d[0], d[1], d[2]];
+            }""")
+            check("PIP 프리뷰에 그려짐", sum(pv) > 30, str(pv))
+            page.evaluate("SE.ui.select('pip', window.__shorts.project.pips[0].id)")
+            page.wait_for_timeout(250)
+            check("PIP 선택 박스", page.locator("#pvSel").is_visible())
+            box = page.locator("#pvSel").bounding_box()
+            px_before = page.evaluate("window.__shorts.project.pips[0].x")
+            drag(page, box, -110, 60)
+            px_after = page.evaluate("window.__shorts.project.pips[0].x")
+            check("프리뷰에서 PIP 직접 드래그", abs(px_after - px_before) > 0.02, f"{px_before} → {px_after}")
+            page.evaluate("SE.ui.openPipSheet(window.__shorts.project.pips[0].id)")
+            page.wait_for_timeout(350)
+            sc = page.evaluate("window.__shorts.project.pips[0].scale")
+            page.evaluate("""() => {
+              const el = document.getElementById('pipOpacity');
+              el.value = '60'; el.dispatchEvent(new Event('input', {bubbles:true}));
+              el.dispatchEvent(new Event('change', {bubbles:true}));
+            }""")
+            page.wait_for_timeout(300)
+            check("PIP 투명도 조절", abs(page.evaluate("window.__shorts.project.pips[0].opacity") - 0.6) < 0.02,
+                  str(page.evaluate("window.__shorts.project.pips[0].opacity")))
+            check("PIP 크기 값 유지", isinstance(sc, (int, float)))
+            page.evaluate("SE.ui.closeSheet()")
+
+            # --- 키프레임 (클립): 첫 키프레임을 찍고, 다른 시각에서 휠 줌 → 새 키프레임 ---
+            page.evaluate("""() => {
+              const c = window.__shorts.project.clips[0];
+              SE.ui.select('clip', c.id);
+              window.__shorts.player.seek(SE.state.clipStart(window.__shorts.project, c.id) + 0.1);
+              SE.ui.addKeyframe(c);
+            }""")
+            page.wait_for_timeout(300)
+            page.evaluate("""() => {
+              const c = window.__shorts.project.clips[0];
+              window.__shorts.player.seek(SE.state.clipStart(window.__shorts.project, c.id) + 1.2);
+            }""")
+            page.wait_for_timeout(250)
+            cb = page.locator("#preview").bounding_box()
+            page.mouse.move(cb["x"] + cb["width"] / 2, cb["y"] + cb["height"] / 2)
+            page.mouse.wheel(0, -320)
+            page.wait_for_timeout(400)
+            kf = page.evaluate("window.__shorts.project.clips[0].keyframes")
+            check("키프레임 2개 기록", len(kf) == 2, str([round(k["t"], 2) for k in kf]))
+            interp = page.evaluate("""() => {
+              const kf = window.__shorts.project.clips[0].keyframes;
+              const mid = (kf[0].t + kf[1].t) / 2;
+              const v = SE.state.keyframeAt(kf, mid);
+              return {z: v.scale, a: kf[0].scale, b: kf[1].scale};
+            }""")
+            check("키프레임 보간(중간값)", interp["a"] < interp["z"] < interp["b"], str(interp))
+
+            # --- 자막 애니메이션 ---
+            page.evaluate("window.__shorts.player.seek(2.0)")
+            page.evaluate("SE.ui.addSubtitleAtPlayhead()")
+            page.wait_for_timeout(400)
+            page.click('[data-anim="pop"]')
+            page.wait_for_timeout(350)
+            check("자막 애니메이션(팝) 설정",
+                  page.evaluate("window.__shorts.project.subtitles[0].anim") == "pop")
+            anim = page.evaluate("""() => {
+              const s = window.__shorts.project.subtitles[0];
+              const a = SE.render.subtitleAnim(s, s.start + 0.02);
+              const b = SE.render.subtitleAnim(s, s.start + 0.4);
+              return {a: a.alpha, as: a.scale, bs: b.scale};
+            }""")
+            check("자막 팝 곡선(작게 시작 → 100%)", anim["as"] < anim["bs"], str(anim))
+            page.evaluate("SE.ui.closeSheet()")
+
+            # --- 속도 커브 ---
+            page.evaluate("""() => {
+              const c = window.__shorts.project.clips[0];
+              SE.ui.select('clip', c.id); SE.ui.openClipSheet(c.id);
+            }""")
+            page.wait_for_timeout(350)
+            n_before = state(page)["clips"]
+            page.click('[data-curve="accel"]')
+            page.wait_for_timeout(500)
+            n_after = state(page)["clips"]
+            speeds = page.evaluate("window.__shorts.project.clips.slice(0,3).map(c=>c.speed)")
+            check("속도 커브(가속): 클립 3조각", n_after == n_before + 2, f"{n_before} → {n_after}")
+            check("속도 커브: 조각별 배속 다름", len(set(speeds)) == 3, str(speeds))
+            page.evaluate("SE.ui.closeSheet()")
+            page.evaluate("""() => { const c = window.__shorts.project.clips[0]; SE.ui.select('clip', c.id); SE.ui.setSpeedCurve(c, 'none'); }""")
+            page.wait_for_timeout(400)
+            check("속도 커브 해제 → 1조각", state(page)["clips"] == n_before, str(state(page)["clips"]))
+
+            # --- 프리즈 프레임 ---
+            page.evaluate("""() => {
+              const c = window.__shorts.project.clips[0];
+              window.__shorts.player.seek(SE.state.clipStart(window.__shorts.project, c.id) + 0.8);
+            }""")
+            page.wait_for_timeout(300)
+            n_before = state(page)["clips"]
+            page.evaluate("SE.ui.freezeFrame()")
+            page.wait_for_timeout(500)
+            st = state(page)
+            kinds = page.evaluate("window.__shorts.project.clips.map(c=>c.kind)")
+            check("프리즈 프레임 삽입", st["clips"] == n_before + 1 and "freeze" in kinds, str(kinds))
+            check("프리즈 클립은 1.5초", abs(state(page)["durations"][1] - 1.5) < 0.05,
+                  str(state(page)["durations"][:3]))
+
+            # --- 역재생 ---
+            page.evaluate("""() => {
+              const c = window.__shorts.project.clips[0];
+              SE.ui.select('clip', c.id); SE.ui.openClipSheet(c.id);
+            }""")
+            page.wait_for_timeout(350)
+            page.click("#clipReverse")
+            page.wait_for_timeout(350)
+            check("역재생 토글", page.evaluate("window.__shorts.project.clips[0].reverse") is True)
+            page.evaluate("window.__shorts.player.seek(0.2)")
+            page.wait_for_timeout(300)
+            page.click("#clipReverse")
+            page.wait_for_timeout(300)
+            page.evaluate("SE.ui.closeSheet()")
+
+            # --- 오디오 페이드 ---
+            page.evaluate("""() => {
+              const c = window.__shorts.project.clips[0];
+              c.fadeIn = 1.0; c.fadeOut = 0.5;
+              SE.ui.commit();
+            }""")
+            page.wait_for_timeout(250)
+            g0 = page.evaluate("""() => {
+              const p = window.__shorts.player;
+              return [...p.gains(p.map(0.05)).values()][0];
+            }""")
+            g1 = page.evaluate("""() => {
+              const p = window.__shorts.player;
+              return [...p.gains(p.map(1.0)).values()][0];
+            }""")
+            check("오디오 페이드 인(시작 0 → 1초 이후 커짐)", g0 < 0.2 and g1 > g0 + 0.3, f"{g0:.2f} → {g1:.2f}")
+
+            # --- 자석 스냅 ---
+            page.evaluate("window.__shorts.timeline.snap = true")
+            snap_on = page.evaluate("window.__shorts.timeline.snapTime(2.03, null)")
+            page.evaluate("window.__shorts.timeline.snap = false")
+            snap_off = page.evaluate("window.__shorts.timeline.snapTime(2.03, null)")
+            page.evaluate("window.__shorts.timeline.snap = true")
+            check("자석 스냅: 경계로 붙는다", abs(snap_on - round(snap_on, 1)) < 1e-6 and abs(snap_on - 2.03) > 0.01,
+                  f"on={snap_on} off={snap_off}")
+            page.click("#btnSnap")
+            page.wait_for_timeout(200)
+            check("자석 스냅 토글 버튼", page.evaluate("window.__shorts.timeline.snap") is False)
+            page.click("#btnSnap")
+            page.wait_for_timeout(200)
+
+            # --- 타임라인 Ctrl+휠 줌 ---
+            zoom0 = page.evaluate("window.__shorts.timeline.zoom")
+            tb = page.locator("#tlScroll").bounding_box()
+            page.mouse.move(tb["x"] + tb["width"] / 2, tb["y"] + tb["height"] / 2)
+            page.keyboard.down("Control")
+            page.mouse.wheel(0, -240)
+            page.keyboard.up("Control")
+            page.wait_for_timeout(350)
+            zoom1 = page.evaluate("window.__shorts.timeline.zoom")
+            check("Ctrl+휠 타임라인 줌", zoom1 > zoom0 + 0.05, f"{zoom0} → {zoom1}")
+
+            ov = no_overflow(page)
+            check("확장 후 넘침 없음", ov["sw"] <= ov["iw"] + 1 and ov["sh"] <= ov["ih"] + 1, str(ov))
+            shot(page, "09-1차확장-타임라인.png")
+
+            # --- 확장 기능 FFmpeg 렌더 ---
+            page.evaluate("SE.ui.closeSheet()")
+            page.evaluate("window.__shorts.project.output.preset = 'veryfast'; window.__shorts.project.output.crf = 25")
+            page.evaluate("""() => {
+              const p = window.__shorts.project;
+              p.sfx.push({id:'sx2', kind:'dingdong', name:'딩동', start:0.6, duration:0.85, volume:0.7});
+              p.subtitles.push({id:'st2', start:0.4, end:3.2, text:'타이핑 자막', x:0.5, y:0.86,
+                fontSize:60, color:'#FFE066', bold:true, background:'outline', bgColor:'#000000',
+                bgOpacity:0.9, anim:'typewriter'});
+              SE.ui.commit();
+            }""")
+            page.wait_for_timeout(300)
+            page.click("#btnExport")
+            page.wait_for_timeout(400)
+            render_ext = render_and_save(page, os.path.join(OUT_DIR, "e2e-render-ext.mp4"), timeout=300000)
+            if not render_ext:
+                check("확장 기능 FFmpeg 렌더", False,
+                      page.evaluate("(document.getElementById('renderModalStatus')||{}).textContent || ''"))
+            else:
+                up = page.evaluate("SE.exporters.lastUpload()")
+                prx = probe_video(render_ext)
+                totalx = page.evaluate("SE.state.duration(window.__shorts.project)")
+                check("확장 기능 FFmpeg 렌더 파일", prx["video"] and prx["width"] == 1080 and prx["height"] == 1920,
+                      f"{prx['width']}x{prx['height']} {prx['duration']}s")
+                check("확장 렌더 길이 일치", abs(prx["duration"] - totalx) < 0.8, f"{prx['duration']} vs {totalx:.2f}")
+                check("확장 렌더 오디오(효과음 포함)", prx["audio"])
+                check("PIP 미디어도 업로드됨", up["files"] >= 5, str(up))
+            page.evaluate("SE.ui.closeSheet()")
+
+            # ---------------------------------------------------------- 16
+            print("\n[16] 브라우저 내보내기(MediaRecorder)")
             if not args.skip_browser_export:
                 page.evaluate("SE.ui.closeSheet()")
                 page.click("#btnExport")
@@ -713,7 +1034,7 @@ def main() -> int:
                 page.evaluate("SE.ui.closeSheet()")
 
             # ---------------------------------------------------------- errors
-            print("\n[16] 콘솔 오류")
+            print("\n[17] 콘솔 오류")
             real = [e for e in errors if "ERR_CONNECTION_REFUSED" not in e and "favicon" not in e.lower()]
             check("콘솔 오류 0", not real, "; ".join(real[:3]))
 

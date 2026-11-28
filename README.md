@@ -2,8 +2,12 @@
 
 영상과 사진 **여러 개**를 한 타임라인에 올려 자르고, 순서를 바꾸고, 전환을 넣고,
 자막을 화면 어디든 끌어다 놓고, BGM 을 깔아 **9:16 · 4:5 · 1:1 · 16:9** 로 내보내는
-웹 편집기입니다. 캡컷(CapCut) 처럼 **한 화면(100dvh)** 안에서 상단 바 · 프리뷰 · 3트랙
-타임라인 · 컨텍스트 툴바가 모두 움직입니다.
+웹 편집기입니다. 캡컷(CapCut) 처럼 **한 화면(100dvh)** 안에서 상단 바 · 프리뷰 ·
+**5트랙 타임라인(영상 · PIP · 자막 · 오디오 · 효과음)** · 컨텍스트 툴바가 모두 움직입니다.
+
+1차 캡컷 패리티 확장(2026-11)으로 **내장 효과음 12종 · 오디오 페이드/음성 프리셋/노이즈 감소 ·
+비주얼 이펙트 8종 · 크로마키 · PIP 오버레이 · 자막 애니메이션 5종 · 키프레임 · 자석 스냅 ·
+핀치/Ctrl+휠 줌 · 프리즈 프레임 · 역재생 · 속도 커브**가 웹 프리뷰와 FFmpeg 렌더에 **같은 규칙**으로 들어갑니다.
 
 - 웹 앱은 **순수 HTML5/CSS3/Vanilla JS** — 빌드 없음, GitHub Pages 그대로 배포, PWA(오프라인).
 - 원본 파일은 **업로드되지 않고** 브라우저 안에서만 처리·자동 저장(IndexedDB).
@@ -27,8 +31,8 @@ GitHub Pages 라이브(14·15) · 엔진 동봉 앱(16)</sub>
 | 영역 | 내용 |
 |---|---|
 | 상단 슬림 바 | `XynxWebEditor` · 비율 `9:16 / 4:5 / 1:1 / 16:9` · `↩ 실행취소` `↪ 다시실행` · FFmpeg 엔진 배지/설정(⚙, `?engine=`) · `내보내기` |
-| 중앙 프리뷰 | 캔버스 직접 조작: **자막 드래그 이동(중앙 스냅 가이드)** · **클립 드래그 팬 / 휠·핀치 줌** · 재생/일시정지 · 현재시간/총길이 · 안전영역 토글 · 전체화면 |
-| 하단 타임라인 | 눈금자 + 스크럽 플레이헤드 + 줌 슬라이더 · **영상/사진 트랙** · **자막 트랙** · **오디오/BGM 트랙(실제 파형)** |
+| 중앙 프리뷰 | 캔버스 직접 조작: **자막·PIP 드래그 이동(중앙 스냅 가이드)** · **클립 드래그 팬 / 휠·핀치 줌** · 재생/일시정지 · 현재시간/총길이 · 안전영역 토글 · 전체화면 |
+| 하단 타임라인 | 눈금자 + 스크럽 플레이헤드 + 줌 슬라이더 · **자석 스냅 토글** · **영상/사진 · PIP · 자막 · 오디오(BGM 파형) · 효과음 트랙** |
 | 맨 아래 툴바 | `미디어` `분할` `속도` `색감` `자막` `앞으로` `뒤로` `복제` `오디오` `비율` `삭제` |
 
 ### 아이콘 · UI 톤
@@ -48,6 +52,25 @@ GitHub Pages 라이브(14·15) · 엔진 동봉 앱(16)</sub>
 - **오디오**: 전체 볼륨/음소거, 클립별 볼륨, BGM(볼륨·반복·이동·트림), 오디오만 추출(WAV 웹 / M4A FFmpeg).
 - **실행 취소/다시 실행**: 60단계 스냅샷(`Ctrl+Z` / `Ctrl+Shift+Z`).
 - **자동 저장/복원**: 클립·미디어·자막·BGM·색감·비율까지 IndexedDB 에 저장, 새로고침해도 그대로.
+
+### 1차 캡컷 패리티 (웹 = FFmpeg)
+| 기능 | 웹 (Canvas / WebAudio) | FFmpeg 엔진 |
+|---|---|---|
+| **효과음 12종** (슈웅·팝·찰칵·딩동·뿅·두둥·글리치·반짝·띠링·쿵·스위시·알림) | `web/js/sfx.js` 가 같은 수식으로 PCM 합성 → WebAudio 재생 | `local/sfx.py` 가 같은 수식으로 WAV 생성 → `amix` |
+| **오디오 페이드 인/아웃** | 요소 볼륨 엔벨로프(매 프레임) | `afade=t=in/out` |
+| **음성 프리셋** (기본/높은톤/저음/로봇) | WebAudio `biquad` + 45Hz 진폭 변조 | `equalizer`·`lowshelf`·`tremolo` |
+| **노이즈 감소** | highpass 120Hz + lowpass 7.6kHz | `highpass=120` + `afftdn` |
+| **비주얼 이펙트 8종** (없음/비네트/블러/글리치 RGB시프트/그레인/흔들림/레트로/거울) | 캔버스 필터·그라디언트·스크래치 합성 | `vignette`·`gblur`·`rgbashift`·`noise`·`crop` 지터·`colorchannelmixer`·`split+hflip+hstack` |
+| **크로마키** (키 색 + 유사도·블렌드) | 픽셀 키잉(`getImageData`) + spill 억제 | `chromakey` + 검정 합성 |
+| **PIP 오버레이** (사진/영상 · 위치·크기·투명도·키프레임) | 캔버스 `drawImage` | `scale` + `overlay(enable)` |
+| **자막 애니메이션** (페이드/팝/슬라이드/타이핑) | 캔버스 알파·스케일·타이핑 커서 | ASS `\fad`·`\t`·`\move`·문자 단위 Dialogue |
+| **키프레임** (x·y·scale·opacity) | 선형 보간 후 캔버스에 적용 | `scale eval=frame` + `crop` 식 + `blend` |
+| **자석 스냅** | 플레이헤드·인접 경계 9px 스냅 | (편집 UX — 결과 동일) |
+| **프리즈 프레임 · 역재생 · 속도 커브** | 정지 클립 / `reverse` / 조각별 배속 클립 | `tpad=clone` / `reverse` / (조각 클립이므로 그대로) |
+
+- **속도 커브**는 원본 구간을 여러 조각(클립)으로 나눠 각기 다른 배속을 주는 방식이라
+  프리뷰·브라우저 내보내기·FFmpeg 결과가 **정확히** 같습니다 (가속 0.55·1·1.75 / 감속 역순 / 점프 2.6·0.55).
+- **효과음**은 외부 파일을 쓰지 않습니다 — 브라우저와 엔진이 각자 합성하므로 오프라인·PWA 에서도 그대로.
 
 ### 내보내기
 | 경로 | 방식 | 결과 |
@@ -132,21 +155,24 @@ GET  /upload/stats        업로드/캐시 히트 통계
 | `Ctrl/⌘ + Shift + Z`, `Ctrl/⌘ + Y` | 다시실행 |
 | `S` | 플레이헤드에서 분할 |
 | `N` | 자막 추가 |
+| `F` | 현재 프레임을 프리즈 클립으로 삽입 |
 | `Delete` / `Backspace` | 선택 항목 삭제 |
 | `Esc` | 시트/팝오버/전체화면 닫기 |
 
 ---
 
-## 5. project.json (v2)
+## 5. project.json (v3 — v2/v1 읽기 호환)
 
 | 필드 | 설명 |
 |---|---|
 | `aspect` | `9:16`(기본) / `4:5` / `1:1` / `16:9` |
 | `output` | `width`·`height`·`fps`·`crf`·`preset` |
-| `clips[]` | `kind`(video/image) `mediaId` `name` `width` `height` `sourceDuration` `start` `end` `speed` `volume` `muted` `crop{zoom,panX,panY}` `filter{preset,brightness,contrast,saturation}` `transition{type,duration}` (→ 다음 클립) |
+| `clips[]` | `kind`(**video/image/freeze**) `mediaId` `name` `width` `height` `sourceDuration` `start` `end` `speed` `volume` `muted` `crop{zoom,panX,panY}` `filter{preset,brightness,contrast,saturation}` `transition{type,duration}` (→ 다음 클립) · **`visual{effect,intensity}` `chroma{enabled,color,similarity,blend}` `fadeIn` `fadeOut` `voice` `denoise` `reverse` `freezeAt` `opacity` `keyframes[{t,x,y,scale,opacity}]` `speedCurve`** |
+| `pips[]` | `mediaId` `name` `kind`(image/video) `start` `duration` `x` `y` `scale` `opacity` `chroma` `keyframes` — 영상 위 오버레이 |
+| `sfx[]` | `kind`(12종) `name` `start` `duration` `volume` — 효과음 블록 |
 | `audio` | 전체 `volume`(0~1) `muted` |
 | `bgm` | `volume` `loop` `muted` `name` `mediaId` `duration` `trackStart` `trimStart` `trimEnd` |
-| `subtitles[]` | `start` `end` `text` `x` `y`(0~1 정규화, 블록 중심) `fontSize` `color` `bold` `background`(box/outline/none) `bgColor` `bgOpacity` |
+| `subtitles[]` | `start` `end` `text` `x` `y`(0~1 정규화, 블록 중심) `fontSize` `color` `bold` `background`(box/outline/none) `bgColor` `bgOpacity` `anim`(none/fade/pop/slideUp/typewriter) |
 
 - `start`/`end` 는 **원본 시간(초)**, `subtitles.start/end` 는 **결과 타임라인 시간**입니다.
 - 사진 클립은 `start=0`, `end` 가 곧 표시 길이입니다.
@@ -173,6 +199,7 @@ shorts-editor/
 │   ├── index.html            한 화면(100dvh) 레이아웃
 │   ├── css/style.css         프로 NLE 톤 다크 UI (표면 위계 · 헤어라인 · tabular-nums)
 │   ├── js/icons.js           커스텀 벡터 아이콘 세트 (24 그리드 · stroke 1.6 · currentColor)
+│   ├── js/sfx.js             내장 효과음 12종 PCM 합성 + 미리보기/예약 재생
 │   ├── js/state.js           프로젝트 모델 v2 · 타임라인 · 정규화(v1 호환)
 │   ├── js/history.js         실행취소/다시실행 (60단계)
 │   ├── js/storage.js         IndexedDB: 프로젝트 + 여러 미디어 + 엔진 주소
@@ -200,15 +227,16 @@ shorts-editor/
 
 ```bash
 cd shorts-editor
-python3 tests/e2e_web.py            # Chromium + FFmpeg 엔진 전체 검증 (82 체크, ~3분)
+python3 tests/e2e_web.py            # Chromium + FFmpeg 엔진 전체 검증 (118 체크, ~5분)
 python3 tests/test_mcp.py           # MCP stdio + /mcp 전체 시나리오 (63 체크, 실제 MP4/M4A)
-python3 tests/render_check.py       # CLI 멀티클립 렌더 규격 검증 (영상2+사진1+전환+자막+BGM)
+python3 tests/render_check.py       # CLI 렌더 규격 + 1차 확장 픽셀 검증 (20 체크)
+python3 tests/test_setup_pipe.py    # curl … | bash 설치 → 모듈 4개 + /health (파이프 실행)
 python3 local/render.py --check     # ffmpeg/폰트/기능 확인
-python3 tests/make_screenshots.py   # screenshots/ 01~13 재생성
+python3 tests/make_screenshots.py   # screenshots/ 01~13 · 17~21 재생성
 python3 tests/make_live_screenshots.py  # 배포 후 라이브 Pages·/app 화면 (14~16)
 ```
 
-E2E 가 확인하는 것(82개 체크):
+E2E 가 확인하는 것(118개 체크):
 - 100dvh 한 화면(데스크톱 1440×900 · 모바일 390×844) 가로/세로 넘침 없음
 - 멀티 클립(영상2+사진1) · 필름스트립 · 전환 버튼 · 분할 · 핸들 트림 · 실행취소/다시실행
 - 프리뷰 자막 직접 드래그(중앙 스냅) · 클립 팬 · 휠 줌
@@ -218,6 +246,9 @@ E2E 가 확인하는 것(82개 체크):
 - **병렬 청크 업로드 → 캐시 히트 시 업로드 0바이트** · 렌더 MP4 해상도/길이/오디오
 - 영상→영상 전환에서 두 클립이 동시에 재생되는지
 - 새로고침 IndexedDB 복원 · PWA · `/app/` 서빙 · `?engine=` · 콘솔 오류 0
+- **1차 확장**: 효과음 12종 시트·블록 배치/드래그/실제 재생 · 비네트 픽셀 · 크로마키 초록→검정 ·
+  PIP 추가·프리뷰 드래그·투명도 · 키프레임 2개 보간 · 자막 팝 곡선 · 속도 커브 3조각/해제 ·
+  프리즈 프레임 1.5초 · 역재생 · 오디오 페이드 · 자석 스냅 · Ctrl+휠 줌 · 확장 기능 FFmpeg 렌더
 
 ### CLI 렌더 (엔진 없이)
 ```bash

@@ -1,4 +1,4 @@
-# 로컬 FFmpeg 렌더러 (v1.4)
+# 로컬 FFmpeg 렌더러 (v1.5)
 
 편집 내역(`project.json`)과 미디어(영상·사진)를 받아 **선택한 비율(9:16·4:5·1:1·16:9)의
 H.264/AAC MP4** 를 만드는 로컬 도구입니다. 외부 패키지 없이
@@ -6,6 +6,10 @@ H.264/AAC MP4** 를 만드는 로컬 도구입니다. 외부 패키지 없이
 
 v2 부터는 **여러 클립(영상+사진)·클립별 전환·자유 좌표 자막·색감(eq)·BGM 트랙**을 렌더하고,
 원격 엔진을 위해 **4MB 병렬 청크 업로드 + 해시 미디어 캐시**를 제공합니다.
+
+v1.5(1차 캡컷 패리티)는 **비주얼 이펙트 8종 · 크로마키 · PIP 오버레이(키프레임) · 자막 애니메이션 ·
+내장 효과음 12종(`sfx.py`)·오디오 페이드·음성 프리셋·노이즈 감소·역재생·프리즈 프레임**을 추가했습니다.
+효과음은 `local/sfx.py` 가 웹(`web/js/sfx.js`)과 **같은 수식**으로 WAV 를 만들어 amix 합니다.
 
 `mcp_server.py` 는 같은 엔진을 **MCP(Model Context Protocol) 서버**로 노출합니다 —
 Claude Desktop·Claude Code·Cursor 가 영상 편집 툴 9종을 직접 호출할 수 있습니다(로컬 stdio / 원격 `/mcp`).
@@ -18,10 +22,15 @@ curl -fsSL https://raw.githubusercontent.com/kyuperduper/XynxWebEditor/main/loca
 ```
 
 이 스크립트가 하는 일
-1. `python3`(3.7+) · `ffmpeg` · 한글 폰트(`fonts-nanum`) 확인, 없으면 `apt-get install`
-2. `/etc/systemd/system/xynx-render.service` 생성 → `Restart=always`, `127.0.0.1:4789` 바인딩
-3. `tailscale serve --bg 4789` → `https://<기기>.<tailnet>.ts.net` 주소 추출
-4. 로컬/원격 `/health` 확인 후 웹앱에 넣을 주소 출력
+1. **엔진 모듈 전부**(`server.py` `render.py` `mcp_server.py` `sfx.py`)를 내려받고 **임포트 검사**까지 수행
+   (예전에는 `server.py`·`render.py` 만 받아 `ModuleNotFoundError: No module named 'mcp_server'` 가 났습니다)
+2. `python3`(3.7+) · `ffmpeg`(또는 `FFMPEG_BIN`) · 한글 폰트(`fonts-nanum`) 확인, 없으면 `apt-get install`
+3. `/etc/systemd/system/xynx-render.service` 생성 → `Restart=always`, `127.0.0.1:4789` 바인딩
+   (systemd 가 없는 Docker·WSL·CI 에서는 `nohup` 백그라운드 실행 + `xynx-render.pid` 로 대체)
+4. `tailscale serve --bg 4789` → `https://<기기>.<tailnet>.ts.net` 주소 추출
+5. 로컬/원격 `/health` 확인 후 웹앱에 넣을 주소 출력
+
+`curl … | bash` 파이프 실행 검증: `python3 tests/test_setup_pipe.py`
 
 저장소를 이미 받았다면 `bash local/setup-tx2.sh`.
 

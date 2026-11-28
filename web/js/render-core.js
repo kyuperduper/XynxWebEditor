@@ -1,9 +1,11 @@
 /* ============================================================
    render-core.js — 프레임 그리기 (프리뷰 = 내보내기 공통)
-   · 클립별 cover 크롭 + 줌/팬
+   · 클립별 cover 크롭 + 줌/팬 + 키프레임 보간
    · 클립 사이 전환(페이드·디졸브·와이프) 블렌딩
-   · 자유 좌표(x, y 정규화) 자막
-   · 안전영역 가이드
+   · 비주얼 이펙트 8종 (비네트·블러·글리치·그레인·흔들림·레트로·거울)
+   · 크로마키 (픽셀 키잉)
+   · PIP 오버레이 (사진/영상 · 위치·크기·투명도·키프레임)
+   · 자막 애니메이션 (페이드·팝·슬라이드·타이핑)
    local/render.py 의 compute_crop·자막 좌표 규칙과 같은 결과를 낸다.
    ============================================================ */
 (function (global) {
@@ -64,28 +66,88 @@
     };
   }
 
-  /* ---------- 클립 프레임 ---------- */
   function frameSize(src) {
     if (!src) return { w: 0, h: 0 };
     if (src.naturalWidth !== undefined && src.tagName === 'IMG') return { w: src.naturalWidth, h: src.naturalHeight };
     return { w: src.videoWidth || 0, h: src.videoHeight || 0 };
   }
 
-  function drawClipFrame(ctx, project, clip, src, W, H) {
+  /* ---------------------------------------------------------------- 스크래치 */
+  /* 이펙트·크로마키는 한 장의 임시 캔버스를 거쳐 합성한다 (매 프레임 재사용) */
+  const SC = { a: null, b: null, k: null };
+  function scratch(which, W, H) {
+    let c = SC[which];
+    if (!c) {
+      c = global.document.createElement('canvas');
+      SC[which] = c;
+    }
+    if (c.width !== W) c.width = W;
+    if (c.height !== H) c.height = H;
+    return c;
+  }
+  function scratchCtx(which, W, H) {
+    const c = scratch(which, W, H);
+    /* 'k' 만 픽셀 읽기(크로마키)용 — 나머지는 GPU 가속 캔버스로 그린다 */
+    const ctx = c.getContext('2d', which === 'k' ? { willReadFrequently: true } : { alpha: true });
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.filter = 'none';
+    ctx.clearRect(0, 0, W, H);
+    return { canvas: c, ctx };
+  }
+
+  function hexToRgb(hex) {
+    const h = String(hex || '#000000').replace('#', '');
+    return [parseInt(h.slice(0, 2), 16) || 0, parseInt(h.slice(2, 4), 16) || 0, parseInt(h.slice(4, 6), 16) || 0];
+  }
+
+  /* ---------------------------------------------------------------- 클립 프레임 */
+  function clipMotion(clip, local) {
+    const crop = (clip && clip.crop) || { zoom: 1, panX: 0, panY: 0 };
+    const kf = (SE.state && SE.state.keyframeAt) ? SE.state.keyframeAt(clip && clip.keyframes, local || 0) : null;
+    const opacity = (clip && clip.opacity === undefined ? 1 : clip.opacity) * (kf ? kf.opacity : 1);
+    return {
+      zoom: kf ? kf.scale : crop.zoom,
+      panX: kf ? kf.x : crop.panX,
+      panY: kf ? kf.y : crop.panY,
+      opacity: clamp(opacity, 0, 1),
+      keyed: !!kf,
+    };
+  }
+
+  /* 캔버스 filter 문자열: 색감(eq 대응) + 블러/레트로 */
+  function filterCss(clip) {
+    const f = (clip && clip.filter) || null;
+    const v = (clip && clip.visual) || { effect: 'none', intensity: 1 };
+    const parts = [];
+    if (f && (f.preset !== 'none' || f.brightness !== 0 || f.contrast !== 1 || f.saturation !== 1)) {
+      const b = Math.max(0.01, 1 + (f.brightness || 0));
+      parts.push(`brightness(${b.toFixed(3)}) contrast(${(f.contrast || 1).toFixed(3)}) saturate(${(f.saturation === 0 ? 0 : (f.saturation || 1)).toFixed(3)})`);
+    }
+    const k = clamp(v.intensity || 1, 0, 2);
+    if (v.effect === 'blur') parts.push(`blur(${(7 * k).toFixed(2)}px)`);
+    if (v.effect === 'retro') parts.push('sepia(0.45) contrast(1.08) saturate(0.86) brightness(0.98)');
+    return parts.join(' ');
+  }
+
+  function drawClipFrame(ctx, project, clip, src, W, H, local, alphaMul) {
     const size = frameSize(src);
     if (!src || !size.w || !size.h) return false;
     if (src.tagName === 'VIDEO' && src.readyState < 1) return false;
-    const crop = (clip && clip.crop) || { zoom: 1, panX: 0, panY: 0 };
-    const c = computeCrop(size.w, size.h, W, H, crop.zoom, crop.panX, crop.panY);
+    const m = clipMotion(clip, local);
+    const c = computeCrop(size.w, size.h, W, H, m.zoom, m.panX, m.panY);
     const r = sourceRect(size.w, size.h, W, H, c);
-    const f = (clip && clip.filter) || null;
-    const filtered = !!(f && (f.preset !== 'none' || f.brightness !== 0 || f.contrast !== 1 || f.saturation !== 1));
+    const visual = (clip && clip.visual) || { effect: 'none' };
     try {
       ctx.save();
-      /* 색감: FFmpeg eq(brightness·contrast·saturation)와 같은 값을 Canvas 필터로 적용한다 */
-      if (filtered && 'filter' in ctx) {
-        const b = Math.max(0.01, 1 + (f.brightness || 0));
-        ctx.filter = `brightness(${b.toFixed(3)}) contrast(${(f.contrast || 1).toFixed(3)}) saturate(${(f.saturation === 0 ? 0 : (f.saturation || 1)).toFixed(3)})`;
+      const css = filterCss(clip);
+      if (css && 'filter' in ctx) ctx.filter = css;
+      ctx.globalAlpha = clamp(m.opacity * (alphaMul === undefined ? 1 : alphaMul), 0, 1);
+      if (visual.effect === 'shake') {
+        const k = clamp(visual.intensity || 1, 0, 2);
+        const t = local || 0;
+        ctx.translate(Math.sin(t * 41.3) * 9 * k, Math.cos(t * 37.7) * 9 * k);
       }
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = 'high';
@@ -98,9 +160,173 @@
     }
   }
 
+  /* ---------- 크로마키 (픽셀 키잉) ---------- */
+  /* similarity: 0.01~1 → 키 색과의 거리 허용치 · blend: 경계 부드러움 */
+  function applyChromaKey(canvas, W, H, chroma) {
+    if (!chroma || !chroma.enabled) return;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    let img;
+    try { img = ctx.getImageData(0, 0, W, H); } catch (e) { return; }
+    const d = img.data;
+    const [kr, kg, kb] = hexToRgb(chroma.color);
+    const thr = clamp(chroma.similarity, 0.01, 1) * 441.67;
+    const outer = thr * (1 + clamp(chroma.blend, 0, 1) * 1.5);
+    const t2 = thr * thr;
+    const o2 = outer * outer;
+    const span = Math.max(1e-3, o2 - t2);
+    for (let i = 0; i < d.length; i += 4) {
+      const dr = d[i] - kr, dg = d[i + 1] - kg, db = d[i + 2] - kb;
+      const dist2 = dr * dr + dg * dg + db * db;
+      if (dist2 <= t2) { d[i + 3] = 0; continue; }
+      if (dist2 < o2) {
+        const a = (dist2 - t2) / span;
+        d[i + 3] = Math.round(d[i + 3] * a);
+        /* 키 색 번짐(spill) 억제 */
+        const spill = 1 - a;
+        d[i] = Math.round(d[i] * (1 - spill * 0.35));
+        d[i + 1] = Math.round(d[i + 1] * (1 - spill * 0.5));
+        d[i + 2] = Math.round(d[i + 2] * (1 - spill * 0.35));
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+  }
+
+  /* ---------- 이펙트 오버레이 ---------- */
+  let grainCanvas = null;
+  function grainLayer(ctx, W, H, intensity) {
+    if (!grainCanvas) {
+      const c = global.document.createElement('canvas');
+      c.width = 128; c.height = 128;
+      const g = c.getContext('2d');
+      const img = g.createImageData(128, 128);
+      let s = 1234567;
+      for (let i = 0; i < img.data.length; i += 4) {
+        s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+        const v = 96 + (s % 64);
+        img.data[i] = v; img.data[i + 1] = v; img.data[i + 2] = v; img.data[i + 3] = 255;
+      }
+      g.putImageData(img, 0, 0);
+      grainCanvas = c;
+    }
+    const pat = ctx.createPattern(grainCanvas, 'repeat');
+    if (!pat) return;
+    ctx.save();
+    ctx.globalAlpha = clamp(0.22 * intensity, 0, 0.6);
+    ctx.globalCompositeOperation = 'overlay';
+    ctx.fillStyle = pat;
+    ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+  }
+
+  function vignetteLayer(ctx, W, H, intensity) {
+    const g = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.32, W / 2, H / 2, Math.max(W, H) * 0.72);
+    g.addColorStop(0, 'rgba(0,0,0,0)');
+    g.addColorStop(0.62, `rgba(0,0,0,${(0.16 * intensity).toFixed(3)})`);
+    g.addColorStop(1, `rgba(0,0,0,${Math.min(0.92, 0.78 * intensity).toFixed(3)})`);
+    ctx.save();
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+  }
+
+  function scanlines(ctx, W, H, intensity) {
+    ctx.save();
+    ctx.globalAlpha = clamp(0.10 * intensity, 0, 0.3);
+    ctx.fillStyle = '#000000';
+    const step = Math.max(2, Math.round(H / 360));
+    for (let y = 0; y < H; y += step * 2) ctx.fillRect(0, y, W, step);
+    ctx.restore();
+  }
+
+  /* RGB 시프트: 빨강은 왼쪽, 파랑은 오른쪽으로 어긋나게 겹친다 (절반 해상도로 처리해 가볍게) */
+  function glitchLayer(ctx, baseCanvas, W, H, t, intensity) {
+    const k = clamp(intensity, 0, 2);
+    const dx = (5 + 4 * Math.sin((t || 0) * 7.3)) * k;
+    const hw = Math.max(2, Math.round(W / 2));
+    const hh = Math.max(2, Math.round(H / 2));
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.globalAlpha = 0.42 + 0.12 * Math.sin((t || 0) * 3.1);
+    for (const [tint, ox] of [['#ff2d2d', -dx], ['#2d6bff', dx]]) {
+      const { canvas, ctx: c2 } = scratchCtx('b', hw, hh);
+      c2.globalCompositeOperation = 'source-over';
+      c2.drawImage(baseCanvas, 0, 0, hw, hh);
+      c2.globalCompositeOperation = 'multiply';
+      c2.fillStyle = tint;
+      c2.fillRect(0, 0, hw, hh);
+      ctx.drawImage(canvas, ox, 0, W, H);
+    }
+    ctx.restore();
+    /* 가로 조각 흔들림 (2줄만 — 캔버스 자기 복사는 비싸서 최소로) */
+    ctx.save();
+    for (let i = 0; i < 2; i++) {
+      const y = ((Math.sin((t || 0) * 11 + i * 3.1) * 0.5 + 0.5) * (H - 20)) | 0;
+      const h = Math.max(2, Math.round(H * 0.018));
+      const off = Math.sin((t || 0) * 17 + i) * 26 * k;
+      try { ctx.drawImage(baseCanvas, 0, y, W, h, off, y, W, h); } catch (e) { /* ignore */ }
+    }
+    ctx.restore();
+  }
+
+  /* 좌우 거울: 왼쪽 절반을 오른쪽에 뒤집어 그린다 */
+  function mirrorCanvas(canvas, W, H) {
+    const { canvas: tmp, ctx: tc } = scratchCtx('b', W, H);
+    tc.drawImage(canvas, 0, 0);
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.filter = 'none';
+    ctx.clearRect(0, 0, W, H);
+    const half = Math.round(W / 2);
+    ctx.drawImage(tmp, 0, 0, half, H, 0, 0, half, H);
+    ctx.save();
+    ctx.translate(W, 0);
+    ctx.scale(-1, 1);
+    ctx.drawImage(tmp, 0, 0, half, H, 0, 0, half, H);
+    ctx.restore();
+  }
+
+  /* 한 클립 레이어(이펙트·크로마키 포함)를 그린다 */
+  function drawClipLayer(ctx, project, clip, src, W, H, local, alphaMul) {
+    if (!clip || !src) return false;
+    const v = (clip.visual) || { effect: 'none', intensity: 1 };
+    const needKey = !!(clip.chroma && clip.chroma.enabled);
+    const needScratch = needKey || v.effect === 'glitch' || v.effect === 'mirror';
+    if (!needScratch) {
+      const ok = drawClipFrame(ctx, project, clip, src, W, H, local, alphaMul);
+      if (ok) postEffects(ctx, W, H, v, local);
+      return ok;
+    }
+    const { canvas, ctx: c2 } = scratchCtx(needKey ? 'k' : 'a', W, H);
+    const ok = drawClipFrame(c2, project, clip, src, W, H, local, 1);
+    if (!ok) return false;
+    if (v.effect === 'mirror') mirrorCanvas(canvas, W, H);
+    if (needKey) applyChromaKey(canvas, W, H, clip.chroma);
+    ctx.save();
+    ctx.globalAlpha = clamp(alphaMul === undefined ? 1 : alphaMul, 0, 1);
+    ctx.drawImage(canvas, 0, 0);
+    ctx.restore();
+    if (v.effect === 'glitch') glitchLayer(ctx, canvas, W, H, local || 0, v.intensity);
+    postEffects(ctx, W, H, v, local, true);
+    return true;
+  }
+
+  function postEffects(ctx, W, H, v, local, skipGlitch) {
+    if (!v || v.effect === 'none') return;
+    const k = clamp(v.intensity || 1, 0, 2);
+    if (v.effect === 'vignette') vignetteLayer(ctx, W, H, k);
+    else if (v.effect === 'grain') grainLayer(ctx, W, H, k);
+    else if (v.effect === 'retro') { vignetteLayer(ctx, W, H, k * 0.75); scanlines(ctx, W, H, k); }
+    else if (v.effect === 'glitch' && !skipGlitch) { /* 스크래치 경로에서 처리 */ }
+  }
+
   function fillBackground(ctx, W, H) {
     ctx.save();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.filter = 'none';
     ctx.fillStyle = '#05070b';
     ctx.fillRect(0, 0, W, H);
     ctx.restore();
@@ -140,16 +366,16 @@
 
     if (tr.type === 'fade') {
       if (p < 0.5 || !hasB) {
-        if (hasA) drawClipFrame(ctx, project, clipA, srcA, W, H); else drawPlaceholder(ctx, W, H);
+        if (hasA) drawClipLayer(ctx, project, clipA, srcA, W, H, map.local); else drawPlaceholder(ctx, W, H);
         fillBlack(ctx, W, H, Math.min(1, p * 2));
       } else {
-        drawClipFrame(ctx, project, clipB, srcB, W, H);
+        drawClipLayer(ctx, project, clipB, srcB, W, H, tr.nextLocal);
         fillBlack(ctx, W, H, Math.max(0, (1 - p) * 2));
       }
       return;
     }
 
-    if (hasA) drawClipFrame(ctx, project, clipA, srcA, W, H); else drawPlaceholder(ctx, W, H);
+    if (hasA) drawClipLayer(ctx, project, clipA, srcA, W, H, map.local); else drawPlaceholder(ctx, W, H);
     if (!hasB) return;
 
     if (tr.type === 'wipeleft') {
@@ -159,7 +385,7 @@
       ctx.beginPath();
       ctx.rect(W - w, 0, w, H);
       ctx.clip();
-      drawClipFrame(ctx, project, clipB, srcB, W, H);
+      drawClipLayer(ctx, project, clipB, srcB, W, H, tr.nextLocal);
       ctx.restore();
       return;
     }
@@ -167,11 +393,57 @@
     /* dissolve */
     ctx.save();
     ctx.globalAlpha = p;
-    drawClipFrame(ctx, project, clipB, srcB, W, H);
+    drawClipLayer(ctx, project, clipB, srcB, W, H, tr.nextLocal);
     ctx.restore();
   }
 
-  /* ---------- 자막 ---------- */
+  /* ---------------------------------------------------------------- PIP */
+  function pipMotion(pip, local) {
+    const kf = (SE.state && SE.state.keyframeAt) ? SE.state.keyframeAt(pip.keyframes, local) : null;
+    return {
+      scale: clamp(pip.scale * (kf ? kf.scale : 1), 0.02, 3),
+      x: clamp(pip.x + (kf ? kf.x * 0.5 : 0), -0.5, 1.5),
+      y: clamp(pip.y + (kf ? kf.y * 0.5 : 0), -0.5, 1.5),
+      opacity: clamp(pip.opacity * (kf ? kf.opacity : 1), 0, 1),
+    };
+  }
+
+  function pipRect(pip, W, H, src, t) {
+    const size = frameSize(src);
+    const m = pipMotion(pip, Math.max(0, (t === undefined ? pip.start : t) - pip.start));
+    const w = Math.max(8, W * m.scale);
+    const ratio = (size.w > 0 && size.h > 0) ? size.h / size.w : (H / W);
+    const h = Math.max(8, w * ratio);
+    return { x: m.x * W - w / 2, y: m.y * H - h / 2, w, h, opacity: m.opacity, scaled: m.scale };
+  }
+
+  function drawPips(ctx, project, t, getPipSource) {
+    const list = (SE.state && SE.state.activePips) ? SE.state.activePips(project, t) : [];
+    for (const pip of list) {
+      const src = getPipSource ? getPipSource(pip) : null;
+      if (!src) continue;
+      const size = frameSize(src);
+      if (!size.w || !size.h) continue;
+      if (src.tagName === 'VIDEO' && src.readyState < 1) continue;
+      const r = pipRect(pip, ctx.canvas.width, ctx.canvas.height, src, t);
+      ctx.save();
+      ctx.globalAlpha = r.opacity;
+      if (pip.chroma && pip.chroma.enabled) {
+        /* PIP 크로마키: PIP 크기의 임시 캔버스에서 키잉한다 (최대 720px) */
+        const cw = Math.round(Math.min(720, r.w));
+        const chh = Math.round(cw * (r.h / Math.max(1, r.w)));
+        const { canvas, ctx: c2 } = scratchCtx('k', cw, chh);
+        c2.drawImage(src, 0, 0, cw, chh);
+        applyChromaKey(canvas, cw, chh, pip.chroma);
+        ctx.drawImage(canvas, r.x, r.y, r.w, r.h);
+      } else {
+        ctx.drawImage(src, r.x, r.y, r.w, r.h);
+      }
+      ctx.restore();
+    }
+  }
+
+  /* ---------------------------------------------------------------- 자막 */
   function wrapLines(ctx, text, maxWidth) {
     const out = [];
     for (const paragraph of String(text).split('\n')) {
@@ -210,7 +482,6 @@
     return `${sub.bold ? '800' : '500'} ${size}px "Pretendard","Apple SD Gothic Neo","Malgun Gothic","Noto Sans KR",sans-serif`;
   }
 
-  /* 자막 한 개의 배치(줄·박스)를 계산한다 — 그리기와 프리뷰 직접 조작이 함께 쓴다 */
   function layoutSubtitle(ctx, sub, W, H) {
     const scale = designScale(W, H);
     const size = sub.fontSize * scale;
@@ -236,36 +507,80 @@
     };
   }
 
-  function drawSubtitle(ctx, sub, W, H, layout) {
+  /* 자막 애니메이션 상태 — 웹(캔버스)과 FFmpeg(ASS)가 같은 곡선을 쓴다 */
+  function subtitleAnim(sub, t) {
+    const anim = sub.anim || 'none';
+    const dur = Math.max(0.12, (sub.end || 0) - (sub.start || 0));
+    const local = clamp((t === undefined ? sub.start : t) - (sub.start || 0), 0, dur);
+    const outAt = dur - local;
+    const res = { alpha: 1, scale: 1, dy: 0, reveal: 1, caret: false, anim };
+    if (anim === 'fade') {
+      res.alpha = clamp(Math.min(local / 0.3, outAt / 0.24, 1), 0, 1);
+    } else if (anim === 'pop') {
+      const u = clamp(local / 0.32, 0, 1);
+      res.alpha = clamp(local / 0.1, 0, 1);
+      res.scale = u >= 1 ? 1 : (0.66 + 0.5 * Math.sin(Math.PI * Math.min(1, u * 1.08)));
+    } else if (anim === 'slideUp') {
+      const u = clamp(local / 0.3, 0, 1);
+      res.alpha = clamp(Math.min(local / 0.24, outAt / 0.2, 1), 0, 1);
+      res.dy = (1 - u) * 0.055;
+    } else if (anim === 'typewriter') {
+      const chars = String(sub.text || '').length;
+      const per = Math.max(0.012, Math.min(0.055, (dur * 0.55) / Math.max(1, chars)));
+      res.reveal = clamp(Math.floor(local / per) + 1, 0, chars);
+      res.caret = res.reveal < chars;
+    }
+    return res;
+  }
+
+  function drawSubtitle(ctx, sub, W, H, layout, t) {
     if (!String(sub.text || '').trim()) return;
-    const L = layout || layoutSubtitle(ctx, sub, W, H);
+    const st = subtitleAnim(sub, t);
+    if (st.alpha <= 0.004) return;
+    let shown = sub;
+    let L;
+    if (st.anim === 'typewriter' && st.reveal < String(sub.text || '').length) {
+      shown = Object.assign({}, sub, { text: String(sub.text).slice(0, st.reveal) + (st.caret ? '▌' : '') });
+      L = layoutSubtitle(ctx, shown, W, H);
+    } else {
+      L = layout || layoutSubtitle(ctx, sub, W, H);
+    }
     ctx.save();
-    ctx.font = fontFor(sub, L.size);
+    ctx.globalAlpha = clamp(st.alpha, 0, 1);
+    const ox = L.cx, oy = L.cy + st.dy * H;
+    if (st.scale !== 1) {
+      ctx.translate(ox, oy);
+      ctx.scale(st.scale, st.scale);
+      ctx.translate(-ox, -oy);
+    } else if (st.dy) {
+      ctx.translate(0, st.dy * H);
+    }
+    ctx.font = fontFor(shown, L.size);
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
 
-    if (sub.background === 'box') {
-      ctx.fillStyle = hexToRgba(sub.bgColor, sub.bgOpacity);
+    if (shown.background === 'box') {
+      ctx.fillStyle = hexToRgba(shown.bgColor, shown.bgOpacity);
       roundRect(ctx, L.box.x, L.box.y, L.box.w, L.box.h, L.size * 0.18);
       ctx.fill();
     }
-
-    L.lines.forEach((line, i) => {
+    const lines = (st.scale !== 1 || st.dy) ? L.lines : (layout ? L.lines : L.lines);
+    lines.forEach((line, i) => {
       const y = L.top + L.lineHeight * i + L.lineHeight / 2;
-      if (sub.background === 'outline') {
+      if (shown.background === 'outline') {
         ctx.lineWidth = Math.max(2, L.size * 0.12);
-        ctx.strokeStyle = hexToRgba(sub.bgColor, 0.9);
+        ctx.strokeStyle = hexToRgba(shown.bgColor, 0.9);
         ctx.lineJoin = 'round';
         ctx.miterLimit = 2;
         ctx.strokeText(line, L.cx, y);
       }
-      ctx.fillStyle = sub.color;
+      ctx.fillStyle = shown.color;
       ctx.fillText(line, L.cx, y);
     });
     ctx.restore();
   }
 
-  /* ---------- 안전영역 ---------- */
+  /* ---------------------------------------------------------------- 안전영역 */
   function drawSafeZone(ctx, W, H) {
     const s = designScale(W, H);
     const zone = safeZoneFor(W, H);
@@ -315,13 +630,12 @@
     ctx.restore();
   }
 
-  /* ---------- 한 프레임 ---------- */
-  /* opts.getSource(clip) → <video>/<img> 또는 null
-     opts.guides, opts.hideSubtitles, opts.placeholder */
+  /* ---------------------------------------------------------------- 한 프레임 */
   function drawFrame(ctx, project, t, opts) {
     opts = opts || {};
     const W = ctx.canvas.width, H = ctx.canvas.height;
     const getSource = opts.getSource || function () { return null; };
+    const getPipSource = opts.getPipSource || getSource;
     fillBackground(ctx, W, H);
 
     const map = SE.state.mapOutputTime(project, t);
@@ -329,12 +643,14 @@
       drawPlaceholder(ctx, W, H, opts.placeholder);
     } else if (map.transition && map.transition.type !== 'none') {
       drawTransitionFrame(ctx, project, map, getSource(map.clip), getSource(map.transition.nextClip), W, H);
-    } else if (!drawClipFrame(ctx, project, map.clip, getSource(map.clip), W, H)) {
+    } else if (!drawClipLayer(ctx, project, map.clip, getSource(map.clip), W, H, map.local)) {
       drawPlaceholder(ctx, W, H, '이 클립의 미디어를 다시 열 수 없습니다');
     }
 
+    drawPips(ctx, project, t, getPipSource);
+
     if (!opts.hideSubtitles) {
-      for (const sub of SE.state.activeSubtitles(project, t)) drawSubtitle(ctx, sub, W, H);
+      for (const sub of SE.state.activeSubtitles(project, t)) drawSubtitle(ctx, sub, W, H, null, t);
     }
     if (opts.guides) drawSafeZone(ctx, W, H);
     return map;
@@ -343,7 +659,8 @@
   SE.render = {
     SAFE_ZONES, safeZoneFor, designScale,
     computeCrop, sourceRect, frameSize,
-    drawFrame, drawClipFrame, drawTransitionFrame, drawSubtitle, drawSafeZone,
+    drawFrame, drawClipFrame, drawClipLayer, drawTransitionFrame, drawSubtitle, drawSafeZone,
     layoutSubtitle, wrapLines, hexToRgba, fillBackground, drawPlaceholder,
+    applyChromaKey, drawPips, pipRect, pipMotion, subtitleAnim, clipMotion, filterCss,
   };
 })(window);
