@@ -200,7 +200,8 @@ cd shorts-editor
 python3 tests/e2e_web.py            # Chromium + FFmpeg 엔진 전체 검증 (82 체크, ~3분)
 python3 tests/render_check.py       # CLI 멀티클립 렌더 규격 검증 (영상2+사진1+전환+자막+BGM)
 python3 local/render.py --check     # ffmpeg/폰트/기능 확인
-python3 tests/make_screenshots.py   # screenshots/ 16장 재생성
+python3 tests/make_screenshots.py   # screenshots/ 01~13 재생성
+python3 tests/make_live_screenshots.py  # 배포 후 라이브 Pages·/app 화면 (14~16)
 ```
 
 E2E 가 확인하는 것(82개 체크):
