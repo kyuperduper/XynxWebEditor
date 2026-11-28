@@ -34,11 +34,21 @@ DEMO = """() => {
   p.clips[1].transition = { type: 'fade', duration: 0.4 };
   p.clips[1].filter = { preset: 'cinema', brightness: -0.03, contrast: 1.16, saturation: 0.9 };
   p.clips[2].crop = { zoom: 1.2, panX: 0.2, panY: 0 };
+  p.clips[1].visual = { effect: 'vignette', intensity: 0.9 };
+  p.pips = [{ id: 'pip1', mediaId: p.clips[1].mediaId, name: '로고 · 오버레이', kind: 'image',
+              start: 1.0, duration: 5.0, x: 0.76, y: 0.22, scale: 0.26, opacity: 0.95,
+              chroma: { enabled: false, color: '#00FF00', similarity: 0.32, blend: 0.12 } }];
+  p.sfx = [
+    { id: 'sfx1', kind: 'whoosh', name: '슈웅', start: 0.4, duration: 0.55, volume: 0.8 },
+    { id: 'sfx2', kind: 'dingdong', name: '딩동', start: 3.6, duration: 0.85, volume: 0.75 },
+  ];
   p.subtitles = [
     { id:'s1', start: 0.6, end: 3.4, text:'GitHub Pages 라이브', x:0.5, y:0.2,
-      fontSize: 74, color:'#FFFFFF', bold:true, background:'box', bgColor:'#000000', bgOpacity:0.5 },
+      fontSize: 74, color:'#FFFFFF', bold:true, background:'box', bgColor:'#000000', bgOpacity:0.5,
+      anim: 'pop' },
     { id:'s2', start: 4.0, end: 8.0, text:'새 배포가 바로 반영', x:0.5, y:0.62,
-      fontSize: 50, color:'#FFE066', bold:true, background:'outline', bgColor:'#000000', bgOpacity:0.9 },
+      fontSize: 50, color:'#FFE066', bold:true, background:'outline', bgColor:'#000000', bgOpacity:0.9,
+      anim: 'typewriter' },
   ];
   p.bgm.volume = 0.35; p.bgm.trackStart = 0.4; p.bgm.trimEnd = p.bgm.duration;
   SE.ui.select('clip', p.clips[0].id);
