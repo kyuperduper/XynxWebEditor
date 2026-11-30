@@ -15,6 +15,7 @@
   const $ = (id) => document.getElementById(id);
 
   let aiLang = 'auto';   /* AI 자동 자막 언어 (자동/한국어/영어) */
+  let pendingTrack = { id: '', kind: '' };   /* 트랙에 파일을 놓을 때 대상 */
   let aiStatus = { text: '', kind: '' };   /* 시트를 다시 그려도 남는 AI 자막 상태 */
 
   const app = {
@@ -24,6 +25,7 @@
     bgm: null,
     sfx: null,
     timeline: null,
+    mixer: null,
     engine: { ok: false, info: null },
     exporting: false,
     abortCtrl: null,
@@ -82,8 +84,36 @@
   }
 
   function selectedClip() {
-    if (app.selection.kind !== 'clip') return null;
-    return (app.project.clips || []).find(c => c.id === app.selection.id) || null;
+    if (app.selection.kind === 'clip') return (app.project.clips || []).find(c => c.id === app.selection.id) || null;
+    if (app.selection.kind === 'layer') return findLayer(app.selection.id);
+    return null;
+  }
+
+  function findLayer(id) {
+    for (const track of S.tracksOf(app.project, 'video')) {
+      if (track.legacy === 'clips') continue;
+      const hit = S.trackItems(app.project, track).find(it => it.id === id);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  function layerTrackOf(id) {
+    for (const track of S.tracksOf(app.project, 'video')) {
+      if (track.legacy === 'clips') continue;
+      if (S.trackItems(app.project, track).some(it => it.id === id)) return track;
+    }
+    return null;
+  }
+
+  function selectedAudioItem() {
+    if (app.selection.kind !== 'aitem') return null;
+    for (const track of S.tracksOf(app.project, 'audio')) {
+      if (track.legacy) continue;
+      const hit = S.trackItems(app.project, track).find(it => it.id === app.selection.id);
+      if (hit) return hit;
+    }
+    return null;
   }
   function activeClip() {
     return selectedClip() || clipAt(app.player ? app.player.currentTime() : 0);
@@ -235,6 +265,7 @@
   }
 
   function commit() {
+    if (S.syncTracks) S.syncTracks(app.project);
     if (S.preparePips) S.preparePips(app.project);
     if (S.prepareSfx) S.prepareSfx(app.project);
     markDirty();
@@ -700,6 +731,30 @@
 
   function deleteSelection() {
     const sel = app.selection;
+    if (sel.kind === 'layer') {
+      const track = layerTrackOf(sel.id);
+      if (!track) return;
+      if (track.locked) { toast(`${track.name} 트랙은 잠겨 있습니다.`, 'err'); return; }
+      const i = S.trackItems(app.project, track).findIndex(it => it.id === sel.id);
+      if (i < 0) return;
+      SE.history.before('레이어 삭제');
+      S.trackItems(app.project, track).splice(i, 1);
+      app.selection = { kind: null, id: null };
+      commit();
+      toast('레이어를 삭제했습니다. (원본 파일은 기기에 남아 있습니다)');
+      return;
+    }
+    if (sel.kind === 'aitem') {
+      const track = S.tracksOf(app.project, 'audio').find(tr => !tr.legacy && S.trackItems(app.project, tr).some(it => it.id === sel.id));
+      if (!track) return;
+      if (track.locked) { toast(`${track.name} 트랙은 잠겨 있습니다.`, 'err'); return; }
+      SE.history.before('오디오 삭제');
+      track.items = S.trackItems(app.project, track).filter(it => it.id !== sel.id);
+      app.selection = { kind: null, id: null };
+      commit();
+      toast('오디오 클립을 삭제했습니다.');
+      return;
+    }
     if (sel.kind === 'clip') {
       const i = app.project.clips.findIndex(c => c.id === sel.id);
       if (i < 0) return;
@@ -1145,13 +1200,18 @@
     else if (s.kind === 'transition') renderTransitionSheet(s.id);
     else if (s.kind === 'pip') renderPipSheet(s.id);
     else if (s.kind === 'sfx') renderSfxSheet(s.id);
+    else if (s.kind === 'aitem') renderAudioItemSheet(s.id);
   }
 
   function openClipSheet(id, focus) {
-    const clip = (app.project.clips || []).find(c => c.id === id) || selectedClip() || activeClip();
+    const layer = id ? findLayer(id) : null;
+    const clip = (app.project.clips || []).find(c => c.id === id) || layer || selectedClip() || activeClip();
     if (!clip) { toast('클립을 먼저 선택하세요.', 'err'); return; }
-    app.selection = { kind: 'clip', id: clip.id };
+    app.selection = { kind: layer ? 'layer' : 'clip', id: clip.id };
     refreshToolbar();
+    if (layer && (S.num(layer.tlStart, 0) > app.player.currentTime() || S.layerEnd(layer) < app.player.currentTime())) {
+      app.player.seek(S.num(layer.tlStart, 0) + 0.02);
+    }
     openSheet('clip', clip.id, focus);
   }
   function openSubSheet(id, focus) {
@@ -1179,6 +1239,335 @@
     if (sfx) app.selection = { kind: 'sfx', id: sfx.id };
     openSheet('sfx', sfx ? sfx.id : null);
   }
+  /* ---------------------------------------------------------------- 트랙에 미디어 추가 */
+  function beginAddToTrack(trackId) {
+    const track = S.trackById(app.project, trackId);
+    if (!track) return null;
+    if (track.locked) { toast(`${track.name} 트랙은 잠겨 있습니다.`, 'err', 2200); return null; }
+    pendingTrack = { id: track.id, kind: track.type };
+    return track;
+  }
+
+  function addTrackMedia(trackId) {
+    const track = beginAddToTrack(trackId);
+    if (!track || track.type !== 'video') return;
+    $('fileTrackMedia').click();
+  }
+
+  function addTrackAudio(trackId) {
+    const track = beginAddToTrack(trackId);
+    if (!track || track.type !== 'audio') return;
+    $('fileAudioTrack').click();
+  }
+
+  async function addTrackMediaFiles(fileList) {
+    const track = S.trackById(app.project, pendingTrack.id);
+    if (!track || track.locked) { toast('파일을 놓을 트랙이 없습니다.', 'err', 2400); return 0; }
+    const files = Array.from(fileList || []);
+    if (!files.length) return 0;
+    const targets = files.filter(f => track.type === 'audio' ? SE.media.kindOf(f) === 'audio' : SE.media.kindOf(f) !== 'audio');
+    if (!targets.length) { toast(track.type === 'audio' ? '오디오 파일을 골라 주세요.' : '영상이나 사진을 골라 주세요.', 'err', 2400); return 0; }
+    const job = SE.importProgress.begin({ total: targets.length, label: `${track.name} 트랙에 추가하는 중` });
+    SE.history.before(`${track.name} 트랙에 추가`);
+    let added = 0;
+    const at = Math.max(0, app.player.currentTime());
+    try {
+      for (const file of targets) {
+        try {
+          const item = await openMedia(file, job);
+          if (item.error) { toast(`'${file.name}' 을(를) 열지 못했습니다: ${item.error}`, 'err', 4200); continue; }
+          if (track.type === 'audio') {
+            const dur = Math.max(0.2, item.duration || 3);
+            const audio = S.normalizeAudioItem({
+              mediaId: item.id, name: item.name, start: at, duration: dur,
+              trimStart: 0, trimEnd: dur, sourceDuration: dur,
+              loop: false, volume: 0.8, muted: false, trackId: track.id,
+            });
+            track.items.push(audio);
+            app.selection = { kind: 'aitem', id: audio.id };
+          } else {
+            const clip = makeClip(item);
+            const layer = S.normalizeLayerItem({
+              ...S.clipJSON(clip), id: clip.id, tlStart: at, trackId: track.id,
+            });
+            track.items.push(layer);
+            app.selection = { kind: 'layer', id: layer.id };
+          }
+          added += 1;
+        } catch (err) {
+          toast(`'${file.name}' 을(를) 열지 못했습니다: ${err.message}`, 'err', 4200);
+        }
+      }
+    } finally {
+      job.finish();
+    }
+    if (added) {
+      commit();
+      toast(`${track.name} 트랙에 ${added}개를 놓았습니다.`, 'ok', 2400);
+    }
+    return added;
+  }
+
+  /* ---------------------------------------------------------------- v3 트랙 관리 */
+  function trackToast(msg, kind) { toast(msg, kind || '', 2000); }
+
+  function toggleTrack(trackId, key) {
+    const track = S.trackById(app.project, trackId);
+    if (!track) return;
+    const allowed = ['muted', 'solo', 'hidden', 'locked'];
+    if (!allowed.includes(key)) return;
+    SE.history.before(`${track.name} 트랙 ${key}`);
+    track[key] = !track[key];
+    if (key === 'solo' && track.solo) track.muted = false;
+    if (key === 'locked' && track.locked && app.selection.kind) {
+      /* 잠근 트랙의 선택은 해제 */
+      const selTrack = layerTrackOf(app.selection.id)
+        || S.tracksOf(app.project, 'audio').find(t => S.trackItems(app.project, t).some(it => it.id === app.selection.id));
+      if (selTrack && selTrack.id === track.id) app.selection = { kind: null, id: null };
+    }
+    app.player.sync(true);
+    commit();
+    const labels = {
+      muted: track.muted ? '음소거 켜짐' : '음소거 꺼짐',
+      solo: track.solo ? '솔로 켜짐 — 이 트랙만 들립니다' : '솔로 꺼짐',
+      hidden: track.hidden ? '숨김 — 프리뷰·렌더에서 빠집니다' : '다시 보임',
+      locked: track.locked ? '잠금 — 편집이 막힙니다' : '잠금 해제',
+    };
+    trackToast(`${track.name}: ${labels[key]}`, key === 'locked' && track.locked ? '' : 'ok');
+  }
+
+  function addTrack(type) {
+    const names = { video: '비디오', audio: '오디오', subtitle: '자막' };
+    const kind = ['video', 'audio', 'subtitle'].includes(type) ? type : 'video';
+    SE.history.before(`${names[kind]} 트랙 추가`);
+    const track = S.addTrack(app.project, kind);
+    if (!track) { toast('트랙을 더 만들 수 없습니다 (최대 12개).', 'err'); return null; }
+    commit();
+    toast(`${track.name} ${names[kind]} 트랙을 추가했습니다.`, 'ok', 2200);
+    return track;
+  }
+
+  function removeTrack(trackId) {
+    const track = S.trackById(app.project, trackId);
+    if (!track) return false;
+    const res = S.removeTrack(app.project, trackId);
+    if (!res.ok) {
+      if (res.reason === 'core') toast(`${track.name} 는 기본 트랙이라 지울 수 없습니다.`, '', 2200);
+      else toast(`${track.name} 에 클립이 남아 있어 지울 수 없습니다. 먼저 비워 주세요.`, 'err', 2600);
+      return false;
+    }
+    SE.history.before('트랙 삭제');
+    commit();
+    toast(`${track.name} 트랙을 지웠습니다.`, '', 1800);
+    return true;
+  }
+
+  /* 같은 타입의 다른 트랙으로 블록을 옮긴다 (V1 ↔ V2 · A1 ↔ A2 · S1 ↔ S2) */
+  function moveItemToTrack(kind, id, toTrackId) {
+    const p = app.project;
+    const to = S.trackById(p, toTrackId);
+    if (!to || to.locked) return false;
+
+    if (kind === 'clip') {
+      if (to.type !== 'video' || to.legacy === 'clips') return false;
+      const idx = p.clips.findIndex(c => c.id === id);
+      if (idx < 0) return false;
+      const tl = S.timeline(p);
+      const it = tl.items.find(x => x.clip.id === id);
+      const start = it ? it.outStart : 0;
+      const raw = S.clipJSON(p.clips[idx]);
+      p.clips.splice(idx, 1);
+      const last = p.clips[p.clips.length - 1];
+      if (last) last.transition = { type: 'none', duration: S.DEFAULT_TRANSITION.duration };
+      const layer = S.normalizeLayerItem({ ...raw, id: raw.id, tlStart: start, trackId: to.id });
+      to.items.push(layer);
+      app.selection = { kind: 'layer', id: layer.id };
+      S.prepareSubtitles(p);
+      commit();
+      trackToast(`클립을 ${to.name} 로 옮겼습니다.`, 'ok');
+      return true;
+    }
+
+    if (kind === 'layer') {
+      const from = layerTrackOf(id);
+      const item = findLayer(id);
+      if (!from || !item || to.type !== 'video') return false;
+      if (to.legacy === 'clips') {
+        const raw = S.layerJSON(item);
+        from.items = S.trackItems(p, from).filter(x => x.id !== id);
+        const clip = S.normalizeClip({ ...raw, transition: { type: 'none', duration: S.DEFAULT_TRANSITION.duration } });
+        const tl = S.timeline(p);
+        let at = p.clips.length;
+        for (let i = 0; i < tl.items.length; i++) {
+          if (S.num(item.tlStart, 0) < tl.items[i].outStart + tl.items[i].dur / 2) { at = i; break; }
+        }
+        p.clips.splice(at, 0, clip);
+        app.selection = { kind: 'clip', id: clip.id };
+        commit();
+        trackToast(`레이어를 ${to.name} 로 옮겼습니다.`, 'ok');
+        return true;
+      }
+      from.items = S.trackItems(p, from).filter(x => x.id !== id);
+      item.trackId = to.id;
+      to.items.push(item);
+      app.selection = { kind: 'layer', id: item.id };
+      commit();
+      trackToast(`레이어를 ${to.name} 로 옮겼습니다.`, 'ok');
+      return true;
+    }
+
+    if (kind === 'sub') {
+      if (to.type !== 'subtitle') return false;
+      const sub = (p.subtitles || []).find(s => s.id === id) || S.trackItems(p, S.tracksOf(p, 'subtitle')[0] || {}).find(s => s.id === id);
+      let fromTrack = S.tracksOf(p, 'subtitle').find(t => S.trackItems(p, t).some(s => s.id === id));
+      if (!sub || !fromTrack || fromTrack.id === to.id) return false;
+      fromTrack.items = S.trackItems(p, fromTrack).filter(s => s.id !== id);
+      if (fromTrack.legacy === 'subtitles') p.subtitles = fromTrack.items;
+      if (to.legacy === 'subtitles') p.subtitles.push(sub); else to.items.push(sub);
+      app.selection = { kind: 'sub', id: sub.id };
+      commit();
+      trackToast(`자막을 ${to.name} 로 옮겼습니다.`, 'ok');
+      return true;
+    }
+
+    if (kind === 'aitem') {
+      if (to.type !== 'audio') return false;
+      const item = selectedAudioItem();
+      const from = S.tracksOf(p, 'audio').find(t => !t.legacy && S.trackItems(p, t).some(it => it.id === id));
+      if (!item || !from) return false;
+      from.items = from.items.filter(it => it.id !== id);
+      if (to.legacy === 'bgm') {
+        p.bgm = bgmFromAudioItem(item);
+        if (app.bgm) {
+          const lib = SE.library.get(item.mediaId);
+          if (lib) app.bgm.loadUrl(lib.url, lib.name, lib.id);
+          app.bgm.apply(p);
+        }
+        app.selection = { kind: 'bgm', id: 'bgm' };
+      } else if (to.legacy === 'sfx') {
+        /* SFX 레인은 효과음 전용 — 옮길 수 없다 */
+        from.items.push(item);
+        return false;
+      } else {
+        item.trackId = to.id;
+        to.items.push(item);
+        app.selection = { kind: 'aitem', id: item.id };
+      }
+      commit();
+      trackToast(`오디오를 ${to.name} 로 옮겼습니다.`, 'ok');
+      return true;
+    }
+
+    if (kind === 'bgm') {
+      if (to.type !== 'audio') return false;
+      const bgm = p.bgm;
+      if (!bgm || !bgm.mediaId) return false;
+      if (to.legacy === 'bgm') return false;
+      const item = audioItemFromBgm(bgm, to.id);
+      p.bgm = { ...S.DEFAULT_BGM, volume: bgm.volume };
+      if (app.bgm) app.bgm.clear();
+      to.items.push(item);
+      app.selection = { kind: 'aitem', id: item.id };
+      commit();
+      trackToast(`BGM 을 ${to.name} 로 옮겼습니다.`, 'ok');
+      return true;
+    }
+    return false;
+  }
+
+  function audioItemFromBgm(bgm, trackId) {
+    return S.normalizeAudioItem({
+      mediaId: bgm.mediaId, name: bgm.name,
+      start: bgm.trackStart, duration: S.bgmLength(bgm),
+      trimStart: bgm.trimStart, trimEnd: bgm.trimEnd,
+      sourceDuration: bgm.duration, loop: bgm.loop,
+      volume: bgm.volume, muted: bgm.muted, trackId,
+    });
+  }
+
+  function bgmFromAudioItem(item) {
+    return S.normalizeBgm({
+      volume: item.volume, loop: item.loop && true, muted: item.muted, name: item.name,
+      mediaId: item.mediaId, duration: item.sourceDuration || item.trimEnd,
+      trackStart: item.start, trimStart: item.trimStart, trimEnd: item.trimEnd,
+    });
+  }
+
+  /* 잠긴 트랙은 자르지 않는다 */
+  function splitItemAtTime(kind, id, t) {
+    const p = app.project;
+    if (kind === 'layer') {
+      const track = layerTrackOf(id);
+      const item = findLayer(id);
+      if (!item || !track || track.locked) return null;
+      const local = t - S.num(item.tlStart, 0);
+      const dur = S.clipDuration(item);
+      if (local < S.CLIP_MIN || dur - local < S.CLIP_MIN) { toast('블록이 너무 짧아 이 위치에서는 나눌 수 없습니다.', 'err'); return null; }
+      SE.history.before('레이어 분할');
+      const raw = S.layerJSON(item);
+      const second = S.normalizeLayerItem({ ...raw, id: null, tlStart: S.round(t, 3), trackId: track.id });
+      if (item.kind === 'image' || item.kind === 'freeze') {
+        second.start = 0; second.end = S.round(dur - local, 3);
+        item.start = 0; item.end = S.round(local, 3);
+      } else {
+        const cut = S.round(item.start + local * (item.speed || 1), 3);
+        second.start = cut; second.end = item.end;
+        item.end = cut;
+      }
+      track.items.push(second);
+      app.selection = { kind: 'layer', id: second.id };
+      commit();
+      toast('레이어를 분할했습니다.', 'ok', 1500);
+      return second;
+    }
+    if (kind === 'sub') {
+      const sub = (p.subtitles || []).find(s => s.id === id)
+        || S.tracksOf(p, 'subtitle').map(tr => S.trackItems(p, tr)).flat().find(s => s.id === id);
+      const track = S.tracksOf(p, 'subtitle').find(tr => S.trackItems(p, tr).some(s => s.id === id));
+      if (!sub || !track || track.locked) return null;
+      if (t <= sub.start + 0.1 || t >= sub.end - 0.1) return null;
+      SE.history.before('자막 분할');
+      const copy = S.normalizeSubtitle({ ...S.subtitleJSON(sub), id: null, start: t }, p);
+      sub.end = S.round(t, 2);
+      if (track.legacy === 'subtitles') p.subtitles.push(copy); else track.items.push(copy);
+      app.selection = { kind: 'sub', id: copy.id };
+      commit();
+      toast('자막을 분할했습니다.', 'ok', 1400);
+      return copy;
+    }
+    if (kind === 'aitem') {
+      const item = selectedAudioItem();
+      const track = S.tracksOf(p, 'audio').find(tr => !tr.legacy && S.trackItems(p, tr).some(it => it.id === id));
+      if (!item || !track || track.locked) return null;
+      const local = t - item.start;
+      const dur = S.audioItemDuration(item);
+      if (local < 0.1 || dur - local < 0.1) return null;
+      SE.history.before('오디오 분할');
+      const cutSrc = S.audioItemSourceAt(item, local);
+      const second = S.normalizeAudioItem({
+        ...S.audioItemJSON(item), id: null, start: S.round(t, 3),
+        duration: S.round(dur - local, 3), trimStart: cutSrc, trackId: track.id,
+      });
+      item.duration = S.round(local, 3);
+      item.trimEnd = cutSrc;
+      item.loop = false;
+      track.items.push(second);
+      app.selection = { kind: 'aitem', id: second.id };
+      commit();
+      toast('오디오를 분할했습니다.', 'ok', 1400);
+      return second;
+    }
+    return null;
+  }
+
+  function openAudioItemSheet(id) {
+    const item = (S.tracksOf(app.project, 'audio')
+      .map(tr => S.trackItems(app.project, tr)).flat().find(it => it.id === id)) || selectedAudioItem();
+    if (!item) return;
+    app.selection = { kind: 'aitem', id: item.id };
+    openSheet('aitem', item.id);
+  }
+
   function openAspectSheet() { openSheet('aspect'); }
   function openExportSheet() { openSheet('export'); }
   function openTransitionSheet(index) {
@@ -1201,11 +1590,14 @@
   function renderClipSheet(id) {
     const p = app.project;
     const idx = p.clips.findIndex(c => c.id === id);
-    if (idx < 0) { closeSheet(); return; }
-    const c = p.clips[idx];
+    const isLayer = idx < 0;
+    const c = isLayer ? findLayer(id) : p.clips[idx];
+    if (!c) { closeSheet(); return; }
     const item = SE.library.get(c.mediaId);
     const f = c.filter || S.DEFAULT_FILTER;
-    $('sheetTitle').textContent = `클립 ${idx + 1} · ${c.kind === 'image' ? '사진' : '영상'}`;
+    $('sheetTitle').textContent = isLayer
+      ? `레이어 · ${c.kind === 'image' ? '사진' : '영상'}`
+      : `클립 ${idx + 1} · ${c.kind === 'image' ? '사진' : '영상'}`;
     $('sheetBody').innerHTML = `
       <div class="sheet-note">${esc(c.name || '이름 없음')}<br>
         원본 ${c.width || '?'}×${c.height || '?'} · 소스 ${c.start.toFixed(1)}~${c.end.toFixed(1)}초 · 타임라인 <b>${S.clipDuration(c).toFixed(2)}초</b>
@@ -1328,16 +1720,65 @@
         <p class="hint">프리뷰에서 클립을 직접 끌어 옮기고, 휠/핀치로 확대할 수 있습니다.</p>
       </div>
 
+      ${isLayer ? `<div class="section" id="sec-layer">
+        <p class="section-title">레이어 배치</p>
+        <div class="grid2">
+          <label class="field"><span>시작 (초)</span><input type="number" id="layerStart" min="0" step="0.1" value="${(+c.tlStart).toFixed(1)}"></label>
+          <label class="field"><span>크기 (%)</span><input type="number" id="layerScale" min="5" max="200" step="1" value="${Math.round((c.scale === undefined ? 1 : c.scale) * 100)}"></label>
+        </div>
+        <div class="field">
+          <div class="field-head"><label for="layerX">가로 위치</label><output id="layerXVal">${Math.round((c.x === undefined ? 0.5 : c.x) * 100)}%</output></div>
+          <input type="range" id="layerX" min="0" max="100" step="1" value="${Math.round((c.x === undefined ? 0.5 : c.x) * 100)}">
+        </div>
+        <div class="field">
+          <div class="field-head"><label for="layerY">세로 위치</label><output id="layerYVal">${Math.round((c.y === undefined ? 0.5 : c.y) * 100)}%</output></div>
+          <input type="range" id="layerY" min="0" max="100" step="1" value="${Math.round((c.y === undefined ? 0.5 : c.y) * 100)}">
+        </div>
+        <div class="field">
+          <div class="field-head"><label for="layerOpacity">투명도</label><output id="layerOpacityVal">${Math.round((c.opacity === undefined ? 1 : c.opacity) * 100)}%</output></div>
+          <input type="range" id="layerOpacity" min="0" max="100" step="1" value="${Math.round((c.opacity === undefined ? 1 : c.opacity) * 100)}">
+        </div>
+        <p class="hint">V1 위에 겹쳐 그려집니다. 위치·크기·투명도는 프리뷰와 FFmpeg overlay 에 똑같이 적용됩니다.</p>
+      </div>` : ''}
+
       <div class="section">
-        <p class="section-title">클립 관리</p>
+        <p class="section-title">${isLayer ? '레이어 관리' : '클립 관리'}</p>
         <div class="row wrap">
-          <button class="btn small" id="btnClipPrev" type="button">${SE.icons.icon('chevron-left', '', 14)}<span>앞으로</span></button>
+          ${isLayer ? '' : `<button class="btn small" id="btnClipPrev" type="button">${SE.icons.icon('chevron-left', '', 14)}<span>앞으로</span></button>
           <button class="btn small" id="btnClipNext" type="button"><span>뒤로</span>${SE.icons.icon('chevron-right', '', 14)}</button>
-          <button class="btn small" id="btnClipDup" type="button">${SE.icons.icon('copy', '', 14)}<span>복제</span></button>
+          <button class="btn small" id="btnClipDup" type="button">${SE.icons.icon('copy', '', 14)}<span>복제</span></button>`}
           <button class="btn danger small" id="btnClipDel" type="button">${SE.icons.icon('trash', '', 14)}<span>삭제</span></button>
         </div>
       </div>`;
 
+    if (isLayer) {
+      const track = layerTrackOf(c.id);
+      const bindNum = (id2, key, lo, hi) => {
+        const el2 = $(id2);
+        if (!el2) return;
+        el2.addEventListener('change', (e) => {
+          if (track && track.locked) { toast(`${track.name} 트랙은 잠겨 있습니다.`, 'err'); return; }
+          SE.history.before('레이어 배치');
+          c[key] = S.clamp(S.num(e.target.value, c[key]), lo, hi);
+          commit();
+          renderClipSheet(c.id);
+        });
+      };
+      bindNum('layerStart', 'tlStart', 0, 3600);
+      bindNum('layerScale', 'scale', 0.05, 2);
+      const rng = (id2, key, out) => {
+        const el2 = $(id2);
+        if (!el2) return;
+        liveRange(el2, '레이어 배치', (v) => {
+          c[key] = v / 100;
+          $(out).textContent = Math.round(v) + '%';
+          if (app.player) app.player.sync(true);
+        });
+      };
+      rng('layerX', 'x', 'layerXVal');
+      rng('layerY', 'y', 'layerYVal');
+      rng('layerOpacity', 'opacity', 'layerOpacityVal');
+    }
     $('sheetBody').querySelectorAll('[data-speed]').forEach(btn => {
       btn.addEventListener('click', () => {
         SE.history.before('속도');
@@ -1484,9 +1925,9 @@
       commit();
       renderClipSheet(c.id);
     });
-    $('btnClipPrev').addEventListener('click', () => { moveClip(-1); renderClipSheet(c.id); });
-    $('btnClipNext').addEventListener('click', () => { moveClip(1); renderClipSheet(c.id); });
-    $('btnClipDup').addEventListener('click', () => { duplicateClip(); closeSheet(); });
+    if ($('btnClipPrev')) $('btnClipPrev').addEventListener('click', () => { moveClip(-1); renderClipSheet(c.id); });
+    if ($('btnClipNext')) $('btnClipNext').addEventListener('click', () => { moveClip(1); renderClipSheet(c.id); });
+    if ($('btnClipDup')) $('btnClipDup').addEventListener('click', () => { duplicateClip(); closeSheet(); });
     $('btnClipDel').addEventListener('click', () => { deleteSelection(); closeSheet(); });
   }
 
@@ -1699,6 +2140,55 @@
     $('btnExtractWeb').addEventListener('click', () => runExtractAudio('web'));
     $('btnExtractLocal').addEventListener('click', () => runExtractAudio('local'));
     if ($('btnSfxOpen')) $('btnSfxOpen').addEventListener('click', () => openSfxSheet(null));
+  }
+
+  /* ---------- 자유 오디오 클립 시트 ---------- */
+  function renderAudioItemSheet(id) {
+    const item = S.tracksOf(app.project, 'audio').map(tr => S.trackItems(app.project, tr)).flat().find(it => it.id === id) || selectedAudioItem();
+    if (!item) { closeSheet(); return; }
+    const track = S.tracksOf(app.project, 'audio').find(tr => S.trackItems(app.project, tr).some(it => it.id === item.id));
+    const lib = SE.library.get(item.mediaId);
+    const len = S.audioItemDuration(item);
+    $('sheetTitle').textContent = '오디오 클립';
+    $('sheetBody').innerHTML = `
+      <div class="sheet-note">${esc(item.name || '오디오')} · ${track ? esc(track.name) : '오디오 트랙'}
+        ${lib ? '' : ' · <b style="color:#ff9db5">미디어를 다시 열 수 없습니다</b>'}<br>
+        ${item.start.toFixed(2)}초 ~ ${(item.start + len).toFixed(2)}초 (${len.toFixed(2)}초)
+        ${item.loop ? ' · 반복' : ''}</div>
+      <div class="grid2">
+        <label class="field"><span>시작 (초)</span><input type="number" id="aitemStart" min="0" step="0.1" value="${item.start.toFixed(1)}"></label>
+        <label class="field"><span>길이 (초)</span><input type="number" id="aitemDur" min="0.1" step="0.1" value="${len.toFixed(1)}"></label>
+      </div>
+      <div class="field">
+        <div class="field-head"><label for="aitemVol">볼륨</label><output id="aitemVolVal">${Math.round((item.volume || 0) * 100)}%</output></div>
+        <input type="range" id="aitemVol" min="0" max="100" step="1" value="${Math.round((item.volume || 0) * 100)}">
+      </div>
+      <div class="grid2">
+        <label class="field"><span>페이드 인 (초)</span><input type="number" id="aitemFadeIn" min="0" max="5" step="0.1" value="${(item.fadeIn || 0).toFixed(1)}"></label>
+        <label class="field"><span>페이드 아웃 (초)</span><input type="number" id="aitemFadeOut" min="0" max="5" step="0.1" value="${(item.fadeOut || 0).toFixed(1)}"></label>
+      </div>
+      <label class="switch"><input type="checkbox" id="aitemLoop" ${item.loop ? 'checked' : ''}><span>블록 길이만큼 반복</span></label>
+      <label class="switch"><input type="checkbox" id="aitemMute" ${item.muted ? 'checked' : ''}><span>이 오디오 클립 음소거</span></label>
+      <div class="row wrap" style="margin-top:10px">
+        <button class="btn ghost small" id="btnAitemDelete" type="button">${SE.icons.icon('trash', '', 13)}<span>삭제</span></button>
+      </div>
+      <p class="hint">타임라인에서 같은 오디오 트랙끼리 위아래로 끌어 옮길 수 있습니다 (A1 ↔ A2).</p>`;
+    liveRange($('aitemVol'), '오디오 볼륨', (v) => {
+      item.volume = S.clamp(v / 100, 0, 1);
+      $('aitemVolVal').textContent = Math.round(item.volume * 100) + '%';
+      if (app.player) app.player.sync(true);
+    });
+    $('aitemStart').addEventListener('change', (e) => {
+      SE.history.before('오디오 시작'); item.start = Math.max(0, S.num(e.target.value, item.start)); commit(); renderAudioItemSheet(item.id);
+    });
+    $('aitemDur').addEventListener('change', (e) => {
+      SE.history.before('오디오 길이'); item.duration = Math.max(0.1, S.num(e.target.value, item.duration)); commit(); renderAudioItemSheet(item.id);
+    });
+    $('aitemFadeIn').addEventListener('change', (e) => { SE.history.before('페이드 인'); item.fadeIn = S.clamp(S.num(e.target.value, 0), 0, 5); commit(); });
+    $('aitemFadeOut').addEventListener('change', (e) => { SE.history.before('페이드 아웃'); item.fadeOut = S.clamp(S.num(e.target.value, 0), 0, 5); commit(); });
+    $('aitemLoop').addEventListener('change', (e) => { SE.history.before('오디오 반복'); item.loop = e.target.checked; commit(); });
+    $('aitemMute').addEventListener('change', (e) => { SE.history.before('오디오 음소거'); item.muted = e.target.checked; commit(); });
+    $('btnAitemDelete').addEventListener('click', () => { deleteSelection(); closeSheet(); });
   }
 
   /* ---------- PIP 시트 ---------- */
@@ -2359,14 +2849,33 @@
 
   async function runExport(kind) {
     if (app.exporting) return;
-    if (!(app.project.clips || []).length) { toast('먼저 미디어를 추가하세요.', 'err'); return; }
+    if (S.duration(app.project) <= 0.05) { toast('먼저 미디어를 추가하세요.', 'err'); return; }
     const files = app.project.clips.map(c => ({ mediaId: c.mediaId, file: (SE.library.get(c.mediaId) || {}).file, name: c.name }));
     const bgmItem = app.project.bgm.mediaId ? SE.library.get(app.project.bgm.mediaId) : null;
     const pipFiles = (app.project.pips || []).map(p => ({ mediaId: p.mediaId, file: (SE.library.get(p.mediaId) || {}).file, name: p.name }));
+    const trackFiles = [];
+    const seenTrack = new Set();
+    for (const tr of S.tracksOf(app.project, 'video')) {
+      if (tr.legacy === 'clips') continue;
+      for (const it of S.trackItems(app.project, tr)) {
+        if (!it.mediaId || seenTrack.has(it.mediaId)) continue;
+        seenTrack.add(it.mediaId);
+        trackFiles.push({ mediaId: it.mediaId, file: (SE.library.get(it.mediaId) || {}).file, name: it.name, kind: it.kind });
+      }
+    }
+    for (const tr of S.tracksOf(app.project, 'audio')) {
+      if (tr.legacy) continue;
+      for (const it of S.trackItems(app.project, tr)) {
+        if (!it.mediaId || seenTrack.has(it.mediaId)) continue;
+        seenTrack.add(it.mediaId);
+        trackFiles.push({ mediaId: it.mediaId, file: (SE.library.get(it.mediaId) || {}).file, name: it.name, kind: 'audio' });
+      }
+    }
 
     if (kind === 'local') {
       if (files.some(f => !f.file)) { toast('원본 파일이 없는 클립이 있습니다. 미디어를 다시 추가해 주세요.', 'err', 4800); return; }
       if (pipFiles.some(f => !f.file)) { toast('원본 파일이 없는 PIP 가 있습니다. 다시 추가해 주세요.', 'err', 4800); return; }
+      if (trackFiles.some(f => !f.file)) { toast('원본 파일이 없는 트랙 클립이 있습니다. 미디어를 다시 추가해 주세요.', 'err', 4800); return; }
       if (!app.engine.ok) {
         const eng = await refreshEngine(true);
         if (!eng.ok) { toast('FFmpeg 엔진에 연결할 수 없습니다. 엔진 배지에서 주소를 확인하세요.', 'err', 5000); return; }
@@ -2402,6 +2911,7 @@
           files, project: app.project, onProgress, signal: app.abortCtrl.signal,
           bgmFile: bgmItem ? bgmItem.file : null,
           pipFiles,
+          trackFiles,
         });
       } else {
         app.player.pause();
@@ -2560,6 +3070,9 @@
   /* ---------------------------------------------------------------- 프로젝트 열기/복원 */
   function applyProject(project) {
     app.project = project;
+    if (S.syncTracks) S.syncTracks(project);
+    if (app.selection.kind === 'layer' && !findLayer(app.selection.id)) app.selection = { kind: null, id: null };
+    if (app.selection.kind === 'aitem' && !selectedAudioItem()) app.selection = { kind: null, id: null };
     if (app.selection.kind === 'clip' && !project.clips.some(c => c.id === app.selection.id)) app.selection = { kind: null, id: null };
     if (app.selection.kind === 'sub' && !project.subtitles.some(s => s.id === app.selection.id)) app.selection = { kind: null, id: null };
     if (app.selection.kind === 'bgm' && !project.bgm.mediaId) app.selection = { kind: null, id: null };
@@ -2620,6 +3133,14 @@
       const ids = new Set();
       for (const c of app.project.clips || []) if (c.mediaId) ids.add(c.mediaId);
       for (const p of app.project.pips || []) if (p.mediaId) ids.add(p.mediaId);
+      for (const tr of S.tracksOf(app.project, 'video')) {
+        if (tr.legacy === 'clips') continue;
+        for (const it of S.trackItems(app.project, tr)) if (it.mediaId) ids.add(it.mediaId);
+      }
+      for (const tr of S.tracksOf(app.project, 'audio')) {
+        if (tr.legacy) continue;
+        for (const it of S.trackItems(app.project, tr)) if (it.mediaId) ids.add(it.mediaId);
+      }
       if (app.project.bgm.mediaId && app.project.bgm.mediaId !== 'bgm') ids.add(app.project.bgm.mediaId);
       if (ids.size) {
         const job = SE.importProgress.begin({ total: ids.size, label: '저장된 작업 복원 중' });
@@ -2731,8 +3252,10 @@
       updateTransport();
       requestDraw();
     });
+    app.mixer = new SE.audio.TrackMixer();
     app.player.setBgm(app.bgm);
     app.player.setSfx(app.sfx);
+    app.player.setMixer(app.mixer);
     app.player.setPipSource(getPipSource);
 
     SE.history.bind(() => app.project, applyProject, () => { refreshUndo(); });
@@ -2761,6 +3284,14 @@
       openSfx: (id) => openSfxSheet(id),
       addPip: () => addPipFile(),
       splitAtTime,
+      splitItemAtTime,
+      toggleTrack,
+      addTrack,
+      removeTrack,
+      moveItemToTrack,
+      openAudioItem: (id) => openAudioItemSheet(id),
+      addTrackMedia,
+      addTrackAudio,
       toast,
     });
 
@@ -2780,6 +3311,39 @@
     $('safeZone').addEventListener('change', requestDraw);
     $('btnFullscreen').addEventListener('click', () => toggleFullscreen());
     $('btnAddClip').addEventListener('click', () => $('fileMedia').click());
+    if ($('fileTrackMedia')) $('fileTrackMedia').addEventListener('change', (e) => {
+      const files = Array.from(e.target.files || []);
+      e.target.value = '';
+      if (files.length) addTrackMediaFiles(files);
+    });
+    if ($('fileAudioTrack')) $('fileAudioTrack').addEventListener('change', (e) => {
+      const files = Array.from(e.target.files || []);
+      e.target.value = '';
+      if (files.length) addTrackMediaFiles(files);
+    });
+    if ($('btnAddTrack')) {
+      $('btnAddTrack').addEventListener('click', (e) => {
+        e.stopPropagation();
+        const menu = $('addTrackMenu');
+        menu.hidden = !menu.hidden;
+        $('btnAddTrack').setAttribute('aria-expanded', menu.hidden ? 'false' : 'true');
+      });
+    }
+    if ($('addTrackMenu')) {
+      $('addTrackMenu').addEventListener('click', (e) => {
+        const b = e.target.closest('[data-track-add]');
+        if (!b) return;
+        addTrack(b.dataset.trackAdd);
+        $('addTrackMenu').hidden = true;
+        $('btnAddTrack').setAttribute('aria-expanded', 'false');
+      });
+      document.addEventListener('pointerdown', (e) => {
+        if ($('addTrackMenu').hidden) return;
+        if (e.target.closest('.track-add-wrap')) return;
+        $('addTrackMenu').hidden = true;
+        $('btnAddTrack').setAttribute('aria-expanded', 'false');
+      });
+    }
     $('btnExport').addEventListener('click', openExportSheet);
 
     document.querySelectorAll('.ctx-btn').forEach(btn => {
@@ -2902,5 +3466,9 @@
     addPipFiles, addPipFile, addSfx, openPipSheet, openSfxSheet, previewSfx,
     freezeFrame, setSpeedCurve, applyReverse, addKeyframe, keyframeSlot, getPipSource,
     runAutoCaptions, bgStatusText,
+    /* v3 트랙 */
+    toggleTrack, addTrack, removeTrack, moveItemToTrack, splitItemAtTime,
+    openAudioItemSheet, findLayer, layerTrackOf, selectedAudioItem,
+    beginAddToTrack, addTrackMediaFiles,
   };
 })(window);

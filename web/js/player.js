@@ -37,6 +37,7 @@
       this.loop = false;
       this.bgm = null;
       this.sfx = null;
+      this.mixer = null;
       this._raf = null;
       this._last = 0;
       this._bound = new WeakSet();
@@ -45,6 +46,7 @@
 
     setBgm(ctrl) { this.bgm = ctrl || null; }
     setSfx(ctrl) { this.sfx = ctrl || null; }
+    setMixer(ctrl) { this.mixer = ctrl || null; }
     setPipSource(fn) { this.getPipSource = fn || this.getSource; }
 
     duration() { return S.duration(this.getProject()); }
@@ -102,6 +104,7 @@
       this._stopLoop();
       this.sync(true);
       if (this.bgm) this.bgm.pause();
+      if (this.mixer) this.mixer.pause();
       if (this.sfx) this.sfx.stopAll();
       this.onChange(this.t);
     }
@@ -122,13 +125,15 @@
       const master = p.audio.muted ? 0 : clamp(p.audio.volume, 0, 1);
       const out = new Map();
       if (!map || !map.clip) return out;
-      const fadeA = fadeFactor(map.clip, map.local);
+      const v1 = S.tracksOf ? S.tracksOf(p, 'video').find(tr => tr.legacy === 'clips') : null;
+      const trackGain = (S.videoTrackGain && v1) ? S.videoTrackGain(p, v1) : 1;
+      const fadeA = fadeFactor(map.clip, map.local) * trackGain;
       const baseA = map.clip.muted ? 0 : clamp(map.clip.volume, 0, 1);
       if (map.transition && map.transition.type !== 'none') {
         const pr = clamp(map.transition.progress, 0, 1);
         out.set(map.clip.mediaId, master * baseA * (1 - pr) * fadeA);
         const nb = map.transition.nextClip;
-        out.set(nb.mediaId, master * (nb.muted ? 0 : clamp(nb.volume, 0, 1)) * pr * fadeFactor(nb, map.transition.nextLocal));
+        out.set(nb.mediaId, master * trackGain * (nb.muted ? 0 : clamp(nb.volume, 0, 1)) * pr * fadeFactor(nb, map.transition.nextLocal));
       } else {
         out.set(map.clip.mediaId, master * baseA * fadeA);
       }
@@ -170,8 +175,30 @@
         if (nc.kind === 'freeze') this._applyFreeze(nextEl, nc, g);
         else this._apply(nextEl, nc, this._sourceAt(nc, map.transition.nextSrcTime), playing, g, scrubbing);
       }
+      /* 자유 비디오 트랙(V2, V3…) — 활성 레이어만 재생하고 나머지는 멈춘다 */
+      const layers = S.videoLayers ? S.videoLayers(p, this.t) : [];
+      const layerEls = new Set();
+      for (const layer of layers) {
+        const item = layer.item;
+        if (!item || !item.mediaId) continue;
+        const el = this.getSource(item);
+        if (!el) continue;
+        if (item.kind !== 'image') layerEls.add(el);
+        used.add(el);
+        const trackGain = S.videoTrackGain ? S.videoTrackGain(p, layer.track) : 1;
+        const g = clamp(item.volume, 0, 1) * fadeFactor(item, layer.local) * trackGain * (item.muted ? 0 : 1)
+          * (p.audio.muted ? 0 : clamp(p.audio.volume, 0, 1));
+        if (item.kind === 'freeze') this._applyFreeze(el, item, g);
+        else this._apply(el, item, this._sourceAt(item, item.start + layer.local * (item.speed || 1)), playing, g, scrubbing);
+      }
+
       /* 안 쓰는 요소는 멈춘다 */
-      for (const clip of p.clips || []) {
+      const allVideos = (p.clips || []).slice();
+      for (const track of (S.tracksOf ? S.tracksOf(p, 'video') : [])) {
+        if (track.legacy === 'clips') continue;
+        for (const item of S.trackItems(p, track)) allVideos.push(item);
+      }
+      for (const clip of allVideos) {
         if (clip.kind === 'image') continue;
         const el = this.getSource(clip);
         if (!el || used.has(el)) continue;
@@ -181,7 +208,7 @@
           if (!el.paused) el.pause();
         } catch (e) { /* ignore */ }
       }
-      void freezeEl;
+      void freezeEl; void layerEls; void layers;
 
       /* PIP 영상 오버레이 */
       const pips = S.activePips ? S.activePips(p, this.t) : [];
@@ -206,6 +233,7 @@
         this.bgm.apply(p);
         this.bgm.syncTo(this.t, playing);
       }
+      if (this.mixer) this.mixer.sync(p, this.t, playing);
       if (this.sfx) this.sfx.sync(p, this.t, playing);
       return map;
     }

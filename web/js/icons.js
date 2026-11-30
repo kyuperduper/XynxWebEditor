@@ -83,6 +83,19 @@
     cursor: '<path d="M6.2 4.6 17.8 12l-5.2 1.2-2.2 5.2z"/>',
     fit: '<path d="M4.4 7.4v9.2M19.6 7.4v9.2M8.2 12h7.6M10.4 9.6 8 12l2.4 2.4M13.6 9.6 16 12l-2.4 2.4"/>',
     keyboard: '<rect x="3" y="6" width="18" height="12" rx="2.6"/><path d="M6.8 10h.01M10.2 10h.01M13.8 10h.01M17.2 10h.01M7.4 14h9.2"/>',
+
+    /* v3 트랙 헤더 — 음소거 · 솔로 · 눈 · 잠금 */
+    mute: '<path d="M4.2 9.4h3.1l4.3-3.4v12l-4.3-3.4H4.2z"/><path d="m15.8 9.4 4 5.2M19.8 9.4l-4 5.2"/>',
+    solo: '<circle cx="12" cy="12" r="8.2"/><circle cx="12" cy="12" r="2.4" fill="currentColor" stroke="none"/>' +
+      '<path d="M12 3.8v3.2M12 17v3.2M3.8 12h3.2M17 12h3.2"/>',
+    eye: '<path d="M2.8 12S6 6.4 12 6.4 21.2 12 21.2 12 18 17.6 12 17.6 2.8 12 2.8 12z"/>' +
+      '<circle cx="12" cy="12" r="2.6"/>',
+    'eye-off': '<path d="M4.2 4.6 19.8 19.4"/><path d="M9.6 6.9A9.7 9.7 0 0 1 12 6.4c6 0 9.2 5.6 9.2 5.6a17 17 0 0 1-3.7 4.1"/>' +
+      '<path d="M6.3 8.3A16.8 16.8 0 0 0 2.8 12S6 17.6 12 17.6a9 9 0 0 0 3.6-.7"/>',
+    lock: '<rect x="4.8" y="10.4" width="14.4" height="9.2" rx="2.4"/><path d="M8.2 10.4V8a3.8 3.8 0 0 1 7.6 0v2.4"/>' +
+      '<path d="M12 14v2.2"/>',
+    unlock: '<rect x="4.8" y="10.4" width="14.4" height="9.2" rx="2.4"/><path d="M8.2 10.4V8a3.8 3.8 0 0 1 7.3-1.6"/>' +
+      '<path d="M12 14v2.2"/>',
   };
 
   /* 브랜드 마크 (24 그리드) */
@@ -94,6 +107,8 @@
   };
 
   const cache = {};
+  /* 트랙 헤더용 보조 이름 */
+  STROKE.sound = STROKE.music;
   const names = Object.keys(STROKE).concat(Object.keys(BRAND));
 
   function symbol(name) {

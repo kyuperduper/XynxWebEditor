@@ -236,6 +236,20 @@ def probe_media(path: str, ffmpeg: str, kind_hint: str | None = None) -> dict:
                     "has_audio": a is not None,
                     "rotation": _rotation_of(v),
                 }
+            if a:
+                # 오디오 전용 파일 (BGM·자유 오디오 트랙)
+                duration = 0.0
+                for src in (a.get("duration"), (data.get("format") or {}).get("duration")):
+                    try:
+                        duration = float(src)
+                        break
+                    except (TypeError, ValueError):
+                        continue
+                return {
+                    "kind": "audio", "path": path, "width": 0, "height": 0,
+                    "duration": round(duration, 3), "fps": 0.0,
+                    "has_audio": True, "rotation": 0,
+                }
         except (subprocess.SubprocessError, ValueError, OSError):
             pass
 
@@ -245,6 +259,13 @@ def probe_media(path: str, ffmpeg: str, kind_hint: str | None = None) -> dict:
     vline = next((l for l in text.splitlines() if " Video:" in l), "")
     m = re.search(r"(\d{2,5})x(\d{2,5})", vline)
     if not m:
+        if " Audio:" in text:
+            dur_m2 = re.search(r"Duration:\s*(\d+:\d+:\d+\.?\d*)", text)
+            return {
+                "kind": "audio", "path": path, "width": 0, "height": 0,
+                "duration": round(_parse_hms(dur_m2.group(1)) if dur_m2 else 0.0, 3),
+                "fps": 0.0, "has_audio": True, "rotation": 0,
+            }
         raise RenderError("미디어 스트림을 읽지 못했습니다. 지원되는 형식인지 확인하세요.")
     dur_m = re.search(r"Duration:\s*(\d+:\d+:\d+\.?\d*)", text)
     fps_m = re.search(r"(\d+\.?\d*)\s*fps", vline)
@@ -690,6 +711,44 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
 
     total = timeline_duration({"clips": clips})
 
+    # ---------- v3 자유 멀티트랙 (V2·V3… 비디오 레이어 · A2·A3… 오디오) ----------
+    flags = _track_flags(project)
+    layers_raw: list[dict] = []
+    audio_raw: list[dict] = []
+    for t in project.get("tracks") or []:
+        if not isinstance(t, dict):
+            continue
+        ttype = str(t.get("type") or "")
+        legacy = str(t.get("legacy") or "")
+        tid = str(t.get("id") or "")
+        fl = flags.get(tid, {})
+        if ttype == "video" and legacy != "clips":
+            if fl.get("hidden"):
+                continue
+            for it in t.get("items") or []:
+                if not isinstance(it, dict) or not str(it.get("mediaId") or ""):
+                    continue
+                dur = _raw_item_duration(it)
+                start = max(0.0, _num(it.get("tlStart"), 0.0))
+                total = max(total, start + dur)
+                layers_raw.append({"raw": it, "tl_start": start, "duration": dur,
+                                   "muted": bool(fl.get("muted")), "audible": bool(fl.get("audible", True))})
+        elif ttype == "audio" and legacy not in ("bgm", "sfx"):
+            for it in t.get("items") or []:
+                if not isinstance(it, dict) or not str(it.get("mediaId") or ""):
+                    continue
+                dur = max(0.05, _num(it.get("duration"), 1.0, 0.05, 3600.0))
+                start = max(0.0, _num(it.get("start"), 0.0))
+                total = max(total, start + dur)
+                audio_raw.append({"raw": it, "start": start, "duration": dur,
+                                  "audible": bool(fl.get("audible", True))})
+
+    # V1 트랙 음소거 → 클립 소리 끄기
+    for tid, fl in flags.items():
+        if fl.get("legacy") == "clips" and fl.get("muted"):
+            for c in clips:
+                c["volume"] = 0.0
+
     pips: list[dict] = []
     for idx, p in enumerate(project.get("pips") or []):
         if not isinstance(p, dict):
@@ -733,6 +792,9 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
         "aspect": aspect,
         "output": {"width": ow, "height": oh, "fps": fps, "crf": crf, "preset": preset},
         "clips": clips,
+        "track_count": len(project.get("tracks") or []),
+        "layers": layers_raw,
+        "audio_items": audio_raw,
         "audio": {"volume": master_volume, "muted": bool(audio.get("muted"))},
         "bgm": bgm,
         "subtitles": subs,
@@ -741,6 +803,130 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
         "total": total,
         "warnings": warnings,
     }
+
+
+def _raw_item_duration(it: dict) -> float:
+    """미디어 메타 없이 아이템 길이를 추정한다 (프로젝트 총 길이 계산용)."""
+    if it.get("duration") is not None:
+        return max(0.05, _num(it.get("duration"), 1.0))
+    kind = str(it.get("kind") or "video")
+    speed = _num(it.get("speed"), 1.0, 0.25, 4.0)
+    start = _num(it.get("start"), 0.0)
+    end = _num(it.get("end"), start + 1.0)
+    if kind in ("image", "freeze"):
+        return max(0.05, end - start)
+    return max(0.05, (end - start) / speed)
+
+
+def _norm_video_item(raw: dict, meta: dict, path: str) -> dict | None:
+    """자유 비디오 트랙 아이템(V2, V3…) 하나를 렌더용 구조로 정규화한다."""
+    if not isinstance(raw, dict):
+        return None
+    is_image_file = os.path.splitext(path)[1].lower() in IMAGE_EXT
+    kind = "image" if (str(raw.get("kind") or meta.get("kind")) == "image" or is_image_file) else "video"
+    if str(raw.get("kind")) == "freeze" and not is_image_file:
+        kind = "freeze"
+    src_dur = _num(meta.get("duration"), _num(raw.get("sourceDuration"), 0.0), 0.0)
+    start = _num(raw.get("start"), 0.0, 0.0)
+    end = _num(raw.get("end"), src_dur if kind == "video" else 3.0, 0.0)
+    if kind == "video" and src_dur > 0:
+        start = min(start, max(0.0, src_dur - 0.05))
+        end = min(end, src_dur)
+    if kind == "image":
+        start = 0.0
+        end = max(0.2, min(60.0, end))
+    if end - start < 0.05:
+        return None
+    crop = raw.get("crop") or {}
+    speed = _num(raw.get("speed"), 1.0, 0.25, 4.0)
+    duration = round(max(0.05, (end - start) / max(0.001, speed)), 4)
+    if kind in ("image", "freeze"):
+        duration = round(max(0.05, end - start), 4)
+    tl_start = max(0.0, _num(raw.get("tlStart"), 0.0))
+    return {
+        "index": 0, "kind": kind, "path": path,
+        "mediaId": str(raw.get("mediaId") or ""),
+        "width": int(meta.get("width") or raw.get("width") or 0),
+        "height": int(meta.get("height") or raw.get("height") or 0),
+        "has_audio": bool(meta.get("has_audio")) and kind == "video",
+        "start": start, "end": end, "speed": speed, "duration": duration,
+        "volume": _num(raw.get("volume"), 1.0, 0.0, 1.0),
+        "muted": bool(raw.get("muted")),
+        "zoom": _num(crop.get("zoom"), 1.0, 1.0, 4.0),
+        "pan_x": _num(crop.get("panX"), 0.0, -1.0, 1.0),
+        "pan_y": _num(crop.get("panY"), 0.0, -1.0, 1.0),
+        "filter": _normalize_filter(raw.get("filter")),
+        "visual": _normalize_visual(raw.get("visual")),
+        "chroma": _normalize_chroma(raw.get("chroma")),
+        "bg_remove": _normalize_bg_remove(raw.get("bgRemove") or raw.get("bg_remove"), path),
+        "fade_in": _num(raw.get("fadeIn"), 0.0, 0.0, 5.0),
+        "fade_out": _num(raw.get("fadeOut"), 0.0, 0.0, 5.0),
+        "voice": str(raw.get("voice") or "none").lower(),
+        "denoise": bool(raw.get("denoise")),
+        "reverse": bool(raw.get("reverse")),
+        "freeze_at": _num(raw.get("freezeAt"), start, 0.0),
+        "opacity": _num(raw.get("opacity"), 1.0, 0.0, 1.0),
+        "keyframes": _normalize_keyframes(raw.get("keyframes"), duration),
+        "transition": {"type": "none", "duration": 0.0},
+        "tl_start": tl_start,
+        "scale": _num(raw.get("scale"), 1.0, 0.05, 2.0),
+        "x": _num(raw.get("x"), 0.5, -0.5, 1.5),
+        "y": _num(raw.get("y"), 0.5, -0.5, 1.5),
+        "track": str(raw.get("trackId") or ""),
+    }
+
+
+def _norm_audio_item(raw: dict, meta: dict, path: str) -> dict | None:
+    """자유 오디오 트랙 아이템(A2, A3…) 하나를 렌더용 구조로 정규화한다."""
+    if not isinstance(raw, dict) or not str(raw.get("mediaId") or ""):
+        return None
+    src_dur = _num(meta.get("duration"), _num(raw.get("sourceDuration"), 0.0), 0.0)
+    trim_start = max(0.0, _num(raw.get("trimStart"), 0.0))
+    trim_end = _num(raw.get("trimEnd"), src_dur, 0.0)
+    if src_dur > 0:
+        trim_start = min(trim_start, max(0.0, src_dur - 0.05))
+        trim_end = min(max(trim_end, trim_start + 0.05), src_dur)
+    if trim_end <= trim_start:
+        trim_end = max(trim_start + 0.05, src_dur)
+    one_pass = max(0.05, trim_end - trim_start)
+    duration = _num(raw.get("duration"), one_pass, 0.05, 3600.0)
+    return {
+        "mediaId": str(raw.get("mediaId") or ""),
+        "path": path,
+        "start": max(0.0, _num(raw.get("start"), 0.0)),
+        "duration": round(duration, 3),
+        "trim_start": round(trim_start, 3),
+        "trim_end": round(trim_end, 3),
+        "loop": bool(raw.get("loop")) and duration > one_pass + 0.05,
+        "volume": _num(raw.get("volume"), 0.8, 0.0, 1.0),
+        "muted": bool(raw.get("muted")),
+        "fade_in": _num(raw.get("fadeIn"), 0.0, 0.0, 5.0),
+        "fade_out": _num(raw.get("fadeOut"), 0.0, 0.0, 5.0),
+        "track": str(raw.get("trackId") or ""),
+    }
+
+
+def _track_flags(project: dict) -> dict:
+    """트랙별 음소거·숨김·잠금 + 솔로 상태."""
+    out: dict[str, dict] = {}
+    any_solo = False
+    for t in project.get("tracks") or []:
+        if not isinstance(t, dict):
+            continue
+        flags = {
+            "type": str(t.get("type") or ""),
+            "legacy": str(t.get("legacy") or ""),
+            "muted": bool(t.get("muted")),
+            "solo": bool(t.get("solo")),
+            "hidden": bool(t.get("hidden")),
+            "locked": bool(t.get("locked")),
+        }
+        if flags["type"] == "audio" and flags["solo"]:
+            any_solo = True
+        out[str(t.get("id") or "")] = flags
+    for flags in out.values():
+        flags["audible"] = (not flags["muted"]) and (flags["solo"] if any_solo else True)
+    return out
 
 
 def timeline_duration(project: dict) -> float:
@@ -1370,16 +1556,69 @@ def _pip_stage(pip: dict, meta: dict, ow: int, oh: int, fps: float, pfx: str,
     return stmts, f"{pfx}o"
 
 
+def _layer_stage(layer: dict, meta: dict, ow: int, oh: int, fps: float, pfx: str,
+                 in_label: str, out_label: str, add_black, add_solid=None,
+                 mask_label: str | None = None) -> tuple[list[str], str]:
+    """자유 비디오 트랙 레이어: 전체 프레임으로 만든 뒤 위치·크기만큼 줄여 overlay.
+
+    enable='between(t,s,e)' 로 그 구간에만 얹고, 알파(RGBA)를 유지해 아래 트랙이 비친다.
+    """
+    clip = dict(layer)
+    chroma = clip.get("chroma") or {}
+    clip["chroma"] = {"enabled": False, "color": "#00FF00", "similarity": 0.32, "blend": 0.12}
+    clip["opacity"] = 1.0
+    opacity = _num(layer.get("opacity"), 1.0, 0.0, 1.0)
+    stmts, cur = _clip_video_stage(clip, ow, oh, fps, pfx + "c", add_black, in_label,
+                                   mask_label=mask_label, add_solid=add_solid)
+    parts = ["format=rgba"]
+    if chroma.get("enabled"):
+        color = str(chroma.get("color") or "#00FF00").lstrip("#").upper()
+        parts.append(f"chromakey=color=0x{color}:similarity={_num(chroma.get('similarity'), 0.32, 0.01, 1.0):.3f}"
+                     f":blend={_num(chroma.get('blend'), 0.12, 0.0, 1.0):.3f}")
+    if opacity < 0.999:
+        parts.append(f"colorchannelmixer=aa={opacity:.3f}")
+
+    scale = _num(layer.get("scale"), 1.0, 0.05, 2.0)
+    x = _num(layer.get("x"), 0.5, -0.5, 1.5)
+    y = _num(layer.get("y"), 0.5, -0.5, 1.5)
+    full = abs(scale - 1.0) < 0.002 and abs(x - 0.5) < 0.002 and abs(y - 0.5) < 0.002
+    sw = sh = 0
+    if not full:
+        sw = max(8, int(round(ow * scale)))
+        src_w = int(meta.get("width") or 0)
+        src_h = int(meta.get("height") or 0)
+        ratio = (src_h / src_w) if (src_w > 0 and src_h > 0) else (oh / ow)
+        sh = max(8, int(round(sw * ratio)))
+        parts.append(f"scale={sw}:{sh}:flags=lanczos")
+        parts.append("setsar=1")
+    parts.append(f"setpts=PTS+{layer['tl_start']:.3f}/TB")
+    stmts.append(f"[{cur}]{','.join(parts)}[{pfx}L]")
+
+    x_expr = "0" if full else f"{x * ow - sw / 2:.1f}"
+    y_expr = "0" if full else f"{y * oh - sh / 2:.1f}"
+    start = layer["tl_start"]
+    end = start + layer["duration"]
+    enable = f"between(t,{start:.3f},{end:.3f})"
+    stmts.append(
+        f"[{out_label}][{pfx}L]overlay=x='{x_expr}':y='{y_expr}':enable='{enable}'"
+        f":eof_action=pass:format=auto[{pfx}o]")
+    return stmts, f"{pfx}o"
+
+
 def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | None,
                   font_dir: str | None, bgm_path: str | None = None,
                   workdir: str | None = None, keep_source_audio: bool = True,
-                  pip_paths: dict | None = None, sfx_dir: str | None = None) -> list[str]:
+                  pip_paths: dict | None = None, sfx_dir: str | None = None,
+                  track_paths: dict | None = None) -> list[str]:
     ow = project["output"]["width"]
     oh = project["output"]["height"]
     fps = project["output"]["fps"]
     clips = project["clips"]
-    total = timeline_duration(project)
+    total = _num(project.get("total"), 0.0) or timeline_duration(project)
     pip_paths = pip_paths or {}
+    track_paths = track_paths or {}
+    master = _num((project.get("audio") or {}).get("volume"), 1.0, 0.0, 2.0)
+    extra_audio: list[str] = []
 
     inputs: list[str] = []
     parts: list[str] = []
@@ -1475,8 +1714,46 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
     else:
         vsrc, asrc = group_v[0], group_a[0]
 
-    # PIP 오버레이
+    # V2·V3… 자유 비디오 트랙 (아래에서 위로)
     cur_v = vsrc
+    for li, entry in enumerate(project.get("layers") or []):
+        raw_item = entry["raw"]
+        path = track_paths.get(str(raw_item.get("mediaId") or "")) or ""
+        if not path or not os.path.isfile(path):
+            continue
+        meta = probe_media(path, ffmpeg,
+                           "image" if str(raw_item.get("kind")) == "image" else "video")
+        layer = _norm_video_item(raw_item, meta, path)
+        if not layer:
+            continue
+        layer["tl_start"] = max(0.0, _num(layer.get("tl_start"), 0.0))
+        track_quiet = bool(entry.get("muted")) or not bool(entry.get("audible", True))
+        layer["volume"] = _num(layer.get("volume"), 1.0, 0.0, 1.0) * master * (0.0 if track_quiet else 1.0)
+        if not layer["has_audio"]:
+            layer["volume"] = 0.0
+        if layer["kind"] == "image":
+            inputs += ["-loop", "1", "-framerate", f"{fps:g}",
+                       "-t", f"{layer['duration'] + 0.6:.3f}", "-i", path]
+        else:
+            inputs += ["-i", path]
+        idx = next_input
+        next_input += 1
+        pfx = f"l{li}_"
+        mask_label = add_mask(layer)
+        st, label = _layer_stage(layer, meta, ow, oh, fps, pfx, f"{idx}:v", cur_v,
+                                 add_black=add_black, add_solid=add_solid, mask_label=mask_label)
+        parts.extend(st)
+        cur_v = label
+        if layer["has_audio"] and layer["volume"] > 0 and keep_source_audio:
+            ast, alabel = _clip_audio_stage(layer, pfx, f"{idx}:a")
+            parts.extend(ast)
+            if alabel:
+                delay = int(round(layer["tl_start"] * 1000))
+                parts.append(f"[{alabel}]" + (f"adelay=delays={delay}:all=1," if delay > 0 else "")
+                             + f"apad,atrim=duration={total:.4f}[{pfx}la]")
+                extra_audio.append(f"{pfx}la")
+
+    # PIP 오버레이
     for pi, pip in enumerate(project.get("pips") or []):
         path = pip_paths.get(pip["mediaId"])
         if not path or not os.path.isfile(path):
@@ -1540,6 +1817,43 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
         )
         mix_inputs.append("bgm")
 
+    # A2·A3… 자유 오디오 트랙
+    for ai, entry in enumerate(project.get("audio_items") or []):
+        path = track_paths.get(entry["raw"].get("mediaId")) or ""
+        if not path or not os.path.isfile(path):
+            continue
+        meta = probe_media(path, ffmpeg, "audio")
+        item = _norm_audio_item(entry["raw"], meta, path)
+        if not item:
+            continue
+        if not entry.get("audible", True) or item["muted"] or item["volume"] <= 0:
+            continue
+        if item["loop"]:
+            inputs += ["-stream_loop", "-1", "-i", path]
+        else:
+            inputs += ["-i", path]
+        idx = next_input
+        next_input += 1
+        label = f"at{ai}"
+        chain = [
+            f"atrim=start={item['trim_start']:.3f}:end={item['trim_end']:.3f}",
+            "asetpts=PTS-STARTPTS", "aresample=48000",
+            "aformat=sample_fmts=fltp:channel_layouts=stereo",
+            f"volume={item['volume'] * master:.4f}",
+        ]
+        if item["fade_in"] > 0.02:
+            chain.append(f"afade=t=in:st=0:d={min(item['fade_in'], item['duration']):.3f}")
+        if item["fade_out"] > 0.02:
+            chain.append(f"afade=t=out:st={max(0.0, item['duration'] - item['fade_out']):.3f}"
+                         f":d={min(item['fade_out'], item['duration']):.3f}")
+        delay = int(round(item["start"] * 1000))
+        if delay > 0:
+            chain.append(f"adelay=delays={delay}:all=1")
+        chain.append("apad")
+        chain.append(f"atrim=duration={total:.4f}")
+        parts.append(f"[{idx}:a]{','.join(chain)}[{label}]")
+        extra_audio.append(label)
+
     for si, block in enumerate(project.get("sfx") or []):
         if sfx_dir is None:
             break
@@ -1554,6 +1868,8 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
         label = f"sfx{si}"
         parts.append(_sfx_filter(block, str(idx), total, label))
         mix_inputs.append(label)
+
+    mix_inputs.extend(extra_audio)
 
     if len(mix_inputs) == 1:
         parts.append("[amain]alimiter=limit=0.98,aresample=48000[aout]")
@@ -1637,7 +1953,8 @@ def render(media_paths: list[str], project: dict, out_path: str | None = None,
            ffmpeg: str | None = None, font_family: str | None = None,
            font_dir: str | None = None, font_file: str | None = None,
            progress_cb=None, keep_workdir: bool = False,
-           bgm: str | None = None, pip_paths: dict | None = None) -> dict:
+           bgm: str | None = None, pip_paths: dict | None = None,
+           track_paths: dict | None = None) -> dict:
     """클립 파일들(프로젝트 클립 순서) + 프로젝트 → MP4.
 
     media_paths: 클립 순서대로의 파일 경로. v1(segments) 프로젝트는 1개면 된다.
@@ -1659,7 +1976,7 @@ def render(media_paths: list[str], project: dict, out_path: str | None = None,
         metas.append(probe_media(p, ffmpeg, hint))
 
     norm = normalize_project(project, metas, paths)
-    total = timeline_duration(norm)
+    total = _num(norm.get("total"), 0.0) or timeline_duration(norm)
 
     if out_path is None:
         base = os.path.splitext(os.path.basename(paths[0]))[0] or "shorts"
@@ -1681,7 +1998,8 @@ def render(media_paths: list[str], project: dict, out_path: str | None = None,
 
         cmd = build_command(ffmpeg, norm, out_path, ass_name, fontsdir_arg,
                             bgm_path=bgm if (bgm and os.path.isfile(bgm)) else None,
-                            workdir=workdir, pip_paths=pip_paths or {}, sfx_dir=workdir)
+                            workdir=workdir, pip_paths=pip_paths or {}, sfx_dir=workdir,
+                            track_paths=track_paths or {})
         started = time.time()
         proc = subprocess.Popen(cmd, cwd=workdir, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, bufsize=1)
@@ -1713,6 +2031,9 @@ def render(media_paths: list[str], project: dict, out_path: str | None = None,
             "subtitles": len(norm["subtitles"]),
             "pips": len(norm.get("pips") or []),
             "sfx": len(norm.get("sfx") or []),
+            "tracks": int(norm.get("track_count") or 0),
+            "layers": len(norm.get("layers") or []),
+            "audioItems": len(norm.get("audio_items") or []),
             "bgRemoval": sum(1 for c in norm["clips"]
                              if (c.get("bg_remove") or {}).get("mask_path")
                              and (c.get("bg_remove") or {}).get("enabled")
@@ -1825,6 +2146,8 @@ def main(argv=None) -> int:
     ap.add_argument("--check", action="store_true", help="ffmpeg/폰트 감지")
     ap.add_argument("--bgm", help="BGM 파일 경로")
     ap.add_argument("--pip", action="append", default=[], help="PIP 미디어 mediaId=경로 (반복)")
+    ap.add_argument("--track", action="append", default=[],
+                    help="v3 트랙 아이템 미디어 mediaId=경로 (반복)")
     ap.add_argument("--extract-audio", action="store_true", help="오디오만 추출")
     ap.add_argument("--audio-format", default="m4a", choices=list(AUDIO_FORMATS))
     ap.add_argument("--start", type=float, default=0.0, help="추출 시작 초")
@@ -1849,7 +2172,8 @@ def main(argv=None) -> int:
                              "pip": True, "sfx": list(SFX_KINDS), "keyframes": True,
                              "subtitleAnim": list(SUB_ANIMS), "audioFade": True,
                              "voicePresets": list(VOICE_PRESETS), "denoise": True,
-                             "reverse": True, "freezeFrame": True}}
+                             "reverse": True, "freezeFrame": True,
+                             "tracks": True, "videoLayers": True, "audioTracks": True}}
         print(json.dumps(info, ensure_ascii=False, indent=2))
         return 0
 
@@ -1893,7 +2217,8 @@ def main(argv=None) -> int:
         result = render(paths, project, args.out, ffmpeg=ffmpeg,
                         font_family=args.font_family, font_dir=args.font_dir,
                         font_file=args.font_file, progress_cb=on_progress,
-                        bgm=args.bgm, pip_paths=parse_pip_args(args.pip))
+                        bgm=args.bgm, pip_paths=parse_pip_args(args.pip),
+                        track_paths=parse_pip_args(args.track))
         sys.stdout.write("\n")
         if args.json:
             print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -1905,6 +2230,8 @@ def main(argv=None) -> int:
             print(f"  클립 {result['clips']}개(사진 {result['images']}개) · 자막 {result['subtitles']}개"
                   f" · 폰트 {result['font']}"
                   + (f" · 전환 {result['transitions']}개" if result.get("transitions") else "")
+                  + (f" · {result['tracks']}트랙({result['layers']}+{result['audioItems']})"
+                     if result.get("tracks") else "")
                   + (" · BGM 믹싱" if result.get("bgm") else ""))
         return 0
     except RenderError as exc:

@@ -287,8 +287,8 @@ def assemble_if_ready(key: str, total: int, expected_size: int, name: str) -> di
         return entry
 
 
-def resolve_uploads(project: dict, media_map: dict) -> tuple[list[str], str | None, dict]:
-    """project.clips 순서대로 업로드된 파일 경로 + BGM + PIP 경로를 찾는다."""
+def resolve_uploads(project: dict, media_map: dict) -> tuple[list[str], str | None, dict, dict]:
+    """project.clips 순서대로 업로드된 파일 경로 + BGM + PIP + v3 트랙 아이템 경로를 찾는다."""
     clips = project.get("clips") or []
     paths: list[str] = []
     for i, clip in enumerate(clips):
@@ -311,7 +311,25 @@ def resolve_uploads(project: dict, media_map: dict) -> tuple[list[str], str | No
         entry = cache_by_media_id(str(up_id)) if up_id else None
         if entry:
             pip_paths[mid] = entry["path"]
-    return paths, (bgm_entry["path"] if bgm_entry else None), pip_paths
+
+    # v3 자유 트랙(V2·A2…) 아이템의 미디어
+    track_paths: dict[str, str] = {}
+    for t in project.get("tracks") or []:
+        if not isinstance(t, dict):
+            continue
+        if str(t.get("type") or "") not in ("video", "audio"):
+            continue
+        for it in t.get("items") or []:
+            if not isinstance(it, dict):
+                continue
+            mid = str(it.get("mediaId") or "")
+            if not mid or mid in track_paths:
+                continue
+            up_id = media_map.get(mid) or mid
+            entry = cache_by_media_id(str(up_id)) if up_id else None
+            if entry:
+                track_paths[mid] = entry["path"]
+    return paths, (bgm_entry["path"] if bgm_entry else None), pip_paths, track_paths
 
 
 # ---------------------------------------------------------------------------
@@ -445,7 +463,8 @@ def _set_job(job_id: str, **kwargs) -> None:
 
 def _run_job(job_id: str, media_paths: list[str], project: dict, out_path: str,
              font_family: str | None, font_dir: str | None, font_file: str | None,
-             bgm_path: str | None = None, pip_paths: dict | None = None) -> None:
+             bgm_path: str | None = None, pip_paths: dict | None = None,
+             track_paths: dict | None = None) -> None:
     with RENDER_SLOTS:
         _set_job(job_id, state="running", message="렌더링 중", progress=0.01)
 
@@ -456,7 +475,8 @@ def _run_job(job_id: str, media_paths: list[str], project: dict, out_path: str,
             result = render(media_paths, project, out_path, ffmpeg=STATE["ffmpeg"],
                             font_family=font_family, font_dir=font_dir,
                             font_file=font_file, progress_cb=on_progress,
-                            bgm=bgm_path, pip_paths=pip_paths or {})
+                            bgm=bgm_path, pip_paths=pip_paths or {},
+                            track_paths=track_paths or {})
             _set_job(job_id, state="done", progress=1.0, message="완료",
                      result=result, out=out_path)
             with JOBS_LOCK:
@@ -865,10 +885,11 @@ class Handler(BaseHTTPRequestHandler):
         if data.get("media"):
             media_map = dict(data.get("media") or {})
             media_map["__bgm__"] = data.get("bgm") or ""
-            paths, bgm_path, pip_paths = resolve_uploads(project, media_map)
+            paths, bgm_path, pip_paths, track_paths = resolve_uploads(project, media_map)
             name = str(data.get("name") or "shorts")
             return self._start_render(query, paths, project, name, workdir=None,
-                                      bgm_path=bgm_path, pip_paths=pip_paths)
+                                      bgm_path=bgm_path, pip_paths=pip_paths,
+                                      track_paths=track_paths)
 
         video_path = data.get("videoPath") or data.get("video")
         if not video_path:
@@ -937,8 +958,16 @@ class Handler(BaseHTTPRequestHandler):
                 key = f"pip_{len(pip_paths)}"
                 if key in files:
                     pip_paths[str(pip.get("mediaId") or "")] = files[key][1]
+            track_paths: dict[str, str] = {}
+            track_ids = str(fields.get("trackIds") or "").split(",")
+            for i, mid in enumerate(track_ids):
+                mid = mid.strip()
+                key = f"track_{i}"
+                if mid and key in files:
+                    track_paths[mid] = files[key][1]
             self._start_render(query, paths, project, os.path.basename(paths[0]), workdir=workdir,
-                               bgm_path=bgm_path, pip_paths=pip_paths)
+                               bgm_path=bgm_path, pip_paths=pip_paths,
+                               track_paths=track_paths)
         except Exception:
             shutil.rmtree(workdir, ignore_errors=True)
             raise
@@ -1141,7 +1170,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _start_render(self, query: dict, media_paths: list[str], project: dict,
                       original_name: str, workdir: str | None = None,
-                      bgm_path: str | None = None, pip_paths: dict | None = None) -> None:
+                      bgm_path: str | None = None, pip_paths: dict | None = None,
+                      track_paths: dict | None = None) -> None:
         base = os.path.splitext(os.path.basename(original_name))[0] or "shorts"
         out_dir = workdir or tempfile.mkdtemp(prefix="xynx_out_")
         out_path = os.path.join(out_dir, f"{base}_shorts.mp4")
@@ -1157,7 +1187,7 @@ class Handler(BaseHTTPRequestHandler):
             thread = threading.Thread(
                 target=_run_job,
                 args=(job_id, media_paths, project, out_path, font_family, font_dir, font_file,
-                      bgm_path, pip_paths),
+                      bgm_path, pip_paths, track_paths),
                 daemon=True)
             thread.start()
             return self._send_json({"ok": True, "job": job_id, "state": "queued",
@@ -1166,7 +1196,8 @@ class Handler(BaseHTTPRequestHandler):
         with RENDER_SLOTS:
             result = render(media_paths, project, out_path, ffmpeg=STATE["ffmpeg"],
                             font_family=font_family, font_dir=font_dir,
-                            font_file=font_file, bgm=bgm_path, pip_paths=pip_paths or {})
+                            font_file=font_file, bgm=bgm_path, pip_paths=pip_paths or {},
+                            track_paths=track_paths or {})
             with JOBS_LOCK:
                 STATE["renders"] += 1
         try:

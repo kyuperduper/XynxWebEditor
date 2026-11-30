@@ -219,6 +219,94 @@
     pause() { if (this.el && !this.el.paused) this.el.pause(); }
   }
 
+  /* ---------------------------------------------------------------- 자유 오디오 트랙 */
+  /* A2, A3… 트랙의 오디오 아이템을 재생한다. BGM(A1)은 BgmController 가 맡는다.
+     같은 mediaId 는 오디오 요소 하나를 함께 쓰고, 아이템마다 시작·트림·볼륨·반복을 계산한다. */
+  class TrackMixer {
+    constructor() {
+      this.els = new Map();   /* mediaId → HTMLAudioElement */
+      this.project = null;
+    }
+
+    _el(mediaId) {
+      let el = this.els.get(mediaId);
+      if (el) return el;
+      if (!global.document) return null;
+      el = global.document.createElement('audio');
+      el.preload = 'auto';
+      el.loop = false;
+      el.style.cssText = 'position:fixed;left:-4px;top:-4px;width:1px;height:1px;opacity:0;pointer-events:none;z-index:-1';
+      global.document.body.appendChild(el);
+      this.els.set(mediaId, el);
+      return el;
+    }
+
+    urlFor(mediaId) {
+      const item = SE.library && SE.library.get ? SE.library.get(mediaId) : null;
+      return (item && item.url) || '';
+    }
+
+    fade(item, local) {
+      const dur = Math.max(0.05, num(item.duration, 0));
+      let g = 1;
+      if (num(item.fadeIn, 0) > 0) g = Math.min(g, clamp(local / num(item.fadeIn, 0), 0, 1));
+      if (num(item.fadeOut, 0) > 0) g = Math.min(g, clamp((dur - local) / num(item.fadeOut, 0), 0, 1));
+      return clamp(g, 0, 1);
+    }
+
+    sync(project, t, playing) {
+      this.project = project || null;
+      const active = (SE.state && SE.state.activeAudioItems) ? SE.state.activeAudioItems(project, t) : [];
+      const master = project && project.audio && project.audio.muted ? 0 : clamp(num(project && project.audio && project.audio.volume, 1), 0, 1);
+      const used = new Set();
+      for (const entry of active) {
+        const item = entry.item;
+        const el = this._el(item.mediaId);
+        if (!el) continue;
+        used.add(item.mediaId);
+        const url = this.urlFor(item.mediaId);
+        if (!url) continue;
+        if (el.dataset.src !== url) {
+          el.dataset.src = url;
+          el.src = url;
+          try { el.load(); } catch (e) { /* ignore */ }
+        }
+        const audible = SE.state.trackAudible ? SE.state.trackAudible(project, entry.track) : true;
+        const gain = master * clamp(num(item.volume, 0.8), 0, 1) * this.fade(item, entry.local) * (item.muted ? 0 : 1) * (audible ? 1 : 0);
+        el.volume = clamp(gain, 0, 1);
+        el.muted = el.volume <= 0.001;
+        el.playbackRate = 1;
+        const at = SE.state.audioItemSourceAt(item, entry.local);
+        const dur = Number.isFinite(el.duration) ? el.duration : 0;
+        const target = dur > 0 ? Math.min(at, Math.max(0, dur - 0.03)) : at;
+        const drift = Math.abs((el.currentTime || 0) - target);
+        if (drift > (playing ? 0.28 : 0.06)) {
+          try { el.currentTime = target; } catch (e) { /* 메타데이터 전 */ }
+        }
+        if (playing) {
+          if (el.paused) { const pr = el.play(); if (pr && pr.catch) pr.catch(() => {}); }
+        } else if (!el.paused) {
+          el.pause();
+        }
+      }
+      for (const [id, el] of this.els) {
+        if (used.has(id)) continue;
+        el.muted = true;
+        if (!el.paused) { try { el.pause(); } catch (e) { /* ignore */ } }
+      }
+    }
+
+    pause() {
+      for (const el of this.els.values()) {
+        if (!el.paused) { try { el.pause(); } catch (e) { /* ignore */ } }
+      }
+    }
+
+    stopAll() { this.pause(); }
+
+    element(mediaId) { return this.els.get(mediaId) || null; }
+  }
+
   /* ---------------------------------------------------------------- 음성 변조 */
   /* 미리보기에서 클립 소리를 WebAudio 필터 그래프로 보낸다.
      높은톤/저음은 톤(필터)로, 로봇은 45Hz 진폭 변조로 만든다.
@@ -289,7 +377,7 @@
   /* ---------------------------------------------------------------- 내보내기 믹싱 */
   /* 영상 요소 여러 개 + BGM 을 WebAudio 로 섞어 MediaRecorder 용 트랙 하나를 만든다.
      클립 볼륨·전환 크로스페이드는 export 루프가 setClipGain 으로 매 프레임 갱신한다. */
-  async function createExportMix({ videos, bgmEl }) {    const ctx = audioContext();
+  async function createExportMix({ videos, bgmEl, audios }) {    const ctx = audioContext();
     if (ctx.state === 'suspended') { try { await ctx.resume(); } catch (e) { /* ignore */ } }
     const dest = ctx.createMediaStreamDestination();
     const nodes = [];
@@ -318,6 +406,20 @@
       gains.set(id, gain);
     }
 
+    const audioGains = new Map();  /* item.id → GainNode */
+    for (const { id, el } of audios || []) {
+      const stream = tap(el);
+      if (!stream || !stream.getAudioTracks().length) continue;
+      const src = ctx.createMediaStreamSource(stream);
+      const gain = ctx.createGain();
+      gain.gain.value = 0;
+      src.connect(gain);
+      gain.connect(dest);
+      nodes.push(src, gain);
+      taps.push(stream);
+      audioGains.set(id, gain);
+    }
+
     let bgmGain = null;
     if (bgmEl) {
       const stream = tap(bgmEl);
@@ -339,6 +441,10 @@
         const g = gains.get(id);
         if (g) g.gain.value = clamp(value, 0, 1);
       },
+      setAudioGain(id, value) {
+        const g = audioGains.get(id);
+        if (g) g.gain.value = clamp(value, 0, 1);
+      },
       setBgmGain(value) { if (bgmGain) bgmGain.gain.value = clamp(value, 0, 1); },
       /* 효과음은 녹화 시작 시점의 ctx 시간을 기준으로 한 번에 예약한다 */
       scheduleSfx(project, at) {
@@ -356,6 +462,6 @@
 
   SE.audio = {
     audioContext, encodeWav, decodeFile, extractRangeToWav, computePeaks,
-    BgmController, createExportMix, voiceApply,
+    BgmController, TrackMixer, createExportMix, voiceApply,
   };
 })(window);

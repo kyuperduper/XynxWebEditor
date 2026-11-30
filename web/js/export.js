@@ -256,9 +256,10 @@
 
   /* ---------- FFmpeg 렌더 (멀티 클립) ---------- */
   /* files: [{file, name}] (클립 순서) · bgmFile · onProgress(p, info) */
-  async function renderLocal({ files, project, onProgress, signal, bgmFile, pipFiles }) {
+  async function renderLocal({ files, project, onProgress, signal, bgmFile, pipFiles, trackFiles }) {
     const list = (files || []).filter(Boolean);
-    if (!list.length) throw new Error('내보낼 클립의 미디어가 없습니다.');
+    const tracks = (trackFiles || []).filter(f => f && f.file);
+    if (!list.length && !tracks.length) throw new Error('내보낼 클립의 미디어가 없습니다.');
     if (list.some(f => !f.file)) throw new Error('일부 클립의 원본 파일이 없습니다. 미디어를 다시 추가해 주세요.');
     const pips = (pipFiles || []).filter(p => p && p.file);
 
@@ -266,6 +267,7 @@
     const started = (global.performance ? performance.now() : Date.now());
     lastUpload = { files: 0, cached: 0, bytes: 0, parts: 0, ms: 0 };
     const totalBytes = list.reduce((n, f) => n + (f.file.size || 0), 0)
+      + tracks.reduce((n, f) => n + (f.file.size || 0), 0)
       + pips.reduce((n, p) => n + (p.file.size || 0), 0)
       + (bgmFile ? bgmFile.size || 0 : 0);
     const ctx = {
@@ -292,16 +294,20 @@
         const id = await uploadFile(base, p.file, ctx);
         if (p.mediaId) media[p.mediaId] = id;
       }
+      for (const tr of tracks) {
+        const id = await uploadFile(base, tr.file, ctx);
+        if (tr.mediaId) media[tr.mediaId] = id;
+      }
       if (bgmFile) bgmId = await uploadFile(base, bgmFile, ctx);
     } catch (err) {
       if (err && (err.code === 404 || err.message === 'no-upload-api')) {
-        return renderLocalMultipart({ files, project, onProgress, signal, bgmFile, base, pipFiles: pips });
+        return renderLocalMultipart({ files, project, onProgress, signal, bgmFile, base, pipFiles: pips, trackFiles: tracks });
       }
       throw err;
     }
 
     lastUpload = {
-      files: list.length + pips.length + (bgmFile ? 1 : 0),
+      files: list.length + pips.length + tracks.length + (bgmFile ? 1 : 0),
       cached: ctx.cached,
       bytes: ctx.bytes,
       parts: ctx.parts,
@@ -365,13 +371,15 @@
   }
 
   /* 업로드 API 가 없는 예전 엔진: 파일을 통째로 multipart 로 보낸다 */
-  async function renderLocalMultipart({ files, project, onProgress, signal, bgmFile, base, pipFiles }) {
+  async function renderLocalMultipart({ files, project, onProgress, signal, bgmFile, base, pipFiles, trackFiles }) {
     const form = new FormData();
     form.append('project', JSON.stringify(S.toJSON(project)));
     form.append('name', baseName(project));
     form.append('clipCount', String(files.length));
     files.forEach((f, i) => form.append(`clip_${i}`, f.file, f.file.name || `clip_${i}.mp4`));
     (pipFiles || []).forEach((p, i) => form.append(`pip_${i}`, p.file, p.file.name || `pip_${i}.png`));
+    (trackFiles || []).forEach((t, i) => form.append(`track_${i}`, t.file, t.file.name || `track_${i}.bin`));
+    form.append('trackIds', (trackFiles || []).map(t => t.mediaId || '').join(','));
     if (bgmFile) form.append('bgm', bgmFile, bgmFile.name || 'bgm.mp3');
 
     onProgress && onProgress(0.05, { phase: 'upload' });
@@ -446,6 +454,7 @@
     if (!mime) throw new Error('이 브라우저는 MediaRecorder 녹화를 지원하지 않습니다. FFmpeg 렌더를 사용하세요.');
     const total = S.duration(project);
     if (total <= 0) throw new Error('내보낼 클립이 없습니다.');
+    S.syncTracks(project);
 
     const canvas = document.createElement('canvas');
     canvas.width = project.output.width || 1080;
@@ -455,14 +464,27 @@
 
     const videos = [];
     const seen = new Set();
-    for (const clip of project.clips || []) {
+    const videoItems = (project.clips || []).slice();
+    for (const track of S.tracksOf ? S.tracksOf(project, 'video') : []) {
+      if (track.legacy === 'clips') continue;
+      for (const item of S.trackItems(project, track)) videoItems.push(item);
+    }
+    for (const clip of videoItems) {
       if (clip.kind !== 'video' || seen.has(clip.mediaId)) continue;
       const item = SE.library.get(clip.mediaId);
       if (item && item.video) { videos.push({ id: clip.mediaId, el: item.video }); seen.add(clip.mediaId); }
     }
+    const audios = [];
+    for (const track of (S.tracksOf ? S.tracksOf(project, 'audio') : [])) {
+      if (track.legacy) continue;
+      for (const item of S.trackItems(project, track)) {
+        const el = player.mixer && player.mixer.element ? player.mixer.element(item.mediaId) : null;
+        if (el && item.mediaId) audios.push({ id: item.id, el });
+      }
+    }
     const bgmEl = player.bgm && player.bgm.el ? player.bgm.el : null;
     let mix = null;
-    try { mix = await SE.audio.createExportMix({ videos, bgmEl }); } catch (e) { mix = null; }
+    try { mix = await SE.audio.createExportMix({ videos, bgmEl, audios }); } catch (e) { mix = null; }
     if (mix && mix.hasAudio) {
       for (const t of mix.stream.getAudioTracks()) stream.addTrack(t);
     }
@@ -493,8 +515,36 @@
       const t = player.currentTime();
       SE.render.drawFrame(ctx, project, t, { getSource, getPipSource });
       if (mix) {
+        const master = project.audio.muted ? 0 : (project.audio.volume === undefined ? 1 : project.audio.volume);
         const gains = player.gains(player.map(t));
         for (const clip of project.clips || []) mix.setClipGain(clip.mediaId, gains.get(clip.mediaId) || 0);
+        /* 자유 비디오 트랙의 소리 */
+        for (const track of S.tracksOf ? S.tracksOf(project, 'video') : []) {
+          if (track.legacy === 'clips') continue;
+          const tg = S.videoTrackGain ? S.videoTrackGain(project, track) : 1;
+          for (const item of S.trackItems(project, track)) {
+            const start = S.num(item.tlStart, 0);
+            const dur = S.clipDuration(item);
+            const on = t >= start && t <= start + dur;
+            const fade = on ? Math.min(1, Math.max(0, (t - start) / Math.max(0.01, item.fadeIn || 0.01)))
+              * Math.min(1, Math.max(0, (start + dur - t) / Math.max(0.01, item.fadeOut || 0.01))) : 0;
+            mix.setClipGain(item.mediaId, on ? master * tg * (item.muted ? 0 : 1) * fade * (item.volume === undefined ? 1 : item.volume) : 0);
+          }
+        }
+        /* 자유 오디오 트랙 */
+        for (const track of S.tracksOf ? S.tracksOf(project, 'audio') : []) {
+          if (track.legacy) continue;
+          const audible = S.trackAudible ? S.trackAudible(project, track) : true;
+          for (const item of S.trackItems(project, track)) {
+            const start = S.num(item.start, 0);
+            const dur = S.audioItemDuration(item);
+            const local = t - start;
+            const on = local >= 0 && local <= dur;
+            const fade = on ? Math.min(1, Math.max(0, local / Math.max(0.01, item.fadeIn || 0.01)))
+              * Math.min(1, Math.max(0, (dur - local) / Math.max(0.01, item.fadeOut || 0.01))) : 0;
+            mix.setAudioGain(item.id, on && audible && !item.muted ? master * (item.volume === undefined ? 0.8 : item.volume) * fade : 0);
+          }
+        }
         const bgm = project.bgm || {};
         mix.setBgmGain(bgm.muted ? 0 : (bgm.volume || 0));
       }

@@ -74,7 +74,7 @@
 
   /* ---------------------------------------------------------------- 스크래치 */
   /* 이펙트·크로마키는 한 장의 임시 캔버스를 거쳐 합성한다 (매 프레임 재사용) */
-  const SC = { a: null, b: null, k: null };
+  const SC = { a: null, b: null, k: null, m: null, L: null };
   function scratch(which, W, H) {
     let c = SC[which];
     if (!c) {
@@ -448,6 +448,39 @@
     ctx.restore();
   }
 
+  /* ---------------------------------------------------------------- v3 비디오 레이어 */
+  /* 자유 비디오 트랙 아이템: scale=1·가운데면 전체 프레임, 아니면 프레임을 그 크기로 줄여 얹는다.
+     색감·이펙트·크로마키·누끼는 클립과 똑같은 경로(drawClipLayer)를 쓴다. */
+  function layerRect(item, W, H, src) {
+    const scale = clamp(SE.state.num(item && item.scale, 1), 0.05, 3);
+    const x = SE.state.num(item && item.x, 0.5);
+    const y = SE.state.num(item && item.y, 0.5);
+    const size = frameSize(src);
+    const ratio = (size.w > 0 && size.h > 0) ? size.h / size.w : (H / W);
+    const w = Math.max(8, W * scale);
+    const h = Math.max(8, w * ratio);
+    return { x: x * W - w / 2, y: y * H - h / 2, w, h, scale, full: Math.abs(scale - 1) < 0.002 && Math.abs(x - 0.5) < 0.002 && Math.abs(y - 0.5) < 0.002 };
+  }
+
+  function drawLayerItem(ctx, project, item, src, W, H, local, alphaMul) {
+    if (!item || !src) return false;
+    const r = layerRect(item, W, H, src);
+    if (r.full) return drawClipLayer(ctx, project, item, src, W, H, local, alphaMul);
+    const size = frameSize(src);
+    if (!size.w || !size.h) return false;
+    if (src.tagName === 'VIDEO' && src.readyState < 1) return false;
+    const { canvas, ctx: c2 } = scratchCtx('L', W, H);
+    const ok = drawClipLayer(c2, project, item, src, W, H, local, 1);
+    if (!ok) return false;
+    ctx.save();
+    ctx.globalAlpha = clamp(alphaMul === undefined ? 1 : alphaMul, 0, 1);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(canvas, r.x, r.y, r.w, r.h);
+    ctx.restore();
+    return true;
+  }
+
   /* ---------------------------------------------------------------- PIP */
   function pipMotion(pip, local) {
     const kf = (SE.state && SE.state.keyframeAt) ? SE.state.keyframeAt(pip.keyframes, local) : null;
@@ -716,12 +749,23 @@
     fillBackground(ctx, W, H);
 
     const map = SE.state.mapOutputTime(project, t);
-    if (!map.clip) {
-      drawPlaceholder(ctx, W, H, opts.placeholder);
-    } else if (map.transition && map.transition.type !== 'none') {
-      drawTransitionFrame(ctx, project, map, getSource(map.clip), getSource(map.transition.nextClip), W, H);
-    } else if (!drawClipLayer(ctx, project, map.clip, getSource(map.clip), W, H, map.local)) {
-      drawPlaceholder(ctx, W, H, '이 클립의 미디어를 다시 열 수 없습니다');
+    const tracks = (SE.state.tracksOf ? SE.state.tracksOf(project, 'video') : []);
+    const v1 = tracks.find(tr => tr.legacy === 'clips');
+    const v1Hidden = !!(v1 && v1.hidden);
+    const layers = SE.state.videoLayers ? SE.state.videoLayers(project, t) : [];
+    if (!v1Hidden) {
+      if (!map.clip) {
+        if (!layers.length) drawPlaceholder(ctx, W, H, opts.placeholder);
+      } else if (map.transition && map.transition.type !== 'none') {
+        drawTransitionFrame(ctx, project, map, getSource(map.clip), getSource(map.transition.nextClip), W, H);
+      } else if (!drawClipLayer(ctx, project, map.clip, getSource(map.clip), W, H, map.local)) {
+        if (!layers.length) drawPlaceholder(ctx, W, H, '이 클립의 미디어를 다시 열 수 없습니다');
+      }
+    }
+
+    /* V2, V3… — 아래에서 위로 합성 */
+    for (const layer of layers) {
+      drawLayerItem(ctx, project, layer.item, getSource(layer.item), W, H, layer.local);
     }
 
     drawPips(ctx, project, t, getPipSource);
@@ -739,5 +783,6 @@
     drawFrame, drawClipFrame, drawClipLayer, drawTransitionFrame, drawSubtitle, drawSafeZone,
     layoutSubtitle, wrapLines, hexToRgba, fillBackground, drawPlaceholder,
     applyChromaKey, drawPips, pipRect, pipMotion, subtitleAnim, clipMotion, filterCss,
+    drawLayerItem, layerRect,
   };
 })(window);

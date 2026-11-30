@@ -286,7 +286,10 @@ def run_stdio(tmp: str) -> dict:
                     "add_subtitle", "set_bgm", "render_video", "extract_audio",
                     "add_sfx", "set_effect", "add_pip", "set_subtitle_animation",
                     "set_chromakey", "auto_captions", "remove_background"]
-        check("tools/list 16종", len(tools) == 16 and names == expected, ", ".join(map(str, names)))
+        v3_tools = ["list_tracks", "add_track", "set_track", "add_track_item"]
+        check("tools/list 20종 (기존 16 + v3 트랙 4)",
+              len(tools) == 20 and names[:16] == expected and names[16:] == v3_tools,
+              ", ".join(map(str, names)))
         check("모든 툴에 description", all(str(t.get("description") or "").strip() for t in tools))
         check("모든 툴 inputSchema object", all(
             (t.get("inputSchema") or {}).get("type") == "object" for t in tools))
@@ -346,6 +349,43 @@ def run_stdio(tmp: str) -> dict:
         check("오디오 메타", bgm_meta.get("kind") == "audio"
               and float(bgm_meta.get("duration") or 0) > 0 and bgm_meta.get("has_audio"),
               f"{bgm_meta.get('duration')}s {bgm_meta.get('sampleRate')}Hz")
+
+        print("\n[2b] v3 트랙 툴 — list_tracks · add_track · set_track · add_track_item")
+        tr_proj = os.path.join(tmp, "mcp-tracks.json")
+        cli.call("create_project", {"project_path": tr_proj, "aspect": "9:16"}, timeout=60)
+        base = cli.call("list_tracks", {"project_path": tr_proj}, timeout=60)["payload"]
+        check("list_tracks 기본 4트랙",
+              [t["name"] for t in (base.get("tracks") or [])] == ["V1", "S1", "A1", "SFX"],
+              ", ".join(t["name"] for t in (base.get("tracks") or [])))
+        v2 = cli.call("add_track", {"project_path": tr_proj, "type": "video"}, timeout=60)["payload"]
+        check("add_track → V2", (v2.get("track") or {}).get("name") == "V2",
+              str(v2.get("track")))
+        layer = cli.call("add_track_item", {"project_path": tr_proj, "track": "V2",
+                                             "media_path": CLIP_P, "track_start": 1.0,
+                                             "duration": 2.0, "scale": 0.5,
+                                             "x": 0.25, "y": 0.25, "opacity": 0.8},
+                          timeout=120)["payload"]
+        li = layer.get("item") or {}
+        check("add_track_item → V2 레이어", li.get("tlStart") == 1.0 and li.get("scale") == 0.5
+              and li.get("x") == 0.25 and li.get("mediaId"), str(li)[:160])
+        a2 = cli.call("add_track", {"project_path": tr_proj, "type": "audio"}, timeout=60)["payload"]
+        check("add_track → A2", (a2.get("track") or {}).get("name") == "A2", str(a2.get("track")))
+        ait = cli.call("add_track_item", {"project_path": tr_proj, "track": "A2",
+                                           "media_path": BGM, "track_start": 0.5,
+                                           "duration": 2.0, "volume": 0.6, "loop": False},
+                       timeout=120)["payload"]
+        ai = ait.get("item") or {}
+        check("add_track_item → A2 오디오", ai.get("start") == 0.5 and ai.get("duration") == 2.0
+              and ai.get("mediaId"), str(ai)[:160])
+        st = cli.call("set_track", {"project_path": tr_proj, "track": "A2",
+                                     "solo": True, "muted": False}, timeout=60)["payload"]
+        check("set_track solo", (st.get("track") or {}).get("solo") is True, str(st.get("track")))
+        lock = cli.call("set_track", {"project_path": tr_proj, "track": "V2", "locked": True},
+                        timeout=60)["payload"]
+        check("set_track locked", (lock.get("track") or {}).get("locked") is True, str(lock.get("track")))
+        summary = cli.call("get_project", {"project_path": tr_proj}, timeout=60)["payload"]
+        check("get_project tracks 요약", any(t["name"] == "V2" for t in (summary.get("tracks") or []))
+              and float(summary.get("duration") or 0) >= 3.0, str(summary.get("duration")))
 
         print("\n[3] create_project → add_clip ×2 → set_transition → add_subtitle → set_bgm")
         project_path = os.path.join(tmp, "mcp-project.json")
@@ -596,7 +636,9 @@ def run_http() -> dict:
         mcp_feat = (health.get("features") or {}).get("mcp") or {}
         check("/health 에 mcp 기능 노출", mcp_feat.get("path") == "/mcp"
               and mcp_feat.get("server") == "xynx-web-editor"
-              and len(mcp_feat.get("tools") or []) == 16, json.dumps(mcp_feat, ensure_ascii=False)[:160])
+              and len(mcp_feat.get("tools") or []) == 20
+              and "add_track_item" in (mcp_feat.get("tools") or []),
+              json.dumps(mcp_feat, ensure_ascii=False)[:160])
         feats = health.get("features") or {}
         check("/health AI 기능 노출", (feats.get("autoCaptions") or {}).get("engine") == "mock"
               and (feats.get("backgroundRemoval") or {}).get("engine") == "mock",
@@ -621,7 +663,8 @@ def run_http() -> dict:
 
         status, _h, body = http_post(base + "/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         names = [t.get("name") for t in ((body or {}).get("result") or {}).get("tools") or []]
-        check("POST /mcp tools/list 16종", status == 200 and len(names) == 16, ", ".join(map(str, names)))
+        check("POST /mcp tools/list 20종", status == 200 and len(names) == 20
+              and "list_tracks" in names, ", ".join(map(str, names)))
 
         status, _h, body = http_post(base + "/mcp", {
             "jsonrpc": "2.0", "id": 3, "method": "tools/call",

@@ -125,43 +125,32 @@
         </span>
         <input type="range" id="tlZoom" min="0.08" max="8" step="0.05" value="1" aria-label="타임라인 줌">
       </span>
+      <div class="track-add-wrap">
+        <button id="btnAddTrack" class="btn tiny ghost" type="button" aria-haspopup="menu" aria-expanded="false" title="트랙 추가 — 비디오 · 오디오 · 자막">
+          <svg class="ico" width="12" height="12" aria-hidden="true" focusable="false"><use href="#i-plus"/></svg><span>트랙</span>
+        </button>
+        <div class="track-add-menu" id="addTrackMenu" role="menu" hidden>
+          <button type="button" role="menuitem" data-track-add="video"><svg class="ico" width="13" height="13" aria-hidden="true" focusable="false"><use href="#i-film"/></svg><span>비디오 트랙</span><em>V2·V3…</em></button>
+          <button type="button" role="menuitem" data-track-add="audio"><svg class="ico" width="13" height="13" aria-hidden="true" focusable="false"><use href="#i-music"/></svg><span>오디오 트랙</span><em>A2·A3…</em></button>
+          <button type="button" role="menuitem" data-track-add="subtitle"><svg class="ico" width="13" height="13" aria-hidden="true" focusable="false"><use href="#i-captions"/></svg><span>자막 트랙</span><em>S2·S3…</em></button>
+        </div>
+      </div>
       <button id="btnAddClip" class="btn tiny" type="button" title="클립 추가 (Ctrl+I)">
         <svg class="ico" width="12" height="12" aria-hidden="true" focusable="false"><use href="#i-plus"/></svg><span>클립</span>
       </button>
     </div>
 
     <div class="dock-body">
-      <div class="head-col" aria-hidden="true">
-        <div class="head ruler-head">
-          <svg class="ico" width="13" height="13" aria-hidden="true" focusable="false"><use href="#i-ruler"/></svg>
-        </div>
-        <div class="head head-video" title="영상/사진 트랙">
-          <svg class="ico" width="14" height="14" aria-hidden="true" focusable="false"><use href="#i-film"/></svg>
-        </div>
-        <div class="head head-pip" title="PIP 오버레이 트랙">
-          <svg class="ico" width="13" height="13" aria-hidden="true" focusable="false"><use href="#i-pip"/></svg>
-        </div>
-        <div class="head head-subs" title="자막 트랙">
-          <svg class="ico" width="13" height="13" aria-hidden="true" focusable="false"><use href="#i-captions"/></svg>
-        </div>
-        <div class="head head-audio" title="오디오/BGM 트랙">
-          <svg class="ico" width="13" height="13" aria-hidden="true" focusable="false"><use href="#i-music"/></svg>
-        </div>
-        <div class="head head-sfx" title="효과음 트랙">
-          <svg class="ico" width="13" height="13" aria-hidden="true" focusable="false"><use href="#i-sparkle"/></svg>
-        </div>
-      </div>
       <div class="tl-scroll" id="tlScroll">
-        <div class="tl-content" id="tlContent">
-          <div class="tl-ruler" id="tlRuler"></div>
-          <div class="tl-lane lane-video" id="laneVideo" data-lane="video"></div>
-          <div class="tl-lane lane-pip" id="lanePip" data-lane="pip"></div>
-          <div class="tl-lane lane-subs" id="laneSubs" data-lane="subs"></div>
-          <div class="tl-lane lane-audio" id="laneAudio" data-lane="audio"></div>
-          <div class="tl-lane lane-sfx" id="laneSfx" data-lane="sfx"></div>
-          <div class="tl-snapline" id="snapLine" hidden></div>
-          <div class="tl-razorline" id="razorLine" hidden></div>
-          <div class="tl-playhead" id="playhead"><span></span></div>
+        <div class="tl-grid" id="tlGrid">
+          <div class="head-col" id="trackHeads" aria-label="트랙 헤더"></div>
+          <div class="tl-content" id="tlContent">
+            <div class="tl-ruler" id="tlRuler"></div>
+            <div class="tl-lanes" id="tlLanes"></div>
+            <div class="tl-snapline" id="snapLine" hidden></div>
+            <div class="tl-razorline" id="razorLine" hidden></div>
+            <div class="tl-playhead" id="playhead"><span></span></div>
+          </div>
         </div>
       </div>
     </div>
@@ -294,6 +283,8 @@
 <input type="file" id="fileMedia" accept="video/*,image/*,.mp4,.mov,.webm,.mkv,.m4v,.png,.jpg,.jpeg,.webp" multiple hidden>
 <input type="file" id="filePip" accept="image/*,video/*,.png,.jpg,.jpeg,.webp,.mp4,.mov,.webm" hidden>
 <input type="file" id="fileBgm" accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg,.flac" hidden>
+<input type="file" id="fileTrackMedia" accept="video/*,image/*,.mp4,.mov,.webm,.mkv,.m4v,.png,.jpg,.jpeg,.webp" multiple hidden>
+<input type="file" id="fileAudioTrack" accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg,.flac" multiple hidden>
 <input type="file" id="fileProject" accept="application/json,.json" hidden>
 
 <script src="js/engine-config.js"></script>

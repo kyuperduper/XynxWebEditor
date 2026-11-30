@@ -18,8 +18,12 @@
 - 고화질 MP4 는 **로컬/원격 FFmpeg 엔진**이 편집 내역만 받아 렌더링합니다.
   원격 엔진에는 **바뀐 미디어만 4MB 청크로 병렬 업로드**하고, 이미 올린 파일은
   해시로 확인해 **다시 보내지 않습니다**(Cyberduck 식 캐시).
-- **MCP 서버**(`local/mcp_server.py`) — Claude Desktop · Claude Code · Cursor 가 영상 편집 툴 16종을
+- **MCP 서버**(`local/mcp_server.py`) — Claude Desktop · Claude Code · Cursor 가 영상 편집 툴 20종을
   직접 호출합니다(로컬 stdio · 원격 `POST /mcp`). [→ §8](#8-mcp-서버-claude--claude-code--cursor)
+- **v3 자유 멀티트랙**(2026-12) — 비디오 `V1·V2·V3…`, 자막 `S1·S2…`, 오디오 `A1·A2…` 를 직접 추가·삭제하고
+  같은 타입의 위아래 트랙으로 블록을 끌어 옮깁니다. 트랙마다 **음소거 · 솔로 · 눈(숨김) · 잠금**,
+  잠긴 트랙은 이동·트림·자르기가 막힙니다. 프리뷰는 `V1 → V2 → V3…` 아래→위로 합성하고,
+  FFmpeg 렌더는 `overlay(enable=between(t,s,e))` + `adelay`/`amix` 로 같은 결과를 냅니다.
 
 ![멀티트랙 편집기](screenshots/02-멀티클립-타임라인.png)
 
@@ -38,7 +42,7 @@ GitHub Pages 라이브(14·15) · 엔진 동봉 앱(16) · **비주얼 이펙트
 |---|---|
 | 상단 슬림 바 | `XynxWebEditor` · 비율 `9:16 / 4:5 / 1:1 / 16:9` · `↩ 실행취소` `↪ 다시실행` · FFmpeg 엔진 배지/설정(⚙, `?engine=`) · `내보내기` |
 | 중앙 프리뷰 | 캔버스 직접 조작: **자막·PIP 드래그 이동(중앙 스냅 가이드)** · **클립 드래그 팬 / 휠·핀치 줌** · 재생/일시정지 · 현재시간/총길이 · 안전영역 토글 · 전체화면 |
-| 하단 타임라인 | 눈금자 + 스크럽 플레이헤드 + 줌 슬라이더 · **자석 스냅 토글** · **영상/사진 · PIP · 자막 · 오디오(BGM 파형) · 효과음 트랙** |
+| 하단 타임라인 | 눈금자 + 스크럽 플레이헤드 + 줌 슬라이더 · **자석 스냅 토글** · **V1·V2… 비디오 · PIP · S1·S2… 자막 · A1·A2… 오디오(BGM 파형) · 효과음** 트랙 — 헤더에서 `＋ 트랙`, 각 트랙에 **M / Solo / 눈 / 잠금** |
 | 맨 아래 툴바 | `미디어` `분할` `속도` `색감` `자막` `앞으로` `뒤로` `복제` `오디오` `비율` `삭제` |
 
 ### 아이콘 · UI 톤
@@ -56,6 +60,10 @@ GitHub Pages 라이브(14·15) · 엔진 동봉 앱(16) · **비주얼 이펙트
 - **색감/필터**: `기본 / 선명 / 시네마 / 흑백 / 소프트 / 강렬` 프리셋 + 밝기·대비·채도 미세 조절.
   프리뷰는 Canvas `ctx.filter`, 렌더는 FFmpeg `eq` 로 **같은 값**을 적용합니다.
 - **오디오**: 전체 볼륨/음소거, 클립별 볼륨, BGM(볼륨·반복·이동·트림), 오디오만 추출(WAV 웹 / M4A FFmpeg).
+- **자유 멀티트랙(v3)**: `＋ 트랙` 으로 비디오(V2·V3…)·오디오(A2·A3…)·자막(S2·S3…) 트랙을 추가하고,
+  V1 클립을 V2 로 끌어 올리면 **레이어**가 됩니다(위치·크기·투명도·색감·이펙트·크로마키·AI 누끼 동일 적용).
+  오디오 블록은 A1 ↔ A2 로, 자막은 S1 ↔ S2 로 끌어 옮깁니다. 잠근 트랙은 편집이 막히고,
+  숨긴 트랙은 프리뷰·렌더에서 빠지며, 솔로를 켜면 그 오디오 트랙만 들립니다.
 - **실행 취소/다시 실행**: 60단계 스냅샷(`Ctrl+Z` / `Ctrl+Shift+Z`).
 - **미디어 임포트 로딩 바**: 파일 선택·드래그&드롭·클립/PIP/BGM 추가·IndexedDB 복원에서
   파일명·용량과 단계(`미디어 읽는 중` → `썸네일 추출 중 (n/6)` → `오디오 파형 분석 중` → `작업 저장 중`),
@@ -304,6 +312,10 @@ E2E 가 확인하는 것(173개 체크):
 python3 local/render.py \
   --clip a.mp4 --clip b.mp4 --clip photo.png \
   --project project.json --bgm bgm.mp3 --out result.mp4
+
+# v3 자유 트랙 미디어는 mediaId=경로 로 넘깁니다 (V2 레이어 · A2 오디오)
+python3 local/render.py --clip a.mp4 --project project.json \
+  --track m_overlay=overlay.mp4 --track m_voice=voice.m4a --out result.mp4
 ```
 
 ---
@@ -314,7 +326,7 @@ python3 local/render.py \
 외부 패키지 없이 Python 3 표준 라이브러리만 쓰고, **stdio**(로컬 프로세스)와
 **HTTP `POST /mcp`**(원격 · Streamable HTTP)를 같은 JSON-RPC 핸들러로 처리합니다.
 
-### 툴 16종 (project.json v3 와 100% 호환)
+### 툴 20종 (project.json v3 와 100% 호환)
 | 툴 | 하는 일 |
 |---|---|
 | `inspect_media(path)` | 영상·사진·오디오 메타데이터(해상도 · 길이 · fps · 오디오 유무) |
@@ -333,6 +345,10 @@ python3 local/render.py \
 | `set_chromakey(project_path, clip_index, color="#00FF00", similarity=0.3, blend=0.1)` | 크로마키 (키 색 · 유사도 · 경계) |
 | `auto_captions(project_path, language="ko")` | **AI 자동 자막** — faster-whisper 로 받아쓰고 클립 구간을 타임라인 시각으로 환산 (auto/ko/en) |
 | `remove_background(project_path, clip_index, bg_mode="blur")` | **AI 누끼** — rembg 마스크 생성 + 배경 모드(original/solid/blur) · 색·경계 |
+| `list_tracks(project_path)` | v3 트랙 목록(V1·V2…, S1·S2…, A1·A2…, SFX) + 상태·아이템 수 (읽기 전용) |
+| `add_track(project_path, type, name=None)` | 트랙 추가 (`video` → V2·V3…, `audio` → A2·A3…, `subtitle` → S2·S3…) |
+| `set_track(project_path, track, muted/solo/hidden/locked/name)` | 트랙 상태 변경 (`track` 은 id 또는 `V2`·`A2` 같은 이름) |
+| `add_track_item(project_path, track, media_path, track_start, …)` | 비디오 트랙엔 레이어 클립(scale·x·y·opacity), 오디오 트랙엔 오디오 클립(trim·volume·loop), 자막 트랙엔 text |
 
 - 클립 파일 경로는 `clips[].path` 에 함께 저장됩니다 (웹의 `mediaId` 와 나란히). 그래서 업로드 없이
   로컬 파일을 그대로 렌더합니다. 같은 project.json 을 웹 편집기에서 열어 이어서 편집할 수도 있습니다.
@@ -393,7 +409,48 @@ stateless 라서 세션 id 가 필요 없고, 알림은 `202`, 파싱 오류는 
 
 ---
 
-## 9. 한계 / 참고
+## 9. v3 자유 멀티트랙 구조
+
+```json
+{
+  "version": 3,
+  "clips": ["V1 코어 트랙 아이템 (기존 clips 그대로)"],
+  "subtitles": ["S1 코어 트랙 아이템"],
+  "bgm": {"...": "A1 코어 트랙 아이템"},
+  "sfx": ["SFX 레인 아이템"],
+  "tracks": [
+    {"id": "trk_v1", "type": "video", "name": "V1", "order": 1, "legacy": "clips",
+     "muted": false, "solo": false, "hidden": false, "locked": false, "items": []},
+    {"id": "trk_v2", "type": "video", "name": "V2", "order": 2, "items": [
+      {"id": "clip_x", "kind": "video", "mediaId": "m_x", "start": 0, "end": 2, "speed": 1,
+       "tlStart": 1.2, "x": 0.5, "y": 0.5, "scale": 0.45, "opacity": 0.9,
+       "crop": {}, "filter": {}, "visual": {}, "chroma": {}, "bgRemove": {}, "keyframes": []}
+    ]},
+    {"id": "trk_s1", "type": "subtitle", "name": "S1", "order": 1, "legacy": "subtitles", "items": []},
+    {"id": "trk_a1", "type": "audio", "name": "A1", "order": 1, "legacy": "bgm", "items": []},
+    {"id": "trk_a2", "type": "audio", "name": "A2", "order": 2, "items": [
+      {"id": "aitem_x", "kind": "audio", "mediaId": "m_a", "start": 0.5, "duration": 2,
+       "trimStart": 0, "trimEnd": 3, "volume": 0.6, "loop": false, "fadeIn": 0.2, "fadeOut": 0.2}
+    ]},
+    {"id": "trk_sfx", "type": "audio", "name": "SFX", "order": 3, "legacy": "sfx", "items": []}
+  ]
+}
+```
+
+- **코어 트랙**(`legacy`: `clips`·`subtitles`·`bgm`·`sfx`)은 기존 v1/v2 프로젝트를 그대로 이어받습니다.
+  v1(`segments`)·v2(`clips`·`pips`·`bgm`·`sfx`·`subs`) 저장본을 열면 `state.js` 가 자동으로 v3 트랙으로 옮겨 읽고,
+  `tracks` 가 없는 예전 JSON 도 그대로 동작합니다.
+- **비디오 레이어**는 클립과 같은 필드 + `tlStart`(타임라인 위치) · `x`·`y`(중심 0~1) · `scale`(화면 가로 대비)을 씁니다.
+  `scale=1`·가운데면 전체 프레임, 아니면 프레임을 그 크기로 줄여 얹습니다.
+- **트랙 상태**: `muted`(소리 끔) · `solo`(이 오디오 트랙만) · `hidden`(프리뷰·렌더에서 제외) · `locked`(편집 차단).
+- **합성 순서**: `V1`(클립 시퀀스 + 전환) → `V2` → `V3` … → `PIP` → 자막.
+- **FFmpeg**: 각 레이어를 전체 프레임으로 만든 뒤 `scale`/`colorchannelmixer=aa` 로 크기·투명도를 주고
+  `overlay=…:enable='between(t,s,e)'` 로 구간에만 얹습니다. 자유 오디오 트랙은 `atrim` → `afade` → `adelay` → `apad`
+  로 배치한 뒤 `amix` 로 V1 소리·BGM·SFX 와 섞습니다.
+
+---
+
+## 10. 한계 / 참고
 
 - 브라우저가 디코딩할 수 있는 형식만 미리보기·브라우저 내보내기가 됩니다(MP4 H.264 / WebM 권장).
 - 브라우저 내보내기는 실시간 녹화라 **영상 길이만큼** 걸리고, 탭이 백그라운드면 프레임이 줄 수 있습니다.

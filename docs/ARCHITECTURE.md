@@ -5,7 +5,7 @@
 ```
 ┌──────────────────────────── 브라우저 (정적 호스팅 / PWA) ────────────────────────────┐
 │  index.html  (상단 바 · 프리뷰 · 3트랙 타임라인 · 컨텍스트 툴바 · 시트)               │
-│    state.js        프로젝트 v2 모델 · 클립/자막/BGM 정규화 · 타임라인 계산(v1 호환)   │
+│    state.js        프로젝트 v3 모델(tracks) · 클립/자막/BGM/레이어 정규화 · (v1/v2 호환)│
 │    history.js       실행취소/다시실행 스냅샷 (60단계, 드래그는 1단계로 묶음)          │
 │    storage.js       IndexedDB: 프로젝트 + 여러 미디어(media:{id}) + 엔진 주소         │
 │    media.js         미디어 라이브러리: video/img/audio, 메타·썸네일·필름스트립·파형    │
@@ -15,7 +15,7 @@
 │    ai.js            엔진 AI 호출(자동 자막·누끼 마스크) + 세그먼트→타임라인 환산        │
 │    render-core.js   프레임 그리기(크롭·색감·전환·자막·누끼·안전영역)                   │
 │    player.js        마스터 클록 재생, 요소 동기화, 클립 볼륨/크로스페이드, BGM        │
-│    timeline.js      눈금·플레이헤드·클립/자막/BGM 블록, 핸들 트림·이동·전환·줌        │
+│    timeline.js      눈금·플레이헤드·V/S/A 트랙 레인·헤더(M/S/눈/잠금)·트랙 간 드래그   │
 │    ui.js            화면 조립, 프리뷰 직접 조작, 툴바/시트, 복원, 내보내기 흐름       │
 │    export.js        청크 업로드 + 캐시 확인 + 렌더 클라이언트 / MediaRecorder          │
 │    pwa.js · sw.js   서비스 워커(정적 셸 Network-First, API 는 통과)                    │
@@ -153,6 +153,11 @@ total       = outEnd[last]
   - 사진: 좌우 모두 길이(`end`)를 늘리고 줄임(0.2~60초)
   - BGM 왼쪽: `trimStart` 와 `trackStart` 를 함께 밀어 오른쪽 끝을 고정
 - 클립 몸통 드래그 → 손을 뗄 때 대상 인덱스로 이동(순서 변경).
+- v3 자유 트랙: 레인은 `#tlLanes` 안에서 **흐름 배치**(행 높이 = `ROW_H[type]`)라 헤더 열과 1:1로
+  정렬되고, 트랙이 늘면 `#tlScroll` 이 세로로 스크롤합니다. V1 클립을 V2 레인에 놓으면
+  `tlStart`·`x`·`y`·`scale` 을 가진 **레이어 아이템**으로 바뀌고, 반대로 V2 → V1 은 클립 시퀀스의
+  드롭 위치에 삽입됩니다. 같은 타입 트랙끼리만 이동하고, `locked` 트랙은 `_onDown` 에서 차단합니다.
+- 트랙 상태: `muted`(소리) · `solo`(오디오 격리) · `hidden`(프리뷰/렌더 제외) · `locked`(편집 차단).
 - 오디오 트랙은 peaks 배열을 블록 폭에 맞춰 Canvas 에 그립니다(2× DPR).
 
 ## 8. 실행 취소 / 다시 실행 (`history.js`)
@@ -185,7 +190,7 @@ history.undo()/redo()   // apply → state.fromJSON(snapshot)
 
 ### 10-1. 브라우저 (MediaRecorder)
 오프스크린 캔버스에 `render.drawFrame()` 으로 프레임을 그리고 `captureStream(30)` → `MediaRecorder`.
-오디오는 **모든 클립의 `<video>` + BGM** 을 WebAudio `MediaStreamDestination` 으로 섞고,
+오디오는 **모든 클립·레이어의 `<video>` + BGM + 자유 오디오 트랙(`TrackMixer`)** 을 WebAudio `MediaStreamDestination` 으로 섞고,
 매 프레임 `player.gains()` 로 클립별 GainNode 를 갱신해 전환 크로스페이드를 반영합니다.
 
 ### 10-2. FFmpeg 엔진 — 병렬 청크 업로드 + 캐시

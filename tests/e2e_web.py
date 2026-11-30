@@ -1372,6 +1372,172 @@ def main() -> int:
             page.set_viewport_size({"width": 1440, "height": 900})
             page.wait_for_timeout(300)
 
+            # ---------------------------------------------------------- 18b
+            print("\n[18b] v3 자유 멀티트랙 — V2 레이어 · A2 오디오 · 트랙 상태")
+            page.evaluate("SE.ui.closeSheet()")
+            page.set_viewport_size({"width": 1440, "height": 900})
+            page.wait_for_timeout(300)
+            clear_all(page)
+            page.set_input_files("#fileMedia", [CLIP_L, CLIP_P])
+            page.wait_for_function("window.__shorts.project.clips.length === 2", timeout=40000)
+            page.wait_for_timeout(700)
+
+            base_tracks = page.evaluate("() => window.__shorts.project.tracks.map(t => [t.name, t.type, t.legacy])")
+            check("v3 기본 트랙 V1·S1·A1·SFX",
+                  base_tracks == [["V1", "video", "clips"], ["S1", "subtitle", "subtitles"],
+                                  ["A1", "audio", "bgm"], ["SFX", "audio", "sfx"]],
+                  str(base_tracks))
+            check("트랙 헤더 M/S/눈/잠금 버튼", page.locator("#trackHeads .tbtn").count() >= 12,
+                  str(page.locator("#trackHeads .tbtn").count()))
+            check("트랙 헤더에 이름 표시", page.locator("#trackHeads .track-name").count() >= 4)
+
+            page.click("#btnAddTrack")
+            page.wait_for_timeout(200)
+            menu_open = page.evaluate("!document.getElementById('addTrackMenu').hidden")
+            check("+ 트랙 메뉴 열림", menu_open)
+            page.click('[data-track-add="video"]')
+            page.wait_for_timeout(500)
+            v2 = page.evaluate("""() => {
+              const t = window.__shorts.project.tracks.find(x => x.name === 'V2');
+              return t ? {id: t.id, lanes: document.querySelectorAll('#tlLanes [data-track-id="' + t.id + '"]').length} : null;
+            }""")
+            check("V2 비디오 트랙 추가", bool(v2) and v2["lanes"] == 1, str(v2))
+
+            # V1 첫 클립을 V2 레인으로 드래그
+            clip0 = page.evaluate("() => ({id: window.__shorts.project.clips[0].id, dur: window.__shorts.project.clips[0].end - window.__shorts.project.clips[0].start})")
+            cb = page.locator(".lane-video .clip-block").first.bounding_box()
+            lane = page.locator(f'#tlLanes [data-track-id="{v2['id']}"]').bounding_box()
+            page.mouse.move(cb["x"] + cb["width"] / 2, cb["y"] + cb["height"] / 2)
+            page.mouse.down()
+            page.mouse.move(cb["x"] + cb["width"] / 2 + 24, lane["y"] + lane["height"] / 2, steps=14)
+            page.mouse.up()
+            page.wait_for_timeout(700)
+            moved = page.evaluate("""() => {
+              const p = window.__shorts.project;
+              const t = p.tracks.find(x => x.name === 'V2');
+              return {clips: p.clips.length, items: t.items.length,
+                      tlStart: t.items[0] ? t.items[0].tlStart : null,
+                      sel: window.__shorts.selection.kind};
+            }""")
+            check("V1 → V2 클립 드래그 이동", moved["clips"] == 1 and moved["items"] == 1 and moved["sel"] == "layer", str(moved))
+
+            # 레이어 합성 픽셀 검증 — V2 숨기면 프레임이 달라진다
+            page.evaluate("window.__shorts.player.seek(0.6); SE.ui.drawPreview()")
+            page.wait_for_timeout(300)
+            px_on = page.evaluate("""() => { const c = document.getElementById('preview'); const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+              let s = 0; for (let i = 0; i < d.length; i += 4 * 1009) s += d[i] + d[i + 1] + d[i + 2]; return s; }""")
+            page.evaluate("""() => { const t = window.__shorts.project.tracks.find(x => x.name === 'V2'); SE.ui.toggleTrack(t.id, 'hidden'); }""")
+            page.evaluate("SE.ui.drawPreview()")
+            page.wait_for_timeout(300)
+            px_off = page.evaluate("""() => { const c = document.getElementById('preview'); const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+              let s = 0; for (let i = 0; i < d.length; i += 4 * 1009) s += d[i] + d[i + 1] + d[i + 2]; return s; }""")
+            check("V2 숨김 → 프리뷰에서 레이어 제외", px_on != px_off, f"{px_on} vs {px_off}")
+            page.evaluate("""() => { const t = window.__shorts.project.tracks.find(x => x.name === 'V2'); SE.ui.toggleTrack(t.id, 'hidden'); }""")
+
+            # 레이저 도구로 레이어 자르기
+            layer = page.evaluate("() => { const t = window.__shorts.project.tracks.find(x => x.name === 'V2'); return {id: t.items[0].id, start: t.items[0].tlStart, dur: (t.items[0].end - t.items[0].start) / (t.items[0].speed || 1)}; }")
+            page.evaluate("window.__shorts.timeline.setTool('razor')")
+            page.wait_for_timeout(200)
+            lb = page.locator(f'.layer-block[data-id="{layer["id"]}"]').bounding_box()
+            if lb and layer["dur"] > 1:
+                page.mouse.click(lb["x"] + lb["width"] * 0.55, lb["y"] + lb["height"] / 2)
+                page.wait_for_timeout(500)
+            razor_items = page.evaluate("() => window.__shorts.project.tracks.find(x => x.name === 'V2').items.length")
+            check("레이저 도구로 V2 레이어 분할", razor_items == 2, str(razor_items))
+            page.evaluate("window.__shorts.timeline.setTool('select')")
+
+            # 잠금 — 잠긴 트랙은 드래그해도 그대로
+            page.evaluate("""() => { const t = window.__shorts.project.tracks.find(x => x.name === 'V2'); if (!t.locked) SE.ui.toggleTrack(t.id, 'locked'); }""")
+            page.wait_for_timeout(400)
+            locked_before = page.evaluate("() => window.__shorts.project.tracks.find(x => x.name === 'V2').items.map(i => i.tlStart)")
+            lb2 = page.locator(".layer-block").first.bounding_box()
+            if lb2:
+                page.mouse.move(lb2["x"] + lb2["width"] / 2, lb2["y"] + lb2["height"] / 2)
+                page.mouse.down()
+                page.mouse.move(lb2["x"] + lb2["width"] / 2 + 90, lb2["y"] + lb2["height"] / 2, steps=10)
+                page.mouse.up()
+                page.wait_for_timeout(400)
+            locked_after = page.evaluate("() => window.__shorts.project.tracks.find(x => x.name === 'V2').items.map(i => i.tlStart)")
+            check("잠긴 트랙은 이동 차단", locked_before == locked_after, f"{locked_before} → {locked_after}")
+            page.evaluate("""() => { const t = window.__shorts.project.tracks.find(x => x.name === 'V2'); SE.ui.toggleTrack(t.id, 'locked'); }""")
+
+            # 자유 오디오 트랙 A2 + 오디오 클립
+            a2 = page.evaluate("() => { const t = SE.ui.addTrack('audio'); return t ? {id: t.id, name: t.name} : null; }")
+            check("A2 오디오 트랙 추가", bool(a2) and a2["name"] == "A2", str(a2))
+            page.evaluate("window.__shorts.player.seek(0)")
+            page.evaluate(f"SE.ui.beginAddToTrack('{a2['id']}')")
+            page.set_input_files("#fileAudioTrack", BGM)
+            page.wait_for_function("window.__shorts.project.tracks.some(t => t.name === 'A2' && t.items.length === 1)", timeout=30000)
+            page.wait_for_timeout(600)
+            a2item = page.evaluate("""() => { const t = window.__shorts.project.tracks.find(x => x.name === 'A2');
+              const it = t.items[0]; return {start: it.start, duration: it.duration, volume: it.volume, media: !!SE.library.get(it.mediaId)}; }""")
+            check("A2 에 오디오 클립 배치", a2item["media"] and a2item["duration"] > 1, str(a2item))
+
+            # 재생 중 WebAudio 믹싱 (오디오 요소가 실제로 재생)
+            page.evaluate("window.__shorts.player.seek(0.2); window.__shorts.player.play()")
+            page.wait_for_timeout(1100)
+            mix = page.evaluate("""() => {
+              const els = [...window.__shorts.mixer.els.values()].map(el => ({paused: el.paused, v: +el.volume.toFixed(2)}));
+              return {playing: window.__shorts.player.playing, els};
+            }""")
+            page.evaluate("window.__shorts.player.pause()")
+            check("오디오 트랙 실시간 믹싱", mix["playing"] and any(not e["paused"] and e["v"] > 0 for e in mix["els"]), str(mix))
+
+            # 솔로 — A2 만 들린다
+            solo = page.evaluate("""() => { const t = window.__shorts.project.tracks.find(x => x.name === 'A2');
+              SE.ui.toggleTrack(t.id, 'solo'); window.__shorts.player.seek(0.4); window.__shorts.player.sync(true);
+              const gains = [...window.__shorts.mixer.els.values()].map(el => +el.volume.toFixed(2));
+              SE.ui.toggleTrack(t.id, 'solo'); return {solo: t.solo, gains}; }""")
+            check("트랙 솔로 동작", solo["gains"] and max(solo["gains"]) > 0, str(solo))
+
+            # 프로젝트 JSON 왕복 (tracks 보존)
+            rt = page.evaluate("""() => {
+              const j = SE.state.toJSON(window.__shorts.project);
+              const back = SE.state.fromJSON(JSON.parse(JSON.stringify(j)));
+              const v2b = back.tracks.find(t => t.name === 'V2');
+              const a2b = back.tracks.find(t => t.name === 'A2');
+              return {tracks: back.tracks.length, clips: back.clips.length,
+                      v2: v2b ? v2b.items.length : -1, a2: a2b ? a2b.items.length : -1,
+                      dur: +SE.state.duration(back).toFixed(2)};
+            }""")
+            check("project.json tracks 왕복 보존", rt["tracks"] >= 6 and rt["v2"] == 2 and rt["a2"] == 1, str(rt))
+
+            # 데스크톱 멀티트랙 스크린샷
+            page.evaluate("() => { const w = document.getElementById('toastWrap'); if (w) w.innerHTML = ''; }")
+            page.evaluate("window.__shorts.player.seek(0.6); SE.ui.drawPreview()")
+            page.wait_for_timeout(500)
+            os.makedirs(os.path.join(ROOT, "screenshots"), exist_ok=True)
+            page.screenshot(path=os.path.join(ROOT, "screenshots", "27-multitrack-desktop.png"))
+            check("멀티트랙 데스크톱 스크린샷", os.path.isfile(os.path.join(ROOT, "screenshots", "27-multitrack-desktop.png")))
+            print("  ·", "screenshots/27-multitrack-desktop.png")
+
+            # FFmpeg 렌더 — V2 레이어 + A2 오디오 포함
+            page.evaluate("window.__shorts.project.output.preset = 'veryfast'; window.__shorts.project.output.crf = 26")
+            page.evaluate("SE.ui.closeSheet()")
+            page.click("#btnExport")
+            page.wait_for_timeout(400)
+            mt_mp4 = render_and_save(page, os.path.join(OUT_DIR, "multitrack-render.mp4"))
+            mt = probe_video(mt_mp4) if mt_mp4 else {"width": 0, "height": 0, "duration": 0}
+            check("멀티트랙 FFmpeg 렌더", bool(mt_mp4) and mt["video"] and mt["duration"] > 1,
+                  f"{mt['width']}x{mt['height']} {mt['duration']}s")
+            page.evaluate("SE.ui.closeSheet()")
+
+            # 모바일 390 멀티트랙 — 가로 넘침 0
+            page.set_viewport_size({"width": 390, "height": 844})
+            page.wait_for_timeout(700)
+            mov = no_overflow(page)
+            check("모바일 멀티트랙 넘침 없음", mov["sw"] <= mov["iw"] + 1 and mov["sh"] <= mov["ih"] + 1, str(mov))
+            heads = page.evaluate("() => document.querySelectorAll('#trackHeads [data-track-id]').length")
+            lanes = page.evaluate("() => document.querySelectorAll('#tlLanes [data-track-id]').length")
+            check("모바일 트랙 헤더·레인 정렬", heads == lanes and heads >= 5, f"{heads}/{lanes}")
+            page.evaluate("() => { const w = document.getElementById('toastWrap'); if (w) w.innerHTML = ''; }")
+            page.wait_for_timeout(300)
+            page.screenshot(path=os.path.join(ROOT, "screenshots", "28-multitrack-mobile.png"))
+            check("멀티트랙 모바일 스크린샷", os.path.isfile(os.path.join(ROOT, "screenshots", "28-multitrack-mobile.png")))
+            print("  ·", "screenshots/28-multitrack-mobile.png")
+            page.set_viewport_size({"width": 1440, "height": 900})
+            page.wait_for_timeout(400)
+
             # ---------------------------------------------------------- errors
             print("\n[19] 콘솔 오류")
             real = [e for e in errors if "ERR_CONNECTION_REFUSED" not in e and "favicon" not in e.lower()]

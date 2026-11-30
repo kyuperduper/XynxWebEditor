@@ -1,11 +1,11 @@
 /* ============================================================
-   timeline.js — 캡컷 스타일 멀티트랙 타임라인
+   timeline.js — 자유 멀티트랙 타임라인 (v3)
    · 눈금자 + 스크럽 플레이헤드 + 줌 슬라이더 + 핀치/Ctrl+휠 줌
-   · 영상/사진 트랙: 클립 블록 · 필름스트립 · 좌우 핸들 트림 · 클립 이동(순서) · 전환
-   · PIP 트랙: 오버레이 블록 이동/트림
-   · 자막 트랙: 블록 이동 + 좌우 핸들로 시작/끝 조절
-   · 오디오(BGM) · 효과음(SFX) 트랙
-   · 자석 스냅: 플레이헤드·인접 경계에 붙는다 (토글)
+   · 트랙 헤더: V1·V2·A1·A2·S1… 이름 + Mute(Solo) / Solo / 눈(숨김) / 잠금 토글
+   · 비디오 트랙(V1 베이스 + V2·V3 자유 레이어) · 자막 트랙(S1·S2)
+     · 오디오 트랙(A1 BGM · A2·A3 자유 오디오) · PIP · SFX 레인
+   · 같은 타입의 위아래 트랙으로 블록 드래그 이동 (V1 ↔ V2, A1 ↔ A2, S1 ↔ S2)
+   · 잠긴 트랙은 이동·트림·자르기 모두 차단
    ============================================================ */
 (function (global) {
   'use strict';
@@ -14,6 +14,9 @@
   const S = SE.state;
   const BASE_PPS = 60;      /* 줌 1.0 일 때 1초 = 60px */
   const SNAP_PX = 9;
+  const RULER_H = 18;
+  const ROW_GAP = 2;
+  const ROW_H = { video: 40, audio: 38, subtitle: 26, pip: 24, sfx: 22 };
 
   const STEP_CANDIDATES = [0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300];
 
@@ -38,11 +41,8 @@
       this.scroll = document.getElementById('tlScroll');
       this.content = document.getElementById('tlContent');
       this.ruler = document.getElementById('tlRuler');
-      this.video = document.getElementById('laneVideo');
-      this.pips = document.getElementById('lanePip');
-      this.subs = document.getElementById('laneSubs');
-      this.audio = document.getElementById('laneAudio');
-      this.sfxLane = document.getElementById('laneSfx');
+      this.heads = document.getElementById('trackHeads');
+      this.lanes = document.getElementById('tlLanes');
       this.playhead = document.getElementById('playhead');
       this.snapLine = document.getElementById('snapLine');
       this.razorLine = document.getElementById('razorLine');
@@ -55,6 +55,8 @@
       this._raf = 0;
       this._pinch = null;
       this._pointers = new Map();
+      this._rows = [];
+      this.laneEls = new Map();
       this._bind();
     }
 
@@ -69,29 +71,23 @@
       this.content.addEventListener('dblclick', (e) => {
         const b = e.target.closest('[data-block]');
         if (!b) return;
-        if (b.dataset.block === 'sub') this.opts.openSub(b.dataset.id);
-        else if (b.dataset.block === 'clip') this.opts.openClip(b.dataset.id);
-        else if (b.dataset.block === 'bgm') this.opts.openAudio();
-        else if (b.dataset.block === 'pip') this.opts.openPip && this.opts.openPip(b.dataset.id);
-        else if (b.dataset.block === 'sfx') this.opts.openSfx && this.opts.openSfx();
+        const kind = b.dataset.block;
+        if (kind === 'sub') this.opts.openSub(b.dataset.id);
+        else if (kind === 'clip' || kind === 'layer') this.opts.openClip(b.dataset.id);
+        else if (kind === 'bgm') this.opts.openAudio();
+        else if (kind === 'aitem') this.opts.openAudioItem && this.opts.openAudioItem(b.dataset.id);
+        else if (kind === 'pip') this.opts.openPip && this.opts.openPip(b.dataset.id);
+        else if (kind === 'sfx') this.opts.openSfx && this.opts.openSfx();
       });
       if (this.zoomInput) {
         this.zoomInput.addEventListener('input', (e) => {
           this.setZoom(S.num(e.target.value, 1), true, this.opts.getTime ? this.opts.getTime() : undefined);
         });
       }
-      if (this.snapBtn) {
-        this.snapBtn.addEventListener('click', () => this.toggleSnap());
-      }
-      if (this.toolSelectBtn) {
-        this.toolSelectBtn.addEventListener('click', () => this.setTool('select', true));
-      }
-      if (this.toolRazorBtn) {
-        this.toolRazorBtn.addEventListener('click', () => this.setTool('razor', true));
-      }
-      if (this.fitBtn) {
-        this.fitBtn.addEventListener('click', () => this.fitToView(true));
-      }
+      if (this.snapBtn) this.snapBtn.addEventListener('click', () => this.toggleSnap());
+      if (this.toolSelectBtn) this.toolSelectBtn.addEventListener('click', () => this.setTool('select', true));
+      if (this.toolRazorBtn) this.toolRazorBtn.addEventListener('click', () => this.setTool('razor', true));
+      if (this.fitBtn) this.fitBtn.addEventListener('click', () => this.fitToView(true));
       this._paintSnapBtn();
       this._paintToolBtns();
       this.content.addEventListener('pointermove', (e) => this._onHover(e));
@@ -170,10 +166,9 @@
       if (announce && this.opts.toast) {
         this.opts.toast(
           next === 'razor'
-            ? '자르기 도구 (C) — 타임라인 클립을 클릭해 분할 · Ctrl+K 즉시 분할'
+            ? '자르기 도구 (C) — 타임라인 블록을 클릭해 분할 · Ctrl+K 즉시 분할'
             : '선택 도구 (V)',
-          '',
-          1800
+          '', 1800
         );
       }
       return this.tool;
@@ -249,9 +244,23 @@
         if (it.clip.id === ignoreId) continue;
         pts.push(it.outStart, it.outEnd);
       }
-      for (const s of p.subtitles || []) pts.push(s.start, s.end);
+      for (const track of S.tracksOf(p, 'video')) {
+        if (track.legacy === 'clips') continue;
+        for (const item of S.trackItems(p, track)) {
+          if (item.id === ignoreId) continue;
+          pts.push(item.tlStart, S.layerEnd(item));
+        }
+      }
+      for (const s of S.allSubtitles(p)) pts.push(s.start, s.end);
       for (const pip of p.pips || []) { if (pip.id === ignoreId) continue; pts.push(pip.start, pip.start + pip.duration); }
       for (const b of p.sfx || []) { if (b.id === ignoreId) continue; pts.push(b.start, b.start + b.duration); }
+      for (const track of S.tracksOf(p, 'audio')) {
+        if (track.legacy === 'bgm' || track.legacy === 'sfx') continue;
+        for (const item of S.trackItems(p, track)) {
+          if (item.id === ignoreId) continue;
+          pts.push(item.start, item.start + S.audioItemDuration(item));
+        }
+      }
       if (p.bgm && p.bgm.mediaId) pts.push(p.bgm.trackStart || 0, (p.bgm.trackStart || 0) + S.bgmLength(p.bgm));
       return pts;
     }
@@ -285,10 +294,22 @@
 
     /* ------------------------------------------------------------ 드래그 */
     _onDown(e) {
-      const tr = e.target.closest('.tr-btn');
-      if (tr) {
+      const trBtn = e.target.closest('.tr-btn');
+      if (trBtn) {
         e.preventDefault();
-        this.opts.openTransition(Number(tr.dataset.i));
+        this.opts.openTransition(Number(trBtn.dataset.i));
+        return;
+      }
+      const tbtn = e.target.closest('.tbtn');
+      if (tbtn) {
+        e.preventDefault();
+        if (this.opts.toggleTrack) this.opts.toggleTrack(tbtn.dataset.track, tbtn.dataset.tt);
+        return;
+      }
+      const delBtn = e.target.closest('[data-track-del]');
+      if (delBtn) {
+        e.preventDefault();
+        if (this.opts.removeTrack) this.opts.removeTrack(delBtn.dataset.trackDel);
         return;
       }
       const addBtn = e.target.closest('[data-add]');
@@ -296,6 +317,8 @@
         e.preventDefault();
         if (addBtn.dataset.add === 'pip' && this.opts.addPip) this.opts.addPip();
         if (addBtn.dataset.add === 'sfx' && this.opts.openSfx) this.opts.openSfx();
+        if (addBtn.dataset.add === 'track-media' && this.opts.addTrackMedia) this.opts.addTrackMedia(addBtn.dataset.track);
+        if (addBtn.dataset.add === 'track-audio' && this.opts.addTrackAudio) this.opts.addTrackAudio(addBtn.dataset.track);
         return;
       }
       const block = e.target.closest('[data-block]');
@@ -304,8 +327,15 @@
       e.preventDefault();
       const kind = block.dataset.block;
       const id = block.dataset.id;
+      const trackId = block.dataset.track || '';
       const handle = e.target.closest('.h');
       const p = this.opts.getProject();
+      const track = trackId ? S.trackById(p, trackId) : null;
+      if (track && track.locked) {
+        if (this.opts.toast) this.opts.toast(`${track.name} 트랙은 잠겨 있습니다 — 헤더의 자물쇠를 먼저 풀어 주세요.`, '', 2200);
+        this.opts.select(null, null);
+        return;
+      }
 
       if (kind === 'clip') {
         const clip = (p.clips || []).find(c => c.id === id);
@@ -321,7 +351,27 @@
         this.opts.select('clip', id);
         if (this.opts.onSelect) this.opts.onSelect();
         const mode = handle ? (handle.dataset.h === 'l' ? 'trim-l' : 'trim-r') : 'move';
-        this._beginDrag(e, { kind, id, mode, block, orig: { start: clip.start, end: clip.end } });
+        this._beginDrag(e, { kind, id, mode, block, trackId, orig: { start: clip.start, end: clip.end } });
+        return;
+      }
+      if (kind === 'layer') {
+        const item = this._findLayer(p, id);
+        if (!item) return;
+        if (this.tool === 'razor' && !handle && this.opts.splitItemAtTime) {
+          const rawT = this.timeAt(e.clientX);
+          const cutT = this.snap ? this.snapTime(rawT, '__razor__') : rawT;
+          this._hideSnapLine();
+          this.opts.seek(cutT);
+          this.opts.splitItemAtTime('layer', id, cutT);
+          return;
+        }
+        this.opts.select('layer', id);
+        if (this.opts.onSelect) this.opts.onSelect();
+        const mode = handle ? (handle.dataset.h === 'l' ? 'trim-l' : 'trim-r') : 'move';
+        this._beginDrag(e, {
+          kind, id, mode, block, trackId,
+          orig: { tlStart: item.tlStart, start: item.start, end: item.end },
+        });
         return;
       }
       if (kind === 'pip') {
@@ -330,16 +380,36 @@
         this.opts.select('pip', id);
         if (this.opts.onSelect) this.opts.onSelect();
         const mode = handle ? (handle.dataset.h === 'l' ? 'trim-l' : 'trim-r') : 'move';
-        this._beginDrag(e, { kind, id, mode, block, orig: { start: pip.start, duration: pip.duration } });
+        this._beginDrag(e, { kind, id, mode, block, trackId, orig: { start: pip.start, duration: pip.duration } });
         return;
       }
       if (kind === 'sub') {
-        const sub = (p.subtitles || []).find(s => s.id === id);
+        const sub = this._findSub(p, id);
         if (!sub) return;
         this.opts.select('sub', id);
         if (this.opts.onSelect) this.opts.onSelect();
         const mode = handle ? (handle.dataset.h === 'l' ? 'trim-l' : 'trim-r') : 'move';
-        this._beginDrag(e, { kind, id, mode, block, orig: { start: sub.start, end: sub.end } });
+        this._beginDrag(e, { kind, id, mode, block, trackId, orig: { start: sub.start, end: sub.end } });
+        return;
+      }
+      if (kind === 'aitem') {
+        const item = this._findAudioItem(p, id);
+        if (!item) return;
+        if (this.tool === 'razor' && !handle && this.opts.splitItemAtTime) {
+          const rawT = this.timeAt(e.clientX);
+          const cutT = this.snap ? this.snapTime(rawT, '__razor__') : rawT;
+          this._hideSnapLine();
+          this.opts.seek(cutT);
+          this.opts.splitItemAtTime('aitem', id, cutT);
+          return;
+        }
+        this.opts.select('aitem', id);
+        if (this.opts.onSelect) this.opts.onSelect();
+        const mode = handle ? (handle.dataset.h === 'l' ? 'trim-l' : 'trim-r') : 'move';
+        this._beginDrag(e, {
+          kind, id, mode, block, trackId,
+          orig: { start: item.start, duration: item.duration, trimStart: item.trimStart, trimEnd: item.trimEnd },
+        });
         return;
       }
       if (kind === 'sfx') {
@@ -348,7 +418,7 @@
         this.opts.select('sfx', id);
         if (this.opts.onSelect) this.opts.onSelect();
         const mode = handle ? (handle.dataset.h === 'l' ? 'trim-l' : 'trim-r') : 'move';
-        this._beginDrag(e, { kind, id, mode, block, orig: { start: b.start, duration: b.duration } });
+        this._beginDrag(e, { kind, id, mode, block, trackId, orig: { start: b.start, duration: b.duration } });
         return;
       }
       if (kind === 'bgm') {
@@ -356,28 +426,93 @@
         this.opts.select('bgm', 'bgm');
         if (this.opts.onSelect) this.opts.onSelect();
         const mode = handle ? (handle.dataset.h === 'l' ? 'trim-l' : 'trim-r') : 'move';
-        this._beginDrag(e, { kind, id, mode, block, orig: { trackStart: bgm.trackStart, trimStart: bgm.trimStart, trimEnd: bgm.trimEnd } });
+        this._beginDrag(e, { kind, id, mode, block, trackId, orig: { trackStart: bgm.trackStart, trimStart: bgm.trimStart, trimEnd: bgm.trimEnd } });
       }
+    }
+
+    _findLayer(project, id) {
+      for (const track of S.tracksOf(project, 'video')) {
+        if (track.legacy === 'clips') continue;
+        const hit = S.trackItems(project, track).find(it => it.id === id);
+        if (hit) return hit;
+      }
+      return null;
+    }
+
+    _findSub(project, id) {
+      const hit = (project.subtitles || []).find(s => s.id === id);
+      if (hit) return hit;
+      for (const track of S.tracksOf(project, 'subtitle')) {
+        if (track.legacy === 'subtitles') continue;
+        const it = S.trackItems(project, track).find(s => s.id === id);
+        if (it) return it;
+      }
+      return null;
+    }
+
+    _findAudioItem(project, id) {
+      for (const track of S.tracksOf(project, 'audio')) {
+        if (track.legacy) continue;
+        const hit = S.trackItems(project, track).find(it => it.id === id);
+        if (hit) return hit;
+      }
+      return null;
     }
 
     _beginDrag(e, drag) {
       drag.startX = e.clientX;
+      drag.startY = e.clientY;
       drag.moved = false;
       drag.pps = this.pps;
+      drag.grab = Math.max(0, (this.opts.getTime ? this.opts.getTime() : 0) - 0);
       drag.label = drag.kind + ':' + drag.mode;
       this._drag = drag;
-      const names = { clip: '클립 편집', sub: '자막 편집', bgm: 'BGM 편집', pip: 'PIP 편집', sfx: '효과음 편집' };
+      const names = { clip: '클립 편집', layer: '레이어 편집', sub: '자막 편집', bgm: 'BGM 편집', pip: 'PIP 편집', sfx: '효과음 편집', aitem: '오디오 편집' };
       SE.history.begin(names[drag.kind] || '편집');
+    }
+
+    /* 드래그 위치의 트랙 (같은 타입만) */
+    _trackAtPoint(clientX, clientY, kind) {
+      let node = null;
+      try {
+        const list = document.elementsFromPoint(clientX, clientY) || [];
+        node = list.find(n => n.closest && n.closest('[data-track-id]')) || null;
+      } catch (e) { node = null; }
+      const host = node && node.closest('[data-track-id]');
+      if (!host) return null;
+      const track = S.trackById(this.opts.getProject(), host.dataset.trackId);
+      if (!track) return null;
+      const want = this._trackTypeFor(kind);
+      if (want && track.type !== want) return null;
+      if (track.locked) return null;
+      return track;
+    }
+
+    _trackTypeFor(kind) {
+      if (kind === 'clip' || kind === 'layer') return 'video';
+      if (kind === 'sub') return 'subtitle';
+      if (kind === 'aitem' || kind === 'bgm') return 'audio';
+      return '';
+    }
+
+    _paintDropTarget(trackId) {
+      for (const [id, lane] of this.laneEls) lane.classList.toggle('drop-target', !!trackId && id === trackId);
     }
 
     _onMove(e) {
       const d = this._drag;
       if (!d) return;
       const dx = e.clientX - d.startX;
-      if (!d.moved && Math.abs(dx) < 3) return;
+      const dy = e.clientY - d.startY;
+      if (!d.moved && Math.abs(dx) < 3 && Math.abs(dy) < 6) return;
       d.moved = true;
       const dt = dx / d.pps;
       const p = this.opts.getProject();
+
+      /* 다른 트랙으로 넘어갈 자리 표시 */
+      const target = this._trackAtPoint(e.clientX, e.clientY, d.kind);
+      d.dropTrackId = (target && target.id !== d.trackId) ? target.id : '';
+      this._paintDropTarget(d.dropTrackId);
 
       if (d.kind === 'clip') {
         const clip = (p.clips || []).find(c => c.id === d.id);
@@ -402,6 +537,23 @@
         } else {
           d.targetIndex = this._reorderTarget(d, e.clientX);
         }
+      } else if (d.kind === 'layer') {
+        const item = this._findLayer(p, d.id);
+        if (!item) return;
+        if (d.mode === 'move') {
+          const at = this.snapTime(Math.max(0, d.orig.tlStart + dt), d.id);
+          item.tlStart = S.round(Math.max(0, at), 3);
+        } else if (d.mode === 'trim-l') {
+          const ds = dt * (item.speed || 1);
+          const newStart = clamp(d.orig.start + ds, 0, d.orig.end - S.CLIP_MIN * (item.speed || 1));
+          const shift = (newStart - d.orig.start) / (item.speed || 1);
+          item.start = S.round(newStart, 3);
+          item.tlStart = S.round(Math.max(0, d.orig.tlStart + shift), 3);
+        } else {
+          const ds = dt * (item.speed || 1);
+          const max = item.sourceDuration || d.orig.end;
+          item.end = S.round(clamp(d.orig.end + ds, d.orig.start + S.CLIP_MIN * (item.speed || 1), max), 3);
+        }
       } else if (d.kind === 'pip') {
         const pip = (p.pips || []).find(x => x.id === d.id);
         if (!pip) return;
@@ -419,7 +571,7 @@
           pip.duration = S.round(clamp(end - pip.start, S.PIP_MIN, Math.min(S.PIP_MAX, total - pip.start)), 3);
         }
       } else if (d.kind === 'sub') {
-        const sub = (p.subtitles || []).find(s => s.id === d.id);
+        const sub = this._findSub(p, d.id);
         if (!sub) return;
         const total = S.duration(p);
         if (d.mode === 'move') {
@@ -433,6 +585,22 @@
         } else {
           const end = this.snapTime(clamp(d.orig.end + dt, d.orig.start + 0.2, total), d.id);
           sub.end = S.round(end, 2);
+        }
+      } else if (d.kind === 'aitem') {
+        const item = this._findAudioItem(p, d.id);
+        if (!item) return;
+        if (d.mode === 'move') {
+          const at = this.snapTime(Math.max(0, d.orig.start + dt), d.id);
+          item.start = S.round(Math.max(0, at), 3);
+        } else if (d.mode === 'trim-l') {
+          const newStart = clamp(d.orig.start + dt, 0, d.orig.start + d.orig.duration - 0.05);
+          const shift = newStart - d.orig.start;
+          item.start = S.round(Math.max(0, newStart), 3);
+          item.trimStart = S.round(clamp(d.orig.trimStart + shift, 0, d.orig.trimEnd - 0.05), 3);
+          item.duration = S.round(Math.max(0.05, d.orig.duration - shift), 3);
+        } else {
+          item.duration = S.round(Math.max(0.05, d.orig.duration + dt), 3);
+          item.trimEnd = S.round(clamp(d.orig.trimEnd + dt, item.trimStart + 0.05, item.sourceDuration || (item.trimStart + item.duration + 1)), 3);
         }
       } else if (d.kind === 'sfx') {
         const b = (p.sfx || []).find(x => x.id === d.id);
@@ -473,16 +641,22 @@
     _onUp(e, cancelled) {
       const d = this._drag;
       this._hideSnapLine();
+      this._paintDropTarget('');
       if (!d) return;
       this._drag = null;
       if (!d.moved) {
         SE.history.abort();
-        if (d.kind === 'clip' && d.mode === 'move') this.opts.select('clip', d.id);
+        if ((d.kind === 'clip' || d.kind === 'layer') && d.mode === 'move') this.opts.select(d.kind, d.id);
         return;
       }
-      if (!cancelled && d.kind === 'clip' && d.mode === 'move' && d.targetIndex !== undefined) {
+      const p = this.opts.getProject();
+      if (!cancelled && d.dropTrackId && this.opts.moveItemToTrack) {
+        const dropT = this.timeAt(e.clientX);
+        this.opts.moveItemToTrack(d.kind, d.id, d.dropTrackId, S.round(Math.max(0, dropT), 3));
+      } else if (!cancelled && d.kind === 'clip' && d.mode === 'move' && d.targetIndex !== undefined) {
         this._moveClipTo(d.id, d.targetIndex);
       }
+      void p;
       SE.history.end();
       this.render();
       this.updatePlayhead();
@@ -540,8 +714,172 @@
       this._raf = requestAnimationFrame(() => { this._raf = 0; this.render(); this.updatePlayhead(); });
     }
 
+    _rowsOf(project) {
+      const vids = S.tracksOf(project, 'video').slice().sort((a, b) => b.order - a.order);
+      const subs = S.tracksOf(project, 'subtitle').slice().sort((a, b) => b.order - a.order);
+      const auds = S.tracksOf(project, 'audio').filter(t => t.legacy !== 'sfx').sort((a, b) => a.order - b.order);
+      const rows = [];
+      for (const track of vids) rows.push({ type: 'track', track, rowH: ROW_H.video });
+      rows.push({ type: 'pip', rowH: ROW_H.pip });
+      for (const track of subs) rows.push({ type: 'track', track, rowH: ROW_H.subtitle });
+      for (const track of auds) rows.push({ type: 'track', track, rowH: ROW_H.audio });
+      rows.push({ type: 'sfx', rowH: ROW_H.sfx });
+      return rows;
+    }
+
+    _trackHead(track) {
+      const on = (k) => track[k] ? ' on' : '';
+      const icon = track.type === 'video' ? 'film' : (track.type === 'audio' ? 'music' : 'captions');
+      const canDelete = !track.legacy;
+      return `<div class="head head-${track.type}${track.hidden ? ' is-hidden' : ''}${track.locked ? ' is-locked' : ''}${ROW_H[track.type] < 32 ? ' compact' : ''}"
+        data-track-id="${esc(track.id)}" data-track-type="${track.type}"
+        style="height:${ROW_H[track.type]}px;margin-bottom:${ROW_GAP}px">
+        <div class="head-line">
+          <span class="track-dot t-${track.type}"></span>
+          <span class="track-name" title="${esc(track.name)} · ${SE.state.TRACK_NAMES[track.type]} 트랙">${esc(track.name)}</span>
+          ${canDelete ? `<button class="track-del" type="button" data-track-del="${esc(track.id)}" title="이 트랙 삭제" aria-label="${esc(track.name)} 트랙 삭제">${SE.icons.icon('close', '', 9)}</button>` : ''}
+        </div>
+        <div class="track-btns">
+          <button class="tbtn${on('muted')}" type="button" data-track="${esc(track.id)}" data-tt="muted" title="${esc(track.name)} 음소거" aria-pressed="${track.muted ? 'true' : 'false'}">${SE.icons.icon('mute', '', 11)}</button>
+          <button class="tbtn solo${on('solo')}" type="button" data-track="${esc(track.id)}" data-tt="solo" title="${esc(track.name)} 솔로 — 이 트랙만 듣기" aria-pressed="${track.solo ? 'true' : 'false'}">${SE.icons.icon('solo', '', 11)}</button>
+          <button class="tbtn${on('hidden')}" type="button" data-track="${esc(track.id)}" data-tt="hidden" title="${esc(track.name)} 숨김" aria-pressed="${track.hidden ? 'true' : 'false'}">${SE.icons.icon(track.hidden ? 'eye-off' : 'eye', '', 11)}</button>
+          <button class="tbtn${on('locked')}" type="button" data-track="${esc(track.id)}" data-tt="locked" title="${esc(track.name)} 잠금" aria-pressed="${track.locked ? 'true' : 'false'}">${SE.icons.icon(track.locked ? 'lock' : 'unlock', '', 11)}</button>
+        </div>
+        <span class="track-ico" aria-hidden="true">${SE.icons.icon(icon, '', 9)}</span>
+      </div>`;
+    }
+
+    _emptyLane(project, row) {
+      if (row.type === 'pip') return `<div class="lane-empty as-btn" data-add="pip">${SE.icons.icon('pip', '', 11)}<span>＋ PIP 오버레이</span></div>`;
+      if (row.type === 'sfx') return `<div class="lane-empty as-btn" data-add="sfx">${SE.icons.icon('sparkle', '', 11)}<span>＋ 효과음</span></div>`;
+      const track = row.track;
+      if (track.type === 'video') {
+        return track.legacy === 'clips'
+          ? `<div class="lane-empty">${SE.icons.icon('plus', '', 12)}<span>클립을 올려놓으세요</span></div>`
+          : `<div class="lane-empty as-btn" data-add="track-media" data-track="${esc(track.id)}">${SE.icons.icon('plus', '', 11)}<span>${esc(track.name)} — 클립 추가 · V1 클립을 끌어다 놓아도 됩니다</span></div>`;
+      }
+      if (track.type === 'audio') {
+        return track.legacy === 'bgm'
+          ? `<div class="lane-empty">${SE.icons.icon('music', '', 11)}<span>BGM 추가</span></div>`
+          : `<div class="lane-empty as-btn" data-add="track-audio" data-track="${esc(track.id)}">${SE.icons.icon('plus', '', 11)}<span>${esc(track.name)} — 오디오 클립 추가</span></div>`;
+      }
+      return `<div class="lane-empty">${SE.icons.icon('captions', '', 11)}<span>자막 추가</span></div>`;
+    }
+
+    _clipBlockHtml(project, it, i, sel) {
+      const item = SE.library.get(it.clip.mediaId);
+      const x = it.outStart * this.pps;
+      const w = Math.max(16, it.dur * this.pps);
+      const isSel = (sel.kind === 'clip' || sel.kind === 'layer') && sel.id === it.clip.id;
+      const strip = item && item.strip ? `background-image:url('${item.strip}')` : '';
+      const name = it.clip.name || (it.clip.kind === 'image' ? '사진' : (it.clip.kind === 'freeze' ? '프리즈' : '영상'));
+      const missing = !item ? ' · 미디어 필요' : '';
+      const badges = [];
+      if (it.clip.speed !== 1) badges.push(it.clip.speed + '×');
+      if (it.clip.visual && it.clip.visual.effect !== 'none') badges.push(SE.icons.icon('fx', 'mini', 8));
+      if (it.clip.chroma && it.clip.chroma.enabled) badges.push(SE.icons.icon('key', 'mini', 8));
+      if (it.clip.reverse) badges.push(SE.icons.icon('reverse', 'mini', 8));
+      if ((it.clip.keyframes || []).length) badges.push(SE.icons.icon('keyframe', 'mini', 8));
+      if (it.clip.kind === 'freeze') badges.push(SE.icons.icon('freeze', 'mini', 8));
+      return `<div class="clip-block${isSel ? ' sel' : ''}" data-block="clip" data-id="${esc(it.clip.id)}" data-i="${i}"
+          style="left:${x.toFixed(1)}px;width:${w.toFixed(1)}px" title="${esc(name)} · ${it.dur.toFixed(2)}초${missing}">
+          <div class="clip-strip" style="${strip}"></div>
+          <span class="clip-kind">${SE.icons.icon(it.clip.kind === 'image' ? 'image' : 'film', '', 11)}</span>
+          <div class="clip-meta"><span class="nm">${i + 1}·${esc(name)}</span><span class="badge">${it.dur.toFixed(1)}s${badges.length ? ' ' + badges.join('') : ''}</span></div>
+          <div class="h l" data-h="l"></div><div class="h r" data-h="r"></div>
+        </div>`;
+    }
+
+    _layerBlockHtml(project, track, item, sel) {
+      const lib = SE.library.get(item.mediaId);
+      const x = S.num(item.tlStart, 0) * this.pps;
+      const dur = S.clipDuration(item);
+      const w = Math.max(16, dur * this.pps);
+      const isSel = sel.kind === 'layer' && sel.id === item.id;
+      const strip = lib && lib.strip ? `background-image:url('${lib.strip}')` : '';
+      const name = item.name || (item.kind === 'image' ? '사진' : '영상');
+      const badges = [];
+      if (item.opacity !== undefined && item.opacity < 0.999) badges.push('α' + Math.round(item.opacity * 100));
+      if (item.scale !== undefined && Math.abs(item.scale - 1) > 0.001) badges.push(Math.round(item.scale * 100) + '%');
+      if (item.chroma && item.chroma.enabled) badges.push(SE.icons.icon('key', 'mini', 8));
+      if (item.visual && item.visual.effect !== 'none') badges.push(SE.icons.icon('fx', 'mini', 8));
+      return `<div class="clip-block layer-block${isSel ? ' sel' : ''}" data-block="layer" data-id="${esc(item.id)}" data-track="${esc(track.id)}"
+          style="left:${x.toFixed(1)}px;width:${w.toFixed(1)}px" title="${esc(name)} · ${dur.toFixed(2)}초 · ${esc(track.name)}">
+          <div class="clip-strip" style="${strip}"></div>
+          <span class="clip-kind">${SE.icons.icon(item.kind === 'image' ? 'image' : 'film', '', 11)}</span>
+          <div class="clip-meta"><span class="nm">${esc(track.name)}·${esc(name)}</span><span class="badge">${dur.toFixed(1)}s${badges.length ? ' ' + badges.join('') : ''}</span></div>
+          <div class="h l" data-h="l"></div><div class="h r" data-h="r"></div>
+        </div>`;
+    }
+
+    _subBlockHtml(track, sub, sel) {
+      const x = sub.start * this.pps;
+      const w = Math.max(14, (sub.end - sub.start) * this.pps);
+      const isSel = sel.kind === 'sub' && sel.id === sub.id;
+      const anim = sub.anim && sub.anim !== 'none' ? ` ${SE.icons.icon('anim', 'mini', 8)}` : '';
+      return `<div class="sub-block${isSel ? ' sel' : ''}" data-block="sub" data-id="${esc(sub.id)}" data-track="${esc(track ? track.id : '')}"
+          style="left:${x.toFixed(1)}px;width:${w.toFixed(1)}px" title="${esc(sub.text)}">
+          <span class="txt">${esc(sub.text || '자막')}${anim}</span>
+          <div class="h l" data-h="l"></div><div class="h r" data-h="r"></div>
+        </div>`;
+    }
+
+    _bgmBlockHtml(project, track, sel) {
+      const bgm = project.bgm || {};
+      if (!bgm.mediaId || S.bgmLength(bgm) <= 0) return '';
+      const x = Math.max(0, bgm.trackStart) * this.pps;
+      const w = Math.max(18, S.bgmLength(bgm) * this.pps);
+      const isSel = sel.kind === 'bgm';
+      return `<div class="audio-block${isSel ? ' sel' : ''}" data-block="bgm" data-id="bgm" data-track="${esc(track ? track.id : '')}"
+          style="left:${x.toFixed(1)}px;width:${w.toFixed(1)}px" title="${esc(bgm.name || 'BGM')}">
+          <canvas></canvas>
+          <span class="lbl">${SE.icons.icon('music', '', 9)} ${esc(bgm.name || 'BGM')}${bgm.loop ? ' ' + SE.icons.icon('repeat', '', 9) : ''}</span>
+          <div class="h l" data-h="l"></div><div class="h r" data-h="r"></div>
+        </div>`;
+    }
+
+    _audioItemBlockHtml(track, item, sel) {
+      const lib = SE.library.get(item.mediaId);
+      const x = Math.max(0, item.start) * this.pps;
+      const dur = S.audioItemDuration(item);
+      const w = Math.max(16, dur * this.pps);
+      const isSel = sel.kind === 'aitem' && sel.id === item.id;
+      return `<div class="audio-block aitem-block${isSel ? ' sel' : ''}" data-block="aitem" data-id="${esc(item.id)}" data-track="${esc(track.id)}"
+          style="left:${x.toFixed(1)}px;width:${w.toFixed(1)}px" title="${esc(item.name || '오디오')} · ${dur.toFixed(2)}초">
+          <canvas data-trim-start="${item.trimStart}" data-trim-end="${item.trimEnd}"></canvas>
+          <span class="lbl">${SE.icons.icon('music', '', 9)} ${esc(item.name || track.name)}${item.loop ? ' ' + SE.icons.icon('repeat', '', 9) : ''}</span>
+          <div class="h l" data-h="l"></div><div class="h r" data-h="r"></div>
+        </div>`;
+    }
+
+    _pipBlockHtml(project, pip, sel) {
+      const x = pip.start * this.pps;
+      const w = Math.max(16, pip.duration * this.pps);
+      const isSel = sel.kind === 'pip' && sel.id === pip.id;
+      const item = SE.library.get(pip.mediaId);
+      const thumb = item && item.thumb ? `background-image:url('${item.thumb}')` : '';
+      return `<div class="pip-block${isSel ? ' sel' : ''}" data-block="pip" data-id="${esc(pip.id)}"
+          style="left:${x.toFixed(1)}px;width:${w.toFixed(1)}px" title="${esc(pip.name || '오버레이')} · ${pip.duration.toFixed(1)}초">
+          <div class="pip-thumb" style="${thumb}"></div>
+          <span class="pip-lbl">${SE.icons.icon('pip', '', 9)} ${esc(pip.name || 'PIP')}</span>
+          <div class="h l" data-h="l"></div><div class="h r" data-h="r"></div>
+        </div>`;
+    }
+
+    _sfxBlockHtml(b, sel) {
+      const x = b.start * this.pps;
+      const w = Math.max(16, b.duration * this.pps);
+      const isSel = sel.kind === 'sfx' && sel.id === b.id;
+      return `<div class="sfx-block${isSel ? ' sel' : ''}" data-block="sfx" data-id="${esc(b.id)}"
+          style="left:${x.toFixed(1)}px;width:${w.toFixed(1)}px" title="${esc(b.name)} · ${b.duration.toFixed(2)}초">
+          <span class="sfx-lbl">${SE.icons.icon('sparkle', '', 9)} ${esc(b.name)}</span>
+          <div class="h l" data-h="l"></div><div class="h r" data-h="r"></div>
+        </div>`;
+    }
+
     render() {
       const p = this.opts.getProject();
+      S.syncTracks(p);
       const sel = this.opts.getSelection();
       const total = S.duration(p);
       const viewW = this.scroll.clientWidth || 320;
@@ -558,118 +896,100 @@
       }
       this.ruler.innerHTML = ruler;
 
-      /* 영상/사진 트랙 */
+      const rows = this._rowsOf(p);
+      this._rows = rows;
       const tl = S.timeline(p);
-      let vh = '';
-      tl.items.forEach((it, i) => {
-        const item = SE.library.get(it.clip.mediaId);
-        const x = it.outStart * this.pps;
-        const w = Math.max(16, it.dur * this.pps);
-        const isSel = sel.kind === 'clip' && sel.id === it.clip.id;
-        const strip = item && item.strip ? `background-image:url('${item.strip}')` : '';
-        const name = it.clip.name || (it.clip.kind === 'image' ? '사진' : (it.clip.kind === 'freeze' ? '프리즈' : '영상'));
-        const missing = !item ? ' · 미디어 필요' : '';
-        const badges = [];
-        if (it.clip.speed !== 1) badges.push(it.clip.speed + '×');
-        if (it.clip.visual && it.clip.visual.effect !== 'none') badges.push(SE.icons.icon('fx', 'mini', 8));
-        if (it.clip.chroma && it.clip.chroma.enabled) badges.push(SE.icons.icon('key', 'mini', 8));
-        if (it.clip.reverse) badges.push(SE.icons.icon('reverse', 'mini', 8));
-        if ((it.clip.keyframes || []).length) badges.push(SE.icons.icon('keyframe', 'mini', 8));
-        if (it.clip.kind === 'freeze') badges.push(SE.icons.icon('freeze', 'mini', 8));
-        vh += `<div class="clip-block${isSel ? ' sel' : ''}" data-block="clip" data-id="${esc(it.clip.id)}" data-i="${i}"
-            style="left:${x.toFixed(1)}px;width:${w.toFixed(1)}px" title="${esc(name)} · ${it.dur.toFixed(2)}초${missing}">
-            <div class="clip-strip" style="${strip}"></div>
-            <span class="clip-kind">${SE.icons.icon(it.clip.kind === 'image' ? 'image' : 'film', '', 11)}</span>
-            <div class="clip-meta"><span class="nm">${i + 1}·${esc(name)}</span><span class="badge">${it.dur.toFixed(1)}s${badges.length ? ' ' + badges.join('') : ''}</span></div>
-            <div class="h l" data-h="l"></div><div class="h r" data-h="r"></div>
+      const layerTracks = S.tracksOf(p, 'video').filter(t => t.legacy !== 'clips');
+      let heads = `<div class="head ruler-head" style="height:${RULER_H}px;margin-bottom:${ROW_GAP}px">
+        ${SE.icons.icon('ruler', '', 12)}</div>`;
+      let lanes = '';
+      this.laneEls = new Map();
+
+      for (const row of rows) {
+        const h = row.rowH;
+        if (row.type === 'pip') {
+          heads += `<div class="head head-pip" style="height:${h}px;margin-bottom:${ROW_GAP}px" title="PIP 오버레이 (레거시 레인)">
+            <div class="head-line"><span class="track-name">PIP</span><span class="track-ico">${SE.icons.icon('pip', '', 9)}</span></div>
           </div>`;
-        if (i < tl.items.length - 1) {
-          const tr = it.clip.transition || S.DEFAULT_TRANSITION;
-          const on = tr.type !== 'none' && S.transitionDuration(it.clip, tl.items[i + 1].clip, tr) > 0;
-          const bx = tl.items[i + 1].outStart * this.pps;
-          vh += `<button class="tr-btn${on ? ' on' : ''}" type="button" data-i="${i}"
-            style="left:${bx.toFixed(1)}px" title="전환: ${S.transitionLabel(tr.type)} — 눌러서 변경">${SE.icons.icon('transition', '', 11)}</button>`;
+          let ph = '';
+          (p.pips || []).slice().sort((a, b) => a.start - b.start).forEach(pip => { ph += this._pipBlockHtml(p, pip, sel); });
+          if (!ph) ph = this._emptyLane(p, row);
+          lanes += `<div class="tl-lane lane-pip" data-lane="pip" style="height:${h}px;margin-bottom:${ROW_GAP}px">${ph}</div>`;
+          continue;
         }
-      });
-      if (!tl.items.length) vh = `<div class="lane-empty">${SE.icons.icon('plus', '', 12)}<span>클립을 추가해 영상·사진을 올려놓으세요</span></div>`;
-      this.video.innerHTML = vh;
+        if (row.type === 'sfx') {
+          heads += `<div class="head head-sfx" style="height:${h}px;margin-bottom:${ROW_GAP}px" title="효과음 (레거시 레인)">
+            <div class="head-line"><span class="track-name">SFX</span><span class="track-ico">${SE.icons.icon('sparkle', '', 9)}</span></div>
+          </div>`;
+          let fh = '';
+          (p.sfx || []).slice().sort((a, b) => a.start - b.start).forEach(b => { fh += this._sfxBlockHtml(b, sel); });
+          if (!fh) fh = this._emptyLane(p, row);
+          lanes += `<div class="tl-lane lane-sfx" data-lane="sfx" style="height:${h}px;margin-bottom:${ROW_GAP}px">${fh}</div>`;
+          continue;
+        }
 
-      /* PIP 트랙 */
-      let ph = '';
-      (p.pips || []).slice().sort((a, b) => a.start - b.start).forEach(pip => {
-        const x = pip.start * this.pps;
-        const w = Math.max(16, pip.duration * this.pps);
-        const isSel = sel.kind === 'pip' && sel.id === pip.id;
-        const item = SE.library.get(pip.mediaId);
-        const thumb = item && item.thumb ? `background-image:url('${item.thumb}')` : '';
-        ph += `<div class="pip-block${isSel ? ' sel' : ''}" data-block="pip" data-id="${esc(pip.id)}"
-          style="left:${x.toFixed(1)}px;width:${w.toFixed(1)}px" title="${esc(pip.name || '오버레이')} · ${pip.duration.toFixed(1)}초">
-          <div class="pip-thumb" style="${thumb}"></div>
-          <span class="pip-lbl">${SE.icons.icon('pip', '', 9)} ${esc(pip.name || 'PIP')}</span>
-          <div class="h l" data-h="l"></div><div class="h r" data-h="r"></div>
-        </div>`;
-      });
-      if (!ph) ph = `<div class="lane-empty as-btn" data-add="pip">${SE.icons.icon('pip', '', 11)}<span>＋ PIP 오버레이 추가</span></div>`;
-      this.pips.innerHTML = ph;
-
-      /* 자막 트랙 */
-      let sh = '';
-      (p.subtitles || []).slice().sort((a, b) => a.start - b.start).forEach(sub => {
-        const x = sub.start * this.pps;
-        const w = Math.max(14, (sub.end - sub.start) * this.pps);
-        const isSel = sel.kind === 'sub' && sel.id === sub.id;
-        const anim = sub.anim && sub.anim !== 'none' ? ` ${SE.icons.icon('anim', 'mini', 8)}` : '';
-        sh += `<div class="sub-block${isSel ? ' sel' : ''}" data-block="sub" data-id="${esc(sub.id)}"
-          style="left:${x.toFixed(1)}px;width:${w.toFixed(1)}px" title="${esc(sub.text)}">
-          <span class="txt">${esc(sub.text || '자막')}${anim}</span>
-          <div class="h l" data-h="l"></div><div class="h r" data-h="r"></div>
-        </div>`;
-      });
-      if (!sh) sh = `<div class="lane-empty">${SE.icons.icon('captions', '', 11)}<span>자막 추가</span></div>`;
-      this.subs.innerHTML = sh;
-
-      /* 오디오 트랙 */
-      const bgm = p.bgm || {};
-      let ah = '';
-      if (bgm.mediaId && S.bgmLength(bgm) > 0) {
-        const x = Math.max(0, bgm.trackStart) * this.pps;
-        const w = Math.max(18, S.bgmLength(bgm) * this.pps);
-        const isSel = sel.kind === 'bgm';
-        ah += `<div class="audio-block${isSel ? ' sel' : ''}" data-block="bgm" data-id="bgm"
-          style="left:${x.toFixed(1)}px;width:${w.toFixed(1)}px" title="${esc(bgm.name || 'BGM')}">
-          <canvas></canvas>
-          <span class="lbl">${SE.icons.icon('music', '', 9)} ${esc(bgm.name || 'BGM')}${bgm.loop ? ' ' + SE.icons.icon('repeat', '', 9) : ''}</span>
-          <div class="h l" data-h="l"></div><div class="h r" data-h="r"></div>
-        </div>`;
-      } else {
-        ah = `<div class="lane-empty">${SE.icons.icon('music', '', 11)}<span>오디오 · BGM 추가</span></div>`;
+        const track = row.track;
+        heads += this._trackHead(track);
+        let body = '';
+        if (track.type === 'video' && track.legacy === 'clips') {
+          tl.items.forEach((it, i) => { body += this._clipBlockHtml(p, it, i, sel); });
+          tl.items.forEach((it, i) => {
+            if (i >= tl.items.length - 1) return;
+            const tr = it.clip.transition || S.DEFAULT_TRANSITION;
+            const on = tr.type !== 'none' && S.transitionDuration(it.clip, tl.items[i + 1].clip, tr) > 0;
+            const bx = tl.items[i + 1].outStart * this.pps;
+            body += `<button class="tr-btn${on ? ' on' : ''}" type="button" data-i="${i}"
+              style="left:${bx.toFixed(1)}px" title="전환: ${S.transitionLabel(tr.type)} — 눌러서 변경">${SE.icons.icon('transition', '', 11)}</button>`;
+          });
+        } else if (track.type === 'video') {
+          const items = S.trackItems(p, track).slice().sort((a, b) => S.num(a.tlStart, 0) - S.num(b.tlStart, 0));
+          for (const item of items) body += this._layerBlockHtml(p, track, item, sel);
+        } else if (track.type === 'audio') {
+          if (track.legacy === 'bgm') body += this._bgmBlockHtml(p, track, sel);
+          else {
+            const items = S.trackItems(p, track).slice().sort((a, b) => S.num(a.start, 0) - S.num(b.start, 0));
+            for (const item of items) body += this._audioItemBlockHtml(track, item, sel);
+          }
+        } else {
+          const list = S.trackItems(p, track).slice().sort((a, b) => a.start - b.start);
+          for (const sub of list) body += this._subBlockHtml(track, sub, sel);
+        }
+        if (!body) body = this._emptyLane(p, row);
+        lanes += `<div class="tl-lane lane-${track.type}${track.locked ? ' locked' : ''}${track.hidden ? ' hidden-track' : ''}"
+          data-lane="${track.type}" data-track-id="${esc(track.id)}" data-track-type="${track.type}"
+          style="height:${h}px;margin-bottom:${ROW_GAP}px">${body}</div>`;
       }
-      this.audio.innerHTML = ah;
-      const cv = this.audio.querySelector('canvas');
-      const item = bgm.mediaId ? SE.library.get(bgm.mediaId) : null;
-      if (cv && item) this._drawWave(cv, item, bgm);
 
-      /* 효과음 트랙 */
-      let fh = '';
-      (p.sfx || []).slice().sort((a, b) => a.start - b.start).forEach(b => {
-        const x = b.start * this.pps;
-        const w = Math.max(16, b.duration * this.pps);
-        const isSel = sel.kind === 'sfx' && sel.id === b.id;
-        fh += `<div class="sfx-block${isSel ? ' sel' : ''}" data-block="sfx" data-id="${esc(b.id)}"
-          style="left:${x.toFixed(1)}px;width:${w.toFixed(1)}px" title="${esc(b.name)} · ${b.duration.toFixed(2)}초">
-          <span class="sfx-lbl">${SE.icons.icon('sparkle', '', 9)} ${esc(b.name)}</span>
-          <div class="h l" data-h="l"></div><div class="h r" data-h="r"></div>
-        </div>`;
+      this.heads.innerHTML = heads;
+      this.lanes.innerHTML = `<div class="tl-lanes-inner" style="margin-top:${RULER_H + ROW_GAP}px">${lanes}</div>`;
+      this.lanes.style.setProperty('--lane-total', String(rows.reduce((n, r) => n + r.rowH + ROW_GAP, 0)));
+      this.content.style.height = (RULER_H + ROW_GAP + rows.reduce((n, r) => n + r.rowH + ROW_GAP, 0)) + 'px';
+
+      this.laneEls = new Map();
+      this.lanes.querySelectorAll('[data-track-id]').forEach(node => this.laneEls.set(node.dataset.trackId, node));
+      this.heads.querySelectorAll('[data-track-id]').forEach(node => {
+        node.addEventListener('contextmenu', (ev) => { ev.preventDefault(); });
       });
-      if (!fh) fh = `<div class="lane-empty as-btn" data-add="sfx">${SE.icons.icon('sparkle', '', 11)}<span>＋ 효과음 추가</span></div>`;
-      this.sfxLane.innerHTML = fh;
 
+      /* 파형 캔버스 */
+      const bgm = p.bgm || {};
+      const bgmCanvas = this.lanes.querySelector('.lane-audio .audio-block canvas');
+      const bgmItem = bgm.mediaId ? SE.library.get(bgm.mediaId) : null;
+      if (bgmCanvas && bgmItem) this._drawWave(bgmCanvas, bgmItem, bgm.trimStart, bgm.trimEnd, 1);
+      this.lanes.querySelectorAll('.aitem-block canvas').forEach(cv => {
+        const block = cv.closest('[data-block]');
+        const item = block ? this._findAudioItem(p, block.dataset.id) : null;
+        const lib = item ? SE.library.get(item.mediaId) : null;
+        if (item && lib) this._drawWave(cv, lib, item.trimStart, item.trimEnd, item.loop ? item.duration : 1);
+      });
+
+      void layerTracks;
       this.updatePlayhead();
     }
 
-    _drawWave(canvas, item, bgm) {
+    _drawWave(canvas, item, trimStart, trimEnd, loops) {
       const w = Math.max(6, Math.round(canvas.clientWidth || 60));
-      const h = Math.max(6, Math.round(canvas.clientHeight || 26));
+      const h = Math.max(6, Math.round(canvas.clientHeight || 22));
       const dpr = Math.min(2, global.devicePixelRatio || 1);
       canvas.width = Math.round(w * dpr);
       canvas.height = Math.round(h * dpr);
@@ -682,9 +1002,9 @@
         ctx.beginPath(); ctx.moveTo(0, h / 2); ctx.lineTo(w, h / 2); ctx.stroke();
         return;
       }
-      const dur = item.duration || bgm.duration || 1;
-      const from = clamp(bgm.trimStart / dur, 0, 1);
-      const to = clamp(bgm.trimEnd / dur, from + 1e-6, 1);
+      const dur = item.duration || 1;
+      const from = clamp((trimStart || 0) / dur, 0, 1);
+      const to = clamp((trimEnd || dur) / dur, from + 1e-6, 1);
       ctx.fillStyle = 'rgba(150,232,203,.78)';
       for (let x = 0; x < w; x++) {
         const t0 = from + (to - from) * (x / w);
@@ -696,6 +1016,7 @@
         const bh = Math.max(1, peak * (h - 3));
         ctx.fillRect(x, (h - bh) / 2, 1, bh);
       }
+      void loops;
     }
 
     updatePlayhead() {
@@ -712,5 +1033,8 @@
     }
   }
 
+  /* 행 높이 상수 (CSS·테스트에서 참고) */
+  TimelineView.ROW_H = ROW_H;
+  TimelineView.RULER_H = RULER_H;
   SE.TimelineView = TimelineView;
 })(window);

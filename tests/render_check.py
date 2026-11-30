@@ -486,6 +486,93 @@ def main() -> int:
         check("마스크 없으면 원본 배경 + 경고", res4.get("bgRemoval") == 0 and "누끼" in warns,
               warns[:160])
 
+    # ------------------------------------------------------------------ 4) v3 멀티트랙
+    print("\n· v3 자유 멀티트랙 렌더 (V2 레이어 overlay · A2 오디오 amix · 숨김 트랙 제외)")
+    v3 = {
+        "app": "shorts-editor", "version": 3, "aspect": "9:16",
+        "output": {"width": 1080, "height": 1920, "fps": 30, "crf": 26, "preset": "veryfast"},
+        "audio": {"volume": 1, "muted": False},
+        "bgm": {"volume": 0.3, "loop": True, "muted": False, "name": "", "mediaId": "",
+                "duration": 0, "trackStart": 0, "trimStart": 0, "trimEnd": 0},
+        "clips": [
+            {"id": "c1", "kind": "video", "mediaId": "m1", "name": "clip_landscape.mp4",
+             "start": 0, "end": 3, "speed": 1,
+             "crop": {"zoom": 1, "panX": 0, "panY": 0},
+             "filter": {"preset": "none", "brightness": 0, "contrast": 1, "saturation": 1},
+             "transition": {"type": "none", "duration": 0.4}},
+        ],
+        "subtitles": [], "pips": [], "sfx": [],
+        "tracks": [
+            {"id": "v1", "type": "video", "name": "V1", "order": 1, "legacy": "clips", "items": []},
+            {"id": "v2", "type": "video", "name": "V2", "order": 2, "legacy": None,
+             "items": [{"id": "L1", "kind": "video", "mediaId": "m2", "name": "clip_portrait.mp4",
+                        "start": 0, "end": 2, "speed": 1, "volume": 0.4, "muted": False,
+                        "crop": {"zoom": 1, "panX": 0, "panY": 0},
+                        "filter": {"preset": "none", "brightness": 0, "contrast": 1, "saturation": 1},
+                        "transition": {"type": "none", "duration": 0},
+                        "visual": {"effect": "none", "intensity": 1},
+                        "chroma": {"enabled": False, "color": "#00FF00", "similarity": 0.32, "blend": 0.12},
+                        "bgRemove": {"enabled": False, "mode": "blur", "color": "#101014",
+                                     "feather": 0.35, "maskPath": ""},
+                        "opacity": 0.9, "keyframes": [],
+                        "tlStart": 1.0, "trackId": "v2", "x": 0.27, "y": 0.25, "scale": 0.45}]},
+            {"id": "s1", "type": "subtitle", "name": "S1", "order": 1, "legacy": "subtitles", "items": []},
+            {"id": "a1", "type": "audio", "name": "A1", "order": 1, "legacy": "bgm", "items": []},
+            {"id": "a2", "type": "audio", "name": "A2", "order": 2, "legacy": None,
+             "items": [{"id": "A2i", "kind": "audio", "mediaId": "m4", "name": "bgm_loop.m4a",
+                        "start": 0.5, "duration": 2.0, "trimStart": 0, "trimEnd": 3,
+                        "sourceDuration": 3, "loop": False, "volume": 0.6, "muted": False,
+                        "fadeIn": 0.2, "fadeOut": 0.2, "trackId": "a2"}]},
+            {"id": "sfx", "type": "audio", "name": "SFX", "order": 3, "legacy": "sfx", "items": []},
+        ],
+    }
+    pj5 = os.path.join(OUT_DIR, "render-v3-tracks.json")
+    with open(pj5, "w", encoding="utf-8") as fh:
+        json.dump(v3, fh, ensure_ascii=False, indent=2)
+    out5 = os.path.join(OUT_DIR, "render-v3-tracks.mp4")
+    proc = subprocess.run([sys.executable, os.path.join(ROOT, "local", "render.py"),
+                           "--clip", CLIP_L, "--project", pj5,
+                           "--track", "m2=" + CLIP_P, "--track", "m4=" + BGM,
+                           "--out", out5, "--json"],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        print(proc.stdout[-1500:], proc.stderr[-1500:])
+        check("v3 멀티트랙 렌더 성공", False, f"exit {proc.returncode}")
+    else:
+        r5 = json.loads(proc.stdout[proc.stdout.index("{"):])
+        check("v3 멀티트랙 렌더 성공", r5.get("ok") is True)
+        check("V2 레이어 1개 합성", r5.get("layers") == 1, str(r5.get("layers")))
+        check("A2 오디오 1개 믹싱", r5.get("audioItems") == 1, str(r5.get("audioItems")))
+        check("트랙 6개 인식", r5.get("tracks") == 6, str(r5.get("tracks")))
+        pr5 = probe(out5)
+        check("v3 길이 3초", abs(pr5["duration"] - 3.0) < 0.4, f"{pr5['duration']}s")
+        check("v3 오디오 트랙", pr5["audio"])
+
+        # 숨김 트랙은 렌더에서 빠진다 — 같은 시각의 픽셀이 달라야 한다
+        v3b = json.loads(json.dumps(v3))
+        v3b["tracks"][1]["hidden"] = True
+        pj6 = os.path.join(OUT_DIR, "render-v3-hidden.json")
+        with open(pj6, "w", encoding="utf-8") as fh:
+            json.dump(v3b, fh, ensure_ascii=False)
+        out6 = os.path.join(OUT_DIR, "render-v3-hidden.mp4")
+        subprocess.run([sys.executable, os.path.join(ROOT, "local", "render.py"),
+                        "--clip", CLIP_L, "--project", pj6,
+                        "--track", "m2=" + CLIP_P, "--track", "m4=" + BGM,
+                        "--out", out6, "--json"], capture_output=True, text=True)
+        fa = os.path.join(OUT_DIR, "v3-a.png")
+        fb = os.path.join(OUT_DIR, "v3-b.png")
+        frame_at(out5, 1.5, fa)
+        frame_at(out6, 1.5, fb)
+        if os.path.isfile(fa) and os.path.isfile(fb):
+            ca = px(fa, 120, 200)
+            cb = px(fb, 120, 200)
+            check("V2 레이어가 픽셀에 반영", ca != cb, f"{ca} vs {cb}")
+            ca2 = px(fa, 980, 1800)
+            cb2 = px(fb, 980, 1800)
+            check("레이어 밖은 V1 그대로", abs(sum(ca2) - sum(cb2)) <= 30, f"{ca2} vs {cb2}")
+        else:
+            check("V2 레이어 픽셀 검증", False, "frame capture 실패")
+
     print(f"\n결과: {len(PASS)} 통과 · {len(FAIL)} 실패 → {out2}")
     if FAIL:
         print("실패 항목:")

@@ -180,7 +180,7 @@
   /* ---------------------------------------------------------------- 생성 */
   function createProject() {
     const a = aspectById(DEFAULT_ASPECT);
-    return {
+    const p = {
       app: 'shorts-editor',
       version: 3,
       aspect: a.id,
@@ -191,8 +191,11 @@
       subtitles: [],
       pips: [],
       sfx: [],
+      tracks: [],
       createdAt: new Date().toISOString(),
     };
+    syncTracks(p);
+    return p;
   }
 
   function createClip(raw) {
@@ -402,6 +405,273 @@
   }
   function transitionLabel(type) { return TRANSITION_LABELS[type] || TRANSITION_LABELS.none; }
 
+  /* ================================================================ v3 자유 멀티트랙
+     tracks: [{ id, type:'video'|'audio'|'subtitle', name:'V1', order, muted, solo,
+                hidden, locked, items:[...] }]
+
+     레거시 배열은 코어 트랙의 items 그대로 이어진다(같은 배열/객체 참조):
+       V1  ← project.clips          S1 ← project.subtitles
+       A1  ← [project.bgm]          SFX ← project.sfx
+     새로 추가한 트랙의 items 는 트랙이 직접 들고 있다.
+     · video 트랙 아이템 = 클립 모양 + tlStart(타임라인 위치) + x·y·scale(화면 배치)
+     · audio 트랙 아이템 = start·duration·trimStart·trimEnd·volume·muted·loop
+     · subtitle 트랙 아이템 = 자막 모양 그대로
+     ================================================================ */
+  const TRACK_TYPES = ['video', 'audio', 'subtitle'];
+  const TRACK_PREFIX = { video: 'V', audio: 'A', subtitle: 'S' };
+  const TRACK_NAMES = { video: '비디오', audio: '오디오', subtitle: '자막' };
+  const MAX_TRACKS = 12;
+
+  function trackLabel(type, order) {
+    return (TRACK_PREFIX[type] || 'T') + Math.max(1, Math.round(num(order, 1)));
+  }
+
+  function createTrack(type, order, extra) {
+    const t = {
+      id: uid('trk'),
+      type: TRACK_TYPES.includes(type) ? type : 'video',
+      name: '',
+      order: Math.max(1, Math.round(num(order, 1))),
+      muted: false,
+      solo: false,
+      hidden: false,
+      locked: false,
+      legacy: '',
+      items: [],
+    };
+    if (extra && typeof extra === 'object') Object.assign(t, extra);
+    t.name = t.name || trackLabel(t.type, t.order);
+    return t;
+  }
+
+  /* 코어 트랙(레거시 배열과 이어진 트랙)을 보장하고 이름/순서를 정리한다. */
+  function syncTracks(project) {
+    if (!project) return [];
+    if (!Array.isArray(project.tracks)) project.tracks = [];
+    if (!Array.isArray(project.clips)) project.clips = [];
+    if (!Array.isArray(project.subtitles)) project.subtitles = [];
+    if (!Array.isArray(project.sfx)) project.sfx = [];
+    if (!project.bgm || typeof project.bgm !== 'object') project.bgm = { ...DEFAULT_BGM };
+
+    const list = project.tracks.filter(t => t && typeof t === 'object' && TRACK_TYPES.includes(t.type));
+    project.tracks = list;
+    const ensure = (marker, type) => {
+      let t = list.find(x => x.legacy === marker);
+      if (!t) { t = createTrack(type, 1, { legacy: marker }); list.push(t); }
+      t.type = type;
+      return t;
+    };
+    const v1 = ensure('clips', 'video');
+    const s1 = ensure('subtitles', 'subtitle');
+    const a1 = ensure('bgm', 'audio');
+    const a2 = ensure('sfx', 'audio');
+    if (a1 === a2) { /* 같은 객체면 하나 더 만든다 */ }
+
+    v1.items = project.clips;
+    s1.items = project.subtitles;
+    a1.items = (project.bgm.mediaId || project.bgm.name) ? [project.bgm] : [];
+    a2.items = project.sfx;
+
+    /* 코어 트랙은 항상 맨 아래(1번) — 나머지는 입력된 순서를 이어받는다 */
+    const core = { video: v1, subtitle: s1, audio: a1 };
+    for (const type of TRACK_TYPES) {
+      const group = list.filter(t => t.type === type);
+      const pinned = core[type];
+      const rest = group.filter(t => t !== pinned && !(type === 'audio' && t === a2));
+      rest.sort((a, b) => num(a.order, 1) - num(b.order, 1));
+      /* 오디오: A1(BGM) → 자유 오디오 트랙 → SFX 레인 순 */
+      const ordered = type === 'audio' ? [pinned, ...rest, a2] : [pinned, ...rest];
+      ordered.forEach((t, i) => {
+        t.order = i + 1;
+        t.id = t.id || uid('trk');
+        t.muted = !!t.muted;
+        t.solo = !!t.solo;
+        t.hidden = !!t.hidden;
+        t.locked = !!t.locked;
+        t.items = Array.isArray(t.items) ? t.items : [];
+        if (t.legacy !== 'clips' && t.legacy !== 'subtitles' && t.legacy !== 'bgm' && t.legacy !== 'sfx') {
+          t.name = trackLabel(type, t.order);
+        } else {
+          t.name = t.legacy === 'sfx' ? 'SFX' : trackLabel(type, t.order);
+        }
+      });
+    }
+    /* 타입 순서: 비디오 → 자막 → 오디오 (+ PIP/SFX 는 레인으로 따로 그린다) */
+    const vids = list.filter(t => t.type === 'video');
+    const subs = list.filter(t => t.type === 'subtitle');
+    const auds = list.filter(t => t.type === 'audio');
+    project.tracks = [...vids, ...subs, ...auds];
+    return project.tracks;
+  }
+
+  function trackById(project, id) {
+    return ((project && project.tracks) || []).find(t => t.id === id) || null;
+  }
+
+  /* 트랙이 실제로 담고 있는 아이템 배열 (레거시 배열 포함) */
+  function trackItems(project, track) {
+    if (!project || !track) return [];
+    if (track.legacy === 'clips') return project.clips || [];
+    if (track.legacy === 'subtitles') return project.subtitles || [];
+    if (track.legacy === 'sfx') return project.sfx || [];
+    if (track.legacy === 'bgm') return (project.bgm && (project.bgm.mediaId || project.bgm.name)) ? [project.bgm] : [];
+    return Array.isArray(track.items) ? track.items : (track.items = []);
+  }
+
+  function tracksOf(project, type) {
+    return ((project && project.tracks) || []).filter(t => t.type === type);
+  }
+
+  /* 새 트랙 추가 (video · audio · subtitle) */
+  function addTrack(project, type) {
+    syncTracks(project);
+    const kind = TRACK_TYPES.includes(type) ? type : 'video';
+    const group = tracksOf(project, kind);
+    if (group.length >= MAX_TRACKS) return null;
+    let order = 1;
+    for (const t of group) order = Math.max(order, num(t.order, 1) + 1);
+    const track = createTrack(kind, order);
+    project.tracks.push(track);
+    syncTracks(project);
+    return trackById(project, track.id);
+  }
+
+  /* 트랙 삭제 — 코어 트랙은 지우지 못하고, 아이템이 있으면 비우기만 한다 */
+  function removeTrack(project, trackId) {
+    syncTracks(project);
+    const idx = project.tracks.findIndex(t => t.id === trackId);
+    if (idx < 0) return { ok: false, reason: 'not-found' };
+    const track = project.tracks[idx];
+    if (track.legacy) return { ok: false, reason: 'core', track };
+    const items = trackItems(project, track);
+    if (items.length) return { ok: false, reason: 'not-empty', track };
+    project.tracks.splice(idx, 1);
+    syncTracks(project);
+    return { ok: true, track };
+  }
+
+  /* ---------- 비디오 레이어 ---------- */
+  function normalizeLayerItem(raw) {
+    const r = raw && typeof raw === 'object' ? raw : {};
+    /* 외부 JSON 은 start/duration 을 타임라인 위치로 쓰기도 한다 → tlStart 로 옮겨 읽는다 */
+    const src = (r.tlStart === undefined && r.duration !== undefined && r.start !== undefined)
+      ? Object.assign({}, r, { tlStart: r.start, start: 0, end: r.duration })
+      : r;
+    const clip = normalizeClip(src);
+    return Object.assign({}, clip, {
+      tlStart: round(Math.max(0, num(src.tlStart, 0)), 3),
+      trackId: String(src.trackId || ''),
+      x: round(clamp(num(src.x, 0.5), -0.5, 1.5), 4),
+      y: round(clamp(num(src.y, 0.5), -0.5, 1.5), 4),
+      scale: round(clamp(num(src.scale, 1), 0.05, 2), 3),
+    });
+  }
+
+  function layerEnd(item) {
+    return num(item && item.tlStart, 0) + clipDuration(item);
+  }
+
+  /* 아래(V1)에서 위로 그리는 순서의 비디오 레이어 목록 (숨김 트랙 제외) */
+  function videoLayers(project, t) {
+    const out = [];
+    for (const track of tracksOf(project, 'video')) {
+      if (track.legacy === 'clips') continue;
+      if (track.hidden) continue;
+      for (const item of trackItems(project, track)) {
+        const start = num(item.tlStart, 0);
+        const dur = clipDuration(item);
+        if (dur <= 0.001) continue;
+        if (t < start - 0.0005 || t > start + dur + 0.0005) continue;
+        out.push({ track, item, local: clamp(t - start, 0, dur) });
+      }
+    }
+    return out;
+  }
+
+  /* ---------- 오디오 아이템 ---------- */
+  function normalizeAudioItem(raw) {
+    const a = raw && typeof raw === 'object' ? raw : {};
+    const sourceDuration = Math.max(0, num(a.sourceDuration, 0));
+    const fallback = Math.max(0, num(a.duration, 0));
+    const srcDur = sourceDuration || Math.max(fallback, num(a.trimEnd, 0));
+    let trimStart = clamp(num(a.trimStart, 0), 0, Math.max(0, srcDur - 0.05));
+    let trimEnd = clamp(num(a.trimEnd, srcDur || trimStart + fallback), trimStart + 0.05, srcDur || trimStart + 600);
+    if (trimEnd - trimStart < 0.05) { trimStart = 0; trimEnd = Math.max(0.05, srcDur || fallback); }
+    const onePass = Math.max(0.05, trimEnd - trimStart);
+    const duration = clamp(num(a.duration, onePass), 0.05, 3600);
+    return {
+      id: a.id || uid('aitem'),
+      kind: 'audio',
+      mediaId: String(a.mediaId || ''),
+      name: String(a.name || '').slice(0, 160),
+      start: round(Math.max(0, num(a.start, 0)), 3),
+      duration: round(duration, 3),
+      trimStart: round(trimStart, 3),
+      trimEnd: round(trimEnd, 3),
+      sourceDuration: round(srcDur, 3),
+      loop: !!a.loop && duration > onePass + 0.05,
+      volume: round(clamp(num(a.volume, 0.8), 0, 1), 3),
+      muted: !!a.muted,
+      fadeIn: round(clamp(num(a.fadeIn, 0), 0, 5), 2),
+      fadeOut: round(clamp(num(a.fadeOut, 0), 0, 5), 2),
+      trackId: String(a.trackId || ''),
+    };
+  }
+
+  function audioItemDuration(item) {
+    return Math.max(0, num(item && item.duration, Math.max(0, num(item && item.trimEnd, 0) - num(item && item.trimStart, 0))));
+  }
+
+  /* 타임라인 로컬 시간 → 오디오 파일 안의 위치 */
+  function audioItemSourceAt(item, local) {
+    const from = num(item && item.trimStart, 0);
+    const len = Math.max(0.05, num(item && item.trimEnd, from + 1) - from);
+    const l = Math.max(0, num(local, 0));
+    if (item && item.loop) return from + (l % len);
+    return from + Math.min(l, len);
+  }
+
+  function activeAudioItems(project, t) {
+    const out = [];
+    for (const track of tracksOf(project, 'audio')) {
+      if (track.legacy === 'bgm' || track.legacy === 'sfx') continue;
+      for (const item of trackItems(project, track)) {
+        const start = num(item.start, 0);
+        const dur = audioItemDuration(item);
+        if (dur <= 0.01 || !item.mediaId) continue;
+        if (t < start - 0.0005 || t > start + dur + 0.0005) continue;
+        out.push({ track, item, local: clamp(t - start, 0, dur) });
+      }
+    }
+    return out;
+  }
+
+  /* 솔로가 하나라도 켜져 있으면 솔로 트랙만 들린다 */
+  function soloActive(project) {
+    return ((project && project.tracks) || []).some(t => t.type === 'audio' && t.solo);
+  }
+
+  function trackAudible(project, track) {
+    if (!track || track.muted) return false;
+    return !soloActive(project) || !!track.solo;
+  }
+
+  /* 비디오 트랙 하나의 오디오 계수 (음소거·솔로 반영) */
+  function videoTrackGain(project, track) {
+    if (!track || track.muted) return 0;
+    return (!soloActive(project) || track.solo) ? 1 : 0;
+  }
+
+  /* ---------- 자막 (여러 자막 트랙) ---------- */
+  function allSubtitles(project) {
+    const out = [];
+    for (const track of tracksOf(project, 'subtitle')) {
+      if (track.hidden) continue;
+      for (const s of trackItems(project, track)) out.push(s);
+    }
+    return out;
+  }
+
   /* ---------------------------------------------------------------- 타임라인 */
   /* 클립을 순서대로 배치한다. 전환이 있으면 앞 클립 꼬리와 다음 클립 머리가
      전환 길이만큼 겹친다 (FFmpeg xfade 와 같은 규칙). */
@@ -421,7 +691,31 @@
     return { items, total };
   }
 
-  function duration(project) { return timeline(project).total; }
+  function duration(project) {
+    let total = timeline(project).total;
+    for (const track of (project && project.tracks) || []) {
+      if (track.type === 'subtitle') continue;
+      if (track.type === 'video' && track.legacy === 'clips') continue;
+      if (track.type === 'audio' && track.legacy === 'bgm') {
+        const b = project.bgm || {};
+        if (b.mediaId) total = Math.max(total, Math.max(0, num(b.trackStart, 0)) + bgmLength(b));
+        continue;
+      }
+      if (track.type === 'audio' && track.legacy === 'sfx') {
+        for (const s of trackItems(project, track)) total = Math.max(total, num(s.start, 0) + num(s.duration, 0));
+        continue;
+      }
+      for (const item of trackItems(project, track)) {
+        const end = track.type === 'video'
+          ? layerEnd(item)
+          : num(item.start, 0) + audioItemDuration(item);
+        if (end > total) total = end;
+      }
+    }
+    for (const p of project.pips || []) total = Math.max(total, pipEnd(p));
+    for (const s of project.sfx || []) total = Math.max(total, num(s.start, 0) + num(s.duration, 0));
+    return total;
+  }
 
   function mapOutputTime(project, tOut) {
     const tl = timeline(project);
@@ -494,19 +788,28 @@
 
   function prepareSubtitles(project) {
     const total = duration(project);
-    const kept = [];
-    for (const s of project.subtitles || []) {
-      if (total <= 0.05 || s.start >= total - 0.05 || !String(s.text || '').trim()) continue;
-      s.start = clamp(s.start, 0, Math.max(0, total - 0.1));
-      s.end = clamp(Math.max(s.end, s.start + 0.2), 0, total);
-      kept.push(s);
+    const trimAll = (list) => {
+      const kept = [];
+      for (const s of list || []) {
+        if (total <= 0.05 || s.start >= total - 0.05 || !String(s.text || '').trim()) continue;
+        s.start = clamp(s.start, 0, Math.max(0, total - 0.1));
+        s.end = clamp(Math.max(s.end, s.start + 0.2), 0, total);
+        kept.push(s);
+      }
+      return kept;
+    };
+    project.subtitles = trimAll(project.subtitles);
+    for (const track of tracksOf(project, 'subtitle')) {
+      if (track.legacy === 'subtitles') continue;
+      track.items = trimAll(trackItems(project, track));
     }
-    project.subtitles = kept;
-    return kept;
+    return project.subtitles;
   }
 
   function activeSubtitles(project, t) {
-    return (project.subtitles || []).filter(s => t >= s.start - 0.001 && t <= s.end + 0.001 && String(s.text || '').trim());
+    return allSubtitles(project)
+      .filter(s => t >= s.start - 0.001 && t <= s.end + 0.001 && String(s.text || '').trim())
+      .sort((a, b) => a.start - b.start);
   }
 
   /* ---------------------------------------------------------------- BGM / 오디오 */
@@ -680,14 +983,183 @@
     base.sfx = (Array.isArray(raw.sfx) ? raw.sfx : [])
       .filter(s => s && typeof s === 'object')
       .map(s => normalizeSfx(s));
+
+    /* ---------- v3 tracks (있으면 코어 트랙은 레거시 배열로, 나머지는 트랙으로) ---------- */
+    distributeTracks(base, raw.tracks);
+    /* 레거시 배열을 새로 만들었어도 코어 트랙 items 가 같은 배열을 가리키게 한다 */
+    syncTracks(base);
+
     prepareSubtitles(base);
     preparePips(base);
     prepareSfx(base);
     return base;
   }
 
+  /* ---------- v3 직렬화 ---------- */
+  function clipJSON(c) {
+    return {
+      id: c.id, kind: c.kind, mediaId: c.mediaId, name: c.name,
+      width: c.width, height: c.height, sourceDuration: c.sourceDuration,
+      start: c.start, end: c.end, speed: c.speed,
+      volume: c.volume, muted: c.muted,
+      crop: { zoom: c.crop.zoom, panX: c.crop.panX, panY: c.crop.panY },
+      filter: { ...(c.filter || DEFAULT_FILTER) },
+      transition: normalizeTransition(c.transition),
+      visual: { ...(c.visual || DEFAULT_VISUAL) },
+      chroma: { ...(c.chroma || DEFAULT_CHROMA) },
+      bgRemove: normalizeBgRemove(c.bgRemove),
+      fadeIn: c.fadeIn || 0,
+      fadeOut: c.fadeOut || 0,
+      voice: c.voice || 'none',
+      denoise: !!c.denoise,
+      reverse: !!c.reverse,
+      freezeAt: c.freezeAt || 0,
+      opacity: c.opacity === undefined ? 1 : c.opacity,
+      keyframes: (c.keyframes || []).map(k => ({ t: k.t, x: k.x, y: k.y, scale: k.scale, opacity: k.opacity })),
+      speedCurve: c.speedCurve ? { ...c.speedCurve } : null,
+    };
+  }
+
+  function layerJSON(c) {
+    return Object.assign(clipJSON(c), {
+      tlStart: round(num(c.tlStart, 0), 3),
+      trackId: c.trackId || '',
+      x: num(c.x, 0.5), y: num(c.y, 0.5), scale: num(c.scale, 1),
+    });
+  }
+
+  function subtitleJSON(s) {
+    return {
+      id: s.id, start: s.start, end: s.end, text: s.text,
+      x: s.x, y: s.y, position: s.position,
+      fontSize: s.fontSize, color: s.color, bold: s.bold,
+      background: s.background, bgColor: s.bgColor, bgOpacity: s.bgOpacity,
+      anim: s.anim || 'none',
+    };
+  }
+
+  function audioItemJSON(a) {
+    return {
+      id: a.id, kind: 'audio', mediaId: a.mediaId, name: a.name,
+      start: round(num(a.start, 0), 3), duration: round(audioItemDuration(a), 3),
+      trimStart: num(a.trimStart, 0), trimEnd: num(a.trimEnd, 0),
+      sourceDuration: num(a.sourceDuration, 0),
+      loop: !!a.loop, volume: num(a.volume, 0.8), muted: !!a.muted,
+      fadeIn: num(a.fadeIn, 0), fadeOut: num(a.fadeOut, 0),
+      trackId: a.trackId || '',
+    };
+  }
+
+  function bgmItemJSON(b) {
+    return {
+      id: 'bgm', kind: 'audio', mediaId: b.mediaId, name: b.name,
+      start: round(num(b.trackStart, 0), 3), duration: round(bgmLength(b), 3),
+      trimStart: num(b.trimStart, 0), trimEnd: num(b.trimEnd, 0),
+      sourceDuration: num(b.duration, 0),
+      loop: !!b.loop, volume: num(b.volume, DEFAULT_BGM.volume), muted: !!b.muted,
+      fadeIn: 0, fadeOut: 0, trackId: '',
+    };
+  }
+
+  function serializeTrack(project, track) {
+    let items;
+    if (track.legacy === 'clips') items = (project.clips || []).map(clipJSON);
+    else if (track.legacy === 'subtitles') items = (project.subtitles || []).map(subtitleJSON);
+    else if (track.legacy === 'bgm') items = (project.bgm && project.bgm.mediaId) ? [bgmItemJSON(project.bgm)] : [];
+    else if (track.legacy === 'sfx') items = (project.sfx || []).map(s => ({
+      id: s.id, kind: s.kind, name: s.name, start: s.start, duration: s.duration, volume: s.volume,
+    }));
+    else if (track.type === 'video') items = trackItems(project, track).map(layerJSON);
+    else if (track.type === 'audio') items = trackItems(project, track).map(audioItemJSON);
+    else items = trackItems(project, track).map(subtitleJSON);
+    return {
+      id: track.id, type: track.type, name: track.name, order: track.order,
+      muted: !!track.muted, solo: !!track.solo, hidden: !!track.hidden, locked: !!track.locked,
+      legacy: track.legacy || null,
+      items,
+    };
+  }
+
+  /* tracks 배열을 프로젝트의 레거시 배열/트랙으로 나눠 담는다 */
+  function distributeTracks(base, rawTracks) {
+    const list = Array.isArray(rawTracks) ? rawTracks.filter(t => t && typeof t === 'object') : [];
+    if (!list.length) return base;
+    const extras = [];
+    const coreOf = (legacy) => (base.tracks || []).find(t => t.legacy === legacy) || null;
+    const flagsOf = (rt) => ({ muted: !!rt.muted, solo: !!rt.solo, hidden: !!rt.hidden, locked: !!rt.locked });
+    let videoFilled = !!(base.clips && base.clips.length);
+    let subFilled = !!(base.subtitles && base.subtitles.length);
+    let audioFilled = !!base.bgm.mediaId;
+
+    for (const rt of list) {
+      const type = TRACK_TYPES.includes(rt.type) ? rt.type : '';
+      if (!type) continue;
+      const legacy = ['clips', 'subtitles', 'bgm', 'sfx'].includes(rt.legacy) ? rt.legacy : '';
+      if (legacy) {
+        const core = coreOf(legacy);
+        if (core) Object.assign(core, flagsOf(rt));
+        continue;
+      }
+      const items = Array.isArray(rt.items) ? rt.items.filter(x => x && typeof x === 'object') : [];
+      const order = Math.max(2, Math.round(num(rt.order, 2)));
+
+      if (type === 'video') {
+        if (!videoFilled && items.length) {
+          base.clips = items.map(it => normalizeClip(it));
+          videoFilled = true;
+          const v1 = coreOf('clips'); if (v1) Object.assign(v1, flagsOf(rt));
+          continue;
+        }
+        const track = createTrack('video', order, { ...flagsOf(rt), name: String(rt.name || ''), id: rt.id || '' });
+        track.items = items.map(it => normalizeLayerItem(it));
+        extras.push(track);
+        continue;
+      }
+
+      if (type === 'audio') {
+        if (!audioFilled && items.length) {
+          const first = items[0];
+          base.bgm = normalizeBgm({
+            volume: num(first.volume, DEFAULT_BGM.volume), loop: first.loop !== false,
+            muted: !!first.muted, name: first.name, mediaId: first.mediaId,
+            duration: num(first.sourceDuration, num(first.trimEnd, 0)),
+            trackStart: num(first.start, 0), trimStart: num(first.trimStart, 0), trimEnd: num(first.trimEnd, 0),
+          });
+          audioFilled = true;
+          const a1 = coreOf('bgm'); if (a1) Object.assign(a1, flagsOf(rt));
+          const rest = items.slice(1).map(it => normalizeAudioItem(it));
+          if (rest.length) {
+            const track = createTrack('audio', order, { ...flagsOf(rt), name: String(rt.name || ''), id: rt.id || '' });
+            track.items = rest;
+            extras.push(track);
+          }
+          continue;
+        }
+        const track = createTrack('audio', order, { ...flagsOf(rt), name: String(rt.name || ''), id: rt.id || '' });
+        track.items = items.filter(it => it.kind !== 'sfx').map(it => normalizeAudioItem(it));
+        extras.push(track);
+        continue;
+      }
+
+      /* subtitle */
+      if (!subFilled && items.length) {
+        base.subtitles = items.map(s => normalizeSubtitle(s, base));
+        subFilled = true;
+        const s1 = coreOf('subtitles'); if (s1) Object.assign(s1, flagsOf(rt));
+        continue;
+      }
+      const track = createTrack('subtitle', order, { ...flagsOf(rt), name: String(rt.name || ''), id: rt.id || '' });
+      track.items = items.map(s => normalizeSubtitle(s, base));
+      extras.push(track);
+    }
+    base.tracks.push(...extras);
+    syncTracks(base);
+    return base;
+  }
+
   /* 내보내기용 JSON (IndexedDB 저장 · FFmpeg 엔진 전송 공통) */
   function toJSON(project) {
+    syncTracks(project);
     return {
       app: 'shorts-editor',
       version: 3,
@@ -698,27 +1170,8 @@
       output: { ...project.output },
       audio: normalizeAudio(project.audio),
       bgm: normalizeBgm(project.bgm),
-      clips: (project.clips || []).map(c => ({
-        id: c.id, kind: c.kind, mediaId: c.mediaId, name: c.name,
-        width: c.width, height: c.height, sourceDuration: c.sourceDuration,
-        start: c.start, end: c.end, speed: c.speed,
-        volume: c.volume, muted: c.muted,
-        crop: { zoom: c.crop.zoom, panX: c.crop.panX, panY: c.crop.panY },
-        filter: { ...(c.filter || DEFAULT_FILTER) },
-        transition: normalizeTransition(c.transition),
-        visual: { ...(c.visual || DEFAULT_VISUAL) },
-        chroma: { ...(c.chroma || DEFAULT_CHROMA) },
-        bgRemove: normalizeBgRemove(c.bgRemove),
-        fadeIn: c.fadeIn || 0,
-        fadeOut: c.fadeOut || 0,
-        voice: c.voice || 'none',
-        denoise: !!c.denoise,
-        reverse: !!c.reverse,
-        freezeAt: c.freezeAt || 0,
-        opacity: c.opacity === undefined ? 1 : c.opacity,
-        keyframes: (c.keyframes || []).map(k => ({ t: k.t, x: k.x, y: k.y, scale: k.scale, opacity: k.opacity })),
-        speedCurve: c.speedCurve ? { ...c.speedCurve } : null,
-      })),
+      clips: (project.clips || []).map(clipJSON),
+      tracks: project.tracks.map(t => serializeTrack(project, t)),
       pips: (project.pips || []).map(p => ({
         id: p.id, mediaId: p.mediaId, name: p.name, kind: p.kind,
         start: p.start, duration: p.duration, x: p.x, y: p.y,
@@ -730,13 +1183,7 @@
       sfx: (project.sfx || []).map(s => ({
         id: s.id, kind: s.kind, name: s.name, start: s.start, duration: s.duration, volume: s.volume,
       })),
-      subtitles: (project.subtitles || []).map(s => ({
-        id: s.id, start: s.start, end: s.end, text: s.text,
-        x: s.x, y: s.y, position: s.position,
-        fontSize: s.fontSize, color: s.color, bold: s.bold,
-        background: s.background, bgColor: s.bgColor, bgOpacity: s.bgOpacity,
-        anim: s.anim || 'none',
-      })),
+      subtitles: (project.subtitles || []).map(subtitleJSON),
       /* 예전 도구가 읽기 쉽도록 첫 클립 정보를 source 로도 남긴다 */
       source: firstClipSource(project),
     };
@@ -785,6 +1232,13 @@
     normalizePip, preparePips, activePips, pipEnd,
     normalizeSfx, prepareSfx, activeSfx,
     normalizeBgm, bgmLength, normalizeAudio,
+    /* v3 트랙 */
+    TRACK_TYPES, TRACK_PREFIX, TRACK_NAMES, MAX_TRACKS, trackLabel,
+    createTrack, syncTracks, trackById, trackItems, tracksOf, addTrack, removeTrack,
+    normalizeLayerItem, layerEnd, videoLayers,
+    normalizeAudioItem, audioItemDuration, audioItemSourceAt, activeAudioItems,
+    soloActive, trackAudible, videoTrackGain, allSubtitles, distributeTracks,
+    bgmItemJSON, audioItemJSON, layerJSON, clipJSON, subtitleJSON, serializeTrack,
     clamp, num, round, uid, fmtTime,
   };
 })(window);

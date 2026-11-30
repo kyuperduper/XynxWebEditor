@@ -175,6 +175,81 @@ def _transition_effective(clips: list[dict], index: int) -> float:
                           R.TRANSITION_MIN, R.TRANSITION_MAX), limit), 3)
 
 
+# ---------------------------------------------------------------------------
+# v3 트랙 헬퍼 (MCP 가 만든 project.json 도 웹 편집기와 같은 구조를 갖게 한다)
+# ---------------------------------------------------------------------------
+
+TRACK_TYPES = ("video", "audio", "subtitle")
+
+
+def _ensure_tracks(project: dict) -> list[dict]:
+    """코어 트랙(V1·S1·A1·SFX)을 보장하고 이름·순서를 정리한다."""
+    tracks = [t for t in (project.get("tracks") or []) if isinstance(t, dict) and t.get("type") in TRACK_TYPES]
+    project["tracks"] = tracks
+
+    def core(marker: str, ttype: str) -> dict:
+        for t in tracks:
+            if t.get("legacy") == marker:
+                t["type"] = ttype
+                return t
+        t = {"id": "trk_" + uuid.uuid4().hex[:7], "type": ttype, "name": "", "order": 1,
+             "muted": False, "solo": False, "hidden": False, "locked": False,
+             "legacy": marker, "items": []}
+        tracks.append(t)
+        return t
+
+    v1 = core("clips", "video")
+    s1 = core("subtitles", "subtitle")
+    a1 = core("bgm", "audio")
+    a2 = core("sfx", "audio")
+    v1["items"] = project.setdefault("clips", [])
+    s1["items"] = project.setdefault("subtitles", [])
+    bgm = project.get("bgm") or {}
+    a1["items"] = [bgm] if (bgm.get("mediaId") or bgm.get("path")) else []
+    a2["items"] = project.setdefault("sfx", [])
+
+    prefix = {"video": "V", "audio": "A", "subtitle": "S"}
+    for ttype in TRACK_TYPES:
+        group = [t for t in tracks if t.get("type") == ttype]
+        pinned = {"video": v1, "audio": a1, "subtitle": s1}[ttype]
+        rest = [t for t in group if t is not pinned and not (ttype == "audio" and t is a2)]
+        rest.sort(key=lambda t: _num(t.get("order"), 1))
+        ordered = [pinned] + rest + ([a2] if ttype == "audio" else [])
+        for i, t in enumerate(ordered):
+            t["order"] = i + 1
+            t["id"] = t.get("id") or ("trk_" + uuid.uuid4().hex[:7])
+            t["items"] = t.get("items") if isinstance(t.get("items"), list) else []
+            t["name"] = ("SFX" if t.get("legacy") == "sfx" else f"{prefix[ttype]}{i + 1}")
+            for k in ("muted", "solo", "hidden", "locked"):
+                t[k] = bool(t.get(k))
+    project["tracks"] = ([t for t in tracks if t.get("type") == "video"]
+                         + [t for t in tracks if t.get("type") == "subtitle"]
+                         + [t for t in tracks if t.get("type") == "audio"])
+    return project["tracks"]
+
+
+def _find_track(project: dict, ref) -> dict:
+    """id 또는 이름(V2·A2…)으로 트랙을 찾는다."""
+    text = str(ref or "").strip()
+    if not text:
+        raise ToolError("track(id 또는 이름)이 필요합니다.")
+    for t in _ensure_tracks(project):
+        if text in (str(t.get("id")), str(t.get("name"))):
+            return t
+    raise ToolError(f"트랙을 찾지 못했습니다: {text} (list_tracks 로 이름을 확인하세요)")
+
+
+def _item_duration(item: dict) -> float:
+    if item.get("duration") is not None:
+        return max(0.05, _num(item.get("duration"), 1.0))
+    kind = str(item.get("kind") or "video")
+    speed = _num(item.get("speed"), 1.0, 0.25, 4.0)
+    start = _num(item.get("start"), 0.0)
+    end = _num(item.get("end"), start + 1.0)
+    if kind in ("image", "freeze"):
+        return max(0.05, end - start)
+    return max(0.05, (end - start) / speed)
+
 def _timeline_total(project: dict) -> float:
     clips = [c for c in (project.get("clips") or []) if isinstance(c, dict)]
     total = 0.0
@@ -182,6 +257,19 @@ def _timeline_total(project: dict) -> float:
         total += _clip_duration(clip)
         if i > 0:
             total -= _transition_effective(clips, i - 1)
+    for t in project.get("tracks") or []:
+        if not isinstance(t, dict) or str(t.get("type")) not in ("video", "audio"):
+            continue
+        if str(t.get("legacy") or "") in ("clips", "bgm", "sfx"):
+            continue
+        for it in t.get("items") or []:
+            if not isinstance(it, dict):
+                continue
+            start = _num(it.get("tlStart"), 0.0) if str(t.get("type")) == "video" else _num(it.get("start"), 0.0)
+            total = max(total, start + _item_duration(it))
+    for p in project.get("pips") or []:
+        if isinstance(p, dict):
+            total = max(total, _num(p.get("start"), 0.0) + _num(p.get("duration"), 0.0))
     return max(0.0, round(total, 3))
 
 
@@ -218,7 +306,8 @@ def _read_project(path: str) -> tuple[dict, str]:
     if not isinstance(project.get("audio"), dict):
         project["audio"] = {"volume": 1, "muted": False}
     project.setdefault("app", "shorts-editor")
-    project.setdefault("version", 2)
+    project.setdefault("version", 3)
+    _ensure_tracks(project)
     return project, full
 
 
@@ -373,8 +462,10 @@ def tool_create_project(args: dict) -> dict:
         "subtitles": [],
         "pips": [],
         "sfx": [],
+        "tracks": [],
         "createdAt": _now(),
     }
+    _ensure_tracks(project)
     _write_project(project, path)
     return {"ok": True, "project_path": path, "aspect": aspect, "width": width,
             "height": height, "fps": round(fps, 3), "clips": 0, "duration": 0.0,
@@ -447,6 +538,7 @@ def tool_get_project(args: dict) -> dict:
         "hasBgm": bool(bgm.get("path") or bgm.get("name")) and not bool(bgm.get("muted")),
         "audio": {"volume": _num((project.get("audio") or {}).get("volume"), 1),
                   "muted": bool((project.get("audio") or {}).get("muted"))},
+        "tracks": [_track_summary(t) for t in _ensure_tracks(project)],
         "clips": summary,
         "pips": [{"index": i, "id": p.get("id") or "", "name": p.get("name") or "",
                   "kind": p.get("kind") or "image", "path": p.get("path") or "",
@@ -732,10 +824,23 @@ def tool_render_video(args: dict, emit=None, progress_token=None) -> dict:
         if pp and os.path.isfile(pp):
             pip_paths[str(pip.get("mediaId") or "")] = pp
 
+    track_paths: dict[str, str] = {}
+    for t in project.get("tracks") or []:
+        if not isinstance(t, dict) or str(t.get("type")) not in ("video", "audio"):
+            continue
+        for it in t.get("items") or []:
+            if not isinstance(it, dict):
+                continue
+            mid = str(it.get("mediaId") or "")
+            ip = str(it.get("path") or "").strip()
+            if mid and ip and os.path.isfile(ip):
+                track_paths[mid] = ip
+
     started = time.time()
     try:
         result = R.render(paths, project, out, ffmpeg=_ffmpeg(), bgm=bgm_path,
-                          pip_paths=pip_paths, progress_cb=on_progress)
+                          pip_paths=pip_paths, track_paths=track_paths,
+                          progress_cb=on_progress)
     except R.RenderError as exc:
         raise ToolError(str(exc)) from exc
     verify = _probe_media(out)
@@ -759,6 +864,13 @@ def tool_render_video(args: dict, emit=None, progress_token=None) -> dict:
         "pips": result.get("pips"),
         "sfx": result.get("sfx"),
         "bgRemoval": result.get("bgRemoval"),
+        "tracks": len(project.get("tracks") or []),
+        "layers": len([l for t in (project.get("tracks") or []) if isinstance(t, dict)
+                       and t.get("type") == "video" and t.get("legacy") != "clips"
+                       for l in (t.get("items") or []) if isinstance(l, dict)]),
+        "audioItems": len([l for t in (project.get("tracks") or []) if isinstance(t, dict)
+                           and t.get("type") == "audio" and t.get("legacy") not in ("bgm", "sfx")
+                           for l in (t.get("items") or []) if isinstance(l, dict)]),
         "warnings": result.get("warnings") or [],
         "bgm": result.get("bgm"),
         "font": result.get("font"),
@@ -768,6 +880,149 @@ def tool_render_video(args: dict, emit=None, progress_token=None) -> dict:
                      "bytes": verify.get("bytes")},
         "serverElapsed": round(time.time() - started, 2),
     }
+
+
+# ---------------------------------------------------------------------------
+# 툴 17~20 — v3 트랙 관리
+# ---------------------------------------------------------------------------
+
+def _track_summary(t: dict) -> dict:
+    return {
+        "id": t.get("id"), "name": t.get("name"), "type": t.get("type"),
+        "order": t.get("order"), "legacy": t.get("legacy") or None,
+        "muted": bool(t.get("muted")), "solo": bool(t.get("solo")),
+        "hidden": bool(t.get("hidden")), "locked": bool(t.get("locked")),
+        "itemCount": len([i for i in (t.get("items") or []) if isinstance(i, dict)]),
+    }
+
+
+def tool_list_tracks(args: dict) -> dict:
+    project, path = _read_project(_arg(args, "project_path"))
+    tracks = _ensure_tracks(project)
+    return {"ok": True, "project_path": path,
+            "duration": _timeline_total(project),
+            "tracks": [_track_summary(t) for t in tracks]}
+
+
+def tool_add_track(args: dict) -> dict:
+    project, path = _read_project(_arg(args, "project_path"))
+    ttype = str(args.get("type") or "video").strip().lower()
+    if ttype not in TRACK_TYPES:
+        raise ToolError(f"type 은 {', '.join(TRACK_TYPES)} 중 하나여야 합니다 (받은 값: {ttype!r}).")
+    _ensure_tracks(project)
+    max_order = 0
+    for t in project["tracks"]:
+        if t.get("type") == ttype:
+            max_order = max(max_order, int(_num(t.get("order"), 1)))
+    track = {"id": "trk_" + uuid.uuid4().hex[:7], "type": ttype, "name": "", "order": max_order + 1,
+             "muted": False, "solo": False, "hidden": False, "locked": False,
+             "legacy": "", "items": []}
+    project["tracks"].append(track)
+    _ensure_tracks(project)
+    found = next(t for t in project["tracks"] if t["id"] == track["id"])
+    if args.get("name"):
+        found["name"] = str(args["name"])[:40]
+    _write_project(project, path)
+    return {"ok": True, "project_path": path, "track": _track_summary(found)}
+
+
+def tool_set_track(args: dict) -> dict:
+    project, path = _read_project(_arg(args, "project_path"))
+    track = _find_track(project, _arg(args, "track"))
+    changed = {}
+    for key in ("muted", "solo", "hidden", "locked"):
+        if key in args and args[key] is not None:
+            track[key] = bool(args[key])
+            changed[key] = track[key]
+    if args.get("name"):
+        track["name"] = str(args["name"])[:40]
+        changed["name"] = track["name"]
+    if not changed:
+        raise ToolError("바꿀 값이 없습니다 — muted / solo / hidden / locked / name 중 하나를 주세요.")
+    if track.get("solo") and changed.get("solo"):
+        track["muted"] = False
+    _write_project(project, path)
+    return {"ok": True, "project_path": path, "track": _track_summary(track), "changed": changed}
+
+
+def tool_add_track_item(args: dict) -> dict:
+    project, path = _read_project(_arg(args, "project_path"))
+    track = _find_track(project, _arg(args, "track"))
+    ttype = str(track.get("type") or "video")
+    start = max(0.0, _num(args.get("track_start"), 0.0))
+
+    if ttype == "subtitle":
+        text = str(_arg(args, "text") or "").strip()
+        if not text:
+            raise ToolError("자막 트랙에는 text 가 필요합니다.")
+        dur = max(0.2, _num(args.get("duration"), 2.5, 0.2, 600.0))
+        item = {"id": "sub_" + uuid.uuid4().hex[:8], "start": round(start, 3),
+                "end": round(start + dur, 3), "text": text[:240],
+                "position": "bottom", "x": _num(args.get("x"), 0.5, 0.0, 1.0),
+                "y": _num(args.get("y"), 0.82, 0.0, 1.0),
+                "fontSize": int(_num(args.get("font_size"), 64, 16, 200)),
+                "color": "#FFFFFF", "bold": True, "background": "box",
+                "bgColor": "#000000", "bgOpacity": 0.55, "anim": "none"}
+        track.setdefault("items", []).append(item)
+        _write_project(project, path)
+        return {"ok": True, "project_path": path, "track": _track_summary(track),
+                "item": item, "duration": _timeline_total(project)}
+
+    media = _abs(_arg(args, "media_path"))
+    if not os.path.isfile(media):
+        raise ToolError(f"미디어 파일을 찾을 수 없습니다: {media}")
+    meta = _probe_media(media)
+    src_dur = _num(meta.get("duration"), 0.0)
+    ext = os.path.splitext(media)[1].lower()
+    is_image = ext in R.IMAGE_EXT or str(meta.get("kind")) == "image"
+    media_id = "m_" + uuid.uuid4().hex[:8]
+
+    if ttype == "video":
+        speed = _num(args.get("speed"), 1.0, 0.25, 4.0)
+        dur = _num(args.get("duration"), (src_dur or 3.0), 0.2, 600.0)
+        dur = min(dur, src_dur) if (src_dur > 0 and not is_image) else dur
+        item = {
+            "id": "clip_" + uuid.uuid4().hex[:8], "kind": "image" if is_image else "video",
+            "mediaId": media_id, "path": media, "name": os.path.basename(media),
+            "width": int(meta.get("width") or 0), "height": int(meta.get("height") or 0),
+            "sourceDuration": round(src_dur, 3),
+            "start": _num(args.get("source_start"), 0.0, 0.0),
+            "end": round(min(src_dur, _num(args.get("source_start"), 0.0) + dur * speed), 3) if not is_image
+                   else round(dur, 3),
+            "speed": speed, "volume": _num(args.get("volume"), 1.0, 0.0, 1.0), "muted": bool(args.get("muted")),
+            "crop": {"zoom": 1.0, "panX": 0.0, "panY": 0.0},
+            "filter": {"preset": "none", "brightness": 0.0, "contrast": 1.0, "saturation": 1.0},
+            "transition": {"type": "none", "duration": 0.0},
+            "visual": {"effect": "none", "intensity": 1.0},
+            "chroma": dict(R.CHROMA_DEFAULT),
+            "bgRemove": {"enabled": False, "mode": "blur", "color": "#101014", "feather": 0.35, "maskPath": ""},
+            "fadeIn": 0.0, "fadeOut": 0.0, "voice": "none", "denoise": False, "reverse": False,
+            "freezeAt": 0.0, "opacity": _num(args.get("opacity"), 1.0, 0.0, 1.0),
+            "keyframes": [], "speedCurve": None,
+            "tlStart": round(start, 3), "trackId": track["id"],
+            "x": _num(args.get("x"), 0.5, -0.5, 1.5),
+            "y": _num(args.get("y"), 0.5, -0.5, 1.5),
+            "scale": _num(args.get("scale"), 1.0, 0.05, 2.0),
+        }
+    else:  # audio
+        trim_end = _num(args.get("trim_end"), src_dur, 0.05, 36000.0) if src_dur else _num(args.get("duration"), 3.0)
+        dur = _num(args.get("duration"), max(0.05, trim_end - _num(args.get("trim_start"), 0.0)), 0.05, 3600.0)
+        item = {
+            "id": "aitem_" + uuid.uuid4().hex[:8], "kind": "audio", "mediaId": media_id,
+            "path": media, "name": os.path.basename(media),
+            "start": round(start, 3), "duration": round(dur, 3),
+            "trimStart": _num(args.get("trim_start"), 0.0, 0.0),
+            "trimEnd": round(trim_end, 3), "sourceDuration": round(src_dur, 3),
+            "loop": bool(args.get("loop", True)) and dur > max(0.05, trim_end - _num(args.get("trim_start"), 0.0)) + 0.05,
+            "volume": _num(args.get("volume"), 0.8, 0.0, 1.0), "muted": bool(args.get("muted")),
+            "fadeIn": _num(args.get("fade_in"), 0.0, 0.0, 5.0),
+            "fadeOut": _num(args.get("fade_out"), 0.0, 0.0, 5.0),
+            "trackId": track["id"],
+        }
+    track.setdefault("items", []).append(item)
+    _write_project(project, path)
+    return {"ok": True, "project_path": path, "track": _track_summary(track),
+            "item": item, "duration": _timeline_total(project)}
 
 
 # ---------------------------------------------------------------------------
@@ -1439,6 +1694,97 @@ TOOLS: list[dict] = [
         },
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
     },
+    {
+        "name": "list_tracks",
+        "title": "트랙 목록",
+        "description": ("v3 프로젝트의 트랙(V1·V2…, S1·S2…, A1·A2…, SFX)과 각 트랙의 상태"
+                        "(음소거·솔로·숨김·잠금)와 아이템 수를 돌려줍니다."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"project_path": {"type": "string", "description": "project.json 경로"}},
+            "required": ["project_path"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+    },
+    {
+        "name": "add_track",
+        "title": "트랙 추가",
+        "description": ("자유 멀티트랙을 하나 더 만듭니다. video 는 V2·V3…(위에 겹치는 레이어), "
+                        "audio 는 A2·A3…(자유 오디오), subtitle 은 S2·S3… 트랙이 됩니다."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string", "description": "project.json 경로"},
+                "type": {"type": "string", "enum": ["video", "audio", "subtitle"], "default": "video",
+                         "description": "트랙 종류"},
+                "name": {"type": "string", "description": "트랙 이름 (기본은 V2·A2·S2 자동)"},
+            },
+            "required": ["project_path", "type"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    },
+    {
+        "name": "set_track",
+        "title": "트랙 상태 변경",
+        "description": ("트랙의 음소거(muted)·솔로(solo)·숨김(hidden)·잠금(locked)을 켜고 끕니다. "
+                        "solo 가 켜지면 그 오디오 트랙만 들립니다. locked 트랙은 편집기에서 이동·트림이 막힙니다."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string", "description": "project.json 경로"},
+                "track": {"type": "string", "description": "트랙 id 또는 이름 (예: V2, A2, S1)"},
+                "muted": {"type": ["boolean", "null"], "default": None},
+                "solo": {"type": ["boolean", "null"], "default": None},
+                "hidden": {"type": ["boolean", "null"], "default": None},
+                "locked": {"type": ["boolean", "null"], "default": None},
+                "name": {"type": ["string", "null"], "default": None},
+            },
+            "required": ["project_path", "track"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+    },
+    {
+        "name": "add_track_item",
+        "title": "트랙에 클립 추가",
+        "description": ("트랙에 아이템을 놓습니다. video 트랙이면 track_start 초에 레이어 클립(scale·x·y·opacity), "
+                        "audio 트랙이면 track_start 초에 오디오 클립(trim·volume·loop), "
+                        "subtitle 트랙이면 text 자막을 넣습니다. FFmpeg 렌더가 V1 위에 overlay/amix 로 합성합니다."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string", "description": "project.json 경로"},
+                "track": {"type": "string", "description": "트랙 id 또는 이름 (예: V2, A2, S2)"},
+                "media_path": {"type": "string", "description": "영상·사진·오디오 경로 (자막 트랙은 생략)"},
+                "text": {"type": "string", "description": "자막 트랙일 때 자막 내용"},
+                "track_start": {"type": "number", "minimum": 0, "default": 0,
+                                "description": "타임라인에서 시작할 초"},
+                "duration": {"type": "number", "minimum": 0.05, "description": "길이(초)"},
+                "source_start": {"type": "number", "minimum": 0, "default": 0,
+                                 "description": "비디오: 원본에서 시작할 초"},
+                "trim_start": {"type": "number", "minimum": 0, "default": 0,
+                               "description": "오디오: 원본 트림 시작 초"},
+                "trim_end": {"type": ["number", "null"], "default": None,
+                             "description": "오디오: 원본 트림 끝 초"},
+                "volume": {"type": "number", "minimum": 0, "maximum": 1, "description": "볼륨 (0~1)"},
+                "loop": {"type": "boolean", "default": True, "description": "오디오를 길이만큼 반복"},
+                "x": {"type": "number", "minimum": -0.5, "maximum": 1.5, "default": 0.5,
+                      "description": "비디오 레이어 가로 중심"},
+                "y": {"type": "number", "minimum": -0.5, "maximum": 1.5, "default": 0.5,
+                      "description": "비디오 레이어 세로 중심"},
+                "scale": {"type": "number", "minimum": 0.05, "maximum": 2, "default": 1.0,
+                          "description": "비디오 레이어 크기 (1 = 전체 프레임)"},
+                "opacity": {"type": "number", "minimum": 0, "maximum": 1, "default": 1.0},
+                "fade_in": {"type": "number", "minimum": 0, "maximum": 5, "default": 0},
+                "fade_out": {"type": "number", "minimum": 0, "maximum": 5, "default": 0},
+            },
+            "required": ["project_path", "track"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    },
 ]
 
 TOOL_MAP = {
@@ -1458,6 +1804,10 @@ TOOL_MAP = {
     "set_chromakey": tool_set_chromakey,
     "auto_captions": tool_auto_captions,
     "remove_background": tool_remove_background,
+    "list_tracks": tool_list_tracks,
+    "add_track": tool_add_track,
+    "set_track": tool_set_track,
+    "add_track_item": tool_add_track_item,
 }
 
 INSTRUCTIONS = (
@@ -1467,7 +1817,9 @@ INSTRUCTIONS = (
     "set_chromakey / add_pip / add_sfx / add_subtitle / set_subtitle_animation / set_bgm → render_video. "
     "AI 기능: auto_captions(음성 → 자막), remove_background(누끼) — 선택 패키지가 없으면 설치 안내를 돌려준다. "
     "렌더 전에 get_project 로 총 길이와 클립 순서를 확인하면 좋다. "
-    "자막 start/end 는 클립이 아니라 결과 타임라인 시간(초)이다."
+    "자막 start/end 는 클립이 아니라 결과 타임라인 시간(초)이다. "
+    "자유 멀티트랙: list_tracks 로 트랙을 보고, add_track(video/audio/subtitle) → "
+    "add_track_item 으로 V2·A2·S2 에 클립을 놓고, set_track 으로 muted/solo/hidden/locked 를 바꾼다."
 )
 
 
