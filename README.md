@@ -267,17 +267,19 @@ shorts-editor/
 
 ```bash
 cd shorts-editor
-python3 tests/e2e_web.py            # Chromium + FFmpeg 엔진 전체 검증 (161 체크, ~3분)
+python3 tests/e2e_web.py            # Chromium + FFmpeg 엔진 전체 검증 (173 체크, ~4분)
+python3 tests/ios_pwa_check.py --shot   # 아이폰 PWA 전체화면(안전 영역 인셋) 빠른 검증 (13 체크)
 python3 tests/test_mcp.py           # MCP stdio + /mcp + AI 엔드포인트 (99 체크, 실제 MP4/M4A)
 python3 tests/render_check.py       # CLI 렌더 규격 + 1차 확장 + AI 누끼 픽셀 (32 체크)
 python3 tests/test_setup_pipe.py    # curl … | bash 설치 → 모듈 4개 + /health (파이프 실행)
 python3 local/render.py --check     # ffmpeg/폰트/기능 확인
 python3 tests/make_screenshots.py   # screenshots/ 01~13 · 17~25 재생성 (AI 누끼는 인물 사진으로)
+                                    # 26(아이폰 PWA 전체화면)은 tests/ios_pwa_check.py --shot
 python3 tests/make_live_screenshots.py  # 배포 후 라이브 Pages·/app 화면 (14~16)
 python3 local/ai.py --status        # AI 설치 상태(누끼·자막 엔진) 확인
 ```
 
-E2E 가 확인하는 것(161개 체크):
+E2E 가 확인하는 것(173개 체크):
 - 100dvh 한 화면(데스크톱 1440×900 · 모바일 390×844) 가로/세로 넘침 없음
 - 멀티 클립(영상2+사진1) · 필름스트립 · 전환 버튼 · 분할 · 핸들 트림 · 실행취소/다시실행
 - **미디어 임포트 로딩 바**: 파일명·용량·단계(`읽기→썸네일 n/6→파형→저장`)·%·파일 순서 ·
@@ -289,6 +291,8 @@ E2E 가 확인하는 것(161개 체크):
 - **병렬 청크 업로드 → 캐시 히트 시 업로드 0바이트** · 렌더 MP4 해상도/길이/오디오
 - 영상→영상 전환에서 두 클립이 동시에 재생되는지
 - 새로고침 IndexedDB 복원 · PWA · `/app/` 서빙 · `?engine=` · 콘솔 오류 0
+- **iOS PWA 전체화면**: 아이폰 390×844 + safe-area 인셋(상단 59 · 하단 34)에서 상단바가 상태바를
+  비켜나고 화면이 위아래 빈 여백 없이 꽉 참 · 가로 모드 노치 좌우 47px · 인셋 0에서 기본값 복귀
 - **1차 확장**: 효과음 12종 시트·블록 배치/드래그/실제 재생 · 비네트 픽셀 · 크로마키 초록→검정 ·
   PIP 추가·프리뷰 드래그·투명도 · 키프레임 2개 보간 · 자막 팝 곡선 · 속도 커브 3조각/해제 ·
   프리즈 프레임 1.5초 · 역재생 · 오디오 페이드 · 자석 스냅 · Ctrl+휠 줌 · 확장 기능 FFmpeg 렌더

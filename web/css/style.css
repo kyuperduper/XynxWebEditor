@@ -47,7 +47,22 @@
 
 *{box-sizing:border-box}
 [hidden]{display:none !important}
-html,body{height:100%}
+
+/* ── 뷰포트 꽉 채우기 (iOS Safari · 홈 화면 PWA) ─────────────────
+   · html 은 화면 전체 높이를 차지하고, 상태바·홈 인디케이터 뒤까지 배경을 깐다
+     (background:#11141b → 상단바와 같은 톤. 노치 자리에 검은 띠가 끊겨 보이지 않게)
+   · body 는 dvh 로 한 화면을 정확히 차지한다. dvh 를 모르는 옛 Safari 는
+     -webkit-fill-available 로 폴백해 standalone 에서 위아래 빈 공간이 생기지 않게 한다
+   · overscroll-behavior:none — PWA 안에서 화면을 밀어 검은 여백이 드러나지 않게 */
+html{
+  height:100%;
+  background:var(--panel);
+  overscroll-behavior:none;
+  -webkit-text-size-adjust:100%;
+}
+@supports not (height:100dvh){
+  html{height:-webkit-fill-available}
+}
 body{
   margin:0;height:100dvh;max-height:100dvh;overflow:hidden;
   background:
@@ -57,6 +72,11 @@ body{
   display:flex;flex-direction:column;
   -webkit-font-smoothing:antialiased;
   -webkit-tap-highlight-color:transparent;
+  overscroll-behavior:none;
+  overscroll-behavior-y:none;
+}
+@supports not (height:100dvh){
+  body{height:-webkit-fill-available;max-height:none}
 }
 
 .ico{display:block;flex:none;overflow:visible}
@@ -67,10 +87,11 @@ body{
 /* ── 상단 슬림 바 ─────────────────────────────────────────── */
 .topbar{
   flex:none;display:flex;align-items:center;gap:8px;
-  padding:8px 10px;min-height:50px;
+  min-height:50px;
+  /* 상태바(노치) 뒤까지 배경이 깔리고, 내용은 안전 영역 아래에서 시작한다 */
+  padding:max(8px, env(safe-area-inset-top, 0px)) max(10px, env(safe-area-inset-right, 0px)) 8px max(10px, env(safe-area-inset-left, 0px));
   border-bottom:1px solid var(--line);
   background:rgba(17,20,27,.92);backdrop-filter:blur(14px);
-  padding-top:max(8px, env(safe-area-inset-top));
 }
 .brand{display:flex;align-items:center;gap:8px;min-width:0;flex:none}
 .logo{
@@ -195,7 +216,10 @@ select{appearance:none;padding-right:26px;
 .hint b{color:#aab4c6;font-weight:600}
 
 /* ── 본문 / 프리뷰 ────────────────────────────────────────── */
-.app-main{flex:1;min-height:0;display:flex;flex-direction:column;gap:7px;padding:7px 10px max(7px, env(safe-area-inset-bottom))}
+.app-main{
+  flex:1;min-height:0;display:flex;flex-direction:column;gap:7px;
+  padding:7px max(10px, env(safe-area-inset-right, 0px)) max(7px, env(safe-area-inset-bottom, 0px)) max(10px, env(safe-area-inset-left, 0px));
+}
 .stage{flex:1;min-height:0;display:flex;flex-direction:column;gap:6px;min-width:0}
 .preview-wrap{
   position:relative;flex:1;min-height:0;min-width:0;display:flex;align-items:center;justify-content:center;overflow:hidden;
@@ -495,7 +519,7 @@ select{appearance:none;padding-right:26px;
   border:1px solid var(--line);border-radius:16px 16px 0 0;
   box-shadow:0 -12px 40px rgba(0,0,0,.6);
   animation:sheetUp .18s ease;
-  padding-bottom:env(safe-area-inset-bottom);
+  padding-bottom:max(0px, env(safe-area-inset-bottom, 0px));
 }
 @keyframes sheetUp{from{transform:translateY(12px);opacity:.7}to{transform:none;opacity:1}}
 .sheet-grip{width:32px;height:3px;border-radius:2px;background:#2b3242;margin:6px auto 0;flex:none}
@@ -595,7 +619,7 @@ select{appearance:none;padding-right:26px;
 .progress.big{height:8px;margin:14px 0 8px}
 .progress .bar{height:100%;width:0%;border-radius:999px;background:linear-gradient(90deg,#3d79e8,#6fa8ff);transition:width .2s}
 
-.toast-wrap{position:fixed;left:50%;top:calc(58px + env(safe-area-inset-top));transform:translateX(-50%);display:flex;flex-direction:column;gap:7px;z-index:99;pointer-events:none;width:max-content;max-width:92vw}
+.toast-wrap{position:fixed;left:50%;top:calc(58px + env(safe-area-inset-top, 0px));transform:translateX(-50%);display:flex;flex-direction:column;gap:7px;z-index:99;pointer-events:none;width:max-content;max-width:92vw}
 .toast{
   background:rgba(24,28,38,.96);border:1px solid var(--line-strong);border-radius:8px;
   padding:8px 13px;font-size:12px;color:#dde3ee;box-shadow:0 10px 28px rgba(0,0,0,.55);
@@ -607,7 +631,7 @@ select{appearance:none;padding-right:26px;
 
 /* ── 미디어 임포트 진행 바 ───────────────────────────────── */
 .import-bar{
-  position:fixed;left:50%;bottom:calc(76px + env(safe-area-inset-bottom));transform:translateX(-50%);
+  position:fixed;left:50%;bottom:calc(76px + env(safe-area-inset-bottom, 0px));transform:translateX(-50%);
   z-index:98;display:flex;align-items:flex-start;gap:9px;
   width:min(92vw,406px);padding:10px 12px 10px 10px;
   background:rgba(17,20,27,.97);
@@ -660,7 +684,8 @@ select{appearance:none;padding-right:26px;
 .ib-count{margin-left:auto;font-size:9.5px;color:var(--muted-2);font-variant-numeric:tabular-nums;white-space:nowrap;flex:none;letter-spacing:.02em}
 
 /* ── 전체화면 미리보기 ────────────────────────────────────── */
-.stage.fullscreen{position:fixed;inset:0;z-index:90;background:#000;padding:8px;gap:4px}
+.stage.fullscreen{position:fixed;inset:0;z-index:90;background:#000;gap:4px;
+  padding:max(8px, env(safe-area-inset-top, 0px)) max(8px, env(safe-area-inset-right, 0px)) max(8px, env(safe-area-inset-bottom, 0px)) max(8px, env(safe-area-inset-left, 0px))}
 .stage.fullscreen .preview-wrap{border-radius:0;border:none;box-shadow:none;background:#000}
 .stage.fullscreen .transport{padding:0 8px}
 .stage.fullscreen #btnFullscreen{color:#fff}
@@ -677,11 +702,12 @@ select{appearance:none;padding-right:26px;
   .context-bar{height:56px;padding:3px;gap:1px}
   .ctx-btn{gap:3px}
   .ctx-btn span{font-size:10px;letter-spacing:-.4px}
-  .topbar{gap:6px;padding:7px 8px}
-  .app-main{padding:6px 6px max(6px, env(safe-area-inset-bottom))}
+  /* padding 단축 속성으로 safe-area-inset-top 을 덮어쓰지 않는다 — 상태바 아래로 내용이 숨는다 */
+  .topbar{gap:6px;padding:max(7px, env(safe-area-inset-top, 0px)) max(8px, env(safe-area-inset-right, 0px)) 7px max(8px, env(safe-area-inset-left, 0px))}
+  .app-main{padding:6px max(6px, env(safe-area-inset-right, 0px)) max(6px, env(safe-area-inset-bottom, 0px)) max(6px, env(safe-area-inset-left, 0px))}
 }
 @media (max-width:520px){
-  .import-bar{bottom:calc(70px + env(safe-area-inset-bottom));width:min(94vw,360px);padding:9px 10px 9px 9px;gap:8px}
+  .import-bar{bottom:calc(70px + env(safe-area-inset-bottom, 0px));width:min(94vw,360px);padding:9px 10px 9px 9px;gap:8px}
   .ib-name{font-size:11.5px}
 }
 @media (prefers-reduced-motion:reduce){
@@ -716,7 +742,7 @@ select{appearance:none;padding-right:26px;
   .context-bar{height:48px}
   .ctx-btn i{height:18px}
   .transport{height:32px}
-  .topbar{min-height:44px;padding-top:5px;padding-bottom:5px}
+  .topbar{min-height:44px;padding-top:max(5px, env(safe-area-inset-top, 0px));padding-bottom:5px}
   .brand .logo{width:26px;height:26px}
   .dock-head{height:22px}
 }

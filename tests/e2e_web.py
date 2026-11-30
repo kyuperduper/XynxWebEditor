@@ -24,7 +24,9 @@
  16.  2차 AI 확장 — 클립/PIP 누끼 토글·배경 모드·브라우저 세그멘테이션 ·
       AI 자동 자막(언어 선택) · 엔진 미연결 안내 · 누끼 포함 FFmpeg 렌더
  17.  브라우저 내보내기(MediaRecorder)
- 18.  콘솔 오류 0
+ 18.  iOS PWA 전체화면 — 아이폰(390×844) + safe-area 인셋(상단 59 · 하단 34 · 가로 47)
+      시뮬레이션에서 상단바가 상태바를 비켜나는지, 화면이 위아래 빈 여백 없이 꽉 차는지
+19.  콘솔 오류 0
 
 사용:
   python3 tests/e2e_web.py [--skip-browser-export] [--keep]
@@ -281,6 +283,7 @@ def main() -> int:
     print(f"  청크 업로드: {health.get('features', {}).get('chunkedUpload')} · 폰트 {health.get('font', {}).get('family')}")
 
     errors: list[str] = []
+    mobile_errors: list[str] = []
     try:
         with sync_playwright() as pw:
             browser = pw.chromium.launch(args=["--autoplay-policy=no-user-gesture-required"])
@@ -1261,8 +1264,116 @@ def main() -> int:
                     check("브라우저 내보내기 파일", False, str(exc)[:160])
                 page.evaluate("SE.ui.closeSheet()")
 
+            # ---------------------------------------------------------- 18
+            print("\n[18] iOS PWA 전체화면 — safe-area 인셋 상단 59 · 하단 34")
+            mctx = browser.new_context(viewport={"width": 390, "height": 844},
+                                       device_scale_factor=3, is_mobile=True, has_touch=True)
+            mpage = mctx.new_page()
+            mpage.on("console", lambda m: mobile_errors.append(m.text) if m.type == "error" else None)
+            mpage.on("pageerror", lambda e: mobile_errors.append("pageerror: " + str(e)))
+            mcdp = mctx.new_cdp_session(mpage)
+
+            def ios_insets(top=0, bottom=0, left=0, right=0):
+                """아이폰 노치·홈 인디케이터의 env(safe-area-inset-*) 값을 재현한다."""
+                mcdp.send("Emulation.setSafeAreaInsetsOverride",
+                          {"insets": {"top": top, "bottom": bottom, "left": left, "right": right}})
+
+            ios_insets(top=59, bottom=34)
+            mpage.goto(base, wait_until="load")
+            wait_ready(mpage)
+            mpage.wait_for_timeout(600)
+            ios = mpage.evaluate("""() => {
+              const r = (sel) => { const el = document.querySelector(sel); return el ? el.getBoundingClientRect().toJSON() : null; };
+              const tb = document.querySelector('.topbar');
+              const cs = getComputedStyle(tb);
+              const main = getComputedStyle(document.querySelector('.app-main'));
+              return {
+                vw: innerWidth, vh: innerHeight,
+                bodyH: document.body.getBoundingClientRect().height,
+                bodyTop: document.body.getBoundingClientRect().top,
+                scrollH: document.documentElement.scrollHeight,
+                scrollW: document.documentElement.scrollWidth,
+                topbar: r('.topbar'), padTop: cs.paddingTop, padLeft: cs.paddingLeft, padRight: cs.paddingRight,
+                logo: r('.brand .logo'), appMain: r('.app-main'), stage: r('#stage'), dock: r('#dock'),
+                ctxBar: r('#contextBar'), mainPadBottom: main.paddingBottom,
+                htmlBg: getComputedStyle(document.documentElement).backgroundColor,
+                atStatus: (document.elementFromPoint(innerWidth / 2, 20) || {}).className || '',
+              };
+            }""")
+            check("iOS 세로: 상단바가 상태바(59px)를 비켜남", ios["padTop"] == "59px", ios["padTop"])
+            check("iOS 세로: 상단바 내용이 상태바 아래에서 시작",
+                  ios["logo"]["top"] >= 59, f"logo.y={ios['logo']['top']:.1f}")
+            check("iOS 세로: 상단바가 화면 맨 위 0px부터",
+                  ios["topbar"]["top"] == 0, str(ios["topbar"]["top"]))
+            check("iOS 세로: 상태바 뒤까지 상단바 배경", "topbar" in ios["atStatus"], ios["atStatus"])
+            check("iOS 세로: 본문이 화면 전체 높이(빈 여백 없음)",
+                  abs(ios["bodyH"] - ios["vh"]) <= 1 and ios["bodyTop"] == 0,
+                  f"body={ios['bodyH']:.1f} / vh={ios['vh']}")
+            check("iOS 세로: 넘침 없음",
+                  ios["scrollH"] <= ios["vh"] + 1 and ios["scrollW"] <= ios["vw"] + 1,
+                  f"{ios['scrollW']}x{ios['scrollH']} / {ios['vw']}x{ios['vh']}")
+            check("iOS 세로: 하단까지 꽉 참", abs(ios["appMain"]["bottom"] - ios["vh"]) <= 1,
+                  f"app-main.bottom={ios['appMain']['bottom']:.1f}")
+            check("iOS 세로: 툴바가 홈 인디케이터(34px) 위",
+                  ios["ctxBar"]["bottom"] <= ios["vh"] - 34 + 1 and ios["mainPadBottom"] == "34px",
+                  f"ctx.bottom={ios['ctxBar']['bottom']:.1f} · pad={ios['mainPadBottom']}")
+            check("iOS 세로: 노치 자리 배경이 상단바 톤(검정 띠 없음)",
+                  ios["htmlBg"] == "rgb(17, 20, 27)", ios["htmlBg"])
+            shot(mpage, "20-iOS-PWA-전체화면.png")
+
+            # 가로 모드(노치 좌우 47px)
+            ios_insets(top=0, bottom=21, left=47, right=47)
+            mpage.set_viewport_size({"width": 844, "height": 390})
+            mpage.wait_for_timeout(500)
+            iosl = mpage.evaluate("""() => {
+              const r = (sel) => { const el = document.querySelector(sel); return el ? el.getBoundingClientRect().toJSON() : null; };
+              const cs = getComputedStyle(document.querySelector('.topbar'));
+              return {padLeft: cs.paddingLeft, padRight: cs.paddingRight, logo: r('.brand .logo'),
+                      ctxBar: r('#contextBar'), bodyH: document.body.getBoundingClientRect().height, vh: innerHeight};
+            }""")
+            check("iOS 가로: 상단바·툴바가 노치(좌우 47px)를 비켜남",
+                  iosl["padLeft"] == "47px" and iosl["padRight"] == "47px"
+                  and iosl["logo"]["left"] >= 47 and iosl["ctxBar"]["left"] >= 47,
+                  f"pad={iosl['padLeft']}/{iosl['padRight']} logo.x={iosl['logo']['left']:.1f} ctx.x={iosl['ctxBar']['left']:.1f}")
+            check("iOS 가로: 본문 높이 꽉 참", abs(iosl["bodyH"] - iosl["vh"]) <= 1,
+                  f"body={iosl['bodyH']:.1f} / vh={iosl['vh']}")
+
+            # 인셋 없는 일반 브라우저로 돌아와도 레이아웃이 그대로인지
+            ios_insets()
+            mpage.set_viewport_size({"width": 390, "height": 844})
+            mpage.wait_for_timeout(400)
+            plain = mpage.evaluate("""() => {
+              const cs = getComputedStyle(document.querySelector('.topbar'));
+              return {padTop: cs.paddingTop, bodyH: document.body.getBoundingClientRect().height,
+                      vh: innerHeight, topbarH: document.querySelector('.topbar').getBoundingClientRect().height};
+            }""")
+            check("인셋 0: 상단바 기본 여백 복귀",
+                  plain["padTop"] == "7px" and abs(plain["bodyH"] - plain["vh"]) <= 1,
+                  f"pad={plain['padTop']} body={plain['bodyH']:.1f}/{plain['vh']}")
+
+            # 문서용 스크린샷: 실제 편집 상태(클립+자막)를 안전 영역과 함께
+            ios_insets(top=59, bottom=34)
+            mpage.set_input_files("#fileMedia", [CLIP_P])
+            mpage.wait_for_function("window.__shorts.project.clips.length === 1", timeout=30000)
+            mpage.wait_for_timeout(1200)
+            mpage.evaluate("window.__shorts.player.seek(0.6)")
+            mpage.evaluate("SE.ui.addSubtitleAtPlayhead()")
+            mpage.wait_for_timeout(500)
+            mpage.evaluate("SE.ui.closeSheet()")
+            mpage.evaluate("() => { const w = document.getElementById('toastWrap'); if (w) w.innerHTML = ''; }")
+            mpage.wait_for_timeout(300)
+            os.makedirs(os.path.join(ROOT, "screenshots"), exist_ok=True)
+            mpage.screenshot(path=os.path.join(ROOT, "screenshots", "26-ios-pwa-fullscreen.png"))
+            check("iOS PWA 콘솔 오류 0",
+                  not [e for e in mobile_errors if "ERR_CONNECTION_REFUSED" not in e and "favicon" not in e.lower()],
+                  "; ".join(mobile_errors[:3]))
+            print("  ·", "screenshots/26-ios-pwa-fullscreen.png")
+            mctx.close()
+            page.set_viewport_size({"width": 1440, "height": 900})
+            page.wait_for_timeout(300)
+
             # ---------------------------------------------------------- errors
-            print("\n[18] 콘솔 오류")
+            print("\n[19] 콘솔 오류")
             real = [e for e in errors if "ERR_CONNECTION_REFUSED" not in e and "favicon" not in e.lower()]
             check("콘솔 오류 0", not real, "; ".join(real[:3]))
 
