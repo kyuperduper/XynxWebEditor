@@ -77,14 +77,27 @@ def ffmpeg_bin() -> str:
 
 
 def frame_px(video: str, t: float, x: int, y: int, tag: str) -> tuple:
-    """영상의 t초 프레임에서 (x,y) 픽셀 RGB (PIL 필요)."""
+    """영상의 t초 프레임에서 (x,y) 픽셀 RGB (PIL 없으면 ffmpeg rawvideo 폴백)."""
     out = os.path.join(tempfile.gettempdir(), f"xynx-px-{tag}.png")
     subprocess.run([ffmpeg_bin(), "-hide_banner", "-y", "-ss", f"{t:.3f}", "-i", video,
                     "-frames:v", "1", out], capture_output=True)
-    from PIL import Image
-    im = Image.open(out).convert("RGB")
-    w, h = im.size
-    return im.getpixel((max(0, min(w - 1, x)), max(0, min(h - 1, y))))
+    try:
+        from PIL import Image
+        im = Image.open(out).convert("RGB")
+        w, h = im.size
+        return im.getpixel((max(0, min(w - 1, x)), max(0, min(h - 1, y))))
+    except ImportError:
+        pr = probe(out)
+        w = max(1, pr["width"])
+        h = max(1, pr["height"])
+        cx = max(0, min(w - 1, int(x)))
+        cy = max(0, min(h - 1, int(y)))
+        raw = subprocess.run(
+            [ffmpeg_bin(), "-hide_banner", "-i", out, "-vf", f"crop=1:1:{cx}:{cy}",
+             "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+            capture_output=True
+        ).stdout
+        return (raw[0], raw[1], raw[2]) if len(raw) >= 3 else (0, 0, 0)
 
 
 def probe(path: str) -> dict:

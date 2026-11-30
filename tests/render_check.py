@@ -107,12 +107,39 @@ def frame_at(path, t, dest):
 
 
 def px(path, x, y):
-    from PIL import Image
-    im = Image.open(path).convert("RGB")
-    w, h = im.size
-    x = max(0, min(w - 1, int(x)))
-    y = max(0, min(h - 1, int(y)))
-    return im.getpixel((x, y))
+    try:
+        from PIL import Image
+        im = Image.open(path).convert("RGB")
+        w, h = im.size
+        x = max(0, min(w - 1, int(x)))
+        y = max(0, min(h - 1, int(y)))
+        return im.getpixel((x, y))
+    except ImportError:
+        pr = probe(path)
+        w = max(1, pr["width"])
+        h = max(1, pr["height"])
+        cx = max(0, min(w - 1, int(x)))
+        cy = max(0, min(h - 1, int(y)))
+        raw = subprocess.run(
+            [ffmpeg_bin(), "-hide_banner", "-i", path, "-vf", f"crop=1:1:{cx}:{cy}",
+             "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+            capture_output=True
+        ).stdout
+        return (raw[0], raw[1], raw[2]) if len(raw) >= 3 else (0, 0, 0)
+
+
+def gray_bytes(path, crop_box=None, size=None):
+    vf = []
+    if crop_box:
+        x0, y0, x1, y1 = crop_box
+        vf.append(f"crop={x1 - x0}:{y1 - y0}:{x0}:{y0}")
+    if size:
+        vf.append(f"scale={size[0]}:{size[1]}")
+    cmd = [ffmpeg_bin(), "-hide_banner", "-i", path]
+    if vf:
+        cmd += ["-vf", ",".join(vf)]
+    cmd += ["-f", "rawvideo", "-pix_fmt", "gray", "-"]
+    return subprocess.run(cmd, capture_output=True).stdout
 
 
 def main() -> int:
@@ -279,11 +306,9 @@ def main() -> int:
     fa = frame_at(out2, 0.35, os.path.join(OUT_DIR, "ext-kf-a.png"))
     fb = frame_at(out2, 1.6, os.path.join(OUT_DIR, "ext-kf-b.png"))
     if fa and fb:
-        from PIL import Image, ImageChops
-        a = Image.open(fa).convert("L").resize((64, 64))
-        b = Image.open(fb).convert("L").resize((64, 64))
-        diff = ImageChops.difference(a, b)
-        mean = sum(diff.getdata()) / (64 * 64)
+        ba = gray_bytes(fa, size=(64, 64))
+        bb = gray_bytes(fb, size=(64, 64))
+        mean = sum(abs(x - y) for x, y in zip(ba, bb)) / max(1, len(ba))
         check("키프레임: 줌·팬이 시간에 따라 변한다", mean > 6, f"mean diff {mean:.1f}")
     else:
         check("키프레임 프레임 추출", False)
@@ -308,10 +333,9 @@ def main() -> int:
     s1 = frame_at(out2, 2.24, os.path.join(OUT_DIR, "ext-sub-a.png"))
     s2 = frame_at(out2, 2.9, os.path.join(OUT_DIR, "ext-sub-b.png"))
     if s1 and s2:
-        from PIL import Image, ImageChops
-        a = Image.open(s1).convert("L").crop((0, 250, 1080, 600)).resize((96, 32))
-        b = Image.open(s2).convert("L").crop((0, 250, 1080, 600)).resize((96, 32))
-        mean = sum(ImageChops.difference(a, b).getdata()) / (96 * 32)
+        ba = gray_bytes(s1, crop_box=(0, 250, 1080, 600), size=(96, 32))
+        bb = gray_bytes(s2, crop_box=(0, 250, 1080, 600), size=(96, 32))
+        mean = sum(abs(x - y) for x, y in zip(ba, bb)) / max(1, len(ba))
         check("자막 애니메이션(팝): 시간에 따라 변한다", mean > 1.5, f"mean diff {mean:.2f}")
     else:
         check("자막 애니메이션 프레임 추출", False)
@@ -341,11 +365,11 @@ def main() -> int:
         if proc.returncode != 0:
             check("역재생 렌더", False, proc.stderr[-400:])
             break
-        from PIL import Image, ImageStat
         vals = []
         for tag, t in (("a", 0.05), ("b", 1.9)):
             fr = frame_at(out3, t, os.path.join(OUT_DIR, f"rev-{int(rev)}-{tag}.png"))
-            vals.append(ImageStat.Stat(Image.open(fr).convert("L")).mean[0] if fr else 0.0)
+            gb = gray_bytes(fr) if fr else b""
+            vals.append((sum(gb) / len(gb)) if gb else 0.0)
         lums[rev] = vals
     if len(lums) == 2:
         f0, f1 = lums[False]
@@ -391,9 +415,11 @@ def main() -> int:
         }
 
     def patch_std(path, box):
-        from PIL import Image, ImageStat
-        im = Image.open(path).convert("L").crop(box)
-        return ImageStat.Stat(im).stddev[0]
+        gb = gray_bytes(path, crop_box=box)
+        if not gb:
+            return 0.0
+        mean = sum(gb) / len(gb)
+        return (sum((v - mean) ** 2 for v in gb) / len(gb)) ** 0.5
 
     bg_results = {}
     baseline_png = None
@@ -417,8 +443,8 @@ def main() -> int:
         if not fr:
             check(f"누끼({mode}) 프레임 추출", False)
             continue
-        from PIL import Image as _Img
-        fw, fh = _Img.open(fr).size
+        fpr = probe(fr)
+        fw, fh = fpr["width"] or 540, fpr["height"] or 960
         corner = px(fr, int(fw * 0.02), int(fh * 0.12))
         center = px(fr, int(fw * 0.5), int(fh * 0.55))
         if mode == "original":
@@ -441,6 +467,9 @@ def main() -> int:
         bg_results[mode] = res3
 
     # 마스크 없이 켜면: 원본 배경으로 렌더 + 경고
+    sidecar_matte = os.path.splitext(CLIP_P)[0] + ".matte.mp4"
+    if os.path.isfile(sidecar_matte):
+        os.remove(sidecar_matte)
     proj = bg_project("solid", with_mask=False)
     pj4 = os.path.join(OUT_DIR, "render-nukgi-nomask.json")
     with open(pj4, "w", encoding="utf-8") as fh:

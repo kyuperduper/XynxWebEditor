@@ -108,9 +108,7 @@
   }
 
   /* ---------- 엔진 확인 ---------- */
-  async function checkEngine(timeoutMs, base) {
-    if (typeof timeoutMs === 'object' && timeoutMs) timeoutMs = timeoutMs.timeoutMs;
-    const target = normalizeEngineUrl(base === undefined ? engineBase() : base);
+  async function probeHealth(target, timeoutMs) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs || 1800);
     try {
@@ -123,6 +121,40 @@
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  async function checkEngine(timeoutMs, base) {
+    if (typeof timeoutMs === 'object' && timeoutMs) timeoutMs = timeoutMs.timeoutMs;
+    const explicit = base !== undefined;
+    const saved = (() => {
+      try { return global.localStorage.getItem(ENGINE_KEY); } catch (e) { return ''; }
+    })();
+    const origin = global.location && global.location.origin;
+    const sameOriginUrl = (origin && /^https?:\/\//i.test(origin)) ? normalizeEngineUrl(origin) : '';
+
+    /* 사용자가 엔진 주소를 따로 지정하지 않았고 HTTPS 페이지에서 열렸다면,
+       혼합 콘텐츠/로컬 네트워크 차단을 피하기 위해 같은 오리진 동봉 엔진을 먼저 확인한다. */
+    if (!explicit && !saved && sameOriginUrl && /^https:/i.test(global.location.protocol)) {
+      const sameOrigin = await probeHealth(sameOriginUrl, timeoutMs);
+      if (sameOrigin.ok) {
+        setEngineBase(sameOrigin.url);
+        return sameOrigin;
+      }
+    }
+
+    const target = normalizeEngineUrl(explicit ? base : (saved || LOCAL_BASE));
+    const primary = await probeHealth(target, timeoutMs);
+    if (primary.ok || explicit || saved) return primary;
+
+    /* 기본값(127.0.0.1:4789) 연결 실패 시 같은 오리진에 동봉된 엔진이 있는지 확인 */
+    if (sameOriginUrl && sameOriginUrl !== target) {
+      const sameOrigin = await probeHealth(sameOriginUrl, timeoutMs);
+      if (sameOrigin.ok) {
+        setEngineBase(sameOrigin.url);
+        return sameOrigin;
+      }
+    }
+    return primary;
   }
 
   /* ---------- 업로드 키 ---------- */
@@ -349,7 +381,7 @@
     }
     if (ctype.includes('video/')) {
       onProgress && onProgress(1);
-      return { blob: await res.blob(), filename: `${baseName(project)}_${aspectTag(project)}.mp4`, warnings: aiWarnings };
+      return { blob: await res.blob(), filename: `${baseName(project)}_${aspectTag(project)}.mp4`, warnings: [] };
     }
     const first = await res.json();
     const jobId = first.job;

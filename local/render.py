@@ -70,7 +70,10 @@ FFMPEG_CANDIDATES = [
     "C:\\ffmpeg\\bin\\ffmpeg.exe",
 ]
 
+BUNDLED_FONTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
+
 FONT_CANDIDATES = [
+    ("Pretendard", BUNDLED_FONTS_DIR),
     ("Apple SD Gothic Neo", "/System/Library/Fonts"),
     ("Malgun Gothic", "C:\\Windows\\Fonts"),
     ("Noto Sans CJK KR", "/usr/share/fonts"),
@@ -79,6 +82,10 @@ FONT_CANDIDATES = [
 ]
 
 FONT_FILE_CANDIDATES = [
+    os.path.join(BUNDLED_FONTS_DIR, "Pretendard-Regular.otf"),
+    os.path.join(BUNDLED_FONTS_DIR, "Pretendard-Regular.ttf"),
+    os.path.join(BUNDLED_FONTS_DIR, "NanumGothic-Regular.ttf"),
+    os.path.join(BUNDLED_FONTS_DIR, "NotoSansKR-Regular.ttf"),
     "/System/Library/Fonts/AppleSDGothicNeo.ttc",
     "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
     "C:/Windows/Fonts/malgun.ttf",
@@ -88,7 +95,7 @@ FONT_FILE_CANDIDATES = [
     "/usr/share/fonts/pickle-hwp/NotoSansCJKkr-Regular.otf",
     "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
 ]
-FONT_FILE_PATTERNS = ("NotoSansCJK", "NotoSansKR", "NanumGothic", "malgun.ttf",
+FONT_FILE_PATTERNS = ("Pretendard", "NotoSansCJK", "NotoSansKR", "NanumGothic", "malgun.ttf",
                       "AppleSDGothic", "AppleGothic", "NotoSansCJKkr")
 
 AUDIO_FORMATS = ("m4a", "mp3", "wav")
@@ -137,6 +144,24 @@ def ffmpeg_version(ffmpeg: str) -> str:
         return out.splitlines()[0].strip() if out else "unknown"
     except Exception:
         return "unknown"
+
+
+_FPS_SYNC_CACHE: dict[str, tuple[str, str]] = {}
+
+
+def _fps_sync_args(ffmpeg: str) -> tuple[str, str]:
+    """FFmpeg 5.1+ 는 -fps_mode cfr, 4.x 이하 구버전은 -vsync cfr 를 사용한다."""
+    cached = _FPS_SYNC_CACHE.get(ffmpeg)
+    if cached:
+        return cached
+    ver = ffmpeg_version(ffmpeg)
+    m = re.search(r"ffmpeg version\s+n?(\d+)\.(\d+)", ver)
+    if m and (int(m.group(1)), int(m.group(2))) < (5, 1):
+        res = ("-vsync", "cfr")
+    else:
+        res = ("-fps_mode", "cfr")
+    _FPS_SYNC_CACHE[ffmpeg] = res
+    return res
 
 
 def _parse_hms(value: str) -> float:
@@ -526,8 +551,10 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
             if not isinstance(raw, dict):
                 continue
             meta = metas[i] if i < len(metas) else {}
-            kind = "image" if str(raw.get("kind") or meta.get("kind")) == "image" else "video"
-            if str(raw.get("kind")) == "freeze":
+            clip_path = paths[i] if i < len(paths) else meta.get("path", "")
+            is_image_file = os.path.splitext(clip_path)[1].lower() in IMAGE_EXT
+            kind = "image" if (str(raw.get("kind") or meta.get("kind")) == "image" or is_image_file) else "video"
+            if str(raw.get("kind")) == "freeze" and not is_image_file:
                 kind = "freeze"
             src_dur = _num(meta.get("duration"), _num(raw.get("sourceDuration"), 0.0), 0.0)
             start = _num(raw.get("start"), 0.0, 0.0)
@@ -541,7 +568,6 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
             if end - start < 0.05:
                 continue
             crop = raw.get("crop") or {}
-            clip_path = paths[i] if i < len(paths) else meta.get("path", "")
             clips.append({
                 "index": len(clips), "kind": kind,
                 "path": clip_path,
@@ -777,6 +803,15 @@ def find_font_file(explicit: str | None = None) -> str | None:
     for cand in FONT_FILE_CANDIDATES:
         if os.path.isfile(cand):
             return cand
+    if os.path.isdir(BUNDLED_FONTS_DIR):
+        bundled = sorted(
+            f for f in os.listdir(BUNDLED_FONTS_DIR)
+            if f.lower().endswith((".ttf", ".otf", ".ttc"))
+            and os.path.isfile(os.path.join(BUNDLED_FONTS_DIR, f))
+        )
+        if bundled:
+            regular = next((f for f in bundled if "regular" in f.lower()), bundled[0])
+            return os.path.join(BUNDLED_FONTS_DIR, regular)
     roots = ["/usr/share/fonts", "/usr/local/share/fonts", os.path.expanduser("~/.fonts"),
              os.path.expanduser("~/Library/Fonts"), "/Library/Fonts", "C:/Windows/Fonts",
              "/System/Library/Fonts"]
@@ -1527,6 +1562,7 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
         parts.append(f"{pairs}amix=inputs={len(mix_inputs)}:duration=first:dropout_transition=0:normalize=0[amixed]")
         parts.append("[amixed]alimiter=limit=0.98,aresample=48000[aout]")
 
+    fps_sync = _fps_sync_args(ffmpeg)
     cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", *inputs,
            "-filter_complex", ";".join(parts),
            "-map", "[vout]", "-map", "[aout]",
@@ -1534,7 +1570,7 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
            "-crf", str(project["output"]["crf"]),
            "-profile:v", "high", "-level", "4.1",
            "-pix_fmt", "yuv420p", "-g", str(int(fps) * 2),
-           "-r", f"{fps:g}", "-fps_mode", "cfr",
+           "-r", f"{fps:g}", *fps_sync,
            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
            "-t", f"{total:.3f}",
            "-movflags", "+faststart",
@@ -1557,16 +1593,30 @@ def parse_progress(line: str, total: float) -> float | None:
 
 def _prepare_fonts(workdir: str, font_family: str | None, font_dir: str | None,
                    font_file: str | None) -> tuple[str, str | None]:
+    def _link_one(src: str, dst_dir: str) -> None:
+        target = os.path.join(dst_dir, os.path.basename(src))
+        if not os.path.exists(target):
+            try:
+                os.link(src, target)
+            except OSError:
+                shutil.copy2(src, target)
+
     def _place(path: str) -> tuple[str, str | None]:
         family = _font_family_from_file(path) or os.path.splitext(os.path.basename(path))[0]
         sub = os.path.join(workdir, "fonts")
         os.makedirs(sub, exist_ok=True)
-        target = os.path.join(sub, os.path.basename(path))
-        if not os.path.exists(target):
-            try:
-                os.link(path, target)
-            except OSError:
-                shutil.copy2(path, target)
+        _link_one(path, sub)
+        # 동봉 폰트 폴더에서 불러올 때는 Bold 등 같은 패밀리의 웨이트 파일도 함께 연결한다.
+        src_dir = os.path.abspath(os.path.dirname(path))
+        if src_dir == os.path.abspath(BUNDLED_FONTS_DIR):
+            for name in sorted(os.listdir(src_dir)):
+                if not name.lower().endswith((".ttf", ".otf", ".ttc")):
+                    continue
+                sib = os.path.join(src_dir, name)
+                if os.path.abspath(sib) == os.path.abspath(path) or not os.path.isfile(sib):
+                    continue
+                if _font_family_from_file(sib) == family:
+                    _link_one(sib, sub)
         return family, "fonts"
 
     if font_file and os.path.isfile(font_file):

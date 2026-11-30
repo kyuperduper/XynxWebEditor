@@ -2216,11 +2216,11 @@
 
   async function refreshEngine(showToast) {
     const badge = $('engineBadge');
-    const base = X.engineBase();
     if (!badge) return { ok: false };
     badge.className = 'engine-badge';
     $('engineText').textContent = '엔진 확인 중…';
-    const res = await X.checkEngine(undefined, base);
+    const res = await X.checkEngine();
+    const base = (res && res.url) || X.engineBase();
     app.engine = res;
     if (res.ok) {
       badge.className = 'engine-badge ok';
