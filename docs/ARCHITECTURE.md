@@ -256,6 +256,7 @@ cy    = even((dh−H)/2 − panY·(dh−H)/2)
 | `POST /auto-captions` | AI 자동 자막 (`mediaId\|path`/multipart + `language`) → `segments`·`srt` |
 | `POST /remove-bg` | AI 누끼 — 이미지 PNG / 영상 마스크 MP4(`maskPath`) |
 | `POST /mcp` | MCP JSON-RPC (툴 16종) |
+| `GET /js/engine-config.js` (`/app/js/…` 도 같음) | `window.XYNX_EMBEDDED_ENGINE = true` — 편집기가 같은 오리진 `/health` 를 확인해도 된다는 표시(정적 파일은 `false` 라 정적 호스팅에서 404 콘솔 오류가 없다) |
 
 - `ThreadingHTTPServer` + 렌더 세마포어(2). 작업은 1시간 뒤 파일까지 정리.
 - multipart 는 디스크로 스풀한 뒤 boundary 를 스캔(메모리에 영상 전체를 올리지 않음).

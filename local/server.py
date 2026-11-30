@@ -553,6 +553,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json({"ok": True, "stats": self._upload_stats()})
         if parsed.path == "/app":
             return self._redirect("/app/")
+        if parsed.path in ("/js/engine-config.js", "/app/js/engine-config.js", "/web/js/engine-config.js"):
+            return self._send_engine_config()
         if parsed.path.startswith("/app/"):
             return self._serve_app(parsed.path)
         if parsed.path == "/mcp":
@@ -723,6 +725,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self._cors()
         self.end_headers()
+
+    def _send_engine_config(self) -> None:
+        """같은 오리진에 엔진이 동봉돼 있음을 웹 앱에 알린다(정적 호스팅은 false).
+        이 표시가 없으면 편집기는 같은 오리진 /health 를 확인하지 않는다(404 콘솔 오류 방지)."""
+        body = (
+            "/* XynxWebEditor 동봉 엔진 — 같은 오리진 /health 확인 허용 */\n"
+            "window.XYNX_EMBEDDED_ENGINE = true;\n"
+        ).encode("utf-8")
+        self._send_bytes(body, "application/javascript; charset=utf-8",
+                         extra={"Cache-Control": "no-store"})
 
     def _serve_app(self, path: str) -> None:
         """웹 편집기를 엔진과 같은 오리진(/app/)으로도 제공한다.

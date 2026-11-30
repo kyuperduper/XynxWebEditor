@@ -103,6 +103,18 @@ function createApp({ startEngine = true } = {}) {
     app.all(route, proxyToEngine);
   }
 
+  /* 같은 오리진 동봉 엔진 표시 — 정적 호스팅은 web/js/engine-config.js(false)를 그대로 쓴다.
+     서버가 편집기를 직접 서빙할 때는 같은 경로를 true 로 내려 /health 자동 탐색을 켠다. */
+  const engineConfigJs = '/* XynxWebEditor 동봉 엔진 — 같은 오리진 /health 확인 허용 */\n' +
+    'window.XYNX_EMBEDDED_ENGINE = true;\n';
+  for (const configPath of ['/js/engine-config.js', '/app/js/engine-config.js', '/web/js/engine-config.js']) {
+    app.get(configPath, (_req, res) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(engineConfigJs);
+    });
+  }
+
   app.use('/app', express.static(WEB_DIR, staticOptions));
   app.use('/web', express.static(WEB_DIR, staticOptions));
   app.use('/', express.static(WEB_DIR, staticOptions));

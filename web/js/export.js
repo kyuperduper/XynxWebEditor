@@ -131,10 +131,13 @@
     })();
     const origin = global.location && global.location.origin;
     const sameOriginUrl = (origin && /^https?:\/\//i.test(origin)) ? normalizeEngineUrl(origin) : '';
+    /* 같은 오리진에 엔진이 동봉돼 있는지는 서버가 js/engine-config.js 로 알려준다.
+       정적 호스팅(GitHub Pages 등)은 false 라서 /health 를 건드리지 않는다 → 404 콘솔 오류 없음. */
+    const embedded = sameOriginUrl && global.XYNX_EMBEDDED_ENGINE === true;
 
-    /* 사용자가 엔진 주소를 따로 지정하지 않았고 HTTPS 페이지에서 열렸다면,
-       혼합 콘텐츠/로컬 네트워크 차단을 피하기 위해 같은 오리진 동봉 엔진을 먼저 확인한다. */
-    if (!explicit && !saved && sameOriginUrl && /^https:/i.test(global.location.protocol)) {
+    /* 사용자가 엔진 주소를 따로 지정하지 않았고 동봉 엔진이 있다면, 혼합 콘텐츠/로컬
+       네트워크 차단을 피하기 위해 같은 오리진 동봉 엔진을 먼저 확인한다. */
+    if (!explicit && !saved && embedded) {
       const sameOrigin = await probeHealth(sameOriginUrl, timeoutMs);
       if (sameOrigin.ok) {
         setEngineBase(sameOrigin.url);
@@ -147,7 +150,7 @@
     if (primary.ok || explicit || saved) return primary;
 
     /* 기본값(127.0.0.1:4789) 연결 실패 시 같은 오리진에 동봉된 엔진이 있는지 확인 */
-    if (sameOriginUrl && sameOriginUrl !== target) {
+    if (embedded && sameOriginUrl !== target) {
       const sameOrigin = await probeHealth(sameOriginUrl, timeoutMs);
       if (sameOrigin.ok) {
         setEngineBase(sameOrigin.url);

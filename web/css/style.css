@@ -749,6 +749,14 @@ select{appearance:none;padding-right:26px;
   .app-main{padding:6px max(6px, env(safe-area-inset-right, 0px)) max(6px, env(safe-area-inset-bottom, 0px)) max(6px, env(safe-area-inset-left, 0px))}
 }
 @media (max-width:520px){
+  /* 상단바 한 줄 유지 — 500px 미만에서 브랜드·비율 4종·아이콘 4개·엔진 배지·내보내기가
+     합쳐져 넘치는 것을 막는다(라벨은 유지, 간격·패딩만 다듬는다). */
+  .topbar{gap:5px}
+  .aspects{gap:1px}
+  .aspect-chip{font-size:9.5px;padding:4px 4px}
+  .top-actions{gap:1px}
+  .icon-btn{width:26px;height:26px}
+  .btn.export-btn{font-size:10.5px;padding:6px 7px;gap:3px}
   .import-bar{bottom:calc(70px + env(safe-area-inset-bottom, 0px));width:min(94vw,360px);padding:9px 10px 9px 9px;gap:8px}
   .ib-name{font-size:11.5px}
 }
@@ -760,21 +768,32 @@ select{appearance:none;padding-right:26px;
   .shortcuts-grid{grid-template-columns:1fr;gap:12px}
 }
 @media (max-width:430px){
-  .aspect-chip{font-size:9.5px;padding:4px 5px}
-  .aspects{gap:1px}
+  /* 390px 폭에서 상단바(브랜드·비율 4종·아이콘 4개·배지·내보내기)와
+     타임라인 헤드가 한 줄에 정확히 들어오도록 간격·패딩을 줄인다.
+     라벨은 그대로 두어 버튼이 잘리거나 겹치지 않는다. */
   .snap-btn{padding:3px 6px}
   .snap-btn span{display:none}
   .tl-tool{padding:2px 5px}
   .tl-tool span{display:none}
-  .zoom-wrap{width:64px}
-  .btn.export-btn{font-size:11px;padding:6px 8px;gap:4px}
+  .dock-head{gap:5px}
+  .zoom-wrap{width:56px}
   .brand .logo{width:26px;height:26px}
-  .top-actions{gap:2px}
-  .icon-btn{width:28px;height:28px}
   .chip.subtle{display:none}
   .timecode{font-size:11px}
   .ctx-btn span{font-size:9.5px;letter-spacing:-.5px}
   .ctx-btn i{height:18px}
+}
+@media (max-width:380px){
+  /* 더 좁은 기기(320~380px): 휴대폰에서 쓸 일이 없는 키보드 단축키 버튼과
+     중복 설정 버튼(엔진 배지를 눌러도 같은 설정이 열린다)만 접어 한 줄을 유지한다. */
+  #btnShortcuts{display:none}
+  #btnEngineSettings{display:none}
+  .aspects{gap:0}
+  .aspect-chip{padding:4px 3px}
+}
+@media (max-width:340px){
+  /* 320px대: 내보내기는 아이콘만 (title·aria-label 유지) */
+  .btn.export-btn span{display:none}
 }
 @media (min-width:900px){
   .sheet-layer{align-items:stretch;justify-content:flex-end}
