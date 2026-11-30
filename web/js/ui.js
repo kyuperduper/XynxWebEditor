@@ -32,6 +32,7 @@
     sessionReady: false,
     sheet: null,
     gesture: null,
+    clipboard: null,
   };
 
   let drawPending = false;
@@ -380,11 +381,10 @@
   }
 
   /* ---------------------------------------------------------------- 편집 명령 */
-  function splitAtPlayhead() {
-    const t = app.player.currentTime();
+  function splitAtTime(t) {
     const map = S.mapOutputTime(app.project, t);
     const clip = map.clip;
-    if (!clip) { toast('플레이헤드 위치에 클립이 없습니다.', 'err'); return false; }
+    if (!clip) { toast('해당 위치에 클립이 없습니다.', 'err'); return false; }
     const tl = S.timeline(app.project);
     const it = tl.items[map.index];
     const local = t - it.outStart;
@@ -396,9 +396,9 @@
     const idx = map.index;
     const first = clip;
     let second;
-    if (clip.kind === 'image') {
+    if (clip.kind === 'image' || clip.kind === 'freeze') {
       const dur = it.dur;
-      second = S.normalizeClip({ ...S.toJSON(app.project).clips[idx], id: null, start: 0, end: dur - local });
+      second = S.normalizeClip({ ...S.toJSON(app.project).clips[idx], id: null, start: 0, end: S.round(dur - local, 3) });
       first.start = 0;
       first.end = S.round(local, 3);
     } else {
@@ -412,8 +412,290 @@
     app.project.clips.splice(idx + 1, 0, second);
     app.selection = { kind: 'clip', id: second.id };
     commit();
-    toast('플레이헤드 위치에서 클립을 나눴습니다.', 'ok');
+    toast('클립을 분할했습니다.', 'ok', 1600);
     return true;
+  }
+
+  function splitAtPlayhead() {
+    return splitAtTime(app.player.currentTime());
+  }
+
+  function rippleTrimStart() {
+    const t = app.player.currentTime();
+    const map = S.mapOutputTime(app.project, t);
+    const clip = map.clip;
+    if (!clip) { toast('플레이헤드 위치에 클립이 없습니다.', 'err'); return false; }
+    const tl = S.timeline(app.project);
+    const it = tl.items[map.index];
+    const local = t - it.outStart;
+    if (local <= 0.02) { toast('이미 클립 시작점입니다.', '', 1400); return false; }
+    if (it.dur - local < S.CLIP_MIN) { toast('남는 클립 길이가 너무 짧습니다.', 'err'); return false; }
+    SE.history.before('앞부분 리플 트림');
+    if (clip.kind === 'image' || clip.kind === 'freeze') {
+      clip.start = 0;
+      clip.end = S.round(it.dur - local, 3);
+    } else {
+      clip.start = S.round(clip.start + local * (clip.speed || 1), 3);
+    }
+    app.selection = { kind: 'clip', id: clip.id };
+    app.player.seek(it.outStart);
+    commit();
+    toast('앞부분 리플 트림 (Q)', 'ok', 1500);
+    return true;
+  }
+
+  function rippleTrimEnd() {
+    const t = app.player.currentTime();
+    const map = S.mapOutputTime(app.project, t);
+    const clip = map.clip;
+    if (!clip) { toast('플레이헤드 위치에 클립이 없습니다.', 'err'); return false; }
+    const tl = S.timeline(app.project);
+    const it = tl.items[map.index];
+    const local = t - it.outStart;
+    if (it.dur - local <= 0.02) { toast('이미 클립 끝점입니다.', '', 1400); return false; }
+    if (local < S.CLIP_MIN) { toast('남는 클립 길이가 너무 짧습니다.', 'err'); return false; }
+    SE.history.before('뒷부분 리플 트림');
+    if (clip.kind === 'image' || clip.kind === 'freeze') {
+      clip.start = 0;
+      clip.end = S.round(local, 3);
+    } else {
+      clip.end = S.round(clip.start + local * (clip.speed || 1), 3);
+    }
+    app.selection = { kind: 'clip', id: clip.id };
+    app.player.seek(S.round(it.outStart + local, 3));
+    commit();
+    toast('뒷부분 리플 트림 (W)', 'ok', 1500);
+    return true;
+  }
+
+  function selectClipAtPlayhead() {
+    const map = S.mapOutputTime(app.project, app.player.currentTime());
+    if (!map.clip) { toast('플레이헤드 위치에 클립이 없습니다.', '', 1400); return false; }
+    select('clip', map.clip.id);
+    toast(`클립 ${map.index + 1} 선택 (D)`, '', 1200);
+    return true;
+  }
+
+  function toggleMuteSelection() {
+    const clip = selectedClip();
+    if (clip) {
+      SE.history.before('클립 음소거');
+      clip.muted = !clip.muted;
+      app.player.sync(true);
+      commit();
+      toast(clip.muted ? '선택 클립 음소거 켜짐 (M)' : '선택 클립 음소거 꺼짐 (M)', '', 1400);
+      return;
+    }
+    SE.history.before('전체 음소거');
+    app.project.audio.muted = !app.project.audio.muted;
+    app.player.sync(true);
+    commit();
+    toast(app.project.audio.muted ? '전체 음소거 켜짐 (M)' : '전체 음소거 꺼짐 (M)', '', 1400);
+  }
+
+  function applyDefaultTransition() {
+    const clip = selectedClip() || activeClip();
+    if (!clip) { toast('전환을 적용할 클립이 없습니다.', 'err'); return false; }
+    const idx = app.project.clips.indexOf(clip);
+    if (idx < 0 || idx >= app.project.clips.length - 1) {
+      toast('다음 클립이 있어야 전환을 적용할 수 있습니다.', '', 1800);
+      return false;
+    }
+    SE.history.before('기본 전환 적용');
+    const cur = (clip.transition && clip.transition.type) || 'none';
+    if (cur === 'none') {
+      clip.transition = { type: 'dissolve', duration: S.DEFAULT_TRANSITION.duration };
+      commit();
+      toast('디졸브 전환 적용 (Ctrl+D)', 'ok', 1500);
+    } else {
+      clip.transition = { type: 'none', duration: S.DEFAULT_TRANSITION.duration };
+      commit();
+      toast('전환 해제 (Ctrl+D)', '', 1500);
+    }
+    return true;
+  }
+
+  function copySelection() {
+    const sel = app.selection;
+    if (sel.kind === 'clip') {
+      const clip = selectedClip();
+      if (!clip) return false;
+      app.clipboard = { kind: 'clip', data: JSON.parse(JSON.stringify(clip)) };
+      toast('클립을 복사했습니다 (Ctrl+C)', '', 1300);
+      return true;
+    }
+    if (sel.kind === 'sub') {
+      const sub = selectedSub();
+      if (!sub) return false;
+      app.clipboard = { kind: 'sub', data: JSON.parse(JSON.stringify(sub)) };
+      toast('자막을 복사했습니다 (Ctrl+C)', '', 1300);
+      return true;
+    }
+    toast('복사할 클립 또는 자막을 먼저 선택하세요.', '', 1600);
+    return false;
+  }
+
+  function pasteClipboard() {
+    if (!app.clipboard) { toast('복사한 항목이 없습니다.', '', 1400); return false; }
+    if (app.clipboard.kind === 'clip') {
+      SE.history.before('클립 붙여넣기');
+      const raw = JSON.parse(JSON.stringify(app.clipboard.data));
+      raw.id = null;
+      const copy = S.normalizeClip(raw);
+      copy.transition = { type: 'none', duration: S.DEFAULT_TRANSITION.duration };
+      const cur = selectedClip();
+      const idx = cur ? app.project.clips.indexOf(cur) : app.project.clips.length - 1;
+      app.project.clips.splice(idx + 1, 0, copy);
+      app.selection = { kind: 'clip', id: copy.id };
+      commit();
+      toast('클립을 붙여넣었습니다 (Ctrl+V)', 'ok', 1400);
+      return true;
+    }
+    if (app.clipboard.kind === 'sub') {
+      const total = S.duration(app.project);
+      if (!total) { toast('먼저 영상·사진 클립을 추가하세요.', 'err'); return false; }
+      SE.history.before('자막 붙여넣기');
+      const raw = JSON.parse(JSON.stringify(app.clipboard.data));
+      const len = Math.max(0.4, (raw.end || 2) - (raw.start || 0));
+      const start = S.round(S.clamp(app.player.currentTime(), 0, Math.max(0, total - 0.3)), 2);
+      const end = S.round(Math.min(total, start + len), 2);
+      raw.id = null;
+      raw.start = start;
+      raw.end = Math.max(start + 0.25, end);
+      const copy = S.normalizeSubtitle(raw);
+      app.project.subtitles.push(copy);
+      app.selection = { kind: 'sub', id: copy.id };
+      commit();
+      toast('자막을 붙여넣었습니다 (Ctrl+V)', 'ok', 1400);
+      return true;
+    }
+    return false;
+  }
+
+  function toggleFullscreen() {
+    const stage = $('stage');
+    const on = stage.classList.toggle('fullscreen');
+    $('btnFullscreen').innerHTML = SE.icons.icon(on ? 'collapse' : 'expand', '', 14);
+    requestDraw();
+    return on;
+  }
+
+  function renderShortcutsGrid() {
+    const grid = $('shortcutsGrid');
+    if (!grid || !SE.shortcuts || grid.dataset.built === '1') return;
+    grid.innerHTML = SE.shortcuts.SHORTCUT_GROUPS.map((group) => {
+      const rows = group.items.map((item) => {
+        const keysHtml = item.keys
+          .map((k) => `<kbd class="sc-key">${esc(k)}</kbd>`)
+          .join('<span class="sc-plus">+</span>');
+        return `<div class="sc-row"><span class="sc-label">${esc(item.label)}</span><span class="sc-keys">${keysHtml}</span></div>`;
+      }).join('');
+      return `<div class="sc-group"><div class="sc-group-title">${esc(group.title)}</div>${rows}</div>`;
+    }).join('');
+    grid.dataset.built = '1';
+  }
+
+  function openShortcutsModal() {
+    const pop = $('shortcutsPopover');
+    if (!pop) return;
+    renderShortcutsGrid();
+    pop.hidden = false;
+  }
+
+  function closeShortcutsModal() {
+    const pop = $('shortcutsPopover');
+    if (pop) pop.hidden = true;
+  }
+
+  function toggleShortcutsModal() {
+    const pop = $('shortcutsPopover');
+    if (!pop) return;
+    if (pop.hidden) openShortcutsModal(); else closeShortcutsModal();
+  }
+
+  function stepEditPoint(dir) {
+    if (!SE.shortcuts) return;
+    const tl = S.timeline(app.project);
+    const pts = SE.shortcuts.editPointsFromItems(tl.items, tl.total);
+    const cur = app.player.currentTime();
+    const target = dir < 0 ? SE.shortcuts.prevEditPoint(pts, cur) : SE.shortcuts.nextEditPoint(pts, cur);
+    app.player.seek(target);
+    requestDraw();
+    updateTransport();
+  }
+
+  function shuttle(direction) {
+    if (!SE.shortcuts) return;
+    const next = SE.shortcuts.nextShuttleRate(app.player.shuttleRate, app.player.playing, direction);
+    if (!next.playing) {
+      app.player.pause();
+      toast('일시정지 (K)', '', 900);
+    } else {
+      app.player.setShuttle(next.rate);
+      const label = next.rate < 0 ? `역재생 ${next.rate}× (J)` : `재생 ${next.rate}× (L)`;
+      toast(label, '', 1000);
+    }
+  }
+
+  function handleShortcutAction(action) {
+    const frame = SE.shortcuts ? SE.shortcuts.FRAME_SECONDS : (1 / 30);
+    switch (action) {
+      case 'escape':
+        if ($('shortcutsPopover') && !$('shortcutsPopover').hidden) { closeShortcutsModal(); return; }
+        if (!$('enginePopover').hidden) { closeEngineSettings(); return; }
+        if (app.sheet) { closeSheet(); return; }
+        if ($('stage').classList.contains('fullscreen')) { toggleFullscreen(); return; }
+        if (app.timeline && app.timeline.tool === 'razor') { app.timeline.setTool('select', true); return; }
+        return;
+      case 'toggleHelp': toggleShortcutsModal(); return;
+      case 'undo': SE.history.undo(); toast('실행취소 (Ctrl+Z)', '', 1100); return;
+      case 'redo': SE.history.redo(); toast('다시실행 (Ctrl+Shift+Z)', '', 1100); return;
+      case 'togglePlay':
+        app.player.toggle();
+        if (app.player.playing) app.player.sync(false);
+        return;
+      case 'shuttleReverse': shuttle(-1); return;
+      case 'shuttleStop': shuttle(0); return;
+      case 'shuttleForward': shuttle(1); return;
+      case 'stepPrevFrame': app.player.pause(); app.player.seek(app.player.currentTime() - frame); return;
+      case 'stepNextFrame': app.player.pause(); app.player.seek(app.player.currentTime() + frame); return;
+      case 'stepPrev5Frames': app.player.pause(); app.player.seek(app.player.currentTime() - frame * 5); return;
+      case 'stepNext5Frames': app.player.pause(); app.player.seek(app.player.currentTime() + frame * 5); return;
+      case 'prevEditPoint': stepEditPoint(-1); return;
+      case 'nextEditPoint': stepEditPoint(1); return;
+      case 'seekStart': app.player.seek(0); requestDraw(); return;
+      case 'seekEnd': app.player.seek(app.player.duration()); requestDraw(); return;
+      case 'zoomIn': if (app.timeline) app.timeline.zoomBy(1.35, true); return;
+      case 'zoomOut': if (app.timeline) app.timeline.zoomBy(1 / 1.35, true); return;
+      case 'zoomFit': if (app.timeline) app.timeline.fitToView(true); return;
+      case 'toggleSnap': if (app.timeline) app.timeline.toggleSnap(); return;
+      case 'toggleFullscreen': toggleFullscreen(); return;
+      case 'toolSelect': if (app.timeline) app.timeline.setTool('select', true); return;
+      case 'toolRazor': if (app.timeline) app.timeline.setTool('razor', true); return;
+      case 'splitAtPlayhead': splitAtPlayhead(); return;
+      case 'rippleTrimStart': rippleTrimStart(); return;
+      case 'rippleTrimEnd': rippleTrimEnd(); return;
+      case 'deleteSelection': deleteSelection(); return;
+      case 'moveClipLeft': moveClip(-1); return;
+      case 'moveClipRight': moveClip(1); return;
+      case 'selectAtPlayhead': selectClipAtPlayhead(); return;
+      case 'addSubtitle': addSubtitleAtPlayhead(); return;
+      case 'openSpeed': {
+        const c = selectedClip() || activeClip();
+        if (c) openClipSheet(c.id, 'speed');
+        else toast('속도를 조절할 클립이 없습니다.', 'err');
+        return;
+      }
+      case 'freezeFrame': freezeFrame(); return;
+      case 'toggleMute': toggleMuteSelection(); return;
+      case 'applyDefaultTransition': applyDefaultTransition(); return;
+      case 'copySelection': copySelection(); return;
+      case 'pasteClipboard': pasteClipboard(); return;
+      case 'duplicateClip': duplicateClip(); return;
+      case 'importMedia': $('fileMedia').click(); return;
+      case 'openExport': openExportSheet(); return;
+      default: return;
+    }
   }
 
   function deleteSelection() {
@@ -2478,6 +2760,7 @@
       openPip: (id) => openPipSheet(id),
       openSfx: (id) => openSfxSheet(id),
       addPip: () => addPipFile(),
+      splitAtTime,
       toast,
     });
 
@@ -2495,12 +2778,7 @@
     });
     $('btnToStart').addEventListener('click', () => { app.player.seek(0); requestDraw(); });
     $('safeZone').addEventListener('change', requestDraw);
-    $('btnFullscreen').addEventListener('click', () => {
-      const stage = $('stage');
-      const on = stage.classList.toggle('fullscreen');
-      $('btnFullscreen').innerHTML = SE.icons.icon(on ? 'collapse' : 'expand', '', 14);
-      requestDraw();
-    });
+    $('btnFullscreen').addEventListener('click', () => toggleFullscreen());
     $('btnAddClip').addEventListener('click', () => $('fileMedia').click());
     $('btnExport').addEventListener('click', openExportSheet);
 
@@ -2531,9 +2809,14 @@
 
     $('sheetClose').addEventListener('click', closeSheet);
     $('sheetBackdrop').addEventListener('click', closeSheet);
-    $('tlZoom').addEventListener('input', (e) => {
-      app.timeline.setZoom(S.num(e.target.value, 1));
-    });
+
+    if ($('btnShortcuts')) $('btnShortcuts').addEventListener('click', toggleShortcutsModal);
+    if ($('btnShortcutsClose')) $('btnShortcutsClose').addEventListener('click', closeShortcutsModal);
+    if ($('shortcutsPopover')) {
+      $('shortcutsPopover').addEventListener('click', (e) => {
+        if (e.target === $('shortcutsPopover')) closeShortcutsModal();
+      });
+    }
 
     $('engineBadge').addEventListener('click', openEngineSettings);
     $('btnEngineSettings').addEventListener('click', openEngineSettings);
@@ -2551,35 +2834,13 @@
     });
 
     document.addEventListener('keydown', (e) => {
-      const tag = (e.target.tagName || '').toLowerCase();
-      const typing = ['input', 'textarea', 'select'].includes(tag);
-      if (e.key === 'Escape') {
-        if (!$('enginePopover').hidden) { closeEngineSettings(); return; }
-        if (app.sheet) { closeSheet(); return; }
-        if ($('stage').classList.contains('fullscreen')) {
-          $('stage').classList.remove('fullscreen');
-          $('btnFullscreen').innerHTML = SE.icons.icon('expand', '', 14);
-          requestDraw();
-          return;
-        }
-      }
-      if (typing) return;
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
-        e.preventDefault();
-        if (e.shiftKey) SE.history.redo(); else SE.history.undo();
-        toast(e.shiftKey ? '다시실행' : '실행취소', '', 1200);
-        return;
-      }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
-        e.preventDefault(); SE.history.redo(); return;
-      }
-      if (e.code === 'Space') { e.preventDefault(); app.player.toggle(); }
-      else if (e.code === 'ArrowLeft') { e.preventDefault(); app.player.seek(app.player.currentTime() - (e.shiftKey ? 5 : 1)); }
-      else if (e.code === 'ArrowRight') { e.preventDefault(); app.player.seek(app.player.currentTime() + (e.shiftKey ? 5 : 1)); }
-      else if (e.key === 'n' || e.key === 'N') { addSubtitleAtPlayhead(); }
-      else if (e.key === 'f' || e.key === 'F') { freezeFrame(); }
-      else if (e.key === 'Delete' || e.key === 'Backspace') { deleteSelection(); }
-      else if (e.key === 's' || e.key === 'S') { splitAtPlayhead(); }
+      if (!SE.shortcuts) return;
+      const typing = SE.shortcuts.isTypingTarget(e.target);
+      const sel = global.getSelection ? String(global.getSelection() || '') : '';
+      const action = SE.shortcuts.resolveAction(e, { typing, hasTextSelection: sel.length > 0 });
+      if (!action) return;
+      e.preventDefault();
+      handleShortcutAction(action);
     });
 
     if (global.ResizeObserver) {
@@ -2629,7 +2890,10 @@
 
   SE.ui = {
     app, init, toast, commit, touch, drawPreview, requestDraw, refreshToolbar, refreshSheet,
-    addFiles, splitAtPlayhead, deleteSelection, moveClip, duplicateClip, addSubtitleAtPlayhead,
+    addFiles, splitAtTime, splitAtPlayhead, rippleTrimStart, rippleTrimEnd, selectClipAtPlayhead,
+    toggleMuteSelection, applyDefaultTransition, copySelection, pasteClipboard, toggleFullscreen,
+    openShortcutsModal, closeShortcutsModal, toggleShortcutsModal, handleShortcutAction,
+    deleteSelection, moveClip, duplicateClip, addSubtitleAtPlayhead,
     setBgmFile, clearBgm, setAspect, openClipSheet, openSubSheet, openAudioSheet, openAspectSheet,
     openExportSheet, openTransitionSheet, closeSheet, runExport, runExtractAudio,
     refreshEngine, openEngineSettings, closeEngineSettings, probeEngineInput, saveEngineInput,

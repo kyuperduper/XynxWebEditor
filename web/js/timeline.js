@@ -34,6 +34,7 @@
       this.pps = BASE_PPS;
       this.zoom = 1;
       this.snap = true;
+      this.tool = 'select';
       this.scroll = document.getElementById('tlScroll');
       this.content = document.getElementById('tlContent');
       this.ruler = document.getElementById('tlRuler');
@@ -44,8 +45,12 @@
       this.sfxLane = document.getElementById('laneSfx');
       this.playhead = document.getElementById('playhead');
       this.snapLine = document.getElementById('snapLine');
+      this.razorLine = document.getElementById('razorLine');
       this.zoomInput = document.getElementById('tlZoom');
       this.snapBtn = document.getElementById('btnSnap');
+      this.toolSelectBtn = document.getElementById('btnToolSelect');
+      this.toolRazorBtn = document.getElementById('btnToolRazor');
+      this.fitBtn = document.getElementById('btnZoomFit');
       this._drag = null;
       this._raf = 0;
       this._pinch = null;
@@ -72,17 +77,25 @@
       });
       if (this.zoomInput) {
         this.zoomInput.addEventListener('input', (e) => {
-          this.setZoom(S.num(e.target.value, 1), false);
+          this.setZoom(S.num(e.target.value, 1), true, this.opts.getTime ? this.opts.getTime() : undefined);
         });
       }
       if (this.snapBtn) {
-        this.snapBtn.addEventListener('click', () => {
-          this.snap = !this.snap;
-          this._paintSnapBtn();
-          this.opts.toast(this.snap ? '자석 스냅 켜짐 — 플레이헤드·경계에 붙습니다.' : '자석 스냅 꺼짐.', '', 1800);
-        });
+        this.snapBtn.addEventListener('click', () => this.toggleSnap());
+      }
+      if (this.toolSelectBtn) {
+        this.toolSelectBtn.addEventListener('click', () => this.setTool('select', true));
+      }
+      if (this.toolRazorBtn) {
+        this.toolRazorBtn.addEventListener('click', () => this.setTool('razor', true));
+      }
+      if (this.fitBtn) {
+        this.fitBtn.addEventListener('click', () => this.fitToView(true));
       }
       this._paintSnapBtn();
+      this._paintToolBtns();
+      this.content.addEventListener('pointermove', (e) => this._onHover(e));
+      this.content.addEventListener('pointerleave', () => this._hideRazorLine());
       this.scroll.addEventListener('scroll', () => this._scrollLeftCache = this.scroll.scrollLeft);
       this._scrollLeftCache = 0;
 
@@ -91,7 +104,7 @@
         if (!(e.ctrlKey || e.metaKey)) return;
         e.preventDefault();
         const factor = Math.exp(-e.deltaY * 0.0022);
-        this.setZoom(this.zoom * factor);
+        this.setZoom(this.zoom * factor, true, this.timeAt(e.clientX));
       }, { passive: false });
 
       /* 두 손가락 핀치 줌 */
@@ -124,14 +137,101 @@
       if (!this.snapBtn) return;
       this.snapBtn.classList.toggle('on', !!this.snap);
       this.snapBtn.setAttribute('aria-pressed', this.snap ? 'true' : 'false');
-      this.snapBtn.title = this.snap ? '자석 스냅 켜짐 — 눌러서 끄기' : '자석 스냅 꺼짐 — 눌러서 켜기';
+      this.snapBtn.title = this.snap ? '자석 스냅 켜짐 (S) — 눌러서 끄기' : '자석 스냅 꺼짐 (S) — 눌러서 켜기';
     }
 
-    setZoom(z, rerender) {
-      this.zoom = clamp(S.num(z, 1), 0.4, 8);
+    toggleSnap(silent) {
+      this.snap = !this.snap;
+      this._paintSnapBtn();
+      if (!silent && this.opts.toast) {
+        this.opts.toast(this.snap ? '자석 스냅 켜짐 (S) — 플레이헤드·경계에 붙습니다.' : '자석 스냅 꺼짐 (S).', '', 1600);
+      }
+      return this.snap;
+    }
+
+    _paintToolBtns() {
+      const razor = this.tool === 'razor';
+      if (this.content) this.content.classList.toggle('tool-razor', razor);
+      if (this.toolSelectBtn) {
+        this.toolSelectBtn.classList.toggle('on', !razor);
+        this.toolSelectBtn.setAttribute('aria-pressed', !razor ? 'true' : 'false');
+      }
+      if (this.toolRazorBtn) {
+        this.toolRazorBtn.classList.toggle('on', razor);
+        this.toolRazorBtn.setAttribute('aria-pressed', razor ? 'true' : 'false');
+      }
+      if (!razor) this._hideRazorLine();
+    }
+
+    setTool(mode, announce) {
+      const next = mode === 'razor' ? 'razor' : 'select';
+      this.tool = next;
+      this._paintToolBtns();
+      if (announce && this.opts.toast) {
+        this.opts.toast(
+          next === 'razor'
+            ? '자르기 도구 (C) — 타임라인 클립을 클릭해 분할 · Ctrl+K 즉시 분할'
+            : '선택 도구 (V)',
+          '',
+          1800
+        );
+      }
+      return this.tool;
+    }
+
+    _onHover(e) {
+      if (this.tool !== 'razor' || this._drag) { this._hideRazorLine(); return; }
+      const rawT = this.timeAt(e.clientX);
+      const t = this.snap ? this.snapTime(rawT, '__razor__') : rawT;
+      if (this.razorLine) {
+        this.razorLine.hidden = false;
+        this.razorLine.style.left = (t * this.pps).toFixed(1) + 'px';
+      }
+    }
+
+    _hideRazorLine() {
+      if (this.razorLine) this.razorLine.hidden = true;
+      this._hideSnapLine();
+    }
+
+    setZoom(z, rerender, anchorTime) {
+      const prevPps = this.pps;
+      const anchor = Number.isFinite(anchorTime) ? anchorTime : null;
+      const prevOffset = anchor !== null && this.scroll ? (anchor * prevPps - this.scroll.scrollLeft) : null;
+      this.zoom = clamp(S.num(z, 1), 0.08, 8);
       this.pps = BASE_PPS * this.zoom;
-      if (this.zoomInput && Math.abs(S.num(this.zoomInput.value, 1) - this.zoom) > 0.001) this.zoomInput.value = String(this.zoom);
-      if (rerender !== false) { this.render(); this.updatePlayhead(); }
+      if (this.zoomInput && Math.abs(S.num(this.zoomInput.value, 1) - this.zoom) > 0.001) {
+        this.zoomInput.value = String(Math.round(this.zoom * 100) / 100);
+      }
+      if (rerender !== false) {
+        this.render();
+        this.updatePlayhead();
+        if (anchor !== null && prevOffset !== null && this.scroll) {
+          const maxScroll = Math.max(0, this.scroll.scrollWidth - this.scroll.clientWidth);
+          this.scroll.scrollLeft = clamp(anchor * this.pps - prevOffset, 0, maxScroll);
+        }
+      }
+    }
+
+    zoomBy(factor, announce) {
+      const t = this.opts.getTime ? this.opts.getTime() : 0;
+      this.setZoom(this.zoom * factor, true, t);
+      if (announce && this.opts.toast) {
+        this.opts.toast(`타임라인 줌 ${Math.round(this.zoom * 100)}%`, '', 1000);
+      }
+    }
+
+    fitToView(announce) {
+      const vw = this.scroll ? this.scroll.clientWidth : 640;
+      const fit = SE.shortcuts
+        ? SE.shortcuts.computeFitZoom(this.total, vw, BASE_PPS, 0.08, 8)
+        : clamp((Math.max(120, vw - 36)) / (Math.max(0.4, this.total) * BASE_PPS), 0.08, 8);
+      this.setZoom(fit, true);
+      if (this.scroll) this.scroll.scrollLeft = 0;
+      if (announce && this.opts.toast) {
+        this.opts.toast(`전체 타임라인 맞춤 (${Math.round(this.zoom * 100)}%)`, '', 1200);
+      }
+      return this.zoom;
     }
 
     /* 타임라인 x 좌표(콘텐츠 기준) → 시각 */
@@ -210,6 +310,14 @@
       if (kind === 'clip') {
         const clip = (p.clips || []).find(c => c.id === id);
         if (!clip) return;
+        if (this.tool === 'razor' && !handle && this.opts.splitAtTime) {
+          const rawT = this.timeAt(e.clientX);
+          const cutT = this.snap ? this.snapTime(rawT, '__razor__') : rawT;
+          this._hideSnapLine();
+          this.opts.seek(cutT);
+          this.opts.splitAtTime(cutT);
+          return;
+        }
         this.opts.select('clip', id);
         if (this.opts.onSelect) this.opts.onSelect();
         const mode = handle ? (handle.dataset.h === 'l' ? 'trim-l' : 'trim-r') : 'move';

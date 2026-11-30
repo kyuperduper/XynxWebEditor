@@ -1,0 +1,108 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const shortcuts = require('./web/js/shortcuts.js');
+
+test('resolveAction maps Premiere zoom and fit shortcuts (=, -, /, \\, Shift+Z)', () => {
+  assert.equal(shortcuts.resolveAction({ code: 'Equal', key: '=' }), 'zoomIn');
+  assert.equal(shortcuts.resolveAction({ code: 'NumpadAdd', key: '+' }), 'zoomIn');
+  assert.equal(shortcuts.resolveAction({ code: 'Minus', key: '-' }), 'zoomOut');
+  assert.equal(shortcuts.resolveAction({ code: 'NumpadSubtract', key: '-' }), 'zoomOut');
+  assert.equal(shortcuts.resolveAction({ code: 'Slash', key: '/' }), 'zoomFit');
+  assert.equal(shortcuts.resolveAction({ code: 'Backslash', key: '\\' }), 'zoomFit');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyZ', key: 'Z', shiftKey: true }), 'zoomFit');
+  assert.equal(shortcuts.resolveAction({ code: 'Slash', key: '?', shiftKey: true }), 'toggleHelp');
+});
+
+test('resolveAction maps Premiere tools, cut, ripple trim, shuttle, and navigation', () => {
+  assert.equal(shortcuts.resolveAction({ code: 'KeyV', key: 'v' }), 'toolSelect');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyC', key: 'c' }), 'toolRazor');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyK', key: 'k', ctrlKey: true }), 'splitAtPlayhead');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyK', key: 'k', metaKey: true }), 'splitAtPlayhead');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyC', key: 'C', shiftKey: true }), 'splitAtPlayhead');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyQ', key: 'q' }), 'rippleTrimStart');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyW', key: 'w' }), 'rippleTrimEnd');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyS', key: 's' }), 'toggleSnap');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyJ', key: 'j' }), 'shuttleReverse');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyK', key: 'k' }), 'shuttleStop');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyL', key: 'l' }), 'shuttleForward');
+  assert.equal(shortcuts.resolveAction({ code: 'Space', key: ' ' }), 'togglePlay');
+  assert.equal(shortcuts.resolveAction({ code: 'ArrowLeft', key: 'ArrowLeft' }), 'stepPrevFrame');
+  assert.equal(shortcuts.resolveAction({ code: 'ArrowRight', key: 'ArrowRight' }), 'stepNextFrame');
+  assert.equal(shortcuts.resolveAction({ code: 'ArrowLeft', key: 'ArrowLeft', shiftKey: true }), 'stepPrev5Frames');
+  assert.equal(shortcuts.resolveAction({ code: 'ArrowRight', key: 'ArrowRight', shiftKey: true }), 'stepNext5Frames');
+  assert.equal(shortcuts.resolveAction({ code: 'ArrowUp', key: 'ArrowUp' }), 'prevEditPoint');
+  assert.equal(shortcuts.resolveAction({ code: 'ArrowDown', key: 'ArrowDown' }), 'nextEditPoint');
+  assert.equal(shortcuts.resolveAction({ code: 'Home', key: 'Home' }), 'seekStart');
+  assert.equal(shortcuts.resolveAction({ code: 'End', key: 'End' }), 'seekEnd');
+  assert.equal(shortcuts.resolveAction({ code: 'Backquote', key: '`' }), 'toggleFullscreen');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyD', key: 'd' }), 'selectAtPlayhead');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyD', key: 'd', ctrlKey: true }), 'applyDefaultTransition');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyD', key: 'D', ctrlKey: true, shiftKey: true }), 'duplicateClip');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyM', key: 'm' }), 'toggleMute');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyM', key: 'm', ctrlKey: true }), 'openExport');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyI', key: 'i', ctrlKey: true }), 'importMedia');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyT', key: 't' }), 'addSubtitle');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyR', key: 'r' }), 'openSpeed');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyF', key: 'f' }), 'freezeFrame');
+  assert.equal(shortcuts.resolveAction({ code: 'ArrowLeft', key: 'ArrowLeft', altKey: true }), 'moveClipLeft');
+  assert.equal(shortcuts.resolveAction({ code: 'ArrowRight', key: 'ArrowRight', altKey: true }), 'moveClipRight');
+  assert.equal(shortcuts.resolveAction({ code: 'Delete', key: 'Delete' }), 'deleteSelection');
+  assert.equal(shortcuts.resolveAction({ code: 'Backspace', key: 'Backspace' }), 'deleteSelection');
+});
+
+test('resolveAction works under Korean IME input using physical e.code', () => {
+  assert.equal(shortcuts.resolveAction({ code: 'KeyC', key: 'ㅊ' }), 'toolRazor');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyV', key: 'ㅍ' }), 'toolSelect');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyQ', key: 'ㅂ' }), 'rippleTrimStart');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyW', key: 'ㅈ' }), 'rippleTrimEnd');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyS', key: 'ㄴ' }), 'toggleSnap');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyJ', key: 'ㅓ' }), 'shuttleReverse');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyK', key: 'ㅏ' }), 'shuttleStop');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyL', key: 'ㅣ' }), 'shuttleForward');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyK', key: 'ㅏ', ctrlKey: true }), 'splitAtPlayhead');
+});
+
+test('resolveAction suppresses editing keys while typing or copying selected text', () => {
+  assert.equal(shortcuts.resolveAction({ code: 'KeyC', key: 'c' }, { typing: true }), null);
+  assert.equal(shortcuts.resolveAction({ code: 'Space', key: ' ' }, { typing: true }), null);
+  assert.equal(shortcuts.resolveAction({ code: 'Escape', key: 'Escape' }, { typing: true }), 'escape');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyC', key: 'c', ctrlKey: true }, { hasTextSelection: true }), null);
+  assert.equal(shortcuts.resolveAction({ code: 'KeyC', key: 'c', ctrlKey: true }, { hasTextSelection: false }), 'copySelection');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyV', key: 'v', ctrlKey: true }, { hasTextSelection: false }), 'pasteClipboard');
+});
+
+test('nextShuttleRate steps J/K/L like Premiere Pro', () => {
+  assert.deepEqual(shortcuts.nextShuttleRate(1, false, 1), { playing: true, rate: 1 });
+  assert.deepEqual(shortcuts.nextShuttleRate(1, true, 1), { playing: true, rate: 2 });
+  assert.deepEqual(shortcuts.nextShuttleRate(2, true, 1), { playing: true, rate: 4 });
+  assert.deepEqual(shortcuts.nextShuttleRate(4, true, 1), { playing: true, rate: 4 });
+  assert.deepEqual(shortcuts.nextShuttleRate(2, true, -1), { playing: true, rate: -1 });
+  assert.deepEqual(shortcuts.nextShuttleRate(-1, true, -1), { playing: true, rate: -2 });
+  assert.deepEqual(shortcuts.nextShuttleRate(-2, true, -1), { playing: true, rate: -4 });
+  assert.deepEqual(shortcuts.nextShuttleRate(-4, true, 0), { playing: false, rate: 1 });
+});
+
+test('editPoints navigation steps cleanly across clip boundaries', () => {
+  const pts = shortcuts.editPointsFromItems(
+    [
+      { outStart: 0, outEnd: 3.5 },
+      { outStart: 3.5, outEnd: 8.0 },
+      { outStart: 8.0, outEnd: 12.2 },
+    ],
+    12.2
+  );
+  assert.deepEqual(pts, [0, 3.5, 8.0, 12.2]);
+  assert.equal(shortcuts.nextEditPoint(pts, 0), 3.5);
+  assert.equal(shortcuts.nextEditPoint(pts, 3.5), 8.0);
+  assert.equal(shortcuts.nextEditPoint(pts, 5.1), 8.0);
+  assert.equal(shortcuts.prevEditPoint(pts, 8.0), 3.5);
+  assert.equal(shortcuts.prevEditPoint(pts, 5.1), 3.5);
+  assert.equal(shortcuts.prevEditPoint(pts, 0), 0);
+});
+
+test('computeFitZoom fits short, medium, and long sequences within bounds', () => {
+  assert.ok(shortcuts.computeFitZoom(10, 636, 60, 0.08, 8) === 1);
+  const longFit = shortcuts.computeFitZoom(120, 636, 60, 0.08, 8);
+  assert.ok(longFit >= 0.08 && longFit < 0.1, `expected ~0.083, got ${longFit}`);
+  assert.equal(shortcuts.computeFitZoom(0.5, 1200, 60, 0.08, 8), 8);
+});

@@ -46,13 +46,16 @@
     <button id="btnRedo" class="icon-btn" type="button" title="다시실행 (Ctrl+Shift+Z)" aria-label="다시실행" disabled>
       <svg class="ico" width="17" height="17" aria-hidden="true" focusable="false"><use href="#i-redo"/></svg>
     </button>
+    <button id="btnShortcuts" class="icon-btn" type="button" title="키보드 단축키 (?)" aria-label="키보드 단축키">
+      <svg class="ico" width="17" height="17" aria-hidden="true" focusable="false"><use href="#i-keyboard"/></svg>
+    </button>
     <button id="engineBadge" class="engine-badge" type="button" title="FFmpeg 렌더 엔진 상태 — 눌러서 주소 설정">
       <span class="dot"></span><span id="engineText" class="engine-text">엔진</span>
     </button>
     <button id="btnEngineSettings" class="icon-btn gear" type="button" title="렌더 엔진 주소 설정" aria-label="렌더 엔진 설정">
       <svg class="ico" width="17" height="17" aria-hidden="true" focusable="false"><use href="#i-settings"/></svg>
     </button>
-    <button id="btnExport" class="btn primary export-btn" type="button">
+    <button id="btnExport" class="btn primary export-btn" type="button" title="내보내기 (Ctrl+M)">
       <svg class="ico" width="14" height="14" aria-hidden="true" focusable="false"><use href="#i-download"/></svg><span>내보내기</span>
     </button>
   </div>
@@ -101,17 +104,28 @@
     <div class="dock-head">
       <span class="dock-title">타임라인</span>
       <span class="dock-total" id="dockTotal">00:00.0</span>
+      <div class="tl-tools" role="group" aria-label="편집 도구">
+        <button id="btnToolSelect" class="tl-tool on" type="button" aria-pressed="true" title="선택 도구 (V)">
+          <svg class="ico" width="12" height="12" aria-hidden="true" focusable="false"><use href="#i-cursor"/></svg><span>V</span>
+        </button>
+        <button id="btnToolRazor" class="tl-tool" type="button" aria-pressed="false" title="자르기 도구 (C) — 클립 클릭으로 분할 · Ctrl+K 즉시 분할">
+          <svg class="ico" width="12" height="12" aria-hidden="true" focusable="false"><use href="#i-cut"/></svg><span>C</span>
+        </button>
+      </div>
       <span class="spacer"></span>
-      <button id="btnSnap" class="snap-btn on" type="button" aria-pressed="true" title="자석 스냅 켜짐 — 눌러서 끄기">
+      <button id="btnSnap" class="snap-btn on" type="button" aria-pressed="true" title="자석 스냅 켜짐 (S) — 눌러서 끄기">
         <svg class="ico" width="13" height="13" aria-hidden="true" focusable="false"><use href="#i-magnet"/></svg><span>자석</span>
       </button>
-      <span class="zoom-wrap" title="타임라인 줌 (Ctrl+휠 · 두 손가락)">
+      <button id="btnZoomFit" class="snap-btn fit-btn" type="button" title="전체 타임라인 맞추기 (/ 또는 \ · Shift+Z)" aria-label="전체 타임라인 맞추기">
+        <svg class="ico" width="13" height="13" aria-hidden="true" focusable="false"><use href="#i-fit"/></svg><span>전체</span>
+      </button>
+      <span class="zoom-wrap" title="타임라인 줌 (- 축소 · = 확대 · / 전체 · Ctrl+휠)">
         <span class="zoom-ico">
           <svg class="ico" width="13" height="13" aria-hidden="true" focusable="false"><use href="#i-zoom-in"/></svg>
         </span>
-        <input type="range" id="tlZoom" min="0.4" max="8" step="0.1" value="1" aria-label="타임라인 줌">
+        <input type="range" id="tlZoom" min="0.08" max="8" step="0.05" value="1" aria-label="타임라인 줌">
       </span>
-      <button id="btnAddClip" class="btn tiny" type="button">
+      <button id="btnAddClip" class="btn tiny" type="button" title="클립 추가 (Ctrl+I)">
         <svg class="ico" width="12" height="12" aria-hidden="true" focusable="false"><use href="#i-plus"/></svg><span>클립</span>
       </button>
     </div>
@@ -146,6 +160,7 @@
           <div class="tl-lane lane-audio" id="laneAudio" data-lane="audio"></div>
           <div class="tl-lane lane-sfx" id="laneSfx" data-lane="sfx"></div>
           <div class="tl-snapline" id="snapLine" hidden></div>
+          <div class="tl-razorline" id="razorLine" hidden></div>
           <div class="tl-playhead" id="playhead"><span></span></div>
         </div>
       </div>
@@ -228,6 +243,20 @@
   </div>
 </div>
 
+<!-- ── 키보드 단축키 안내 ────────────────────────────────────── -->
+<div class="popover-layer shortcuts-layer" id="shortcutsPopover" hidden>
+  <div class="popover-card shortcuts-card" role="dialog" aria-modal="true" aria-labelledby="shortcutsTitle">
+    <div class="popover-head">
+      <h3 id="shortcutsTitle">키보드 단축키 (Premiere Pro 스타일)</h3>
+      <button id="btnShortcutsClose" class="icon-btn small" type="button" aria-label="닫기">
+        <svg class="ico" width="14" height="14" aria-hidden="true" focusable="false"><use href="#i-close"/></svg>
+      </button>
+    </div>
+    <p class="popover-desc">한글 입력 상태에서도 물리 키 기준으로 동작합니다. 자막 등 입력창에서는 단축키가 자동으로 꺼집니다.</p>
+    <div class="shortcuts-grid" id="shortcutsGrid"></div>
+  </div>
+</div>
+
 <!-- ── 진행 모달 ────────────────────────────────────────────── -->
 <div class="modal" id="renderModal" hidden>
   <div class="modal-card">
@@ -280,6 +309,7 @@
 <script src="js/render-core.js"></script>
 <script src="js/player.js"></script>
 <script src="js/export.js"></script>
+<script src="js/shortcuts.js"></script>
 <script src="js/timeline.js"></script>
 <script src="js/ui.js"></script>
 <script src="js/main.js"></script>

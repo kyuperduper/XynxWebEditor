@@ -314,6 +314,18 @@ select{appearance:none;padding-right:26px;
 .snap-btn:hover{color:var(--text);border-color:var(--line-strong);background:rgba(255,255,255,.04)}
 .snap-btn.on{color:#dce9ff;border-color:rgba(76,141,255,.45);background:rgba(76,141,255,.14)}
 .snap-btn .ico{opacity:.9}
+.tl-tools{
+  display:inline-flex;align-items:center;padding:1.5px;gap:1px;
+  background:#0c0f15;border:1px solid var(--line);border-radius:7px;
+}
+.tl-tool{
+  display:inline-flex;align-items:center;gap:3px;font:inherit;font-size:10px;font-weight:700;
+  color:var(--muted);background:transparent;border:1px solid transparent;border-radius:5px;
+  padding:2px 6px;cursor:pointer;line-height:1.2;transition:.13s;
+}
+.tl-tool:hover{color:var(--text);background:rgba(255,255,255,.05)}
+.tl-tool.on{color:#dce9ff;border-color:rgba(76,141,255,.45);background:rgba(76,141,255,.16)}
+#btnToolRazor.on{color:#ffd0d7;border-color:rgba(255,107,129,.48);background:rgba(255,107,129,.16)}
 
 .dock-body{flex:1;min-height:0;display:flex;gap:5px;min-width:0}
 .head-col{flex:none;width:30px;display:flex;flex-direction:column;gap:var(--lane-gap)}
@@ -476,6 +488,12 @@ select{appearance:none;padding-right:26px;
   position:absolute;top:var(--ruler-h);bottom:0;width:1px;background:rgba(255,196,75,.9);z-index:6;pointer-events:none;
   box-shadow:0 0 6px rgba(255,196,75,.5);
 }
+.tl-razorline{
+  position:absolute;top:var(--ruler-h);bottom:0;width:0;border-left:1.5px dashed rgba(255,107,129,.92);
+  z-index:8;pointer-events:none;box-shadow:0 0 8px rgba(255,107,129,.45);
+}
+.tl-content.tool-razor,
+.tl-content.tool-razor .clip-block{cursor:crosshair}
 .tl-playhead{
   position:absolute;top:1px;bottom:0;width:1.5px;background:#f5f8ff;z-index:7;pointer-events:none;
   box-shadow:0 0 5px rgba(0,0,0,.65);
@@ -609,6 +627,30 @@ select{appearance:none;padding-right:26px;
 .popover-status.err{color:#ffc2cc;border-color:rgba(255,107,129,.28);background:rgba(255,107,129,.06)}
 .popover-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 
+/* ── 키보드 단축키 모달 ───────────────────────────────────── */
+.shortcuts-layer{justify-content:center;align-items:center;padding:18px 12px}
+.shortcuts-card{width:min(94vw,680px);max-height:calc(100dvh - 48px);padding:16px 18px}
+.shortcuts-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 18px}
+.sc-group{display:flex;flex-direction:column;gap:5px;min-width:0}
+.sc-group-title{
+  font-size:10px;font-weight:750;letter-spacing:.08em;text-transform:uppercase;
+  color:var(--accent-2);padding-bottom:4px;border-bottom:1px solid var(--line);margin-bottom:2px;
+}
+.sc-row{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  font-size:11.5px;line-height:1.4;padding:2.5px 0;
+}
+.sc-label{color:#cfd7e6;min-width:0}
+.sc-keys{display:inline-flex;align-items:center;gap:3px;flex:none}
+.sc-key{
+  display:inline-flex;align-items:center;justify-content:center;min-width:22px;height:20px;
+  padding:0 5.5px;border-radius:5px;
+  background:#0c0f15;border:1px solid var(--line-strong);border-bottom-width:2px;
+  color:#e9edf5;font-family:ui-monospace,"SFMono-Regular","Menlo","Consolas",monospace;
+  font-size:10.5px;font-weight:650;letter-spacing:.01em;white-space:nowrap;
+}
+.sc-plus{color:var(--muted-2);font-size:10px}
+
 /* ── 모달 / 토스트 ────────────────────────────────────────── */
 .modal{position:fixed;inset:0;background:rgba(4,6,10,.7);backdrop-filter:blur(6px);display:grid;place-items:center;z-index:97}
 .modal-card{width:min(92vw,400px);background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px 20px;box-shadow:var(--shadow)}
@@ -714,12 +756,17 @@ select{appearance:none;padding-right:26px;
   .ib-fill::after{animation:none}
   .ib-state .ico{animation-duration:1.8s}
 }
+@media (max-width:640px){
+  .shortcuts-grid{grid-template-columns:1fr;gap:12px}
+}
 @media (max-width:430px){
   .aspect-chip{font-size:9.5px;padding:4px 5px}
   .aspects{gap:1px}
   .snap-btn{padding:3px 6px}
   .snap-btn span{display:none}
-  .zoom-wrap{width:72px}
+  .tl-tool{padding:2px 5px}
+  .tl-tool span{display:none}
+  .zoom-wrap{width:64px}
   .btn.export-btn{font-size:11px;padding:6px 8px;gap:4px}
   .brand .logo{width:26px;height:26px}
   .top-actions{gap:2px}

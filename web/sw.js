@@ -11,7 +11,7 @@
 
 /* v8 (2026-11-30): iOS 홈 화면 PWA 전체화면 수정 — 상단바 safe-area·100dvh 셸을
    설치된 사용자도 즉시 받도록 캐시 이름을 올린다(activate 에서 이전 캐시 삭제). */
-const CACHE_NAME = 'xynx-studio-shell-v8';
+const CACHE_NAME = 'xynx-studio-shell-v9';
 const SHELL = [
   './',
   './index.html',
@@ -30,6 +30,7 @@ const SHELL = [
   './js/render-core.js',
   './js/player.js',
   './js/export.js',
+  './js/shortcuts.js',
   './js/timeline.js',
   './js/ui.js',
   './js/main.js',

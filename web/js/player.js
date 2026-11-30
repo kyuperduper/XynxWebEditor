@@ -33,6 +33,7 @@
       this.onChange = onChange || function () {};
       this.t = 0;
       this.playing = false;
+      this.shuttleRate = 1;
       this.loop = false;
       this.bgm = null;
       this.sfx = null;
@@ -73,7 +74,21 @@
     play() {
       const total = this.duration();
       if (!total) return;
+      this.shuttleRate = 1;
       if (this.t >= total - 0.03) this.seek(0);
+      this.playing = true;
+      this._last = 0;
+      this.sync(false);
+      this._startLoop();
+      this.onChange(this.t);
+    }
+
+    setShuttle(rate) {
+      const total = this.duration();
+      if (!total || !rate) { this.pause(); return; }
+      this.shuttleRate = clamp(Number(rate) || 1, -4, 4);
+      if (this.shuttleRate > 0 && this.t >= total - 0.03) this.t = 0;
+      if (this.shuttleRate < 0 && this.t <= 0.03) this.t = total;
       this.playing = true;
       this._last = 0;
       this.sync(false);
@@ -83,6 +98,7 @@
 
     pause() {
       this.playing = false;
+      this.shuttleRate = 1;
       this._stopLoop();
       this.sync(true);
       if (this.bgm) this.bgm.pause();
@@ -217,11 +233,12 @@
     _apply(el, clip, srcTime, playing, gain, scrubbing) {
       if (!el) return;
       this._bind(el);
-      const rate = clamp(clip.speed || 1, 0.25, 4);
+      const revShuttle = playing && this.shuttleRate < 0;
+      const rate = clamp((clip.speed || 1) * Math.abs(this.shuttleRate || 1), 0.25, 4);
       if (Math.abs((el.playbackRate || 1) - rate) > 0.005) {
         try { el.playbackRate = rate; } catch (e) { /* ignore */ }
       }
-      const g = clamp(gain, 0, 1);
+      const g = revShuttle ? 0 : clamp(gain, 0, 1);
       el.volume = g;
       el.muted = g <= 0.001;
       /* 음성 변조 · 노이즈 감소 (WebAudio 필터) */
@@ -231,12 +248,12 @@
       if (!Number.isFinite(el.duration) && el.readyState < 1) return;
       const at = clamp(srcTime, 0, Math.max(0, (el.duration || clip.sourceDuration || srcTime) - 0.02));
       const drift = Math.abs((el.currentTime || 0) - at);
-      /* 역재생은 매 프레임 뒤로 가므로 더 자주 맞춰 준다 (부드럽진 않지만 방향이 맞다) */
-      const limit = clip.reverse ? (playing ? 0.05 : 0.04) : (playing ? (scrubbing ? 0.06 : 0.22) : 0.04);
+      /* 역재생·역방향 셔틀은 매 프레임 뒤로 가므로 더 자주 맞춰 준다 */
+      const limit = (clip.reverse || revShuttle) ? (playing ? 0.05 : 0.04) : (playing ? (scrubbing ? 0.06 : 0.22) : 0.04);
       if (drift > limit) {
         try { el.currentTime = at; } catch (e) { /* seek 불가 */ }
       }
-      if (playing) {
+      if (playing && !revShuttle) {
         if (el.paused) { const p = el.play(); if (p && p.catch) p.catch(() => {}); }
       } else if (!el.paused) {
         el.pause();
@@ -259,21 +276,34 @@
       this._raf = null;
       if (!this.playing) return;
       const total = this.duration();
+      const rate = this.shuttleRate || 1;
       if (this._last) {
         const dt = Math.max(0, (now - this._last) / 1000);
-        this.t = Math.min(total, this.t + dt);
+        this.t = clamp(this.t + dt * rate, 0, total);
       }
       this._last = now;
 
       this.sync(false);
       this.onChange(this.t);
 
-      if (this.t >= total - 0.001) {
+      if (rate < 0 && this.t <= 0.001) {
+        this.playing = false;
+        this.shuttleRate = 1;
+        this._raf = null;
+        this.sync(true);
+        if (this.bgm) this.bgm.pause();
+        if (this.sfx) this.sfx.stopAll();
+        this.onChange(this.t);
+        return;
+      }
+
+      if (rate > 0 && this.t >= total - 0.001) {
         if (this.loop && total > 0.1) {
           this.t = 0;
           this.sync(false);
         } else {
           this.playing = false;
+          this.shuttleRate = 1;
           this._raf = null;
           this.sync(true);
           if (this.bgm) this.bgm.pause();
