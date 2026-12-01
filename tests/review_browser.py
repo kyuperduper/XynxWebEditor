@@ -27,6 +27,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MEDIA = os.path.join(ROOT, "tests", "media")
 CLIP_L = os.path.join(MEDIA, "clip_landscape.mp4")
 CHROME = os.environ.get("XYNX_CHROME", "/workspace/.tools/chrome-linux64/chrome")
+# 스레드·메모리가 좁은 환경: XYNX_CHROME_ARGS="--single-process --no-zygote"
+CHROME_ARGS = [a for a in os.environ.get("XYNX_CHROME_ARGS", "").split() if a]
 
 PASS: list[str] = []
 FAIL: list[str] = []
@@ -115,8 +117,9 @@ def main() -> int:
     print("=" * 72)
     try:
         with sync_playwright() as pw:
-            browser = pw.chromium.launch(executable_path=CHROME,
-                                         args=["--no-sandbox", "--autoplay-policy=no-user-gesture-required"])
+            browser = pw.chromium.launch(
+                executable_path=CHROME,
+                args=["--no-sandbox", "--autoplay-policy=no-user-gesture-required", *CHROME_ARGS])
             page = browser.new_page(viewport={"width": 1280, "height": 900})
             errors: list[str] = []
             page.on("pageerror", lambda e: errors.append(str(e)))
@@ -260,6 +263,179 @@ def main() -> int:
             check("V1·V2 같은 원본 — 재생 요소 분리", engine["distinct"] is True, str(engine))
             check("V1 은 0.6초 · V2 는 2.6초 프레임",
                   abs(engine["ta"] - 0.6) < 0.3 and abs(engine["tb"] - 2.6) < 0.3, str(engine))
+
+            # ------------------------------------------------- 항목 3) 삭제한 레이어 <video> 잔존
+            print("\n· [P2] 재생 중 레이어·PIP 를 지우면 슬롯 <video> 도 멈추고 사라진다")
+            page.evaluate("""async () => {
+                const raw = {
+                    app: 'shorts-editor', version: 3, aspect: '9:16',
+                    output: { width: 1080, height: 1920, fps: 30 },
+                    audio: { volume: 1, muted: false },
+                    bgm: { volume: 0.3, loop: true, muted: false, name: '', mediaId: '' },
+                    clips: [{ id: 'V1a', kind: 'video', mediaId: 'dup1', start: 0, end: 4, speed: 1 }],
+                    subtitles: [], sfx: [],
+                    pips: [{ id: 'P1', mediaId: 'dup1', name: 'pip', kind: 'video', start: 0, duration: 3,
+                             x: 0.75, y: 0.25, scale: 0.3, opacity: 1 }],
+                    tracks: [
+                        { id: 'v1', type: 'video', name: 'V1', order: 1, legacy: 'clips', items: [] },
+                        { id: 'v2', type: 'video', name: 'V2', order: 2, legacy: null, items: [{
+                            id: 'L1', kind: 'video', mediaId: 'dup1', start: 0, end: 3, speed: 1,
+                            tlStart: 0, trackId: 'v2', x: 0.5, y: 0.5, scale: 0.5 }] },
+                        { id: 's1', type: 'subtitle', name: 'S1', order: 1, legacy: 'subtitles', items: [] },
+                        { id: 'a1', type: 'audio', name: 'A1', order: 1, legacy: 'bgm', items: [] },
+                        { id: 'sfx', type: 'audio', name: 'SFX', order: 3, legacy: 'sfx', items: [] },
+                    ],
+                };
+                const project = SE.state.fromJSON(raw);
+                SE.ui.applyProject(project);
+                const layerTrack = SE.state.tracksOf(project, 'video').find(t => t.legacy !== 'clips');
+                window.__layer = SE.state.trackItems(project, layerTrack)[0];
+                window.__pip = project.pips[0];
+                window.__clip = project.clips[0];
+                window.__layerEl = SE.media.sourceFor(window.__layer, 'clip');
+                window.__pipEl = SE.media.sourceFor(window.__pip, 'pip');
+                window.__clipEl = SE.media.sourceFor(window.__clip, 'clip');
+                for (let i = 0; i < 100; i++) {
+                    if (window.__layerEl.readyState >= 1) break;
+                    await new Promise(r => setTimeout(r, 50));
+                }
+                window.__shorts.player.seek(0.4);
+                window.__shorts.player.play();
+            }""")
+            page.wait_for_timeout(700)
+            playing = page.evaluate("""() => ({
+                layerPaused: window.__layerEl.paused, pipPaused: window.__pipEl.paused,
+                layerT: Math.round(window.__layerEl.currentTime * 10) / 10,
+                playing: window.__shorts.player.playing }) """)
+            check("재생 중 — 레이어·PIP 슬롯 <video> 가 재생되고 있다",
+                  playing["layerPaused"] is False and playing["pipPaused"] is False and playing["playing"] is True,
+                  str(playing))
+
+            page.evaluate("""() => window.__shorts.player.pause()""")
+            removed = page.evaluate("""() => {
+                const item = SE.library.get('dup1');
+                SE.ui.select('layer', 'L1');
+                SE.ui.deleteSelection();
+                const layerStill = item.surfaces ? item.surfaces.has('clip:L1') : false;
+                const inDom = !!document.querySelector('[data-xynx-slot="clip:L1"]');
+                const layerAlive = window.__layerEl.paused;
+                SE.ui.select('pip', 'P1');
+                SE.ui.deleteSelection();
+                const pipStill = item.surfaces ? item.surfaces.has('pip:P1') : false;
+                SE.ui.select('clip', 'V1a');
+                SE.ui.deleteSelection();
+                const clipStill = item.surfaces ? item.surfaces.has('clip:V1a') : false;
+                return { layerStill, inDom, layerAlive, pipStill, clipStill,
+                         left: item.surfaces ? item.surfaces.size : 0,
+                         project: { layers: (window.__shorts.project.pips || []).length,
+                                    clips: window.__shorts.project.clips.length } };
+            }""")
+            check("삭제한 레이어 슬롯 <video> 가 map·DOM 에서 사라진다",
+                  removed["layerStill"] is False and removed["inDom"] is False, str(removed))
+            check("삭제한 레이어 <video> 는 pause 상태", removed["layerAlive"] is True, str(removed))
+            check("삭제한 PIP·클립 슬롯 <video> 도 함께 정리된다",
+                  removed["pipStill"] is False and removed["clipStill"] is False, str(removed))
+
+            # ------------------------------------------------- 항목 2) V1 없이 PIP·레이어만
+            print("\n· [P2] V1 클립이 없고 PIP·V2 레이어만 있어도 FFmpeg 내보내기를 시작한다")
+            calls = page.evaluate("""async () => {
+                const raw = {
+                    app: 'shorts-editor', version: 3, aspect: '9:16',
+                    output: { width: 1080, height: 1920, fps: 30 },
+                    audio: { volume: 1, muted: false },
+                    bgm: { volume: 0.3, loop: true, muted: false, name: '', mediaId: '' },
+                    clips: [], subtitles: [], sfx: [],
+                    pips: [{ id: 'P1', mediaId: 'dup1', name: 'pip', kind: 'video', start: 0, duration: 2,
+                             x: 0.75, y: 0.25, scale: 0.3, opacity: 1 }],
+                    tracks: [
+                        { id: 'v1', type: 'video', name: 'V1', order: 1, legacy: 'clips', items: [] },
+                        { id: 'v2', type: 'video', name: 'V2', order: 2, legacy: null, items: [{
+                            id: 'L1', kind: 'video', mediaId: 'dup1', start: 0, end: 2, speed: 1,
+                            tlStart: 0, trackId: 'v2', x: 0.5, y: 0.5, scale: 0.5 }] },
+                        { id: 's1', type: 'subtitle', name: 'S1', order: 1, legacy: 'subtitles', items: [] },
+                        { id: 'a1', type: 'audio', name: 'A1', order: 1, legacy: 'bgm', items: [] },
+                        { id: 'sfx', type: 'audio', name: 'SFX', order: 3, legacy: 'sfx', items: [] },
+                    ],
+                };
+                SE.ui.applyProject(SE.state.fromJSON(raw));
+                window.__calls = [];
+                window.__orig = { renderLocal: SE.exporters.renderLocal,
+                                  downloadBlob: SE.exporters.downloadBlob };
+                SE.exporters.renderLocal = async (opts) => {
+                    window.__calls.push({ files: (opts.files || []).length,
+                                          pips: (opts.pipFiles || []).length,
+                                          tracks: (opts.trackFiles || []).length });
+                    return { blob: new Blob(['x'], { type: 'video/mp4' }), filename: 'x.mp4' };
+                };
+                SE.exporters.downloadBlob = () => {};
+                window.__shorts.engine = { ok: true, url: location.origin,
+                    info: { status: 'ok', features: { subtitlesAss: true } } };
+                window.__toasts = [];
+                await SE.ui.runExport('local');
+                window.__toasts = [...document.querySelectorAll('#toastWrap .toast')].map(t => t.textContent);
+                SE.exporters.renderLocal = window.__orig.renderLocal;
+                SE.exporters.downloadBlob = window.__orig.downloadBlob;
+                return { calls: window.__calls, toasts: window.__toasts };
+            }""")
+            check("PIP·레이어만 있어도 FFmpeg 내보내기가 실행된다",
+                  len(calls["calls"]) == 1 and calls["calls"][0]["pips"] == 1
+                  and calls["calls"][0]["files"] == 0, str(calls)[:200])
+            check("V1 클립이 없다고 막지 않는다",
+                  not any("V1" in str(t) or "미디어가 없" in str(t) for t in calls["toasts"]),
+                  str(calls["toasts"])[:160])
+
+            # ------------------------------------------------- 항목 6) libass 미지원 경고
+            print("\n· [P2] 엔진 /health 가 libass 미지원이라 하면 편집기에 경고가 뜬다")
+            no_libass = {
+                "status": "ok", "ok": True, "service": "xynx-editor-renderer", "version": "1.7.0",
+                "ffmpeg": "/usr/bin/ffmpeg", "ffmpegVersion": "ffmpeg version 6.1 Copyright (c) 2000-2023",
+                "font": {"family": "sans-serif", "file": ""},
+                "warnings": ["이 ffmpeg 빌드에는 libass 자막 필터(ass/subtitles)가 없습니다 — "
+                             "자막이 있는 프로젝트는 렌더할 수 없습니다. libass 포함 ffmpeg 로 다시 설치하세요."],
+                "features": {"multiClip": True, "subtitlesAss": False, "assFilter": False,
+                             "subtitlesFilter": False, "subtitleFilter": "", "bgm": True, "pip": True},
+            }
+            page.route("**/health", lambda route: route.fulfill(
+                status=200, content_type="application/json",
+                body=json.dumps(no_libass, ensure_ascii=False)))
+            page.evaluate("""async () => { await SE.ui.refreshEngine(false); }""")
+            page.wait_for_timeout(250)
+            badge = page.evaluate("""() => ({ cls: document.getElementById('engineBadge').className,
+                title: document.getElementById('engineBadge').title })""")
+            check("엔진 배지가 경고(warn) 상태", "warn" in badge["cls"], badge["cls"])
+            check("배지 툴팁에 libass 안내", "libass" in (badge["title"] or ""), badge["title"][:120])
+
+            pop = page.evaluate("""() => { SE.ui.openEngineSettings();
+                return { text: document.getElementById('engineStatus').textContent,
+                        cls: document.getElementById('engineStatus').className }; }""")
+            check("엔진 설정 팝오버에 libass 경고",
+                  "libass" in pop["text"] and "warn" in pop["cls"], f"{pop['cls']} · {pop['text'][:90]}")
+            page.evaluate("() => SE.ui.closeEngineSettings()")
+
+            sheet = page.evaluate("""() => { SE.ui.openExportSheet();
+                const note = document.querySelector('.sheet-note.warn');
+                return { warn: !!note, text: note ? note.textContent : '' }; }""")
+            check("내보내기 시트에 libass 미지원 경고",
+                  sheet["warn"] is True and "libass" in sheet["text"], sheet["text"][:100])
+            page.evaluate("() => SE.ui.closeSheet()")
+
+            blocked = page.evaluate("""async () => {
+                document.getElementById('renderModal').hidden = true;   /* 앞선 내보내기 모달 정리 */
+                const project = window.__shorts.project;
+                project.subtitles = [{ id: 's1', start: 0, end: 2, text: '자막', x: 0.5, y: 0.8,
+                                       fontSize: 60, color: '#FFFFFF', background: 'box' }];
+                project.clips = [{ id: 'v1c', kind: 'video', mediaId: 'dup1', start: 0, end: 2, speed: 1 }];
+                SE.ui.commit();
+                await SE.ui.runExport('local');
+                const toasts = [...document.querySelectorAll('#toastWrap .toast')].map(t => t.textContent);
+                return { modal: !document.getElementById('renderModal').hidden, toasts,
+                         busy: !!window.__shorts.exporting };
+            }""")
+            check("자막이 있는데 libass 미지원이면 FFmpeg 내보내기를 시작하지 않는다",
+                  blocked["modal"] is False and blocked["busy"] is False
+                  and any("libass" in str(t) for t in blocked["toasts"]),
+                  str(blocked["toasts"])[:160])
+            page.unroute("**/health")
 
             check("콘솔 페이지 오류 0", not errors, "; ".join(errors[:3]))
 

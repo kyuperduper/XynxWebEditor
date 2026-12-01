@@ -71,6 +71,109 @@ function mcpGuard(req, res, next) {
   return next();
 }
 
+/* /render · /extract-audio · /auto-captions · /remove-bg 는 서버 파일을 읽고 FFmpeg·AI 를
+   돌리는 권한이다. 그런데 편집기를 0.0.0.0 등으로 열어 두면 같은 LAN·인터넷의 아무나
+   이 경로를 그대로 쓸 수 있었다(교차 사이트 페이지의 127.0.0.1 호출 포함).
+   · 열린 편집기(같은 오리진 브라우저)는 그대로 동작한다 — 요청 Host 가 소켓 주소와 같고
+     Origin 이 그 오리진이면 통과.
+   · 다른 오리진(교차 사이트·DNS 리바인딩)과 위조된 Host 는 403.
+   · XYNX_RENDER_TOKEN 을 설정하면 Authorization: Bearer <토큰> 으로 어디서든 통과한다
+     (원격 자동화·CI 용). 토큰이 있어도 브라우저 동봉 편집기는 종전처럼 쓸 수 있다. */
+function splitHost(hostHeader) {
+  const raw = String(hostHeader || '').trim().toLowerCase();
+  if (!raw) return { name: '', port: '' };
+  if (raw.startsWith('[')) {
+    const end = raw.indexOf(']');
+    if (end < 0) return { name: raw, port: '' };
+    const port = raw.slice(end + 1);
+    return { name: raw.slice(0, end + 1), port: port.startsWith(':') ? port.slice(1) : '' };
+  }
+  const i = raw.indexOf(':');
+  if (i < 0) return { name: raw, port: '' };
+  return { name: raw.slice(0, i), port: raw.slice(i + 1) };
+}
+
+function normalizeIp(raw) {
+  let v = String(raw || '').trim().toLowerCase();
+  v = v.split('%')[0];
+  if (v.startsWith('::ffff:')) v = v.slice(7);
+  return v;
+}
+
+function envList(name) {
+  /* 쉼표·공백 구분 — Origin 의 ':'(스킴)·IPv6 주소를 쪼개지 않는다 */
+  return String(process.env[name] || '')
+    .split(/[,\s]+/)
+    .map((item) => item.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+/* Host 가 이 서버에 실제로 도착한 주소(소켓) 또는 루프백·허용 목록인지 */
+function hostAllowedForSocket(host, socket) {
+  const name = normalizeIp(String(host.name || '').replace(/^\[|\]$/g, ''));
+  if (!name) return false;
+  const allowed = envList('XYNX_ALLOWED_HOSTS');
+  const rawHost = (String(host.name || '') + (host.port ? ':' + host.port : '')).toLowerCase();
+  if (allowed.includes(rawHost) || allowed.includes(String(host.name || '').toLowerCase())
+      || allowed.includes(name)) return true;
+  const local = normalizeIp(socket && socket.localAddress);
+  const socketPort = Number(socket && socket.localPort) || 0;
+  const hostPort = Number(host.port) || 0;
+  if (hostPort && socketPort && hostPort !== socketPort) return false; /* 다른 포트로 위장 */
+  if (!local) return false;
+  if (name === local) return true;
+  if ((name === 'localhost') && isLoopback(local)) return true;
+  return false;
+}
+
+/* Origin 이 있으면 요청 자기 오리진이거나 허용 목록이어야 한다 (교차 사이트 차단) */
+function originAllowedForRequest(origin, host) {
+  const raw = String(origin || '').trim().toLowerCase();
+  if (!raw) return true;                     /* 비브라우저 클라이언트 (curl·MCP) */
+  if (raw === 'null') return false;          /* file:// · 샌드박스 iframe */
+  let parsed = null;
+  try { parsed = new URL(raw); } catch (_err) { return false; }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  const allowed = envList('XYNX_ALLOWED_ORIGINS');
+  const originHost = parsed.host.toLowerCase();
+  const originName = String(parsed.hostname || '').toLowerCase();
+  if (allowed.includes(raw) || allowed.includes(originHost) || allowed.includes(originName)) return true;
+  const want = (host.name || '') + (host.port ? ':' + host.port : '');
+  return originHost === want.toLowerCase();
+}
+
+function renderGuard(req, res, next) {
+  if (req.method === 'OPTIONS') return next();
+  const host = splitHost(req.headers && req.headers.host);
+  const socket = req.socket || {};
+  const token = String(process.env.XYNX_RENDER_TOKEN || '').trim();
+  if (token) {
+    const auth = String((req.headers && req.headers.authorization) || '');
+    const given = auth.toLowerCase().startsWith('bearer ') ? auth.slice(7).trim() : '';
+    if (given) {
+      if (given === token) return next();
+      res.setHeader('WWW-Authenticate', 'Bearer realm="xynx-render"');
+      return res.status(401).json({
+        ok: false,
+        error: '렌더 인증이 필요합니다 — Authorization: Bearer <XYNX_RENDER_TOKEN>',
+      });
+    }
+  }
+  if (!hostAllowedForSocket(host, socket)) {
+    return res.status(403).json({
+      ok: false,
+      error: '허용되지 않은 Host 입니다 — 이 서버 주소로 직접 접속하거나 XYNX_ALLOWED_HOSTS 를 설정하세요.',
+    });
+  }
+  if (!originAllowedForRequest(req.headers && req.headers.origin, host)) {
+    return res.status(403).json({
+      ok: false,
+      error: '허용되지 않은 Origin 입니다 — 이 편집기와 같은 오리진에서만 렌더 API 를 호출할 수 있습니다.',
+    });
+  }
+  return next();
+}
+
 function proxyToEngine(req, res) {
   ensurePythonEngine();
   const options = {
@@ -134,8 +237,15 @@ function createApp({ startEngine = true } = {}) {
     '/remove-bg',
     '/api/remove-bg',
   ];
-  for (const route of engineRoutes) {
+  /* 상태·업로드 경로는 읽기/캐시 전용이라 종전처럼 그대로 프록시한다 */
+  const openRoutes = ['/health', '/api/health', '/upload/check', '/upload/chunk', '/upload/stats'];
+  const guardedRoutes = engineRoutes.filter((route) => !openRoutes.includes(route));
+  for (const route of openRoutes) {
+    if (!engineRoutes.includes(route)) continue;
     app.all(route, proxyToEngine);
+  }
+  for (const route of guardedRoutes) {
+    app.all(route, renderGuard, proxyToEngine);
   }
   for (const route of ['/mcp', '/api/mcp']) {
     app.all(route, mcpGuard, proxyToEngine);
@@ -201,4 +311,7 @@ if (require.main === module) {
   process.on('exit', stopPythonEngine);
 }
 
-module.exports = { createApp, WEB_DIR, ensurePythonEngine, stopPythonEngine, mcpGuard, isLoopback };
+module.exports = {
+  createApp, WEB_DIR, ensurePythonEngine, stopPythonEngine,
+  mcpGuard, isLoopback, renderGuard, splitHost, hostAllowedForSocket, originAllowedForRequest,
+};

@@ -259,9 +259,10 @@
   async function renderLocal({ files, project, onProgress, signal, bgmFile, pipFiles, trackFiles }) {
     const list = (files || []).filter(Boolean);
     const tracks = (trackFiles || []).filter(f => f && f.file);
-    if (!list.length && !tracks.length) throw new Error('내보낼 클립의 미디어가 없습니다.');
-    if (list.some(f => !f.file)) throw new Error('일부 클립의 원본 파일이 없습니다. 미디어를 다시 추가해 주세요.');
     const pips = (pipFiles || []).filter(p => p && p.file);
+    /* V1 클립이 없어도 V2·V3 레이어나 PIP 가 있으면 검정 베이스 위에 합쳐 렌더한다 */
+    if (!list.length && !tracks.length && !pips.length) throw new Error('내보낼 클립의 미디어가 없습니다.');
+    if (list.some(f => !f.file)) throw new Error('일부 클립의 원본 파일이 없습니다. 미디어를 다시 추가해 주세요.');
 
     const base = engineBase();
     const started = (global.performance ? performance.now() : Date.now());

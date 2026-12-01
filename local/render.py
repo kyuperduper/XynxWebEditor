@@ -671,7 +671,7 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
             })
 
     if not clips:
-        # V1 이 비어 있어도 V2·V3 레이어나 자유 오디오가 있으면 검정 베이스로 렌더한다
+        # V1 이 비어 있어도 V2·V3 레이어 · PIP · 자유 오디오가 있으면 검정 베이스로 렌더한다
         has_track_media = False
         for t in project.get("tracks") or []:
             if not isinstance(t, dict) or str(t.get("type")) not in ("video", "audio"):
@@ -684,6 +684,10 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
                     break
             if has_track_media:
                 break
+        if not has_track_media:
+            # PIP(오버레이)만 있는 프로젝트도 검정 캔버스 위에 얹어 내보낼 수 있다
+            has_track_media = any(isinstance(p, dict) and str(p.get("mediaId") or "")
+                                  for p in (project.get("pips") or []))
         if not has_track_media:
             raise RenderError("렌더할 클립이 없습니다. 편집기에 미디어를 추가하세요.")
 
@@ -840,6 +844,9 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
                 c["volume"] = 0.0
 
     pips: list[dict] = []
+    # PIP 시작 시각을 V1 길이로 자르지 않는다 — 1초 V1 뒤에 둔 2~3초 PIP 가 1초로 앞당겨지던 문제.
+    # PIP 끝(start+duration)까지 총 길이에 넣고, 그 범위 안에서만 start 를 클램프한다.
+    pip_span = 0.0
     for idx, p in enumerate(project.get("pips") or []):
         if not isinstance(p, dict):
             continue
@@ -847,11 +854,13 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
         if not mid:
             continue
         dur = _num(p.get("duration"), 3.0, 0.3, 60.0)
+        start = max(0.0, _num(p.get("start"), 0.0))
+        pip_span = max(pip_span, start + dur)
         pips.append({
             "id": str(p.get("id") or f"pip{idx + 1}"),
             "mediaId": mid,
             "kind": "video" if str(p.get("kind")) == "video" else "image",
-            "start": round(_num(p.get("start"), 0.0, 0.0, max(0.0, total)), 3),
+            "start": round(start, 3),
             "duration": round(dur, 3),
             "x": _num(p.get("x"), 0.72, -0.5, 1.5),
             "y": _num(p.get("y"), 0.28, -0.5, 1.5),
@@ -885,6 +894,7 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
         bgm_len = max(0.0, bgm["duration"] - bgm["trim_start"])
     if not bgm["muted"] and not bgm["loop"] and bgm_len > 0:
         total = max(total, bgm["track_start"] + bgm_len)
+    total = max(total, pip_span)
     for p in pips:
         total = max(total, p["start"] + p["duration"])
     for b in sfx:
@@ -1435,6 +1445,8 @@ def _clip_video_stage(clip: dict, ow: int, oh: int, fps: float, pfx: str,
 
     parts.append(f"trim=duration={dur:.4f}")
     parts.append("setpts=PTS-STARTPTS")
+    # setpts 뒤에 프레임레이트가 비워진다 — xfade(전환)는 CFR 입력만 받으므로 fps 로 다시 박아 둔다
+    parts.append(f"fps={fps:g}")
     flush("t")
 
     bg = clip.get("bg_remove") or {}
@@ -1886,7 +1898,7 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
             layer["volume"] = 0.0
         if layer["kind"] == "image":
             inputs += ["-loop", "1", "-framerate", f"{fps:g}",
-                       "-t", f"{layer['duration'] + 0.6:.3f}", "-i", path]
+                       "-t", f"{layer['duration'] + layer.get('tl_start', 0.0) + 0.6:.3f}", "-i", path]
         else:
             inputs += ["-i", path]
         idx = next_input
@@ -1913,7 +1925,10 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
             continue
         meta = probe_media(path, ffmpeg, "image" if pip["kind"] == "image" else "video")
         if pip["kind"] == "image":
-            inputs += ["-loop", "1", "-framerate", f"{fps:g}", "-t", f"{pip['duration'] + 0.6:.3f}", "-i", path]
+            # PIP 는 overlay 의 enable(start~end)으로 시각을 맞춘다 — 이미지 입력이 start 이전에
+            # 끝나 버리면(예: 1초 V1 뒤 2초부터 나오는 PIP) 화면에 아예 안 나온다.
+            inputs += ["-loop", "1", "-framerate", f"{fps:g}",
+                       "-t", f"{pip['start'] + pip['duration'] + 0.6:.3f}", "-i", path]
         else:
             inputs += ["-i", path]
         idx = next_input
@@ -1925,7 +1940,7 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
         if pbg.get("enabled") and pbg.get("mode") != "original" and ppath and os.path.isfile(ppath):
             if os.path.splitext(ppath)[1].lower() in IMAGE_EXT:
                 inputs.extend(["-loop", "1", "-framerate", f"{fps:g}",
-                               "-t", f"{pip['duration'] + 0.6:.3f}", "-i", ppath])
+                               "-t", f"{pip['start'] + pip['duration'] + 0.6:.3f}", "-i", ppath])
             else:
                 inputs.extend(["-i", ppath])
             pmask = f"{next_input}:v"
@@ -2116,7 +2131,7 @@ def render(media_paths: list[str], project: dict, out_path: str | None = None,
     """
     ffmpeg = ffmpeg or find_ffmpeg()
     paths = [os.path.abspath(p) for p in (media_paths or []) if p]
-    if not paths and not (track_paths or {}):
+    if not paths and not (track_paths or {}) and not (pip_paths or {}):
         raise RenderError("미디어 파일이 없습니다.")
     if bgm:
         bgm = os.path.abspath(bgm)

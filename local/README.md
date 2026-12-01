@@ -341,6 +341,12 @@ curl -s -X POST https://<기기>.<tailnet>.ts.net/mcp \
 - MCP 프로젝트 도구는 허용 폴더(기본: 작업 폴더 · 저장소 · 홈 · 임시 폴더) 아래 `.json` 만 다룹니다.
   `XYNX_PROJECT_ROOT=/path` 로 바꿀 수 있고, `..`·심볼릭 링크 탈출과 `.ssh`·`.aws`·`.config` 는 거부합니다.
 
+**렌더 API 경로 제한**
+- `POST /render` 의 `videoPath`·`bgmPath`, AI 엔드포인트의 `path` 는 **미디어 파일만** 받습니다.
+  허용 폴더(업로드 캐시 · 작업 폴더 · 저장소 · 홈 · 임시 폴더) 밖의 경로나 미디어 확장자가 아니면 `400`
+  (`videoPath 는 미디어 파일이어야 합니다 …`) 으로 거부합니다. `XYNX_MEDIA_ROOT=/path1:/path2` 로 허용 폴더를 지정할 수 있습니다.
+- 웹 편집기는 경로 대신 `mediaId`(업로드 캐시)만 보내므로 영향이 없습니다.
+
 ### 예시 대화
 > **사용자**: `tests/media/clip_portrait.mp4` 앞 2초랑 `photo_portrait.png` 2초로 9:16 쇼츠 만들어서
 > 디졸브 전환, 아래쪽 자막 "오늘의 한 컷", BGM 은 `bgm_loop.m4a` 30%로 넣고 `out/shorts.mp4` 로 렌더해줘.

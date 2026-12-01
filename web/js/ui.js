@@ -326,6 +326,9 @@
     if (S.syncTracks) S.syncTracks(app.project);
     if (S.preparePips) S.preparePips(app.project);
     if (S.prepareSfx) S.prepareSfx(app.project);
+    /* 클립·레이어·PIP 가 줄었으면 슬롯 <video> 를 즉시 회수한다 —
+       재생 중에 삭제하고 일시정지해도 사라진 요소가 계속 재생되던 문제 */
+    pruneSurfaces(app.project);
     markDirty();
     requestDraw();
     updateTransport();
@@ -789,33 +792,40 @@
 
   function deleteSelection() {
     const sel = app.selection;
+    const deleted = deleteSelectionInner(sel);
+    /* 삭제한 클립·레이어·PIP 의 <video> 슬롯을 곧바로 멈추고 걷어낸다 */
+    if (deleted) pruneSurfaces(app.project);
+    return deleted;
+  }
+
+  function deleteSelectionInner(sel) {
     if (sel.kind === 'layer') {
       const track = layerTrackOf(sel.id);
-      if (!track) return;
-      if (track.locked) { toast(`${track.name} 트랙은 잠겨 있습니다.`, 'err'); return; }
+      if (!track) return false;
+      if (track.locked) { toast(`${track.name} 트랙은 잠겨 있습니다.`, 'err'); return false; }
       const i = S.trackItems(app.project, track).findIndex(it => it.id === sel.id);
-      if (i < 0) return;
+      if (i < 0) return false;
       SE.history.before('레이어 삭제');
       S.trackItems(app.project, track).splice(i, 1);
       app.selection = { kind: null, id: null };
       commit();
       toast('레이어를 삭제했습니다. (원본 파일은 기기에 남아 있습니다)');
-      return;
+      return true;
     }
     if (sel.kind === 'aitem') {
       const track = S.tracksOf(app.project, 'audio').find(tr => !tr.legacy && S.trackItems(app.project, tr).some(it => it.id === sel.id));
-      if (!track) return;
-      if (track.locked) { toast(`${track.name} 트랙은 잠겨 있습니다.`, 'err'); return; }
+      if (!track) return false;
+      if (track.locked) { toast(`${track.name} 트랙은 잠겨 있습니다.`, 'err'); return false; }
       SE.history.before('오디오 삭제');
       track.items = S.trackItems(app.project, track).filter(it => it.id !== sel.id);
       app.selection = { kind: null, id: null };
       commit();
       toast('오디오 클립을 삭제했습니다.');
-      return;
+      return true;
     }
     if (sel.kind === 'clip') {
       const i = app.project.clips.findIndex(c => c.id === sel.id);
-      if (i < 0) return;
+      if (i < 0) return false;
       SE.history.before('클립 삭제');
       app.project.clips.splice(i, 1);
       const last = app.project.clips[app.project.clips.length - 1];
@@ -825,43 +835,44 @@
       S.prepareSubtitles(app.project);
       commit();
       toast('클립을 삭제했습니다. (원본 파일은 기기에 남아 있습니다)');
-      return;
+      return true;
     }
     if (sel.kind === 'sub') {
       const i = app.project.subtitles.findIndex(s => s.id === sel.id);
-      if (i < 0) return;
+      if (i < 0) return false;
       SE.history.before('자막 삭제');
       app.project.subtitles.splice(i, 1);
       app.selection = { kind: null, id: null };
       commit();
       toast('자막을 삭제했습니다.');
-      return;
+      return true;
     }
     if (sel.kind === 'bgm') {
       clearBgm();
-      return;
+      return true;
     }
     if (sel.kind === 'pip') {
       const i = (app.project.pips || []).findIndex(p => p.id === sel.id);
-      if (i < 0) return;
+      if (i < 0) return false;
       SE.history.before('PIP 삭제');
       app.project.pips.splice(i, 1);
       app.selection = { kind: null, id: null };
       commit();
       toast('PIP 오버레이를 삭제했습니다.');
-      return;
+      return true;
     }
     if (sel.kind === 'sfx') {
       const i = (app.project.sfx || []).findIndex(s => s.id === sel.id);
-      if (i < 0) return;
+      if (i < 0) return false;
       SE.history.before('효과음 삭제');
       app.project.sfx.splice(i, 1);
       app.selection = { kind: null, id: null };
       commit();
       toast('효과음을 삭제했습니다.');
-      return;
+      return true;
     }
     toast('삭제할 항목을 먼저 선택하세요.', 'err');
+    return false;
   }
 
   function moveClip(dir) {
@@ -2554,13 +2565,23 @@
   function renderExportSheet() {
     const total = S.duration(app.project);
     const eng = app.engine;
+    const subs = subtitleSupport(eng && eng.info);
+    const subCount = (app.project.subtitles || []).length;
+    const subWarn = (eng && eng.ok && !subs.ok)
+      ? `<div class="sheet-note warn">⚠ 이 엔진의 ffmpeg 에는 <b>libass 자막 필터</b>가 없습니다 — `
+        + (subCount
+            ? `자막 ${subCount}개가 있는 이 프로젝트는 <b>FFmpeg 고화질 MP4</b> 로 내보낼 수 없습니다. `
+            : '자막을 추가하면 <b>FFmpeg 고화질 MP4</b> 내보내기가 실패합니다. ')
+        + `브라우저 내보내기를 쓰거나 libass 포함 ffmpeg 로 엔진을 다시 설치하세요.</div>`
+      : '';
     $('sheetTitle').textContent = '내보내기';
     $('sheetBody').innerHTML = `
       <div class="sheet-note">
-        결과 ${app.project.output.width}×${app.project.output.height} (${app.project.aspect}) · ${S.fmtTime(total, true)} · 클립 ${app.project.clips.length}개 · 자막 ${app.project.subtitles.length}개
+        결과 ${app.project.output.width}×${app.project.output.height} (${app.project.aspect}) · ${S.fmtTime(total, true)} · 클립 ${app.project.clips.length}개 · 자막 ${app.project.subtitles.length}개 · PIP ${(app.project.pips || []).length}개
         ${app.project.bgm.mediaId ? ' · BGM 포함' : ''}<br>
-        엔진: <b>${eng.ok ? '연결됨' : '미연결'}</b> — ${esc(X.engineBase())}
+        엔진: <b>${eng.ok ? '연결됨' : '미연결'}</b> — ${esc(X.engineBase())}${(eng.ok && !subs.ok) ? ' · <b>자막(libass) 미지원</b>' : ''}
       </div>
+      ${subWarn}
       <div class="section">
         <button class="btn primary block" id="btnDoLocal" type="button" style="margin-bottom:8px">${SE.icons.icon('bolt', '', 15)}<span>FFmpeg 고화질 MP4</span></button>
         <button class="btn block" id="btnDoBrowser" type="button" style="margin-bottom:8px">${SE.icons.icon('globe', '', 15)}<span>브라우저에서 내보내기 (실시간)</span></button>
@@ -2949,7 +2970,10 @@
     }
 
     if (kind === 'local') {
-      if (!files.length) { toast('V1 트랙에 클립을 먼저 올려 주세요. (FFmpeg 렌더는 V1 위에 V2·V3 레이어를 얹습니다)', 'err', 5200); return; }
+      /* V1 클립이 비어 있어도 V2·V3 레이어나 PIP 만 있으면 검정 캔버스 위에 합쳐 내보낸다 */
+      const hasPipMedia = pipFiles.some(f => f && f.file);
+      const hasTrackMedia = trackFiles.some(f => f && f.file);
+      if (!files.length && !hasPipMedia && !hasTrackMedia) { toast('내보낼 미디어가 없습니다. V1 클립이나 V2 레이어·PIP 를 먼저 추가해 주세요.', 'err', 5200); return; }
       if (files.some(f => !f.file)) { toast('원본 파일이 없는 클립이 있습니다. 미디어를 다시 추가해 주세요.', 'err', 4800); return; }
       if (pipFiles.some(f => !f.file)) { toast('원본 파일이 없는 PIP 가 있습니다. 다시 추가해 주세요.', 'err', 4800); return; }
       if (trackFiles.some(f => !f.file)) { toast('원본 파일이 없는 트랙 클립이 있습니다. 미디어를 다시 추가해 주세요.', 'err', 4800); return; }
@@ -2958,6 +2982,12 @@
         if (!eng.ok) { toast('FFmpeg 엔진에 연결할 수 없습니다. 엔진 배지에서 주소를 확인하세요.', 'err', 5000); return; }
       }
       if (files.some(f => !f.file)) { toast('업로드할 파일이 없습니다.', 'err'); return; }
+      /* 엔진이 libass 자막 필터를 못 쓰면 자막 있는 프로젝트는 렌더가 실패한다 — 먼저 막고 안내 */
+      const libass = subtitleSupport(app.engine && app.engine.info);
+      if (!libass.ok && (app.project.subtitles || []).length) {
+        toast('이 FFmpeg 엔진에는 libass 자막 필터가 없습니다 — 자막을 끄거나 브라우저 내보내기를 쓰세요.', 'err', 6000);
+        return;
+      }
     }
 
     app.abortCtrl = new AbortController();
@@ -3060,6 +3090,27 @@
   }
 
   /* ---------------------------------------------------------------- 엔진 상태 */
+  /* /health 의 features 로 libass 자막 렌더 가능 여부를 판단한다.
+     · subtitlesAss/assFilter → ass 필터 사용 가능
+     · subtitlesFilter 만 true → subtitles 필터(libass)로 대체 사용
+     · 둘 다 false → 자막을 그릴 수 없다 (정보가 없으면 경고하지 않는다) */
+  function subtitleSupport(info) {
+    const f = (info && info.features) || {};
+    if (f.subtitlesAss === true || f.assFilter === true) return { ok: true, filter: 'ass' };
+    if (f.subtitlesFilter === true) return { ok: true, filter: 'subtitles' };
+    if (f.subtitlesAss === false || f.assFilter === false || f.subtitlesFilter === false) {
+      const warns = (info && info.warnings) || [];
+      const note = Array.isArray(warns) ? (warns.find(w => /libass/i.test(String(w))) || '') : '';
+      return {
+        ok: false,
+        filter: '',
+        message: '이 엔진의 ffmpeg 에는 libass 자막 필터(ass/subtitles)가 없어 자막 렌더를 할 수 없습니다.',
+        note: note || '',
+      };
+    }
+    return { ok: true, filter: '', unknown: true };
+  }
+
   function engineSummary(res, url) {
     if (res && res.ok) {
       const info = res.info || {};
@@ -3067,6 +3118,14 @@
       const m = raw.match(/(\d+\.\d+(?:\.\d+)?)/);
       const ver = m ? 'ffmpeg ' + m[1] : (raw ? raw.slice(0, 24) : 'ffmpeg');
       const up = info.upload ? ' · 청크 캐시' : '';
+      const subs = subtitleSupport(info);
+      if (!subs.ok) {
+        return {
+          text: `연결됨 · ${url} · ${ver}${up} — ⚠ 자막(libass) 미지원: 이 엔진에서는 자막이 있는 프로젝트를 FFmpeg 로 내보낼 수 없습니다.`
+            + (subs.note ? ` (${subs.note})` : ''),
+          kind: 'warn',
+        };
+      }
       return { text: `연결됨 · ${url} · ${ver}${up}`, kind: 'ok' };
     }
     const why = (res && res.error) || '응답 없음';
@@ -3092,9 +3151,11 @@
     const base = (res && res.url) || X.engineBase();
     app.engine = res;
     if (res.ok) {
-      badge.className = 'engine-badge ok';
+      const subs = subtitleSupport(res.info);
+      badge.className = subs.ok ? 'engine-badge ok' : 'engine-badge warn';
       $('engineText').textContent = 'FFmpeg';
-      badge.title = `${base}\n${(res.info && res.info.ffmpegVersion) || 'ffmpeg'}\n폰트: ${res.info && res.info.font ? res.info.font.family : '?'}`;
+      badge.title = `${base}\n${(res.info && res.info.ffmpegVersion) || 'ffmpeg'}\n폰트: ${res.info && res.info.font ? res.info.font.family : '?'}`
+        + (subs.ok ? '' : `\n⚠ 자막(libass) 미지원 — 자막이 있는 프로젝트의 FFmpeg 렌더가 실패합니다.`);
       app.bgm.apply(app.project);
     } else {
       badge.className = 'engine-badge off';
@@ -3114,7 +3175,7 @@
   function openEngineSettings() {
     $('engineUrl').value = X.engineBase();
     const s = engineSummary(app.engine, X.engineBase());
-    setEngineStatus(app.engine && app.engine.info ? s.text : `현재 주소 · ${X.engineBase()}`, app.engine && app.engine.ok ? 'ok' : '');
+    setEngineStatus(app.engine && app.engine.info ? s.text : `현재 주소 · ${X.engineBase()}`, app.engine && app.engine.ok ? s.kind : '');
     $('enginePopover').hidden = false;
     setTimeout(() => { try { $('engineUrl').focus(); $('engineUrl').select(); } catch (e) { /* ignore */ } }, 30);
   }

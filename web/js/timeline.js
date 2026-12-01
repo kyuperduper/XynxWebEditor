@@ -339,13 +339,28 @@
       const block = e.target.closest('[data-block]');
       if (!block) { this._startScrub(e); return; }
 
-      e.preventDefault();
       const kind = block.dataset.block;
       const id = block.dataset.id;
       const trackId = block.dataset.track || '';
       const handle = e.target.closest('.h');
       const p = this.opts.getProject();
       const track = trackId ? S.trackById(p, trackId) : null;
+
+      /* 손가락(touch): 아직 선택되지 않은 블록은 '톡 = 선택'만 한다.
+         블록이 touch-action:pan-x 라서 스와이프는 그대로 타임라인 가로 스크롤로 넘어가고,
+         선택된 블록을 다시 잡으면(그때는 touch-action:none) 종전처럼 드래그·트림한다. */
+      if (e.pointerType === 'touch' && !handle && this.tool !== 'razor'
+          && !block.classList.contains('sel')) {
+        if (track && track.locked) {
+          if (this.opts.toast) this.opts.toast(`${track.name} 트랙은 잠겨 있습니다 — 헤더의 자물쇠를 먼저 풀어 주세요.`, '', 2200);
+          this.opts.select(null, null);
+          return;
+        }
+        this._armTapSelect(e, kind === 'bgm' ? 'bgm' : kind, kind === 'bgm' ? 'bgm' : id);
+        return;
+      }
+
+      e.preventDefault();
       if (track && track.locked) {
         if (this.opts.toast) this.opts.toast(`${track.name} 트랙은 잠겨 있습니다 — 헤더의 자물쇠를 먼저 풀어 주세요.`, '', 2200);
         this.opts.select(null, null);
@@ -472,6 +487,30 @@
         if (hit) return hit;
       }
       return null;
+    }
+
+    /* 손가락 '톡'만 선택으로 인정한다 — 스와이프(가로 스크롤)와 겹치지 않게 */
+    _armTapSelect(e, kind, id) {
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const cleanup = () => {
+        document.removeEventListener('pointerup', onUp);
+        document.removeEventListener('pointercancel', onCancel);
+      };
+      const onUp = (ev) => {
+        cleanup();
+        const dx = Math.abs((ev && ev.clientX != null ? ev.clientX : startX) - startX);
+        const dy = Math.abs((ev && ev.clientY != null ? ev.clientY : startY) - startY);
+        if (dx >= 8 || dy >= 8) return;
+        this.opts.select(kind, id);
+        /* 선택 표시(.sel)·트림 핸들을 바로 보여 준다 — 그래야 다음 손가락에 touch-action:none 이 걸려 드래그된다 */
+        this.render();
+        this.updatePlayhead();
+        if (this.opts.onSelect) this.opts.onSelect();
+      };
+      const onCancel = () => cleanup();
+      document.addEventListener('pointerup', onUp);
+      document.addEventListener('pointercancel', onCancel);
     }
 
     _beginDrag(e, drag) {
@@ -708,19 +747,31 @@
     /* ------------------------------------------------------------ 스크럽 */
     _startScrub(e) {
       if (!(this.opts.getProject().clips || []).length) return;
-      e.preventDefault();
-      const t = this.snapTime(this.timeAt(e.clientX), null);
-      this.opts.seek(t);
+      const touch = e.pointerType === 'touch';
+      /* 손가락은 톡(정지)으로만 스크럽 — 스와이프는 타임라인 가로 스크롤에 양보한다 */
+      if (!touch) e.preventDefault();
+      const startX = e.clientX;
+      const startY = e.clientY;
+      let moved = false;
+      const apply = (x) => this.opts.seek(this.snapTime(this.timeAt(x), null));
+      if (!touch) apply(e.clientX);
       this._scrub = true;
-      const move = (ev) => { this.opts.seek(this.snapTime(this.timeAt(ev.clientX), null)); };
-      const up = () => {
+      const move = (ev) => {
+        if (Math.abs(ev.clientX - startX) > 2 || Math.abs(ev.clientY - startY) > 2) moved = true;
+        /* 손가락은 스와이프 중에 플레이헤드를 옮기지 않는다 — 그리지 않고 기다렸다가 탭으로만 스크럽 */
+        if (!touch) apply(ev.clientX);
+      };
+      const up = (ev) => {
         this._scrub = false;
         this._hideSnapLine();
+        if (touch && !moved && ev && typeof ev.clientX === 'number') apply(ev.clientX);
         document.removeEventListener('pointermove', move);
         document.removeEventListener('pointerup', up);
+        document.removeEventListener('pointercancel', up);
       };
       document.addEventListener('pointermove', move);
       document.addEventListener('pointerup', up);
+      document.addEventListener('pointercancel', up);
     }
 
     /* ------------------------------------------------------------ 렌더 */

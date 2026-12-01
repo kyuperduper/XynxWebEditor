@@ -266,6 +266,77 @@ def _safe_name(name: str) -> str:
     return re.sub(r"[^\w.\-가-힣]+", "_", base)[:80] or "media.bin"
 
 
+# ---------------------------------------------------------------------------
+# 미디어 경로 제한
+#   /render 의 videoPath·bgmPath 처럼 '서버 파일 경로'를 직접 받는 자리는
+#   그대로 두면 /etc/passwd 같은 임의 파일을 렌더·추출 파이프라인에 넣을 수 있다.
+#   업로드 캐시·작업 폴더·XYNX_MEDIA_ROOT 안의 '미디어 확장자'만 허용한다.
+#   (..·심볼릭 링크로 빠져나가는 경로는 realpath 로 막는다)
+# ---------------------------------------------------------------------------
+
+MEDIA_EXTENSIONS = {
+    ".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi", ".mts", ".m2ts", ".ts",
+    ".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg", ".oga", ".opus",
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif", ".heic", ".heif",
+    ".tif", ".tiff",
+}
+DENIED_MEDIA_SEGMENTS = {".ssh", ".aws", ".gnupg", ".kube", ".docker", ".password-store",
+                         ".config", ".mozilla", ".gnome", ".git", ".npmrc"}
+
+
+def media_roots() -> list[str]:
+    """미디어로 열 수 있는 폴더 목록 (realpath)."""
+    roots: list[str] = []
+    cache_dir = str(STATE.get("cacheDir") or "")
+    if cache_dir:
+        try:
+            roots.append(os.path.realpath(cache_dir))
+        except OSError:
+            pass
+    raw = (os.environ.get("XYNX_MEDIA_ROOT") or "").strip()
+    if raw:
+        # 쉼표/세미콜론 구분 — Windows 드라이브 문자(C:\...)의 ":" 를 쪼개지 않는다
+        for item in re.split(r"[,;\n]+", raw):
+            item = item.strip()
+            if not item:
+                continue
+            try:
+                roots.append(os.path.realpath(os.path.abspath(os.path.expanduser(item))))
+            except OSError:
+                continue
+        return roots
+    for cand in (os.getcwd(), os.path.dirname(os.path.abspath(__file__)),
+                 os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                 os.path.expanduser("~"), tempfile.gettempdir()):
+        try:
+            roots.append(os.path.realpath(cand))
+        except OSError:
+            continue
+    return roots
+
+
+def guard_media_path(path: str, field: str = "path") -> str:
+    """서버 파일 경로를 검사해 절대 경로를 돌려준다 (허용 밖이면 RenderError)."""
+    full = os.path.abspath(os.path.expanduser(str(path or "")))
+    if not full:
+        raise RenderError(f"{field} 가 비었습니다.")
+    ext = os.path.splitext(full)[1].lower()
+    if ext not in MEDIA_EXTENSIONS:
+        raise RenderError(f"{field} 는 미디어 파일이어야 합니다 (받은 경로: {full}) — "
+                          "media 업로드(mediaId)를 쓰거나 미디어 확장자 경로를 지정하세요.")
+    real = os.path.realpath(full)
+    for part in real.split(os.sep):
+        if part.lower() in DENIED_MEDIA_SEGMENTS:
+            raise RenderError(f"{field} 는 자격 증명·설정 폴더 안의 파일을 열 수 없습니다: {real}")
+    roots = media_roots()
+    for root in roots:
+        if real == root or real.startswith(root.rstrip(os.sep) + os.sep):
+            return full
+    shown = ", ".join(roots[:4]) or "(없음)"
+    raise RenderError(f"{field} 가 허용된 미디어 폴더 밖입니다: {real} — 허용: {shown} … "
+                      "다른 폴더를 쓰려면 XYNX_MEDIA_ROOT 로 지정하세요.")
+
+
 def cache_lookup(key: str) -> dict | None:
     with CACHE_LOCK:
         entry = CACHE_INDEX.get(key)
@@ -981,8 +1052,11 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(project, dict):
             raise RenderError("project(편집 내역 JSON)가 필요합니다.")
 
-        if data.get("media"):
-            media_map = dict(data.get("media") or {})
+        if data.get("media") is not None:
+            media_raw = data.get("media")
+            if not isinstance(media_raw, dict):
+                raise RenderError("media 는 {clip.mediaId: 업로드 mediaId} 객체여야 합니다.")
+            media_map = dict(media_raw)
             media_map["__bgm__"] = data.get("bgm") or ""
             paths, bgm_path, pip_paths, track_paths = resolve_uploads(project, media_map)
             name = str(data.get("name") or "shorts")
@@ -993,9 +1067,16 @@ class Handler(BaseHTTPRequestHandler):
         video_path = data.get("videoPath") or data.get("video")
         if not video_path:
             raise RenderError("media(업로드 mediaId 매핑) 또는 videoPath 가 필요합니다.")
+        video_path = guard_media_path(video_path, "videoPath")
         if not os.path.isfile(video_path):
             raise RenderError(f"파일이 없습니다: {video_path}")
         bgm_path = data.get("bgmPath")
+        if bgm_path:
+            bgm_path = guard_media_path(bgm_path, "bgmPath")
+            if not os.path.isfile(bgm_path):
+                raise RenderError(f"BGM 파일이 없습니다: {bgm_path}")
+        else:
+            bgm_path = None
         self._start_render(query, [video_path], project, os.path.basename(video_path),
                            bgm_path=bgm_path)
 
@@ -1196,7 +1277,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise RenderError(f"mediaId 를 찾지 못했습니다: {media_id} — 먼저 /upload/chunk 로 올리세요.")
             path = str(entry.get("path") or "")
         elif payload.get("path"):
-            path = os.path.abspath(os.path.expanduser(str(payload["path"])))
+            path = guard_media_path(str(payload["path"]), "path")
         if not path or not os.path.isfile(path):
             raise RenderError("mediaId 또는 path(로컬 파일) 중 하나가 필요합니다.")
         return path, os.path.basename(path), fields, noop

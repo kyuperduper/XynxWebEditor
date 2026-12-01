@@ -161,6 +161,58 @@ def main() -> int:
     text = fetched["result"]["content"][0]["text"] if "result" in fetched else "{}"
     check("get_project 성공", json.loads(text).get("ok") is True, text[:120])
 
+    # ---------------------------------------------------------------- /render 미디어 경로
+    print("\n· /render 미디어 경로 제한 (임의 서버 파일 읽기 차단)")
+
+    def guard_media(path: str, field: str = "videoPath") -> tuple[bool, str]:
+        try:
+            SRV.guard_media_path(path, field)
+            return True, ""
+        except Exception as exc:  # noqa: BLE001 — RenderError 이거나 파일 없음
+            return False, str(exc)
+
+    ok_media, _ = guard_media(os.path.join(ROOT, "tests", "media", "clip_landscape.mp4"))
+    check("허용 폴더의 미디어 파일은 통과", ok_media)
+    for bad in ("/etc/passwd", "/etc/hosts", os.path.expanduser("~/.ssh/id_rsa"),
+                os.path.join(ROOT, *([".."] * 6), "etc", "passwd")):
+        allowed, msg = guard_media(bad)
+        check(f"임의 파일 거부 — {bad}", not allowed, msg[:80])
+    denied_ext, msg_ext = guard_media("/etc/shadow.txt")
+    check("미디어 확장자가 아니면 거부", not denied_ext, msg_ext[:80])
+
+    # XYNX_MEDIA_ROOT 로 허용 폴더를 좁힐 수 있다
+    prev_root = os.environ.get("XYNX_MEDIA_ROOT")
+    os.environ["XYNX_MEDIA_ROOT"] = tmp_root
+    try:
+        narrowed, narrowed_msg = guard_media(os.path.join(ROOT, "tests", "media", "clip_landscape.mp4"))
+        check("XYNX_MEDIA_ROOT 밖은 거부", not narrowed, narrowed_msg[:80])
+    finally:
+        if prev_root is None:
+            os.environ.pop("XYNX_MEDIA_ROOT", None)
+        else:
+            os.environ["XYNX_MEDIA_ROOT"] = prev_root
+
+    # 실제 HTTP — videoPath · bgmPath 로 서버 파일을 지정하면 400
+    httpd2 = SRV.build_server("127.0.0.1", 0)
+    threading.Thread(target=httpd2.serve_forever, daemon=True).start()
+    base2 = f"http://127.0.0.1:{httpd2.server_address[1]}"
+    try:
+        empty_project = {"app": "shorts-editor", "version": 3, "aspect": "9:16",
+                         "output": {"width": 1080, "height": 1920, "fps": 30},
+                         "audio": {"volume": 1, "muted": False},
+                         "bgm": {"volume": 0.3, "loop": True, "muted": False, "mediaId": ""},
+                         "clips": [], "subtitles": [], "pips": [], "sfx": [], "tracks": []}
+        status, body = post(base2, "/render", {"project": empty_project, "videoPath": "/etc/passwd"})
+        check("POST /render videoPath=/etc/passwd → 400", status == 400 and "미디어" in body,
+              f"status {status} {body[:100]}")
+        status, body = post(base2, "/render", {"project": empty_project,
+                                                "videoPath": os.path.join(ROOT, "tests", "media",
+                                                                           "clip_landscape.mp4"),
+                                                "bgmPath": "/etc/passwd"})
+        check("POST /render bgmPath=/etc/passwd → 400", status == 400, f"status {status} {body[:100]}")
+    finally:
+        httpd2.shutdown()
+
     print("\n" + "=" * 72)
     print(f"결과: ✅ {len(PASS)} 통과 · ❌ {len(FAIL)} 실패")
     if FAIL:

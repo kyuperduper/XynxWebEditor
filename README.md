@@ -286,14 +286,15 @@ shorts-editor/
 cd shorts-editor
 python3 tests/e2e_web.py            # Chromium + FFmpeg 엔진 전체 검증 (173 체크, ~4분)
 python3 tests/ios_pwa_check.py --shot   # 아이폰 PWA 전체화면(안전 영역 인셋) 빠른 검증 (13 체크)
-python3 tests/mobile_ui_check.py --shot # 모바일 캡컷 UI — 풀블리드 하단 툴바·좌우 스와이프·터치 타깃 (32 체크)
-python3 tests/test_mcp.py           # MCP stdio + /mcp + AI 엔드포인트 (99 체크, 실제 MP4/M4A)
-python3 tests/render_check.py       # CLI 렌더 규격 + 1차 확장 + AI 누끼 픽셀 (32 체크)
+python3 tests/mobile_ui_check.py --shot # 모바일 캡컷 UI + 타임라인 손가락 스와이프·전체화면 버튼 (49 체크)
+python3 tests/test_mcp.py           # MCP stdio + /mcp + AI 엔드포인트 (107 체크, 실제 MP4/M4A)
+python3 tests/render_check.py       # CLI 렌더 규격 + 1차 확장 + AI 누끼 픽셀 (40 체크)
 python3 tests/test_setup_pipe.py    # curl … | bash 설치 → 모듈 4개 + /health (파이프 실행)
-python3 tests/review_check.py       # 리뷰 수정 회귀 — 숨긴 V1·자막 트랙·V1 이후 트랙·libass 감지 (29 체크)
-python3 tests/review_browser.py     # 리뷰 수정 회귀(Chromium) — 줌 토스트·V1 빈 저장본·클립별 <video> (15 체크)
-python3 tests/mcp_security_check.py # MCP 토큰·Host/Origin 검사 · 프로젝트 경로 제한 (18 체크)
-node --test tests/state-fixes.test.js tests/mcp-security.test.js   # 상태 모델 · MCP 보호 (10 체크)
+python3 tests/review_check.py       # 리뷰 수정 회귀 — 숨긴 V1·자막 트랙·V1 이후 트랙·libass·V1 없는 PIP (43 체크)
+python3 tests/review_browser.py     # 리뷰 수정 회귀(Chromium) — 줌 토스트·V1 빈 저장본·삭제한 <video>·libass 경고 (26 체크)
+python3 tests/mcp_security_check.py # MCP 토큰·Host/Origin · 프로젝트/미디어 경로 제한 (27 체크)
+node --test tests/state-fixes.test.js tests/mcp-security.test.js   # 상태 모델 · MCP/렌더 보호 (17 체크)
+node --test server.test.js          # 서버 정적 서빙 · /health 프록시 (1 체크)
 python3 local/render.py --check     # ffmpeg/폰트/기능 확인
 python3 tests/make_screenshots.py   # screenshots/ 01~13 · 17~25 재생성 (AI 누끼는 인물 사진으로)
                                     # 26(아이폰 PWA 전체화면)은 tests/ios_pwa_check.py --shot
@@ -433,6 +434,16 @@ stateless 라서 세션 id 가 필요 없고, 알림은 `202`, 파싱 오류는 
   다룹니다. 기본 허용 폴더는 현재 작업 폴더 · 저장소 · 홈 · 임시 폴더이고,
   `XYNX_PROJECT_ROOT=/path/to/projects` 로 바꿀 수 있습니다. `..`·심볼릭 링크로 빠져나가는 경로와
   `.ssh`·`.aws`·`.config` 같은 자격 증명 폴더는 거부합니다.
+
+**렌더 API 접근 보호 (`/render` · `/extract-audio` · `/auto-captions` · `/remove-bg`)**
+- `server.js` 는 이 경로들을 **같은 오리진(동봉 편집기)** 에서만 통과시킵니다. 요청의 `Host` 가 실제로
+  접속한 주소(소켓)와 같고 `Origin` 이 그 오리진(또는 `XYNX_ALLOWED_ORIGINS`)일 때만 허용하고,
+  다른 사이트에서 `127.0.0.1` 로 부르는 교차 사이트 요청은 `403` 입니다.
+  원격 자동화는 `XYNX_RENDER_TOKEN=<토큰>` + `Authorization: Bearer <토큰>` 으로 통과합니다(틀리면 `401`).
+- `local/server.py` 는 `videoPath`·`bgmPath`·AI `path` 로 **미디어 파일만** 받습니다.
+  허용 폴더(업로드 캐시 · 작업 폴더 · 저장소 · 홈 · 임시 폴더) 밖이거나 미디어 확장자가 아니면 `400`,
+  `XYNX_MEDIA_ROOT=/path1:/path2` 로 허용 폴더를 직접 지정할 수 있습니다. 웹 편집기는 경로 대신
+  `mediaId`(업로드 캐시)를 쓰므로 영향이 없습니다.
 
 ---
 

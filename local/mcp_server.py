@@ -826,7 +826,19 @@ def tool_set_bgm(args: dict) -> dict:
 def tool_render_video(args: dict, emit=None, progress_token=None) -> dict:
     project, path = _read_project(_arg(args, "project_path"))
     clips = [c for c in project.get("clips") or [] if isinstance(c, dict)]
-    if not clips:
+    # V1 클립이 없어도 V2·V3 레이어나 PIP 가 있으면 검정 베이스 위에 합쳐 렌더한다
+    has_layer = False
+    for t in project.get("tracks") or []:
+        if not isinstance(t, dict) or str(t.get("type")) not in ("video", "audio"):
+            continue
+        if str(t.get("legacy") or "") in ("clips", "bgm", "sfx"):
+            continue
+        if any(isinstance(it, dict) and str(it.get("mediaId") or "") for it in t.get("items") or []):
+            has_layer = True
+            break
+    has_pip = any(isinstance(p, dict) and str(p.get("mediaId") or "")
+                  for p in (project.get("pips") or []))
+    if not clips and not has_layer and not has_pip:
         raise ToolError("클립이 없습니다 — add_clip 으로 미디어를 넣은 뒤 렌더하세요.")
     paths: list[str] = []
     missing: list[str] = []

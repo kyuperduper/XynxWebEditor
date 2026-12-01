@@ -29,6 +29,7 @@ CLIP_L = os.path.join(MEDIA, "clip_landscape.mp4")
 CLIP_P = os.path.join(MEDIA, "clip_portrait.mp4")
 GREEN = os.path.join(MEDIA, "clip_green.mp4")
 BGM = os.path.join(MEDIA, "bgm_loop.m4a")
+PHOTO = os.path.join(MEDIA, "photo_portrait.png")
 RENDER = os.path.join(ROOT, "local", "render.py")
 
 PASS: list[str] = []
@@ -77,6 +78,14 @@ def px(png: str, x: int, y: int) -> tuple:
     im = Image.open(png).convert("RGB")
     w, h = im.size
     return im.getpixel((max(0, min(w - 1, x)), max(0, min(h - 1, y))))
+
+
+def px_ratio(png: str, rx: float, ry: float) -> tuple:
+    """화면 비율 좌표(0~1)의 픽셀 — 출력 해상도(비율→ASPECTS)에 상관없이 확인한다."""
+    from PIL import Image  # 테스트 환경 전제
+    im = Image.open(png).convert("RGB")
+    w, h = im.size
+    return im.getpixel((int(w * rx), int(h * ry)))
 
 
 def region_max_diff(png_a: str, png_b: str, box: tuple) -> int:
@@ -155,6 +164,16 @@ def audio_item(media_id: str, start: float, duration: float, iid: str = "A2i") -
             "fadeIn": 0, "fadeOut": 0, "trackId": "a2"}
 
 
+def pip_item(media_id: str, start: float, duration: float, iid: str = "p1") -> dict:
+    return {"id": iid, "mediaId": media_id, "name": os.path.basename(PHOTO), "kind": "image",
+            "start": start, "duration": duration, "x": 0.75, "y": 0.25, "scale": 0.4,
+            "opacity": 1.0,
+            "chroma": {"enabled": False, "color": "#00FF00", "similarity": 0.32, "blend": 0.12},
+            "bgRemove": {"enabled": False, "mode": "blur", "color": "#101014",
+                         "feather": 0.35, "maskPath": ""},
+            "keyframes": []}
+
+
 def run_render(project: dict, clips: list, tracks: dict, out: str, extra: list | None = None,
                ffmpeg: str | None = None) -> tuple[int, dict, str]:
     pj = out.replace(".mp4", ".json")
@@ -193,7 +212,7 @@ def main() -> int:
     ap.add_argument("--keep", action="store_true", help="출력 파일 유지")
     args = ap.parse_args()
 
-    missing = [p for p in (CLIP_L, GREEN, BGM) if not os.path.isfile(p)]
+    missing = [p for p in (CLIP_L, GREEN, BGM, PHOTO) if not os.path.isfile(p)]
     if missing:
         print("테스트 미디어가 없습니다: " + ", ".join(missing))
         print("  python3 tests/render_check.py 를 한 번 실행하면 tests/media 가 만들어진다.")
@@ -329,6 +348,115 @@ def main() -> int:
             if frame_at(out_empty, 0.4, f_e2):
                 pex2 = px(f_e2, 270, 480)
                 check("V1 없음 — 레이어 밖은 검정 베이스", max(pex2) <= 24, str(pex2))
+
+        # ---------------------------------------------------------------- 2-c) V1 없이 PIP 만
+        print("\n· [P2] V1 클립이 없어도 PIP 만 있으면 검정 캔버스에 렌더된다 (FFmpeg · MCP)")
+        proj_pip = base_project([], core_tracks(), crf=34)
+        proj_pip["pips"] = [pip_item("m4", 1.0, 2.0)]
+        out_pip = os.path.join(tmp, "pip-only.mp4")
+        code7, r7, err7 = run_render(proj_pip, [], {}, out_pip, extra=["--pip", f"m4={PHOTO}"])
+        if code7 != 0:
+            check("V1 없이 PIP 만 렌더 성공", False, err7[-400:])
+        else:
+            check("V1 없이 PIP 만 렌더 성공", r7.get("ok") is True and r7.get("pips") == 1,
+                  str(r7.get("error", ""))[:120])
+            pp = probe(out_pip)
+            check("PIP 만 — 길이 = PIP 끝(3초)", abs(pp["duration"] - 3.0) < 0.35, f"{pp['duration']}s")
+            f_p1 = os.path.join(tmp, "pop-2.0.png")
+            if frame_at(out_pip, 2.0, f_p1):
+                c_p1 = px_ratio(f_p1, 0.75, 0.25)
+                check("PIP 만 — PIP 가 화면에 보인다", max(c_p1) > 60, str(c_p1))
+            f_p0 = os.path.join(tmp, "pop-0.4.png")
+            if frame_at(out_pip, 0.4, f_p0):
+                c_p0 = px_ratio(f_p0, 0.75, 0.25)
+                check("PIP 만 — PIP 시작 전은 검정", max(c_p0) <= 24, str(c_p0))
+
+        # MCP tool_render_video 도 V1 클립 없이 PIP 만으로 렌더해야 한다
+        sys.path.insert(0, os.path.join(ROOT, "local"))
+        import mcp_server as MCP  # noqa: WPS433
+        mcp_proj = json.loads(json.dumps(proj_pip))
+        mcp_proj["pips"][0]["path"] = PHOTO
+        mcp_json = os.path.join(tmp, "mcp-pip-only.json")
+        with open(mcp_json, "w", encoding="utf-8") as fh:
+            json.dump(mcp_proj, fh, ensure_ascii=False)
+        mcp_out = os.path.join(tmp, "mcp-pip-only.mp4")
+        try:
+            mcp_res = MCP.tool_render_video({"project_path": mcp_json, "output_mp4": mcp_out})
+        except Exception as exc:  # noqa: BLE001
+            mcp_res = {"ok": False, "error": str(exc)}
+        check("MCP 렌더 — V1 없이 PIP 만 허용", mcp_res.get("ok") is True
+              and mcp_res.get("pips") == 1, str(mcp_res.get("error", ""))[:160])
+        if mcp_res.get("ok"):
+            check("MCP 렌더 — 길이 3초", abs(float(mcp_res.get("duration") or 0) - 3.0) < 0.35,
+                  str(mcp_res.get("duration")))
+
+        # ---------------------------------------------------------------- 4) V1 뒤 PIP 시각
+        print("\n· [P2] V1(1초) 뒤에 둔 PIP 가 앞당겨지지 않고 총길이도 잘리지 않는다")
+        proj_late = base_project([clip("m1", 1.0)], core_tracks(), crf=34)
+        proj_late["pips"] = [pip_item("m4", 2.0, 1.0)]
+        out_late = os.path.join(tmp, "pip-late.mp4")
+        code9, r9, err9 = run_render(proj_late, [CLIP_L], {}, out_late, extra=["--pip", f"m4={PHOTO}"])
+        if code9 != 0:
+            check("V1 뒤 PIP 렌더 성공", False, err9[-400:])
+        else:
+            check("V1 뒤 PIP 렌더 성공", r9.get("ok") is True and r9.get("pips") == 1,
+                  str(r9.get("error", ""))[:120])
+            pl2 = probe(out_late)
+            check("V1 뒤 PIP — 총길이 = PIP 끝(3초)", abs(pl2["duration"] - 3.0) < 0.35, f"{pl2['duration']}s")
+            f_late2 = os.path.join(tmp, "late-2.5.png")
+            if frame_at(out_late, 2.5, f_late2):
+                cl2 = px_ratio(f_late2, 0.75, 0.25)
+                check("V1 뒤 PIP — 2.5초에 PIP 가 보인다", max(cl2) > 60, str(cl2))
+            f_gap = os.path.join(tmp, "late-1.5.png")
+            if frame_at(out_late, 1.5, f_gap):
+                cg = px_ratio(f_gap, 0.75, 0.25)
+                check("V1 뒤 PIP — 1.5초(PIP 전)는 검정", max(cg) <= 24, str(cg))
+            f_v1 = os.path.join(tmp, "late-0.5.png")
+            if frame_at(out_late, 0.5, f_v1):
+                cv1 = px_ratio(f_v1, 0.75, 0.25)
+                check("V1 뒤 PIP — 0.5초는 V1 영상", max(cv1) > 40, str(cv1))
+
+        # ---------------------------------------------------------------- 2-d) HTTP /render — PIP 만
+        print("\n· [P2] POST /render — mediaId 매핑만으로 PIP 만 렌더 (웹 편집기 경로)")
+        import threading
+        import urllib.request
+        import server as SRV  # noqa: WPS433 — local/server.py
+        httpd_engine = SRV.build_server("127.0.0.1", 0, ffmpeg=ffmpeg_bin(),
+                                        cache_dir=os.path.join(tmp, "cache"))
+        threading.Thread(target=httpd_engine.serve_forever, daemon=True).start()
+        base_engine = f"http://127.0.0.1:{httpd_engine.server_address[1]}"
+        try:
+            with open(PHOTO, "rb") as fh:
+                photo_bytes = fh.read()
+            up_req = urllib.request.Request(
+                base_engine + "/upload/chunk", data=photo_bytes, method="POST",
+                headers={"X-Upload-Key": "t:pip-only", "X-Upload-Name": "photo_portrait.png",
+                         "X-Upload-Index": "0", "X-Upload-Total": "1",
+                         "X-Upload-Size": str(len(photo_bytes)),
+                         "Content-Type": "application/octet-stream"})
+            up = json.loads(urllib.request.urlopen(up_req, timeout=120).read().decode("utf-8"))
+            media_id = str(up.get("mediaId") or "")
+            check("청크 업로드로 mediaId 발급", bool(media_id), json.dumps(up, ensure_ascii=False)[:120])
+            proj_http = base_project([], core_tracks(), crf=34)
+            proj_http["pips"] = [pip_item("m4", 1.0, 2.0)]
+            body = json.dumps({"project": proj_http, "media": {"m4": media_id},
+                               "name": "pip-only"}, ensure_ascii=False).encode("utf-8")
+            render_req = urllib.request.Request(
+                base_engine + "/render", data=body, method="POST",
+                headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(render_req, timeout=600) as res:
+                ctype = res.headers.get("Content-Type") or ""
+                info = json.loads(res.headers.get("X-Render-Info") or "{}")
+                blob = res.read()
+            check("HTTP /render — V1 없이 PIP 만 → 200 MP4",
+                  ctype.startswith("video/") and len(blob) > 1000,
+                  f"{ctype} · {len(blob)}B")
+            check("HTTP /render — 길이 = PIP 끝(3초)",
+                  abs(float(info.get("duration") or 0) - 3.0) < 0.35, str(info.get("duration")))
+        except Exception as exc:  # noqa: BLE001
+            check("HTTP /render — V1 없이 PIP 만", False, f"{type(exc).__name__}: {exc}"[:200])
+        finally:
+            httpd_engine.shutdown()
 
         # ---------------------------------------------------------------- 8) ass/subtitles 필터
         print("\n· [P2] ffmpeg libass 필터 지원 보고 · 미지원 시 명확한 오류")

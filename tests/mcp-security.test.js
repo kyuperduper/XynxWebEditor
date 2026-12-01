@@ -110,3 +110,166 @@ test('기본 바인드 호스트는 127.0.0.1 (0.0.0.0 하드코딩 없음)', ()
   assert.match(src, /process\.env\.XYNX_BIND_HOST\s*\|\|\s*process\.env\.HOST\s*\|\|\s*'127\.0\.0\.1'/);
   assert.doesNotMatch(src, /const host = '0\.0\.0\.0'/);
 });
+
+/* ------------------------------------------------------------------
+   /render 계열 원격 렌더 API 접근 제어 (renderGuard)
+   · 원격 무인증 서버 파일 읽기·렌더 실행 차단
+   · 브라우저 동봉 편집기(같은 오리진)는 종전처럼 동작
+------------------------------------------------------------------ */
+const { createApp: createAppGuarded, renderGuard } = require('../server');
+
+function runRenderGuard({ method = 'POST', headers = {}, remote = '127.0.0.1',
+  local = '127.0.0.1', port = 3000 } = {}) {
+  const res = fakeRes();
+  let passed = false;
+  renderGuard({ method, headers, socket: { remoteAddress: remote, localAddress: local, localPort: port } },
+    res, () => { passed = true; });
+  return { passed, res };
+}
+
+test('renderGuard — 같은 오리진 브라우저(루프백)는 그대로 통과', () => {
+  withToken(undefined, () => {
+    const noOrigin = runRenderGuard({ headers: { host: '127.0.0.1:3000' } });
+    assert.equal(noOrigin.passed, true, '비브라우저 클라이언트(Origin 없음)');
+    const sameOrigin = runRenderGuard({
+      headers: { host: '127.0.0.1:3000', origin: 'http://127.0.0.1:3000' },
+    });
+    assert.equal(sameOrigin.passed, true, '동봉 편집기(같은 오리진)');
+    const localhost = runRenderGuard({
+      headers: { host: 'localhost:3000', origin: 'http://localhost:3000' },
+    });
+    assert.equal(localhost.passed, true, 'localhost 이름');
+  });
+});
+
+test('renderGuard — 교차 사이트 Origin 은 403', () => {
+  withToken(undefined, () => {
+    for (const origin of ['https://evil.example', 'http://attacker.test:8080', 'null']) {
+      const r = runRenderGuard({ headers: { host: '127.0.0.1:3000', origin } });
+      assert.equal(r.passed, false, origin);
+      assert.equal(r.res.statusCode, 403);
+      assert.match(r.res.body.error, /Origin/);
+    }
+  });
+});
+
+test('renderGuard — 위조 Host · 다른 포트는 403', () => {
+  withToken(undefined, () => {
+    const forged = runRenderGuard({ headers: { host: 'evil.example.com' } });
+    assert.equal(forged.passed, false);
+    assert.equal(forged.res.statusCode, 403);
+    assert.match(forged.res.body.error, /Host/);
+
+    const otherPort = runRenderGuard({ headers: { host: '127.0.0.1:4789' } });
+    assert.equal(otherPort.passed, false, '소켓 포트와 다른 Host 는 위장');
+    assert.equal(otherPort.res.statusCode, 403);
+
+    const emptyHost = runRenderGuard({ headers: {} });
+    assert.equal(emptyHost.passed, false);
+  });
+});
+
+test('renderGuard — LAN 으로 연 편집기(자기 주소와 같은 Host/Origin)는 통과', () => {
+  withToken(undefined, () => {
+    const r = runRenderGuard({
+      remote: '192.168.0.7', local: '192.168.0.5', port: 3000,
+      headers: { host: '192.168.0.5:3000', origin: 'http://192.168.0.5:3000' },
+    });
+    assert.equal(r.passed, true);
+    const wrongOrigin = runRenderGuard({
+      remote: '192.168.0.7', local: '192.168.0.5', port: 3000,
+      headers: { host: '192.168.0.5:3000', origin: 'https://evil.example' },
+    });
+    assert.equal(wrongOrigin.passed, false);
+  });
+});
+
+test('renderGuard — XYNX_ALLOWED_ORIGINS · HOSTS 로 다른 오리진·호스트 허용', () => {
+  withToken(undefined, () => {
+    const prevO = process.env.XYNX_ALLOWED_ORIGINS;
+    const prevH = process.env.XYNX_ALLOWED_HOSTS;
+    process.env.XYNX_ALLOWED_ORIGINS = 'https://kyuperduper.github.io, https://app.example';
+    process.env.XYNX_ALLOWED_HOSTS = 'xynx.tailnet.ts.net';
+    try {
+      const okOrigin = runRenderGuard({
+        headers: { host: '127.0.0.1:3000', origin: 'https://kyuperduper.github.io' },
+      });
+      assert.equal(okOrigin.passed, true, '허용 목록 오리진');
+      const okHost = runRenderGuard({
+        remote: '100.64.0.9', local: '100.64.0.5', port: 4789,
+        headers: { host: 'xynx.tailnet.ts.net', origin: 'https://xynx.tailnet.ts.net' },
+      });
+      assert.equal(okHost.passed, true, '허용 목록 호스트');
+      const notAllowed = runRenderGuard({
+        headers: { host: '127.0.0.1:3000', origin: 'https://other.example' },
+      });
+      assert.equal(notAllowed.passed, false);
+    } finally {
+      if (prevO === undefined) delete process.env.XYNX_ALLOWED_ORIGINS;
+      else process.env.XYNX_ALLOWED_ORIGINS = prevO;
+      if (prevH === undefined) delete process.env.XYNX_ALLOWED_HOSTS;
+      else process.env.XYNX_ALLOWED_HOSTS = prevH;
+    }
+  });
+});
+
+test('renderGuard — XYNX_RENDER_TOKEN Bearer 로 원격 자동화 통과, 틀리면 401', () => {
+  withToken(undefined, () => {
+    const prev = process.env.XYNX_RENDER_TOKEN;
+    process.env.XYNX_RENDER_TOKEN = 'render-token';
+    try {
+      const ok = runRenderGuard({
+        remote: '203.0.113.9', local: '0.0.0.0', port: 4789,
+        headers: { host: 'render.example.com', authorization: 'Bearer render-token' },
+      });
+      assert.equal(ok.passed, true);
+      const wrong = runRenderGuard({
+        remote: '203.0.113.9', local: '0.0.0.0', port: 4789,
+        headers: { host: 'render.example.com', authorization: 'Bearer nope' },
+      });
+      assert.equal(wrong.passed, false);
+      assert.equal(wrong.res.statusCode, 401);
+      assert.equal(wrong.res.headers['www-authenticate'], 'Bearer realm="xynx-render"');
+      /* 토큰이 있어도 동봉 편집기는 종전처럼 (토큰 헤더 없이) 쓸 수 있다 */
+      const browser = runRenderGuard({
+        headers: { host: '127.0.0.1:3000', origin: 'http://127.0.0.1:3000' },
+      });
+      assert.equal(browser.passed, true);
+    } finally {
+      if (prev === undefined) delete process.env.XYNX_RENDER_TOKEN;
+      else process.env.XYNX_RENDER_TOKEN = prev;
+    }
+  });
+});
+
+test('createApp — 렌더 API 는 교차 사이트 Origin 을 403, /health 는 그대로', async () => {
+  const app = createAppGuarded({ startEngine: false });
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  try {
+    const { port } = server.address();
+    const base = `http://127.0.0.1:${port}`;
+    for (const route of ['/render', '/api/render', '/extract-audio',
+      '/auto-captions', '/remove-bg', '/api/remove-bg']) {
+      const res = await fetch(`${base}${route}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+        body: JSON.stringify({ project: {} }),
+      });
+      assert.equal(res.status, 403, route);
+      const body = await res.json();
+      assert.equal(body.ok, false);
+    }
+    /* 같은 오리진(Origin 없음)은 guard 를 통과한다 — 엔진이 없어 프록시가 502 */
+    const same = await fetch(`${base}/render`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ project: {} }),
+    });
+    assert.notEqual(same.status, 403, '동봉 편집기 요청은 막지 않는다');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    if (typeof stopPythonEngine === 'function') stopPythonEngine();
+  }
+});

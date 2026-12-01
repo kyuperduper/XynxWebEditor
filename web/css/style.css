@@ -150,6 +150,8 @@ body{
 .engine-badge .dot{width:6px;height:6px;border-radius:50%;background:#5a6478;flex:none}
 .engine-badge.ok{color:#bdeed8;border-color:rgba(62,213,152,.3);background:rgba(62,213,152,.08)}
 .engine-badge.ok .dot{background:var(--ok);box-shadow:0 0 0 2px rgba(62,213,152,.18)}
+.engine-badge.warn{color:#ffe0ab;border-color:rgba(255,196,75,.42);background:rgba(255,196,75,.10)}
+.engine-badge.warn .dot{background:#ffc44b;box-shadow:0 0 0 2px rgba(255,196,75,.20)}
 .engine-badge.off{color:#ffc2cc;border-color:rgba(255,107,129,.28);background:rgba(255,107,129,.07)}
 .engine-badge.off .dot{background:var(--danger)}
 
@@ -360,7 +362,7 @@ select{appearance:none;padding-right:26px;
 .tl-scroll::-webkit-scrollbar-track{background:transparent}
 .tl-scroll::-webkit-scrollbar-thumb{background:#2a3242;border-radius:6px}
 .tl-content{position:relative;height:calc(var(--ruler-h) + var(--video-gap) + var(--lane-video-h) + var(--lane-pip-h)
-  + var(--lane-subs-h) + var(--lane-audio-h) + var(--lane-sfx-h) + var(--lane-gap) * 4);min-width:100%;touch-action:none;cursor:pointer}
+  + var(--lane-subs-h) + var(--lane-audio-h) + var(--lane-sfx-h) + var(--lane-gap) * 4);min-width:100%;touch-action:pan-x;cursor:pointer}
 
 .tl-ruler{position:absolute;left:0;right:0;top:0;height:var(--ruler-h);overflow:hidden}
 .tl-tick{
@@ -383,14 +385,16 @@ select{appearance:none;padding-right:26px;
 }
 .lane-empty .ico{opacity:.8}
 
-/* 클립 블록 */
+/* 타임라인 블록 — 손가락으로 밀면 가로 스크롤(pan-x), 선택된 블록과 트림 손잡이만
+   그 자리에서 드래그(none) 한다. 데스크톱 마우스는 touch-action 과 무관하게 종전과 동일. */
 .clip-block{
   position:absolute;top:2px;bottom:2px;border-radius:6px;overflow:hidden;
   background:linear-gradient(180deg,#22304b,#1a2438);
   border:1px solid rgba(255,255,255,.11);
-  box-shadow:0 1px 3px rgba(0,0,0,.35);user-select:none;touch-action:none;
+  box-shadow:0 1px 3px rgba(0,0,0,.35);user-select:none;touch-action:pan-x;
   transition:border-color .12s,box-shadow .12s;
 }
+.clip-block.sel{touch-action:none}
 .clip-block:hover{border-color:rgba(255,255,255,.24)}
 .clip-block.sel{
   border-color:#93bcff;
@@ -417,6 +421,7 @@ select{appearance:none;padding-right:26px;
   position:absolute;top:0;bottom:0;width:12px;z-index:4;cursor:ew-resize;
   display:none;align-items:center;justify-content:center;
   background:rgba(8,11,17,.42);opacity:0;transition:opacity .12s;pointer-events:auto;
+  touch-action:none;   /* 트림 손잡이는 터치에서도 드래그 */
 }
 .h::before{
   content:"";width:3px;height:16px;border-radius:2px;background:#f4f7fc;
@@ -443,9 +448,10 @@ select{appearance:none;padding-right:26px;
   position:absolute;top:2px;bottom:2px;border-radius:5px;overflow:hidden;
   background:linear-gradient(180deg,rgba(190,82,116,.92),rgba(146,52,82,.94));
   color:#fff7fa;font-size:9px;display:flex;align-items:center;padding:0 6px;
-  white-space:nowrap;user-select:none;touch-action:none;
+  white-space:nowrap;user-select:none;touch-action:pan-x;
   border:1px solid rgba(255,255,255,.14);
 }
+.sub-block.sel{touch-action:none}
 .sub-block:hover{border-color:rgba(255,255,255,.28)}
 .sub-block.sel{border-color:#fff;box-shadow:0 0 0 1px rgba(255,255,255,.7),0 1px 6px rgba(0,0,0,.45)}
 .sub-block .txt{overflow:hidden;text-overflow:ellipsis;pointer-events:none}
@@ -454,9 +460,10 @@ select{appearance:none;padding-right:26px;
 .pip-block{
   position:absolute;top:2px;bottom:2px;border-radius:5px;overflow:hidden;
   background:linear-gradient(180deg,rgba(96,132,214,.32),rgba(58,88,158,.28));
-  border:1px solid rgba(140,178,255,.35);user-select:none;touch-action:none;
+  border:1px solid rgba(140,178,255,.35);user-select:none;touch-action:pan-x;
   display:flex;align-items:center;
 }
+.pip-block.sel{touch-action:none}
 .pip-block:hover{border-color:rgba(160,196,255,.6)}
 .pip-block.sel{border-color:#b8d2ff;box-shadow:0 0 0 1px rgba(140,178,255,.55)}
 .pip-thumb{position:absolute;inset:0;background-size:cover;background-position:center;opacity:.28;pointer-events:none}
@@ -470,9 +477,10 @@ select{appearance:none;padding-right:26px;
 .sfx-block{
   position:absolute;top:2px;bottom:2px;border-radius:5px;overflow:hidden;
   background:linear-gradient(180deg,rgba(220,180,84,.34),rgba(168,128,48,.3));
-  border:1px solid rgba(255,214,120,.38);user-select:none;touch-action:none;
+  border:1px solid rgba(255,214,120,.38);user-select:none;touch-action:pan-x;
   display:flex;align-items:center;
 }
+.sfx-block.sel{touch-action:none}
 .sfx-block:hover{border-color:rgba(255,224,150,.65)}
 .sfx-block.sel{border-color:#ffe6a8;box-shadow:0 0 0 1px rgba(255,214,120,.55)}
 .sfx-lbl{
@@ -485,8 +493,9 @@ select{appearance:none;padding-right:26px;
 .audio-block{
   position:absolute;top:2px;bottom:2px;border-radius:6px;overflow:hidden;
   background:linear-gradient(180deg,rgba(58,140,116,.18),rgba(34,104,84,.14));
-  border:1px solid rgba(120,205,175,.3);user-select:none;touch-action:none;
+  border:1px solid rgba(120,205,175,.3);user-select:none;touch-action:pan-x;
 }
+.audio-block.sel{touch-action:none}
 .audio-block:hover{border-color:rgba(94,220,176,.55)}
 .audio-block.sel{border-color:#8ff0cb;box-shadow:0 0 0 1px rgba(143,240,203,.45)}
 .audio-block canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
@@ -569,6 +578,8 @@ select{appearance:none;padding-right:26px;
   font-variant-numeric:tabular-nums;
 }
 .sheet-note b{color:#d6deeb;font-weight:600}
+.sheet-note.warn{color:#ffe0ab;border-color:rgba(255,196,75,.42);background:rgba(255,196,75,.09)}
+.sheet-note.warn b{color:#fff0cf}
 .section{margin-bottom:16px}
 .section:last-child{margin-bottom:0}
 .section-title{font-size:9.5px;font-weight:750;letter-spacing:.11em;text-transform:uppercase;color:#7d8798;margin:0 0 8px}
@@ -640,6 +651,7 @@ select{appearance:none;padding-right:26px;
   background:#0c0f15;border:1px solid var(--line);border-radius:7px;padding:7px 9px;word-break:break-all;
 }
 .popover-status.ok{color:#b6edd7;border-color:rgba(62,213,152,.3);background:rgba(62,213,152,.06)}
+.popover-status.warn{color:#ffe0ab;border-color:rgba(255,196,75,.38);background:rgba(255,196,75,.08)}
 .popover-status.err{color:#ffc2cc;border-color:rgba(255,107,129,.28);background:rgba(255,107,129,.06)}
 .popover-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 
@@ -908,7 +920,8 @@ select{appearance:none;padding-right:26px;
 }
 .track-add-menu button:hover{background:rgba(76,141,255,.16)}
 .track-add-menu em{margin-left:auto;font-style:normal;font-size:9.5px;color:#7d8ba2}
-.layer-block{background:linear-gradient(180deg,#25324a,#1b2536)}
+.layer-block{background:linear-gradient(180deg,#25324a,#1b2536);touch-action:pan-x}
+.layer-block.sel{touch-action:none}
 .aitem-block{background:linear-gradient(180deg,#1c3b34,#16302b)}
 .layer-block .clip-meta .nm{color:#eef3fb}
 .clip-block.sel,.audio-block.sel,.sub-block.sel,.pip-block.sel,.sfx-block.sel{
@@ -943,13 +956,14 @@ select{appearance:none;padding-right:26px;
   .pv-sel .pv-tag{font-size:11px;top:-22px;padding:2px 7px}
 
   /* ── 재생 컨트롤 ────────────────────────────────────────── */
-  .transport{height:54px;padding:0 12px;gap:8px}
+  /* 375px 에서도 전체화면 버튼이 잘리지 않도록 여백·간격을 줄인다 (320~430px 전 구간) */
+  .transport{height:54px;padding:0 10px;gap:6px}
   .play-btn{width:44px;height:44px}
   .play-btn svg{width:18px;height:18px}
   .transport .icon-btn.small{width:42px;height:42px;border-radius:12px}
   .transport .icon-btn.small svg{width:18px;height:18px}
   .timecode{font-size:13.5px}
-  .switch{font-size:12px;gap:7px}
+  .switch{font-size:12px;gap:6px;flex:none}
   .switch input{width:38px;height:22px}
   .switch input::after{width:16px;height:16px}
   .switch input:checked::after{left:18px}
@@ -1042,6 +1056,11 @@ select{appearance:none;padding-right:26px;
 @media (max-width:430px){
   .snap-btn.fit-btn span{display:none}
   .zoom-wrap{flex:none}
+  /* 재생 바 — 375px 에서 전체화면 버튼이 밀려 나가지 않게 폭을 더 조인다 */
+  .transport{padding:0 8px;gap:5px}
+  .transport .icon-btn.small{width:40px;height:40px;border-radius:11px}
+  .timecode{font-size:12.5px}
+  .switch{gap:5px;font-size:11.5px}
 }
 /* 아주 좁은 화면(≤380px): 자석·트랙 추가도 아이콘만 — 한 줄을 유지한다 */
 @media (max-width:380px){
