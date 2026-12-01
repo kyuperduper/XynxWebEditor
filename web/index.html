@@ -213,26 +213,81 @@
   </div>
 </div>
 
-<!-- ── 렌더 엔진 주소 설정 ──────────────────────────────────── -->
+<!-- ── 렌더 엔진 설정 (로컬 우선 + 외부 서버) ──────────────────── -->
 <div class="popover-layer" id="enginePopover" hidden>
-  <div class="popover-card" role="dialog" aria-modal="true" aria-labelledby="enginePopTitle">
+  <div class="popover-card engine-card" role="dialog" aria-modal="true" aria-labelledby="enginePopTitle">
     <div class="popover-head">
-      <h3 id="enginePopTitle">렌더 엔진 주소</h3>
+      <h3 id="enginePopTitle">렌더 엔진</h3>
       <button id="btnEngineClose" class="icon-btn small" type="button" aria-label="닫기">
         <svg class="ico" width="14" height="14" aria-hidden="true" focusable="false"><use href="#i-close"/></svg>
       </button>
     </div>
-    <p class="popover-desc">FFmpeg 렌더 서버 주소입니다. 이 컴퓨터에서 렌더하려면 기본값, <b>TX2 같은 원격 서버</b>는 Tailscale 주소를 넣으세요. <code>?engine=</code> 링크로도 지정할 수 있습니다.</p>
-    <label class="field"><span>엔진 주소</span>
-      <input type="text" id="engineUrl" placeholder="https://tx2.tailnet.ts.net" spellcheck="false" autocomplete="off" autocapitalize="off" inputmode="url">
+    <p class="popover-desc"><b>맥·윈도우</b>는 이 컴퓨터의 로컬 엔진(<code>127.0.0.1:4789</code>)을 먼저 쓰고, 꺼져 있으면 저장한 <b>외부 서버</b>로 자동 전환합니다. <b>모바일</b>은 외부 서버를 씁니다.</p>
+
+    <div class="engine-modes" role="group" aria-label="엔진 모드">
+      <button class="engine-mode" type="button" data-mode="auto" aria-pressed="true"><b>자동</b><em>로컬 우선</em></button>
+      <button class="engine-mode" type="button" data-mode="local" aria-pressed="false"><b>로컬만</b><em>127.0.0.1</em></button>
+      <button class="engine-mode" type="button" data-mode="remote" aria-pressed="false"><b>외부 서버</b><em>원격 렌더</em></button>
+    </div>
+
+    <label class="field engine-remote-field"><span>외부 서버 주소</span>
+      <input type="text" id="engineRemote" placeholder="https://my-server.ts.net" spellcheck="false" autocomplete="off" autocapitalize="off" inputmode="url">
     </label>
+
+    <label class="switch engine-fallback" id="engineFallbackRow">
+      <input type="checkbox" id="engineFallback" checked><span>로컬이 꺼져 있으면 외부 서버 자동 사용</span>
+    </label>
+
     <p class="popover-status" id="engineStatus">확인 중…</p>
+
+    <details class="engine-adv" id="engineAdv">
+      <summary>엔진 주소 직접 지정</summary>
+      <label class="field"><span>지금 쓸 엔진 주소</span>
+        <input type="text" id="engineUrl" placeholder="https://tx2.tailnet.ts.net" spellcheck="false" autocomplete="off" autocapitalize="off" inputmode="url">
+      </label>
+      <p class="hint">주소를 직접 바꾸면 그 주소로 고정합니다. <code>?engine=</code> 링크로도 지정할 수 있습니다.</p>
+    </details>
+
     <div class="popover-actions">
       <button id="btnEngineReset" class="btn ghost tiny" type="button">기본값 복원</button>
       <span class="spacer"></span>
       <button id="btnEngineCheck" class="btn small" type="button">연결 확인</button>
       <button id="btnEngineSave" class="btn primary small" type="button">저장</button>
     </div>
+  </div>
+</div>
+
+<!-- ── 미디어 불러오기 ──────────────────────────────────────── -->
+<div class="popover-layer media-layer" id="mediaImport" hidden>
+  <div class="popover-card media-card" role="dialog" aria-modal="true" aria-labelledby="mediaImportTitle">
+    <div class="popover-head">
+      <h3 id="mediaImportTitle">미디어 불러오기</h3>
+      <button id="btnMediaClose" class="icon-btn small" type="button" aria-label="닫기">
+        <svg class="ico" width="14" height="14" aria-hidden="true" focusable="false"><use href="#i-close"/></svg>
+      </button>
+    </div>
+    <p class="popover-desc">편집할 <b>영상·사진</b>을 고르세요. 여러 개를 한 번에 넣을 수 있습니다.</p>
+    <div class="mi-list">
+      <label class="mi-card" for="fileMedia" id="miLibrary">
+        <span class="mi-ico"><svg class="ico" width="19" height="19" aria-hidden="true" focusable="false"><use href="#i-image"/></svg></span>
+        <span class="mi-text"><b>사진·영상 보관함</b><em>아이폰 사진첩·카메라에서 고르기</em></span>
+        <svg class="ico mi-go" width="14" height="14" aria-hidden="true" focusable="false"><use href="#i-chevron-right"/></svg>
+      </label>
+      <label class="mi-card" for="fileMediaFile" id="miFiles">
+        <span class="mi-ico"><svg class="ico" width="19" height="19" aria-hidden="true" focusable="false"><use href="#i-folder"/></svg></span>
+        <span class="mi-text"><b>파일 앱 · 로컬 폴더에서 찾기</b><em>영상 · 사진 · BGM 오디오 파일</em></span>
+        <svg class="ico mi-go" width="14" height="14" aria-hidden="true" focusable="false"><use href="#i-chevron-right"/></svg>
+      </label>
+      <label class="mi-card" for="fileProject" id="miProject">
+        <span class="mi-ico"><svg class="ico" width="19" height="19" aria-hidden="true" focusable="false"><use href="#i-download"/></svg></span>
+        <span class="mi-text"><b>프로젝트 이어서 열기</b><em>저장해 둔 project.json 파일</em></span>
+        <svg class="ico mi-go" width="14" height="14" aria-hidden="true" focusable="false"><use href="#i-chevron-right"/></svg>
+      </label>
+    </div>
+    <p class="mi-drag" id="miDragHint">
+      <svg class="ico" width="13" height="13" aria-hidden="true" focusable="false"><use href="#i-plus"/></svg>
+      데스크톱에서는 영상·사진을 화면으로 <b>끌어다 놓아도</b> 됩니다.
+    </p>
   </div>
 </div>
 
@@ -285,6 +340,7 @@
 <div class="toast-wrap" id="toastWrap"></div>
 
 <input type="file" id="fileMedia" accept="video/*,image/*,.mp4,.mov,.webm,.mkv,.m4v,.png,.jpg,.jpeg,.webp" multiple hidden>
+<input type="file" id="fileMediaFile" accept=".mp4,.mov,.m4v,.webm,.mkv,.png,.jpg,.jpeg,.webp,.mp3,.wav,.m4a,.aac,video/*,image/*,audio/*" multiple hidden>
 <input type="file" id="filePip" accept="image/*,video/*,.png,.jpg,.jpeg,.webp,.mp4,.mov,.webm" hidden>
 <input type="file" id="fileBgm" accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg,.flac" hidden>
 <input type="file" id="fileTrackMedia" accept="video/*,image/*,.mp4,.mov,.webm,.mkv,.m4v,.png,.jpg,.jpeg,.webp" multiple hidden>

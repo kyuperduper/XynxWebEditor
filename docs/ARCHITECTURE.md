@@ -179,6 +179,7 @@ history.undo()/redo()   // apply → state.fromJSON(snapshot)
 |---|---|---|
 | `state` | `project` | `state.toJSON()` + savedAt (localStorage 미러 동반) |
 | `state` | `engineUrl` | `{url, savedAt}` (localStorage `xynx_engine_url` 과 이중) |
+| `state` | `engineConfig` | `{url, remoteUrl, mode, fallback, savedAt}` — 엔진 모드·외부 서버 주소·자동 폴백 (localStorage 4키와 이중) |
 | `media` | `m_<id>` | `{id, name, type, size, blob, savedAt}` — 클립 원본·사진 |
 | `media` | `bgm` | BGM 파일 (관례 키) |
 

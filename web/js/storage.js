@@ -2,7 +2,8 @@
    storage.js — IndexedDB 자동 보존 (xynx_studio_db)
 
    저장하는 것
-     1) 엔진 주소       localStorage['xynx_engine_url'] + IndexedDB(state.engineUrl)
+     1) 엔진 설정       localStorage['xynx_engine_url' · 'xynx_remote_engine_url' ·
+                        'xynx_engine_mode' · 'xynx_engine_fallback'] + IndexedDB(state.engineUrl·engineConfig)
      2) 편집 프로젝트   비율·클립·전환·자막·BGM 설정 (state.project)
      3) 미디어 파일     여러 개 (media:{id}) — 영상·사진·BGM 원본 Blob
    설계 원칙
@@ -21,8 +22,12 @@
   const STORE_MEDIA = 'media';
 
   const ENGINE_KEY = 'xynx_engine_url';
+  const REMOTE_ENGINE_KEY = 'xynx_remote_engine_url';
+  const ENGINE_MODE_KEY = 'xynx_engine_mode';
+  const ENGINE_FALLBACK_KEY = 'xynx_engine_fallback';
   const PROJECT_MIRROR_KEY = 'xynx_studio_project';
   const ENGINE_MIRROR_KEY = 'xynx_studio_engine_url';
+  const ENGINE_CONFIG_ID = 'engineConfig';
   const PROJECT_ID = 'project';
   const BGM_ID = 'bgm';
   const LEGACY_VIDEO_ID = 'current-video';
@@ -161,6 +166,63 @@
   function clearEngineUrl() {
     lsDel(ENGINE_KEY); lsDel(ENGINE_MIRROR_KEY);
     return idbDelete(STORE_STATE, 'engineUrl').catch((err) => reportError(err, '엔진 주소 삭제'));
+  }
+
+  /* ---------------------------------------------------------------- 엔진 설정
+     localStorage 가 진실(동기 읽기)이고, IndexedDB 는 백업이다.
+     · xynx_engine_url          이번에 쓸 엔진 주소(하위 호환)
+     · xynx_remote_engine_url   외부(원격) 서버 주소 — 모바일·폴백용
+     · xynx_engine_mode         'auto' | 'local' | 'remote'
+     · xynx_engine_fallback     '1' | '0' — 로컬 미응답 시 외부 서버 자동 사용
+  */
+  function saveEngineConfig(cfg) {
+    cfg = cfg || {};
+    const url = String(cfg.url == null ? '' : cfg.url).trim();
+    const remoteUrl = String(cfg.remoteUrl == null ? '' : cfg.remoteUrl).trim();
+    const mode = ['auto', 'local', 'remote'].indexOf(cfg.mode) >= 0 ? cfg.mode : 'auto';
+    const fallback = cfg.fallback === undefined ? true : !!cfg.fallback;
+    if (url) { lsSet(ENGINE_KEY, url); lsSet(ENGINE_MIRROR_KEY, url); } else { lsDel(ENGINE_KEY); }
+    if (remoteUrl) lsSet(REMOTE_ENGINE_KEY, remoteUrl); else lsDel(REMOTE_ENGINE_KEY);
+    lsSet(ENGINE_MODE_KEY, mode);
+    lsSet(ENGINE_FALLBACK_KEY, fallback ? '1' : '0');
+    return idbPut(STORE_STATE, ENGINE_CONFIG_ID, { url, remoteUrl, mode, fallback, savedAt: Date.now() })
+      .catch((err) => { reportError(err, '엔진 설정 저장'); });
+  }
+
+  function readEngineConfig() {
+    const mode = lsGet(ENGINE_MODE_KEY) || '';
+    const fallback = lsGet(ENGINE_FALLBACK_KEY);
+    return {
+      url: lsGet(ENGINE_KEY) || '',
+      remoteUrl: lsGet(REMOTE_ENGINE_KEY) || '',
+      mode: ['auto', 'local', 'remote'].indexOf(mode) >= 0 ? mode : 'auto',
+      fallback: (fallback === null || fallback === '') ? true : fallback === '1',
+    };
+  }
+
+  /* localStorage 가 비어 있을 때(기기 저장이 급히 지워졌거나 사생활 모드)만 IDB 백업에서 되살린다 */
+  async function loadEngineConfig() {
+    let rec = null;
+    try { rec = await idbGet(STORE_STATE, ENGINE_CONFIG_ID); } catch (e) { rec = null; }
+    let restored = false;
+    if (rec && typeof rec === 'object') {
+      if (!lsGet(ENGINE_KEY) && rec.url) { lsSet(ENGINE_KEY, String(rec.url)); lsSet(ENGINE_MIRROR_KEY, String(rec.url)); restored = true; }
+      if (!lsGet(REMOTE_ENGINE_KEY) && rec.remoteUrl) { lsSet(REMOTE_ENGINE_KEY, String(rec.remoteUrl)); restored = true; }
+      if (!lsGet(ENGINE_MODE_KEY) && rec.mode) { lsSet(ENGINE_MODE_KEY, String(rec.mode)); restored = true; }
+      if (lsGet(ENGINE_FALLBACK_KEY) === null && rec.fallback !== undefined) {
+        lsSet(ENGINE_FALLBACK_KEY, rec.fallback ? '1' : '0'); restored = true;
+      }
+    }
+    return { restored, config: readEngineConfig() };
+  }
+
+  function clearEngineConfig() {
+    lsDel(ENGINE_KEY); lsDel(ENGINE_MIRROR_KEY); lsDel(REMOTE_ENGINE_KEY);
+    lsDel(ENGINE_MODE_KEY); lsDel(ENGINE_FALLBACK_KEY);
+    return Promise.all([
+      idbDelete(STORE_STATE, 'engineUrl').catch((err) => reportError(err, '엔진 주소 삭제')),
+      idbDelete(STORE_STATE, ENGINE_CONFIG_ID).catch((err) => reportError(err, '엔진 설정 삭제')),
+    ]);
   }
 
   /* ---------------------------------------------------------------- 미디어 */
@@ -335,16 +397,18 @@
 
   async function clearAll() {
     await clearWorkspace();
-    await clearEngineUrl();
+    await clearEngineConfig();
     try { await idbClear(STORE_STATE); } catch (e) { /* ignore */ }
     return true;
   }
 
   SE.storage = {
     DB_NAME, DB_VERSION, STORE_STATE, STORE_MEDIA,
-    ENGINE_KEY, PROJECT_MIRROR_KEY, PROJECT_ID, BGM_ID, LEGACY_VIDEO_ID, LEGACY_BGM_ID, SAVE_DELAY,
+    ENGINE_KEY, REMOTE_ENGINE_KEY, ENGINE_MODE_KEY, ENGINE_FALLBACK_KEY,
+    PROJECT_MIRROR_KEY, PROJECT_ID, BGM_ID, LEGACY_VIDEO_ID, LEGACY_BGM_ID, SAVE_DELAY,
     ready, isAvailable: () => !dbFailed,
     saveEngineUrl, loadEngineUrl, clearEngineUrl,
+    saveEngineConfig, loadEngineConfig, clearEngineConfig, readEngineConfig,
     saveMedia, loadMedia, deleteMedia, listMedia, pruneMedia, loadLegacyVideo,
     saveProjectNow, saveProjectSoon, flushProject, loadProject, clearProject,
     clearWorkspace, clearAll,

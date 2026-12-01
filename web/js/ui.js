@@ -21,6 +21,8 @@
   const app = {
     project: S.createProject(),
     selection: { kind: null, id: null },
+    /* 사용자가 비율 칩을 직접 골랐는지 — 첫 미디어 자동 비율보다 우선한다 */
+    aspectChosen: false,
     player: null,
     bgm: null,
     sfx: null,
@@ -236,10 +238,13 @@
     if (!canvas) return;
     const ctx = canvas.getContext('2d', { alpha: false });
     const t = app.player ? app.player.currentTime() : 0;
+    /* 미디어가 없으면 안전영역 점선·상단 UI 안내를 그리지 않는다 — 빈 캔버스를 깔끔하게 */
+    const guides = !!($('safeZone') && $('safeZone').checked)
+      && (S.hasVisualMedia ? S.hasVisualMedia(app.project) : S.hasContent(app.project));
     R.drawFrame(ctx, app.project, t, {
       getSource,
       getPipSource,
-      guides: $('safeZone') ? $('safeZone').checked : false,
+      guides,
     });
     updateOverlay();
   }
@@ -383,6 +388,22 @@
   }
 
   /* ---------------------------------------------------------------- 미디어 가져오기 */
+  /* 미디어 불러오기 모달 — OS 파일 시트를 바로 띄우지 않고 보관함/파일 앱/프로젝트 중에서 고른다.
+     카드는 <label for=...> 라서 탭 한 번에 사용자 제스처가 그대로 파일 선택으로 이어진다(iOS Safari). */
+  function openMediaImport() {
+    const layer = $('mediaImport');
+    if (!layer) { $('fileMedia').click(); return; }
+    layer.hidden = false;
+    const go = layer.querySelector('.mi-card');
+    if (go && !isTouchUi()) { try { go.focus({ preventScroll: true }); } catch (e) { /* ignore */ } }
+  }
+  function closeMediaImport() {
+    const layer = $('mediaImport');
+    if (layer) layer.hidden = true;
+  }
+  function isTouchUi() {
+    try { return !!(global.matchMedia && global.matchMedia('(hover: none)').matches); } catch (e) { return false; }
+  }
   /* 파일 하나를 열면서 진행 바에 단계·%를 흘려보낸다.
      job 을 넘기지 않으면 이 파일만의 작업을 만들어 finally 에서 반드시 정리한다. */
   async function openMedia(file, job, opts) {
@@ -450,10 +471,12 @@
 
       SE.history.before('클립 추가');
       let added = 0;
+      let autoAspect = '';
       for (const file of videoFiles) {
         try {
           const item = await openMedia(file, job);
           if (item.error) { toast(`'${file.name}' 을(를) 열지 못했습니다: ${item.error}`, 'err', 4500); continue; }
+          if (!autoAspect) autoAspect = autoAspectForItem(item);
           const clip = makeClip(item);
           app.project.clips.push(clip);
           app.selection = { kind: 'clip', id: clip.id };
@@ -466,10 +489,35 @@
         app.player.seek(S.clipStart(app.project, app.selection.id) + 0.01);
         commit();
         toast(added === 1 ? '클립을 추가했습니다.' : `클립 ${added}개를 추가했습니다.`, 'ok');
+        if (autoAspect) {
+          toast(`첫 미디어가 ${autoAspect === '16:9' ? '가로' : (autoAspect === '1:1' ? '정사각' : '세로')}형이라 `
+            + `화면 비율을 ${autoAspect} 로 맞췄습니다 (${app.project.output.width}×${app.project.output.height}).`, '', 4200);
+        }
       }
     } finally {
       job.finish();
     }
+  }
+
+  /* 첫 미디어의 실제 해상도에 맞춰 프로젝트 비율을 고른다.
+     · 빈 프로젝트이고, 사용자가 비율 칩을 직접 고른 적이 없을 때만
+     · 가로 영상 → 16:9 · 세로 영상 → 9:16 · 정사각 → 1:1
+     이미 같은 비율이면 아무것도 하지 않고 '', 바꿨으면 적용한 비율 id 를 돌려준다. */
+  function autoAspectForItem(item) {
+    if (!item || app.aspectChosen) return '';
+    if (!S.hasVisualMedia || !S.aspectForMedia) return '';
+    /* 이 아이템은 아직 타임라인에 들어가기 전이다 — 지금 비어 있어야 '첫 미디어'다 */
+    if (S.hasVisualMedia(app.project)) return '';
+    const id = S.aspectForMedia(item.width, item.height);
+    if (!id) return '';
+    const cur = app.project.aspect || S.aspectByRatio(app.project.output.width, app.project.output.height);
+    if (id === cur && app.project.output.width === (S.aspectById(id) || {}).width) return '';
+    SE.history.before('비율 자동');
+    S.applyAspect(app.project, id);
+    syncCanvas();
+    app.timeline.render();
+    refreshToolbar();
+    return id;
   }
 
   /* ---------------------------------------------------------------- 편집 명령 */
@@ -733,6 +781,7 @@
     const frame = SE.shortcuts ? SE.shortcuts.FRAME_SECONDS : (1 / 30);
     switch (action) {
       case 'escape':
+        if ($('mediaImport') && !$('mediaImport').hidden) { closeMediaImport(); return; }
         if ($('shortcutsPopover') && !$('shortcutsPopover').hidden) { closeShortcutsModal(); return; }
         if (!$('enginePopover').hidden) { closeEngineSettings(); return; }
         if (app.sheet) { closeSheet(); return; }
@@ -784,7 +833,7 @@
       case 'copySelection': copySelection(); return;
       case 'pasteClipboard': pasteClipboard(); return;
       case 'duplicateClip': duplicateClip(); return;
-      case 'importMedia': $('fileMedia').click(); return;
+      case 'importMedia': openMediaImport(); return;
       case 'openExport': openExportSheet(); return;
       default: return;
     }
@@ -918,6 +967,7 @@
     const job = SE.importProgress.begin({ total: targets.length, label: '오버레이 가져오는 중' });
     SE.history.before('PIP 추가');
     let added = 0;
+    let autoAspect = '';
     const total = S.duration(app.project);
     const start = S.clamp(app.player.currentTime(), 0, Math.max(0, total - S.PIP_MIN));
     try {
@@ -925,6 +975,7 @@
         try {
           const item = await openMedia(file, job);
           if (item.error) { toast(`'${file.name}' 을(를) 열지 못했습니다: ${item.error}`, 'err', 4200); continue; }
+          if (!autoAspect) autoAspect = autoAspectForItem(item);
           const dur = item.kind === 'video' ? Math.min(item.duration || 3, 5) : 3;
           const pip = S.normalizePip({
             mediaId: item.id, name: item.name, kind: item.kind === 'video' ? 'video' : 'image',
@@ -1339,6 +1390,7 @@
     const job = SE.importProgress.begin({ total: targets.length, label: `${track.name} 트랙에 추가하는 중` });
     SE.history.before(`${track.name} 트랙에 추가`);
     let added = 0;
+    let autoAspect = '';
     const at = Math.max(0, app.player.currentTime());
     try {
       for (const file of targets) {
@@ -1355,6 +1407,7 @@
             track.items.push(audio);
             app.selection = { kind: 'aitem', id: audio.id };
           } else {
+            if (!autoAspect) autoAspect = autoAspectForItem(item);
             const clip = makeClip(item);
             const layer = S.normalizeLayerItem({
               ...S.clipJSON(clip), id: clip.id, tlStart: at, trackId: track.id,
@@ -1373,6 +1426,7 @@
     if (added) {
       commit();
       toast(`${track.name} 트랙에 ${added}개를 놓았습니다.`, 'ok', 2400);
+      if (autoAspect) toast(`첫 미디어에 맞춰 화면 비율을 ${autoAspect} 로 맞췄습니다.`, '', 3200);
     }
     return added;
   }
@@ -2704,7 +2758,7 @@
 
   function runCommand(cmd) {
     switch (cmd) {
-      case 'media': $('fileMedia').click(); break;
+      case 'media': openMediaImport(); break;
       case 'split': splitAtPlayhead(); break;
       case 'speed': openClipSheet((activeClip() || {}).id); break;
       case 'subtitle': addSubtitleAtPlayhead(); break;
@@ -2967,7 +3021,11 @@
       e.preventDefault();
       $('dropHint').classList.remove('drag');
       if (e.dataTransfer && e.dataTransfer.files) addFiles(e.dataTransfer.files);
-    });    $('dropHint').addEventListener('click', () => $('fileMedia').click());
+    });    $('dropHint').addEventListener('click', () => openMediaImport());
+    if ($('btnMediaClose')) $('btnMediaClose').addEventListener('click', closeMediaImport);
+    if ($('mediaImport')) {
+      $('mediaImport').addEventListener('click', (e) => { if (e.target === $('mediaImport')) closeMediaImport(); });
+    }
   }
 
   /* ---------------------------------------------------------------- 내보내기 실행 */
@@ -3168,29 +3226,50 @@
     return { ok: true, filter: '', unknown: true };
   }
 
+  function engineSourceLabel(source) {
+    if (source === 'remote') return '외부 서버';
+    if (source === 'local') return '로컬 엔진';
+    if (source === 'embedded') return '동봉 엔진';
+    return '엔진';
+  }
+
+  function engineModeLabel(mode) {
+    if (mode === 'local') return '로컬만';
+    if (mode === 'remote') return '외부 서버';
+    return '자동(로컬 우선)';
+  }
+
   function engineSummary(res, url) {
+    const mode = X.engineMode();
+    const source = (res && res.activeSource) || '';
     if (res && res.ok) {
       const info = res.info || {};
       const raw = info.ffmpegVersion || '';
       const m = raw.match(/(\d+\.\d+(?:\.\d+)?)/);
       const ver = m ? 'ffmpeg ' + m[1] : (raw ? raw.slice(0, 24) : 'ffmpeg');
       const up = info.upload ? ' · 청크 캐시' : '';
+      const head = `${engineSourceLabel(source)} · ${url} · ${ver}${up}`;
+      const via = (mode === 'auto' && source === 'remote' && !X.isMobileDevice() && X.remoteEngineUrl())
+        ? ' (로컬이 꺼져 있어 자동 전환)' : '';
       const subs = subtitleSupport(info);
       if (!subs.ok) {
         return {
-          text: `연결됨 · ${url} · ${ver}${up} — ⚠ 자막(libass) 미지원: 이 엔진에서는 자막이 있는 프로젝트를 FFmpeg 로 내보낼 수 없습니다.`
+          text: `${head}${via} — ⚠ 자막(libass) 미지원: 이 엔진에서는 자막이 있는 프로젝트를 FFmpeg 로 내보낼 수 없습니다.`
             + (subs.note ? ` (${subs.note})` : ''),
           kind: 'warn',
         };
       }
-      return { text: `연결됨 · ${url} · ${ver}${up}`, kind: 'ok' };
+      return { text: head + via, kind: 'ok' };
     }
     const why = (res && res.error) || '응답 없음';
-    let hint = '';
+    const target = url || '주소 없음';
+    const hints = [];
+    if (mode === 'remote' && !X.remoteEngineUrl()) hints.push('외부 서버 주소를 입력하고 저장하세요.');
+    if (mode === 'auto' && !X.remoteEngineUrl()) hints.push('외부 서버 주소를 저장해 두면 로컬이 꺼져 있을 때 자동으로 전환합니다.');
     if (/loopback|address space|Failed to fetch|NetworkError/i.test(why) && /^https:/i.test(global.location.protocol)) {
-      hint = ' — 공개 페이지에서 127.0.0.1 접근이 차단되었습니다. 서버가 함께 여는 http://127.0.0.1:4789/app/ 로 열거나, 엔진 설정에 원격 엔진 주소를 넣으세요.';
+      hints.push('공개 페이지에서 127.0.0.1 접근이 차단되었습니다. 엔진이 함께 여는 /app/ 로 열거나 외부 서버 주소를 넣으세요.');
     }
-    return { text: `연결 안 됨 · ${url} · ${why}${hint}`, kind: 'err' };
+    return { text: `연결 안 됨 · ${engineModeLabel(mode)} · ${target} · ${why}` + (hints.length ? `\n${hints.join(' ')}` : ''), kind: 'err' };
   }
 
   function setEngineStatus(text, kind) {
@@ -3206,59 +3285,160 @@
     $('engineText').textContent = '엔진 확인 중…';
     const res = await X.checkEngine();
     const base = (res && res.url) || X.engineBase();
+    const source = (res && res.activeSource) || 'none';
     app.engine = res;
+    app.engineSource = source;
     if (res.ok) {
       const subs = subtitleSupport(res.info);
       badge.className = subs.ok ? 'engine-badge ok' : 'engine-badge warn';
-      $('engineText').textContent = 'FFmpeg';
-      badge.title = `${base}\n${(res.info && res.info.ffmpegVersion) || 'ffmpeg'}\n폰트: ${res.info && res.info.font ? res.info.font.family : '?'}`
+      $('engineText').textContent = source === 'remote' ? '외부 엔진' : (source === 'embedded' ? '동봉 엔진' : '로컬 엔진');
+      badge.title = `${engineSourceLabel(source)} · ${engineModeLabel(X.engineMode())}\n${base}\n${(res.info && res.info.ffmpegVersion) || 'ffmpeg'}\n폰트: ${res.info && res.info.font ? res.info.font.family : '?'}`
         + (subs.ok ? '' : `\n⚠ 자막(libass) 미지원 — 자막이 있는 프로젝트의 FFmpeg 렌더가 실패합니다.`);
       app.bgm.apply(app.project);
     } else {
       badge.className = 'engine-badge off';
-      $('engineText').textContent = 'FFmpeg';
-      badge.title = `${base}\n연결되지 않았습니다 (${res.error || '응답 없음'}).\n눌러서 주소를 바꿀 수 있습니다.`;
+      $('engineText').textContent = '엔진';
+      badge.title = `${base || '주소 없음'}\n연결되지 않았습니다 (${res.error || '응답 없음'}).\n눌러서 엔진 설정을 열 수 있습니다.`;
     }
     if (!$('enginePopover').hidden) {
+      syncEngineControls();
       const s = engineSummary(res, base);
       setEngineStatus(s.text, s.kind);
     }
-    if (showToast && res.ok) toast('FFmpeg 렌더 엔진에 연결되었습니다.', 'ok');
+    if (showToast && res.ok) {
+      toast(source === 'remote'
+        ? '외부 서버 렌더 엔진에 연결되었습니다.'
+        : 'FFmpeg 렌더 엔진에 연결되었습니다.', 'ok');
+    }
     if (showToast && !res.ok) toast('FFmpeg 엔진에 연결하지 못했습니다. 엔진 설정에서 주소를 확인하세요.', 'err', 4200);
     if (app.sheet && app.sheet.kind === 'export') renderExportSheet();
     return res;
   }
 
+  /* 설정 화면의 칩·입력값을 현재 저장 상태에 맞춘다 */
+  function syncEngineControls() {
+    const mode = X.engineMode();
+    const chips = document.querySelectorAll('#enginePopover .engine-mode');
+    for (const chip of chips) {
+      const on = chip.dataset.mode === mode;
+      chip.classList.toggle('on', on);
+      chip.setAttribute('aria-pressed', on ? 'true' : 'false');
+    }
+    const remoteEl = $('engineRemote');
+    if (remoteEl && document.activeElement !== remoteEl) remoteEl.value = X.remoteEngineUrl();
+    const fb = $('engineFallback');
+    if (fb) fb.checked = X.fallbackRemote();
+    const fbRow = $('engineFallbackRow');
+    if (fbRow) fbRow.classList.toggle('disabled', mode === 'local');
+    const advEl = $('engineUrl');
+    if (advEl && document.activeElement !== advEl) advEl.value = X.engineBase();
+  }
+
   function openEngineSettings() {
-    $('engineUrl').value = X.engineBase();
-    const s = engineSummary(app.engine, X.engineBase());
-    setEngineStatus(app.engine && app.engine.info ? s.text : `현재 주소 · ${X.engineBase()}`, app.engine && app.engine.ok ? s.kind : '');
+    syncEngineControls();
+    const res = app.engine;
+    if (res && res.info) {
+      const s = engineSummary(res, (res && res.url) || X.engineBase());
+      setEngineStatus(s.text, s.kind);
+    } else {
+      setEngineStatus(`현재 설정 · ${engineModeLabel(X.engineMode())} · ${X.engineBase() || '주소 없음'}`
+        + (res && res.ok ? '' : ' — 연결 확인 중…'), '');
+    }
     $('enginePopover').hidden = false;
-    setTimeout(() => { try { $('engineUrl').focus(); $('engineUrl').select(); } catch (e) { /* ignore */ } }, 30);
   }
   function closeEngineSettings() { $('enginePopover').hidden = true; }
 
+  /* 모드 칩 — 한 번 눌러 바로 전환하고 다시 연결한다 */
+  async function setEngineModeUi(mode) {
+    X.setEngineMode(mode);
+    syncEngineControls();
+    setEngineStatus('엔진 확인 중…');
+    const res = await refreshEngine(false);
+    if (mode === 'remote' && !X.remoteEngineUrl()) {
+      toast('외부 서버 주소를 먼저 입력하고 저장하세요.', '', 3600);
+      return res;
+    }
+    /* 전환 결과는 팝오버 안 상태 줄과 상단 배지에 바로 보인다 — 토스트는 오류만 */
+    if (!res.ok) toast(`${engineModeLabel(mode)} — 연결하지 못했습니다.`, 'err', 3600);
+    return res;
+  }
+
+  /* 외부 서버 주소 저장 (Enter·포커스아웃) */
+  async function saveEngineRemote() {
+    const el = $('engineRemote');
+    if (!el) return null;
+    const before = X.remoteEngineUrl();
+    const url = X.setRemoteEngineUrl(el.value);
+    el.value = url;
+    if (url === before) return null;
+    if (!url) {
+      setEngineStatus('외부 서버 주소를 지웠습니다.', 'warn');
+      if (X.engineMode() === 'remote') await refreshEngine(false);
+      return null;
+    }
+    const res = await refreshEngine(false);
+    toast(`외부 서버 주소를 저장했습니다 — ${url}`, 'ok', 3200);
+    return res;
+  }
+
+  async function toggleEngineFallback() {
+    const on = !!( $('engineFallback') && $('engineFallback').checked );
+    X.setFallbackRemote(on);
+    if (X.engineMode() === 'local') {
+      setEngineStatus('로컬만 모드에서는 자동 폴백을 쓰지 않습니다.', 'warn');
+      return null;
+    }
+    /* 상태 줄·토글 자체로 충분하다 — 토스트는 쓰지 않는다 */
+    return refreshEngine(false);
+  }
+
   async function probeEngineInput() {
-    const url = X.normalizeEngineUrl($('engineUrl').value);
-    $('engineUrl').value = url;
+    const mode = X.engineMode();
+    const remoteVal = $('engineRemote') ? X.normalizeRemoteUrl($('engineRemote').value) : '';
+    const url = (mode === 'remote' && remoteVal)
+      ? remoteVal
+      : X.normalizeEngineUrl($('engineUrl') ? $('engineUrl').value : X.engineBase());
+    if ($('engineUrl') && mode !== 'remote') $('engineUrl').value = url;
     setEngineStatus('확인 중… ' + url);
     const res = await X.checkEngine(2500, url);
     const s = engineSummary(res, url);
     setEngineStatus(s.text, s.kind);
     return res;
   }
+
   async function saveEngineInput() {
-    const url = X.setEngineBase($('engineUrl').value);
-    $('engineUrl').value = url;
+    const remoteEl = $('engineRemote');
+    if (remoteEl) { const v = X.setRemoteEngineUrl(remoteEl.value); remoteEl.value = v; }
+    const advEl = $('engineUrl');
+    if (advEl && advEl.value.trim()) {
+      const typed = X.normalizeEngineUrl(advEl.value);
+      if (typed !== X.engineBase()) {
+        X.setEngineBase(typed);
+        if (X.isLocalUrl(typed)) {
+          X.setEngineMode('local');
+        } else {
+          X.setRemoteEngineUrl(typed);
+          X.setEngineMode('remote');
+          if (remoteEl) remoteEl.value = X.remoteEngineUrl();
+        }
+      }
+    }
+    syncEngineControls();
     closeEngineSettings();
-    toast('렌더 엔진 주소를 저장했습니다: ' + url, 'ok', 3600);
-    return refreshEngine(false);
+    const res = await refreshEngine(false);
+    toast(res.ok
+      ? `${engineSourceLabel(res.activeSource)}에 연결했습니다 — ${X.engineBase()}`
+      : '엔진 설정을 저장했지만 지금은 연결되지 않습니다.', res.ok ? 'ok' : 'err', 3600);
+    return res;
   }
+
   async function resetEngineInput() {
-    const url = X.resetEngineBase();
-    $('engineUrl').value = url;
+    X.setEngineMode('auto');
+    X.setFallbackRemote(true);
+    X.resetEngineBase();
+    syncEngineControls();
     closeEngineSettings();
-    toast('기본 주소로 되돌렸습니다: ' + url, 'ok', 3400);
+    toast('엔진 설정을 기본값(자동 · 로컬 우선)으로 되돌렸습니다.', 'ok', 3600);
     return refreshEngine(false);
   }
 
@@ -3296,7 +3476,7 @@
       toast(missing
         ? `프로젝트를 열었습니다. 미디어가 없는 클립 ${missing}개는 영상을 선택하면 연결됩니다.`
         : '프로젝트를 열었습니다.', missing ? '' : 'ok', 4800);
-      if (missing) $('fileMedia').click();
+      if (missing) openMediaImport();
     } catch (err) {
       toast(err.message, 'err', 5000);
     }
@@ -3316,6 +3496,11 @@
       try {
         const eng = await SE.storage.loadEngineUrl();
         if (eng && eng.restored && eng.url) out.engine = true;
+      } catch (e) { /* ignore */ }
+      /* 기기 저장소가 비워졌을 때만 — IndexedDB 백업에서 모드·외부 서버 주소 복원 */
+      try {
+        const cfg = await SE.storage.loadEngineConfig();
+        if (cfg && cfg.restored) out.engine = true;
       } catch (e) { /* ignore */ }
 
       let saved = null;
@@ -3392,6 +3577,7 @@
       if (SE.storage) await SE.storage.clearWorkspace();
       app.project = S.createProject();
       app.selection = { kind: null, id: null };
+      app.aspectChosen = false;   /* 새 작업 — 첫 미디어 비율을 다시 자동으로 맞춘다 */
       SE.library.disposeAll();
       if (app.bgm) app.bgm.clear();
       app.player.pause();
@@ -3423,6 +3609,7 @@
 
   function setAspect(id) {
     SE.history.before('비율');
+    app.aspectChosen = true;   /* 직접 고른 비율은 첫 미디어 자동 비율보다 우선한다 */
     S.applyAspect(app.project, id);
     syncCanvas();
     app.timeline.render();
@@ -3506,7 +3693,7 @@
     $('btnToStart').addEventListener('click', () => { app.player.seek(0); requestDraw(); });
     $('safeZone').addEventListener('change', requestDraw);
     $('btnFullscreen').addEventListener('click', () => toggleFullscreen());
-    $('btnAddClip').addEventListener('click', () => $('fileMedia').click());
+    $('btnAddClip').addEventListener('click', () => openMediaImport());
     if ($('fileTrackMedia')) $('fileTrackMedia').addEventListener('change', (e) => {
       const files = Array.from(e.target.files || []);
       e.target.value = '';
@@ -3550,6 +3737,13 @@
     $('fileMedia').addEventListener('change', (e) => {
       const files = Array.from(e.target.files || []);
       e.target.value = '';
+      closeMediaImport();
+      if (files.length) addFiles(files);
+    });
+    if ($('fileMediaFile')) $('fileMediaFile').addEventListener('change', (e) => {
+      const files = Array.from(e.target.files || []);
+      e.target.value = '';
+      closeMediaImport();
       if (files.length) addFiles(files);
     });
     if ($('filePip')) $('filePip').addEventListener('change', (e) => {
@@ -3565,6 +3759,7 @@
     $('fileProject').addEventListener('change', (e) => {
       const f = e.target.files && e.target.files[0];
       e.target.value = '';
+      closeMediaImport();
       if (f) openProjectFile(f);
     });
 
@@ -3585,6 +3780,16 @@
     $('btnEngineCheck').addEventListener('click', () => probeEngineInput());
     $('btnEngineSave').addEventListener('click', () => saveEngineInput());
     $('btnEngineReset').addEventListener('click', () => resetEngineInput());
+    for (const chip of document.querySelectorAll('#enginePopover .engine-mode')) {
+      chip.addEventListener('click', () => { setEngineModeUi(chip.dataset.mode); });
+    }
+    if ($('engineRemote')) {
+      $('engineRemote').addEventListener('change', () => { saveEngineRemote(); });
+      $('engineRemote').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); $('engineRemote').blur(); saveEngineRemote(); }
+      });
+    }
+    if ($('engineFallback')) $('engineFallback').addEventListener('change', () => { toggleEngineFallback(); });
     $('engineUrl').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); saveEngineInput(); } });
     $('enginePopover').addEventListener('click', (e) => { if (e.target === $('enginePopover')) closeEngineSettings(); });
 
@@ -3658,7 +3863,8 @@
     setBgmFile, clearBgm, setAspect, openClipSheet, openSubSheet, openAudioSheet, openAspectSheet,
     openExportSheet, openTransitionSheet, closeSheet, runExport, runExtractAudio,
     refreshEngine, openEngineSettings, closeEngineSettings, probeEngineInput, saveEngineInput,
-    resetEngineInput, restoreSession, clearSavedState, applyProject, markDirty, flushSave,
+    resetEngineInput, setEngineModeUi, saveEngineRemote, toggleEngineFallback, syncEngineControls,
+    openMediaImport, closeMediaImport, restoreSession, clearSavedState, applyProject, markDirty, flushSave,
     select, selectedClip, activeClip, updateTransport,
     addPipFiles, addPipFile, addSfx, openPipSheet, openSfxSheet, previewSfx,
     freezeFrame, setSpeedCurve, applyReverse, addKeyframe, keyframeSlot, getPipSource,

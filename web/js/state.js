@@ -222,6 +222,31 @@
     return a;
   }
 
+  /* 첫 미디어의 실제 해상도로 고를 비율 — 가로는 16:9 · 세로는 9:16 · 정사각은 1:1.
+     프리셋과 정확히 맞는 비율(4:5 등)이면 그 프리셋을 그대로 쓴다. */
+  function aspectForMedia(w, h) {
+    const width = num(w, 0), height = num(h, 0);
+    if (width <= 0 || height <= 0) return '';
+    const exact = aspectByRatio(width, height);
+    if (exact) return exact;
+    if (width > height) return '16:9';
+    if (height > width) return '9:16';
+    return '1:1';
+  }
+
+  /* 화면에 그릴 미디어(클립·레이어·PIP)가 하나라도 있는지 —
+     빈 캔버스에서는 안전영역 가이드를 그리지 않는다. */
+  function hasVisualMedia(project) {
+    if (!project) return false;
+    if ((project.clips || []).some(c => c && (c.mediaId || c.kind === 'freeze'))) return true;
+    if ((project.pips || []).length) return true;
+    for (const tr of (project.tracks || [])) {
+      if (!tr || tr.type !== 'video' || tr.legacy) continue;
+      if (Array.isArray(tr.items) && tr.items.length) return true;
+    }
+    return false;
+  }
+
   /* ---------------------------------------------------------------- 클립 */
   function normalizeClip(raw) {
     const rawKind = String((raw && raw.kind) || 'video');
@@ -1288,7 +1313,7 @@
     BG_MODES, BG_IDS, DEFAULT_BG_REMOVE, normalizeBgRemove,
     createProject, createClip, clone,
     fromJSON, toJSON,
-    aspectById, aspectByRatio, applyAspect,
+    aspectById, aspectByRatio, applyAspect, aspectForMedia, hasVisualMedia,
     normalizeClip, clipDuration, normalizeTransition, transitionDuration, transitionLabel,
     normalizeVisual, normalizeChroma, normalizeKeyframes, normalizeSpeedCurve, keyframeAt,
     timeline, duration, mapOutputTime, clipStart,

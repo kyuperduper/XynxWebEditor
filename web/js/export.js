@@ -14,7 +14,17 @@
   const S = SE.state;
 
   const ENGINE_KEY = 'xynx_engine_url';
+  const REMOTE_KEY = 'xynx_remote_engine_url';
+  const MODE_KEY = 'xynx_engine_mode';
+  const FALLBACK_KEY = 'xynx_engine_fallback';
   const LOCAL_BASE = 'http://127.0.0.1:4789';
+  const ENGINE_MODES = ['auto', 'local', 'remote'];      /* 엔진 모드 */
+  const LOCAL_PROBE_MS = 1200;                           /* 데스크톱: 로컬은 빠르게 포기한다 */
+  const REMOTE_PROBE_MS = 1800;
+
+  /* 이번 세션에서 실제로 붙은 엔진 (모드·설정에서 계산되므로 저장 키와 다를 수 있다) */
+  let activeBase = '';
+  let activeSource = '';   /* 'local' | 'remote' | 'embedded' | 'none' */
 
   /* 테스트에서 청크 크기를 줄여 병렬 업로드를 검증할 수 있게 객체로 둔다 */
   const uploadConfig = {
@@ -32,31 +42,133 @@
     return v;
   }
 
+  /* ---------- 저장 키 (localStorage · 사생활 모드에서도 편집이 멈추지 않게) ---------- */
+  function lsGet(key) { try { return global.localStorage.getItem(key); } catch (e) { return null; } }
+  function lsSet(key, value) { try { global.localStorage.setItem(key, value); return true; } catch (e) { return false; } }
+  function lsDel(key) { try { global.localStorage.removeItem(key); } catch (e) { /* ignore */ } }
+
+  /* 외부 서버 주소는 비어 있을 수 있다 → normalizeEngineUrl 과 달리 빈 값은 '' 로 둔다 */
+  function normalizeRemoteUrl(raw) {
+    const v = String(raw == null ? '' : raw).trim();
+    return v ? normalizeEngineUrl(v) : '';
+  }
+
+  /* 루프백(이 컴퓨터) 주소인지 — 4789 가 아니어도 로컬 엔진으로 본다 */
+  function isLocalUrl(url) {
+    const v = normalizeRemoteUrl(url);
+    if (!v) return false;
+    return /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(v);
+  }
+
+  /* 모바일(아이패드 포함) — 이 기기에는 FFmpeg 가 없으니 외부 서버가 기본이다 */
+  function isMobileDevice() {
+    try {
+      const nav = global.navigator || {};
+      const ua = String(nav.userAgent || '');
+      if (/Android|iPhone|iPod|iPad|Windows Phone|Mobile/i.test(ua)) return true;
+      /* iPadOS 13+ 는 Macintosh 로 보고한다 — 터치가 여러 점이면 아이패드로 본다 */
+      if (/Macintosh/i.test(ua) && Number(nav.maxTouchPoints || 0) > 1) return true;
+      return false;
+    } catch (e) { return false; }
+  }
+
+  function remoteEngineUrl() {
+    const stored = normalizeRemoteUrl(lsGet(REMOTE_KEY));
+    if (stored) return stored;
+    /* 예전 버전: xynx_engine_url 에 외부 주소만 저장돼 있었다 → 외부 서버 주소로 이어받는다 */
+    const saved = normalizeRemoteUrl(lsGet(ENGINE_KEY));
+    return (saved && !isLocalUrl(saved)) ? saved : '';
+  }
+
+  function setRemoteEngineUrl(url) {
+    const v = normalizeRemoteUrl(url);
+    if (v) lsSet(REMOTE_KEY, v); else lsDel(REMOTE_KEY);
+    persistEngineConfig();
+    return v;
+  }
+
+  function engineMode() {
+    const m = String(lsGet(MODE_KEY) || '').trim();
+    return ENGINE_MODES.indexOf(m) >= 0 ? m : 'auto';
+  }
+
+  function setEngineMode(mode) {
+    const m = ENGINE_MODES.indexOf(mode) >= 0 ? mode : 'auto';
+    lsSet(MODE_KEY, m);
+    activeBase = '';            /* 모드가 바뀌면 다음 확인에서 다시 계산한다 */
+    activeSource = '';
+    persistEngineConfig();
+    return m;
+  }
+
+  function fallbackRemote() {
+    const v = lsGet(FALLBACK_KEY);
+    return (v === null || v === '') ? true : v === '1';   /* 기본값 켜짐 */
+  }
+
+  function setFallbackRemote(on) {
+    const v = !!on;
+    lsSet(FALLBACK_KEY, v ? '1' : '0');
+    persistEngineConfig();
+    return v;
+  }
+
+  /* localStorage 가 진실이고, IndexedDB 는 백업(mirror)이다 */
+  function engineConfig() {
+    return { url: normalizeRemoteUrl(lsGet(ENGINE_KEY)), remoteUrl: normalizeRemoteUrl(lsGet(REMOTE_KEY)),
+      mode: engineMode(), fallback: fallbackRemote() };
+  }
+
+  function persistEngineConfig() {
+    try {
+      if (SE.storage && SE.storage.saveEngineConfig) SE.storage.saveEngineConfig(engineConfig());
+    } catch (e) { /* ignore */ }
+  }
+
   function engineBase() {
-    try { return normalizeEngineUrl(global.localStorage.getItem(ENGINE_KEY)); }
-    catch (e) { return LOCAL_BASE; }
+    if (activeBase) return activeBase;
+    try {
+      const plan = resolveEngineBase();
+      const first = plan.candidates[0];
+      if (first && first.url) return first.url;
+    } catch (e) { /* 아래 기본값 */ }
+    return normalizeEngineUrl(lsGet(ENGINE_KEY));
   }
 
   function setEngineBase(url) {
     const v = normalizeEngineUrl(url);
-    try { global.localStorage.setItem(ENGINE_KEY, v); } catch (e) { /* 사생활 모드 */ }
+    lsSet(ENGINE_KEY, v);
+    activeBase = v;
+    activeSource = isLocalUrl(v) ? 'local' : 'remote';
     try { if (SE.storage) SE.storage.saveEngineUrl(v); } catch (e) { /* ignore */ }
+    persistEngineConfig();
     return v;
   }
 
   function resetEngineBase() {
-    try { global.localStorage.removeItem(ENGINE_KEY); } catch (e) { /* ignore */ }
+    lsDel(ENGINE_KEY);
+    activeBase = '';
+    activeSource = '';
     try { if (SE.storage) SE.storage.clearEngineUrl(); } catch (e) { /* ignore */ }
+    persistEngineConfig();
     return LOCAL_BASE;
   }
 
-  /* ?engine=https://…ts.net → 저장하고 주소창에서 파라미터를 지운다 */
+  /* ?engine=https://…ts.net → 저장하고 주소창에서 파라미터를 지운다.
+     외부 주소는 「외부 서버 주소」에도 함께 저장하고 모드를 그 주소로 고정한다. */
   function applyEngineQueryParam() {
     try {
       const params = new URLSearchParams(global.location.search || '');
       const value = params.get('engine');
       if (!value) return { changed: false, url: engineBase() };
       const url = setEngineBase(value);
+      if (isLocalUrl(url)) {
+        setEngineMode('local');
+      } else {
+        lsSet(REMOTE_KEY, url);
+        setEngineMode('remote');
+        persistEngineConfig();
+      }
       params.delete('engine');
       const qs = params.toString();
       const clean = global.location.pathname + (qs ? '?' + qs : '') + global.location.hash;
@@ -125,39 +237,105 @@
 
   async function checkEngine(timeoutMs, base) {
     if (typeof timeoutMs === 'object' && timeoutMs) timeoutMs = timeoutMs.timeoutMs;
-    const explicit = base !== undefined;
-    const saved = (() => {
-      try { return global.localStorage.getItem(ENGINE_KEY); } catch (e) { return ''; }
-    })();
+    /* 주소를 직접 지정한 경우(설정 창의 「연결 확인」·내부 호출)는 그 주소만 본다 — 기존 동작 그대로 */
+    if (base !== undefined) {
+      const target = normalizeEngineUrl(base);
+      const res = await probeHealth(target, timeoutMs || REMOTE_PROBE_MS);
+      activeBase = target;
+      activeSource = res.ok ? (isLocalUrl(target) ? 'local' : 'remote') : 'none';
+      return Object.assign(res, { activeSource: activeSource, explicit: true });
+    }
+    return checkBestEngine(timeoutMs);
+  }
+
+  /* ---------- 모드 해석 (로컬 우선 · 외부 서버 자동 폴백) ---------- */
+  /* 후보 목록을 만든다. 앞에서부터 프로브하고 처음 연결되는 엔진을 쓴다. */
+  function resolveEngineBase() {
+    const mode = engineMode();
+    const remote = remoteEngineUrl();
+    const fallback = fallbackRemote();
+    const saved = normalizeRemoteUrl(lsGet(ENGINE_KEY));
     const origin = global.location && global.location.origin;
     const sameOriginUrl = (origin && /^https?:\/\//i.test(origin)) ? normalizeEngineUrl(origin) : '';
-    /* 같은 오리진에 엔진이 동봉돼 있는지는 서버가 js/engine-config.js 로 알려준다.
-       정적 호스팅(GitHub Pages 등)은 false 라서 /health 를 건드리지 않는다 → 404 콘솔 오류 없음. */
-    const embedded = sameOriginUrl && global.XYNX_EMBEDDED_ENGINE === true;
+    const embedded = !!sameOriginUrl && global.XYNX_EMBEDDED_ENGINE === true;
+    const mobile = isMobileDevice();
+    const savedExternal = !!saved && !isLocalUrl(saved);
+    const savedLocal = (!!saved && isLocalUrl(saved) && saved !== LOCAL_BASE) ? saved : '';
 
-    /* 사용자가 엔진 주소를 따로 지정하지 않았고 동봉 엔진이 있다면, 혼합 콘텐츠/로컬
-       네트워크 차단을 피하기 위해 같은 오리진 동봉 엔진을 먼저 확인한다. */
-    if (!explicit && !saved && embedded) {
-      const sameOrigin = await probeHealth(sameOriginUrl, timeoutMs);
-      if (sameOrigin.ok) {
-        setEngineBase(sameOrigin.url);
-        return sameOrigin;
-      }
+    const candidates = [];
+    const push = (url, source) => {
+      if (!url) return;
+      if (candidates.some(c => c.url === url)) return;
+      candidates.push({ url, source });
+    };
+
+    if (mode === 'local') {
+      /* 로컬만 — 다른 후보는 보지 않는다 */
+      push(LOCAL_BASE, 'local');
+      push(savedLocal, 'local');
+    } else if (mode === 'remote') {
+      /* 외부 서버만 — 주소가 없으면 연결할 곳이 없다 */
+      push(remote, 'remote');
+      push(savedExternal ? saved : '', 'remote');
+    } else if (mobile || savedExternal) {
+      /* 모바일·이미 외부 주소를 쓰던 사용자 — 기존처럼 외부 우선 */
+      if (!savedExternal && embedded) push(sameOriginUrl, 'embedded');
+      push(savedExternal ? saved : '', 'remote');
+      push(remote, 'remote');
+      push(savedLocal, 'local');
+      push(LOCAL_BASE, 'local');
+      if (embedded && !savedExternal) push(sameOriginUrl, 'embedded');
+    } else {
+      /* 데스크톱 기본 — 로컬(127.0.0.1:4789) 먼저, 안 되면 외부 서버로 자동 폴백 */
+      if (!saved && embedded) push(sameOriginUrl, 'embedded');
+      push(LOCAL_BASE, 'local');
+      push(savedLocal, 'local');
+      if (fallback) push(remote, 'remote');
+      if (embedded) push(sameOriginUrl, 'embedded');
     }
 
-    const target = normalizeEngineUrl(explicit ? base : (saved || LOCAL_BASE));
-    const primary = await probeHealth(target, timeoutMs);
-    if (primary.ok || explicit || saved) return primary;
+    return {
+      mode, remote, fallback, saved, savedExternal, savedLocal,
+      embedded, sameOriginUrl, mobile, localBase: LOCAL_BASE, candidates,
+    };
+  }
 
-    /* 기본값(127.0.0.1:4789) 연결 실패 시 같은 오리진에 동봉된 엔진이 있는지 확인 */
-    if (embedded && sameOriginUrl !== target) {
-      const sameOrigin = await probeHealth(sameOriginUrl, timeoutMs);
-      if (sameOrigin.ok) {
-        setEngineBase(sameOrigin.url);
-        return sameOrigin;
-      }
+  /* 후보를 차례로 프로브하고 처음 연결되는 엔진으로 확정한다 */
+  async function checkBestEngine(timeoutMs) {
+    const plan = resolveEngineBase();
+    const list = plan.candidates;
+    const t = Number(timeoutMs) > 0 ? Number(timeoutMs) : 0;
+    if (!list.length) {
+      activeBase = '';
+      activeSource = 'none';
+      const error = plan.mode === 'remote' ? '외부 서버 주소가 비어 있습니다' : '엔진 주소가 없습니다';
+      return { ok: false, url: '', error, activeSource: 'none', plan, tried: [] };
     }
-    return primary;
+    const primary = list[0];
+    const tried = [];
+    let last = null;
+    for (const cand of list) {
+      const ms = t || (cand.source === 'local' ? LOCAL_PROBE_MS : REMOTE_PROBE_MS);
+      const res = await probeHealth(cand.url, ms);
+      tried.push({ url: cand.url, source: cand.source, ok: !!res.ok, error: res.error || '' });
+      if (res.ok) {
+        /* 같은 오리진 동봉 엔진이면 다음에도 바로 찾도록 저장한다 (기존 동작) */
+        if (cand.source === 'embedded' && !plan.saved) setEngineBase(cand.url);
+        activeBase = cand.url;
+        activeSource = cand.source;
+        return Object.assign(res, {
+          activeSource: cand.source, url: cand.url, plan, tried,
+          switched: cand.url !== primary.url,
+        });
+      }
+      if (!last) last = res;
+    }
+    activeBase = primary.url;
+    activeSource = 'none';
+    return Object.assign(last || { ok: false, url: primary.url, error: '응답 없음' }, {
+      activeSource: 'none', url: primary.url, plan, tried,
+      fallbackTried: tried.length > 1,
+    });
   }
 
   /* ---------- 업로드 키 ---------- */
@@ -598,9 +776,14 @@
   }
 
   SE.exporters = {
-    ENGINE_KEY, LOCAL_BASE, baseName, aspectTag, downloadBlob, saveProject, readProjectFile,
-    normalizeEngineUrl, engineBase, setEngineBase, resetEngineBase, applyEngineQueryParam,
-    checkEngine, renderLocal, renderLocalMultipart, extractAudioLocal, exportBrowser, pickMime,
+    ENGINE_KEY, REMOTE_KEY, MODE_KEY, FALLBACK_KEY, LOCAL_BASE, LOCAL_PROBE_MS, REMOTE_PROBE_MS,
+    baseName, aspectTag, downloadBlob, saveProject, readProjectFile,
+    normalizeEngineUrl, normalizeRemoteUrl, isLocalUrl, isMobileDevice,
+    engineBase, setEngineBase, resetEngineBase, applyEngineQueryParam,
+    remoteEngineUrl, setRemoteEngineUrl, engineMode, setEngineMode, fallbackRemote, setFallbackRemote,
+    engineConfig, resolveEngineBase, checkEngine, checkBestEngine,
+    activeEngine: () => ({ url: engineBase(), source: activeSource || 'none' }),
+    renderLocal, renderLocalMultipart, extractAudioLocal, exportBrowser, pickMime,
     uploadConfig, uploadFile, fileKey,
     lastUpload: () => lastUpload,
   };

@@ -9,7 +9,10 @@
    ============================================================ */
 'use strict';
 
-/* v18 (2026-12-01): PWA 앱 푸시 — push·notificationclick 핸들러 추가(내보내기 완료/실패 알림).
+/* v19 (2026-12-01): 렌더 엔진 — 로컬 우선 + 외부 서버 원클릭 전환·자동 폴백.
+     엔진 설정을 네 키(xynx_engine_url · xynx_remote_engine_url · xynx_engine_mode · xynx_engine_fallback)로
+     나누고, 설정 창에 모드 칩(자동/로컬만/외부 서버)·외부 서버 주소·자동 폴백 토글·현재 엔진 상태를 넣었다.
+   v18 (2026-12-01): PWA 앱 푸시 — push·notificationclick 핸들러 추가(내보내기 완료/실패 알림).
      js/notify.js 를 셸에 추가하고, 알림 아이콘은 v17 에서 넣은 시안 B 아이콘을 그대로 쓴다.
    v17 (2026-12-01): PWA 아이콘을 시안 B(메탈릭 X + 시안 블루 플레이헤드)로 교체 — web/icons/*.png 5종과
      icon.svg 를 새 원본에서 다시 뽑고, iOS 홈 화면·안드로이드 런처 캐시를 피하려고 index.html·manifest 아이콘
@@ -31,7 +34,7 @@
    v10 (2026-12-01): 모바일 390px 가로 넘침 수정 · 정적 호스팅 /health 404 제거
    (js/engine-config.js 추가) — 설치된 사용자도 바로 받도록 캐시 이름을 올린다.
    v9 (2026-11-30): iOS 홈 화면 PWA 전체화면 — 상단바 safe-area·100dvh 셸. */
-const CACHE_NAME = 'xynx-studio-shell-v18';
+const CACHE_NAME = 'xynx-studio-shell-v19';
 const SHELL = [
   './',
   './index.html',
