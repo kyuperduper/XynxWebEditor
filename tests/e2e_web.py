@@ -371,6 +371,12 @@ def main() -> int:
                 "window.__shorts.project.clips.every(c => !!SE.library.get(c.mediaId).strip)"))
             check("결과 길이 = 6+3+4", abs(page.evaluate("SE.state.duration(window.__shorts.project)") - 13) < 0.2,
                   str(st["durations"]))
+            # 첫 미디어가 가로 영상(clip_landscape) → 비율을 16:9 로 자동 선택한다
+            check("첫 미디어(가로) → 16:9 자동 선택", st["aspect"] == "16:9"
+                  and page.evaluate("[window.__shorts.project.output.width, window.__shorts.project.output.height]") == [1920, 1080],
+                  str(st["aspect"]))
+            page.click('[data-aspect="9:16"]')      # 이후 검증은 9:16 기준으로 되돌린다
+            page.wait_for_timeout(500)
             shot(page, "02-멀티클립-타임라인.png")
 
             # ---------------------------------------------------------- 2b
@@ -658,6 +664,8 @@ def main() -> int:
             page.set_input_files("#fileMedia", [CLIP_L, PHOTO, CLIP_P])
             page.wait_for_function("window.__shorts.project.clips.length === 3", timeout=30000)
             page.wait_for_timeout(1200)
+            page.click('[data-aspect="9:16"]')      # 첫 미디어 자동 비율(16:9) → 렌더 검증은 9:16 기준
+            page.wait_for_timeout(400)
             page.set_input_files("#fileBgm", BGM)
             page.wait_for_function("!!window.__shorts.project.bgm.mediaId", timeout=20000)
             page.wait_for_timeout(800)
@@ -809,6 +817,8 @@ def main() -> int:
             page.wait_for_function("window.__shorts.project.clips.length === 4", timeout=40000)
             page.wait_for_timeout(1500)
             check("확장: 클립 4개 준비", state(page)["clips"] == 4, str(state(page)["clips"]))
+            page.click('[data-aspect="9:16"]')      # 첫 미디어 자동 비율(16:9) → 픽셀·렌더 검증은 9:16 기준
+            page.wait_for_timeout(500)
 
             # --- SFX (효과음) ---
             page.evaluate("SE.ui.openSfxSheet(null)")
