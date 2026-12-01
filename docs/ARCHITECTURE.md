@@ -65,6 +65,7 @@
 | `player.js` | 재생 클록·요소 동기화·볼륨 계산 | state |
 | `timeline.js` | 타임라인 DOM, 포인터 제스처(트림/이동/스크럽), 줌 | state, history, library |
 | `export.js` | 엔진 클라이언트(청크 업로드/캐시), 브라우저 녹화, JSON | state, audio, library |
+| `notify.js` | PWA 완료 알림 — `notifyReady()`·`requestNotifyPermission()`·`notifyExportResult()`. 권한·설정·iOS 홈 화면 여부를 판단하고 SW 알림(폴백: 페이지 Notification)을 띄운다 | — (Notification·Service Worker) |
 | `ui.js` | 조립·이벤트·시트·복원·진행 모달 | 전부 |
 
 `SE.library` 는 `media.js` 가 만드는 단일 인스턴스입니다. 타임라인·플레이어·렌더러가 모두 여기서

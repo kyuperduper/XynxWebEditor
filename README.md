@@ -119,6 +119,11 @@ GitHub Pages 라이브(14·15) · 엔진 동봉 앱(16) · **비주얼 이펙트
 | FFmpeg 엔진 | 멀티 클립 + 필터 + 자막(\pos) + BGM → libx264/AAC | 고화질 MP4, 진행률 표시 |
 | project.json | 편집 내역 저장/불러오기 | 다른 기기·엔진에서 재현 |
 
+- **완료 알림(PWA)** — 내보내기 시트의 `완료 알림` 토글을 켜고 권한을 허용하면, 렌더가 끝났을 때·
+  실패했을 때 화면을 내려도 OS 알림으로 알려 줍니다(`js/notify.js` + `sw.js` 의 `push`·`notificationclick`).
+  알림을 누르면 열려 있는 편집기 창으로 돌아갑니다. 아이폰은 **홈 화면에 추가한 PWA** 에서만 동작하고,
+  일반 탭에서는 토글이 잠기며 안내가 뜨고, 권한이 없거나 미지원 브라우저에서는 기존 토스트만 남습니다.
+
 ---
 
 ## 2. 바로 쓰기
@@ -264,6 +269,7 @@ shorts-editor/
 │   ├── js/timeline.js        멀티트랙 타임라인 UI (블록·핸들·전환·파형·줌)
 │   ├── js/ui.js              화면 조립 · 직접 조작 · 시트 · 내보내기 흐름
 │   ├── js/export.js          FFmpeg 클라이언트(청크 업로드·캐시) / MediaRecorder
+│   ├── js/notify.js          PWA 완료 알림 (권한·토글·SW 알림) — 아이폰은 홈 화면 PWA 전용
 │   ├── sw.js · pwa.js        서비스 워커(Network-First) · 등록
 │   └── icons/ · manifest.webmanifest
 ├── local/                    로컬·원격 FFmpeg 렌더러 (+ /app/ 로 편집기 동봉 서빙)
@@ -295,6 +301,7 @@ python3 tests/review_browser.py     # 리뷰 수정 회귀(Chromium) — 줌 토
 python3 tests/mcp_security_check.py # MCP 토큰·Host/Origin · 프로젝트/미디어 경로 제한 (27 체크)
 node --test tests/state-fixes.test.js tests/mcp-security.test.js   # 상태 모델 · MCP/렌더 보호 (17 체크)
 node --test tests/timeline-scrub.test.js   # 스크럽 감각 — 스크럽 중 핀치 차단·플레이헤드 1:1·seek rAF 스로틀·자석 (8 체크)
+node --test tests/pwa-notify.test.js      # PWA 완료 알림 — 권한 허용/거부/미지원·아이폰 탭 잠금·SW push/click (18 체크)
 node --test server.test.js          # 서버 정적 서빙 · /health 프록시 (1 체크)
 python3 local/render.py --check     # ffmpeg/폰트/기능 확인
 python3 tests/make_screenshots.py   # screenshots/ 01~13 · 17~25 재생성 (AI 누끼는 인물 사진으로)

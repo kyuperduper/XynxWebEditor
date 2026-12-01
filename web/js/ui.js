@@ -2562,6 +2562,44 @@
   }
 
   /* ---------- 내보내기 시트 ---------- */
+  /* 완료 알림 토글 — 알림 상태(권한·iOS 홈화면 여부·설정)는 SE.notify 가 판단한다 */
+  function notifyState() {
+    try { return (SE.notify && SE.notify.notifyReady()) ? SE.notify.notifyReady() : null; }
+    catch (e) { return null; }
+  }
+
+  function refreshNotifyRow() {
+    const chk = $('chkNotifyExport');
+    const hint = $('notifyHint');
+    if (!chk) return;
+    const nf = notifyState();
+    if (!nf) { chk.checked = false; chk.disabled = true; return; }
+    chk.disabled = !nf.available;
+    chk.checked = !!(nf.available && nf.enabled && nf.permission === 'granted');
+    if (hint) hint.textContent = nf.hint;
+  }
+
+  async function onNotifyToggle(chk) {
+    if (!SE.notify) return;
+    if (!chk.checked) {
+      SE.notify.setEnabled(false);
+      refreshNotifyRow();
+      return;
+    }
+    SE.notify.setEnabled(true);
+    const perm = await SE.notify.requestNotifyPermission();
+    if (perm !== 'granted') {
+      SE.notify.setEnabled(false);
+      toast(perm === 'denied'
+        ? '알림이 차단되어 있습니다 — 브라우저 설정에서 이 사이트의 알림을 허용해 주세요.'
+        : '알림 권한을 받지 못했습니다. 완료되면 화면 안내로 알려 드립니다.',
+      perm === 'denied' ? 'err' : '', 4200);
+    } else {
+      toast('내보내기가 끝나면 알림으로 알려 드립니다.', 'ok', 2600);
+    }
+    refreshNotifyRow();
+  }
+
   function renderExportSheet() {
     const total = S.duration(app.project);
     const eng = app.engine;
@@ -2575,6 +2613,7 @@
         + `브라우저 내보내기를 쓰거나 libass 포함 ffmpeg 로 엔진을 다시 설치하세요.</div>`
       : '';
     $('sheetTitle').textContent = '내보내기';
+    const nf = notifyState();
     $('sheetBody').innerHTML = `
       <div class="sheet-note">
         결과 ${app.project.output.width}×${app.project.output.height} (${app.project.aspect}) · ${S.fmtTime(total, true)} · 클립 ${app.project.clips.length}개 · 자막 ${app.project.subtitles.length}개 · PIP ${(app.project.pips || []).length}개
@@ -2586,6 +2625,11 @@
         <button class="btn primary block" id="btnDoLocal" type="button" style="margin-bottom:8px">${SE.icons.icon('bolt', '', 15)}<span>FFmpeg 고화질 MP4</span></button>
         <button class="btn block" id="btnDoBrowser" type="button" style="margin-bottom:8px">${SE.icons.icon('globe', '', 15)}<span>브라우저에서 내보내기 (실시간)</span></button>
         <p class="hint">원격 엔진에는 <b>바뀐 미디어만</b> 4MB 청크로 병렬 업로드하고, 이미 올린 파일은 해시로 확인해 건너뜁니다.</p>
+      </div>
+      <div class="section">
+        <p class="section-title">완료 알림</p>
+        <label class="switch"><input type="checkbox" id="chkNotifyExport" ${nf && nf.available && nf.enabled && nf.permission === 'granted' ? 'checked' : ''} ${nf && nf.available ? '' : 'disabled'}><span>내보내기 완료 시 알림 받기</span></label>
+        <p class="hint" id="notifyHint">${nf ? esc(nf.hint) : '알림 모듈을 불러오지 못했습니다 — 완료되면 화면 안내로 알려 드립니다.'}</p>
       </div>
       <div class="section">
         <p class="section-title">프로젝트 파일</p>
@@ -2601,6 +2645,8 @@
       </div>`;
     $('btnDoLocal').addEventListener('click', () => runExport('local'));
     $('btnDoBrowser').addEventListener('click', () => runExport('browser'));
+    const chkNotify = $('chkNotifyExport');
+    if (chkNotify) chkNotify.addEventListener('change', () => onNotifyToggle(chkNotify));
     $('btnSaveJson').addEventListener('click', () => {
       if (!S.hasContent(app.project)) { toast('먼저 미디어를 추가하세요.', 'err'); return; }
       X.saveProject(app.project);
@@ -3031,11 +3077,22 @@
       const cacheNote = up && up.cached ? ` (캐시 재사용 ${up.cached}개)` : '';
       $('renderModalStatus').textContent = `완료 · ${result.filename} (${(result.blob.size / 1048576).toFixed(2)}MB)${cacheNote}`;
       toast(`내보내기 완료: ${result.filename}${cacheNote}`, 'ok', 4200);
+      /* 알림을 켜 둔 사용자에게는 백그라운드에서도 완료를 알린다(권한 없으면 조용히 넘어간다) */
+      if (SE.notify) {
+        SE.notify.notifyExportResult({
+          ok: true,
+          filename: result.filename,
+          body: `내보내기 완료 · ${result.filename} (${(result.blob.size / 1048576).toFixed(2)}MB)${cacheNote}`,
+        }).catch(() => {});
+      }
       refreshExportCacheInfo();
       setTimeout(closeModal, 1100);
     } catch (err) {
       const aborted = err && err.name === 'AbortError';
       toast(aborted ? '내보내기를 취소했습니다.' : '오류: ' + err.message, aborted ? '' : 'err', 5200);
+      if (!aborted && SE.notify) {
+        SE.notify.notifyExportResult({ ok: false, error: (err && err.message) || '알 수 없는 오류' }).catch(() => {});
+      }
       closeModal();
       if (!aborted && kind === 'local') refreshEngine(false);
     } finally {

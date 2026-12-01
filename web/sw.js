@@ -9,7 +9,9 @@
    ============================================================ */
 'use strict';
 
-/* v17 (2026-12-01): PWA 아이콘을 시안 B(메탈릭 X + 시안 블루 플레이헤드)로 교체 — web/icons/*.png 5종과
+/* v18 (2026-12-01): PWA 앱 푸시 — push·notificationclick 핸들러 추가(내보내기 완료/실패 알림).
+     js/notify.js 를 셸에 추가하고, 알림 아이콘은 v17 에서 넣은 시안 B 아이콘을 그대로 쓴다.
+   v17 (2026-12-01): PWA 아이콘을 시안 B(메탈릭 X + 시안 블루 플레이헤드)로 교체 — web/icons/*.png 5종과
      icon.svg 를 새 원본에서 다시 뽑고, iOS 홈 화면·안드로이드 런처 캐시를 피하려고 index.html·manifest 아이콘
      경로에 ?v=17 을 붙였다(프리캐시 목록도 같은 URL 로 맞춰 오프라인에서도 새 아이콘이 뜨게).
    v16 (2026-12-01): 실사용 피드백 — "드래그는 되는데 느낌이 이상하다"(아이폰 실기 녹화).
@@ -29,7 +31,7 @@
    v10 (2026-12-01): 모바일 390px 가로 넘침 수정 · 정적 호스팅 /health 404 제거
    (js/engine-config.js 추가) — 설치된 사용자도 바로 받도록 캐시 이름을 올린다.
    v9 (2026-11-30): iOS 홈 화면 PWA 전체화면 — 상단바 safe-area·100dvh 셸. */
-const CACHE_NAME = 'xynx-studio-shell-v17';
+const CACHE_NAME = 'xynx-studio-shell-v18';
 const SHELL = [
   './',
   './index.html',
@@ -54,6 +56,7 @@ const SHELL = [
   './js/ui.js',
   './js/main.js',
   './js/pwa.js',
+  './js/notify.js',
   './icons/icon.svg?v=17',
   './icons/icon-192.png?v=17',
   './icons/icon-512.png?v=17',
@@ -99,6 +102,48 @@ self.addEventListener('message', (event) => {
   if (data.type === 'CLEAR_CACHE') {
     event.waitUntil(caches.keys().then((keys) => Promise.all(keys.map((k) => caches.delete(k)))));
   }
+});
+
+/* ---------------------------------------------------------------- 푸시 알림 */
+/* 내보내기 완료/실패는 페이지가 reg.showNotification() 으로 직접 띄우고,
+   서버 푸시(VAPID/웹푸시)가 붙어도 같은 모양으로 뜨도록 여기서도 받는다. */
+function pushPayload(event) {
+  if (!event.data) return {};
+  try { return event.data.json() || {}; } catch (e) {
+    try { return { body: event.data.text() }; } catch (e2) { return {}; }
+  }
+}
+
+self.addEventListener('push', (event) => {
+  const data = pushPayload(event);
+  const title = data.title || 'XynxWebEditor';
+  const options = {
+    body: data.body || '새 알림이 있습니다.',
+    icon: data.icon || 'icons/icon-192.png?v=17',
+    badge: data.badge || 'icons/favicon-32.png?v=17',
+    tag: data.tag || 'xynx-push',
+    renotify: true,
+    data: { url: data.url || './' },
+  };
+  event.waitUntil(self.registration.showNotification(title, options));
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const target = (event.notification.data && event.notification.data.url) || './';
+  event.waitUntil((async () => {
+    let windows = [];
+    try { windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true }); } catch (e) { windows = []; }
+    for (const client of windows) {
+      /* 이미 열려 있는 편집기 창이 있으면 그 창을 앞으로 */
+      if (client && client.url && client.url.indexOf(self.location.origin) === 0 && typeof client.focus === 'function') {
+        try { await client.focus(); return; } catch (e) { /* 다음 창 */ }
+      }
+    }
+    if (self.clients.openWindow) {
+      try { await self.clients.openWindow(target); } catch (e) { /* ignore */ }
+    }
+  })());
 });
 
 function isApiRequest(url) {
