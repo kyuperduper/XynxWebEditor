@@ -290,6 +290,159 @@ def subtitle_filter_support(ffmpeg: str) -> dict:
     }
 
 
+# ---------------------------------------------------------------- 무음 구간 감지
+# FFmpeg 의 silencedetect 필터만으로 무음 구간을 찾는다 (추가 파이썬 패키지 없음).
+# POST /auto-cut 이 이 함수를 쓴다 — 결과는 원본(소스) 시간 기준이다.
+
+DEFAULT_NOISE_DB = -35.0     # 이보다 조용하면 무음 (-80 ~ 0 dB)
+DEFAULT_MIN_SILENCE = 0.45   # 이 길이 이상 이어져야 무음 (초)
+DEFAULT_PAD = 0.08           # 말소리 앞뒤로 남겨 둘 여유 (초)
+MIN_KEEP_SEGMENT = 0.12      # 이보다 짧은 남길 조각은 버린다 (초) — 웹 편집기 최소 클립과 같은 결
+
+_SILENCE_START_RE = re.compile(r"silence_start:\s*(-?\d+(?:\.\d+)?)")
+_SILENCE_END_RE = re.compile(r"silence_end:\s*(-?\d+(?:\.\d+)?)")
+
+
+def silencedetect_support(ffmpeg: str) -> dict:
+    """이 ffmpeg 빌드에 silencedetect 필터가 있는지 — /health features.autoCut 용."""
+    names = available_filters(ffmpeg) if ffmpeg else set()
+    ok = "silencedetect" in names
+    warning = ""
+    if not ffmpeg:
+        warning = "ffmpeg 를 찾지 못해 무음 구간 자동 컷을 쓸 수 없습니다."
+    elif not ok:
+        warning = ("이 ffmpeg 빌드에는 silencedetect 필터가 없습니다 — "
+                   "무음 구간 자동 컷을 쓸 수 없습니다. 표준 ffmpeg 로 다시 설치하세요.")
+    return {"available": ok, "engine": "ffmpeg-silencedetect", "warning": warning}
+
+
+def _merge_ranges(ranges: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """겹치는 (start, end) 구간을 합친다."""
+    out: list[list[float]] = []
+    for s, e in sorted((float(a), float(b)) for a, b in ranges if b > a):
+        if out and s <= out[-1][1] + 1e-6:
+            out[-1][1] = max(out[-1][1], e)
+        else:
+            out.append([s, e])
+    return [(a, b) for a, b in out]
+
+
+def _parse_silence_log(text: str, duration: float) -> list[tuple[float, float]]:
+    """silencedetect 의 stderr 로그 → [(start, end)] (초). 끝을 못 읽은 마지막 무음은 파일 끝까지."""
+    silences: list[tuple[float, float]] = []
+    pending: float | None = None
+    for line in (text or "").splitlines():
+        m = _SILENCE_START_RE.search(line)
+        if m:
+            try:
+                pending = float(m.group(1))
+            except ValueError:
+                pending = None
+            continue
+        m = _SILENCE_END_RE.search(line)
+        if m and pending is not None:
+            try:
+                end = float(m.group(1))
+            except ValueError:
+                end = duration
+            silences.append((pending, end))
+            pending = None
+    if pending is not None:
+        silences.append((pending, duration if duration > pending else pending))
+    clean: list[tuple[float, float]] = []
+    for s, e in silences:
+        s = max(0.0, s)
+        e = min(duration, e) if duration > 0 else e
+        if e - s > 1e-4:
+            clean.append((s, e))
+    return _merge_ranges(clean)
+
+
+def _complement_ranges(removed: list[tuple[float, float]], duration: float) -> list[tuple[float, float]]:
+    """[0, duration] 에서 removed 를 뺀 남길 구간."""
+    keep: list[tuple[float, float]] = []
+    cursor = 0.0
+    for s, e in removed:
+        if s - cursor > 1e-6:
+            keep.append((cursor, min(s, duration) if duration > 0 else s))
+        cursor = max(cursor, e)
+    if duration > 0 and duration - cursor > 1e-6:
+        keep.append((cursor, duration))
+    return keep
+
+
+def detect_silence(path: str, ffmpeg: str, noise_db: float = DEFAULT_NOISE_DB,
+                   min_silence: float = DEFAULT_MIN_SILENCE, pad: float = DEFAULT_PAD,
+                   meta: dict | None = None, timeout: int = 600) -> dict:
+    """영상/오디오에서 무음 구간을 찾아 silences · keepSegments · removedSec 를 돌려준다.
+
+    pad 는 말소리 앞뒤로 남겨 둘 여유(초)다 — 무음 양 끝에서 pad 만큼은 잘라내지 않고 남긴다.
+    오디오 트랙이 없으면 무음 0개 · 남길 구간 [0, length] 로 답한다.
+    """
+    if not ffmpeg:
+        raise RenderError("ffmpeg 를 찾지 못해 무음 구간을 감지할 수 없습니다.")
+    if not os.path.isfile(path):
+        raise RenderError(f"미디어 파일을 찾을 수 없습니다: {path}")
+    support = silencedetect_support(ffmpeg)
+    if not support["available"]:
+        raise RenderError(support["warning"])
+
+    noise_db = max(-80.0, min(0.0, float(noise_db)))
+    min_silence = max(0.05, min(10.0, float(min_silence)))
+    pad = max(0.0, min(2.0, float(pad)))
+    meta = meta or probe_media(path, ffmpeg)
+    duration = float(meta.get("duration") or 0.0)
+    result = {
+        "ok": True,
+        "engine": "ffmpeg-silencedetect",
+        "durationSec": round(duration, 3),
+        "noiseDb": noise_db,
+        "minSilenceSec": min_silence,
+        "padSec": pad,
+        "hasAudio": bool(meta.get("has_audio")),
+        "silences": [],
+        "keepSegments": [],
+        "removedSec": 0.0,
+    }
+    if not result["hasAudio"]:
+        result["keepSegments"] = [{"start": 0.0, "end": round(duration, 3)}] if duration > 0 else []
+        result["warning"] = "이 미디어에는 오디오 트랙이 없어 무음 구간이 없습니다."
+        return result
+
+    cmd = [ffmpeg, "-hide_banner", "-nostdin", "-i", path,
+           "-map", "0:a:0", "-vn", "-sn", "-dn",
+           "-af", f"silencedetect=noise={noise_db:g}dB:d={min_silence:g}",
+           "-f", "null", "-"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise RenderError("무음 구간 감지가 시간 안에 끝나지 않았습니다 (파일이 너무 큽니까?).") from exc
+    except OSError as exc:
+        raise RenderError(f"ffmpeg 를 실행하지 못했습니다: {exc}") from exc
+    if proc.returncode != 0 and "silence_start" not in (proc.stderr or ""):
+        tail = (proc.stderr or "").strip().splitlines()[-3:]
+        raise RenderError("무음 구간을 감지하지 못했습니다: " + " / ".join(tail) if tail
+                          else "무음 구간을 감지하지 못했습니다.")
+
+    silences = _parse_silence_log(proc.stderr or "", duration)
+    result["silences"] = [{"start": round(s, 3), "end": round(e, 3)} for s, e in silences]
+
+    # 양 끝 여유(pad)만큼은 남긴다 — 무음 양 끝을 pad 씩 줄여 잘라낼 구간으로 쓴다.
+    removals: list[tuple[float, float]] = []
+    for s, e in silences:
+        rs = min(e, s + pad)
+        re_ = max(rs, e - pad)
+        if re_ - rs > MIN_KEEP_SEGMENT:
+            removals.append((rs, re_))
+    removals = _merge_ranges(removals)
+    keep = _complement_ranges(removals, duration)
+    keep = [(s, e) for s, e in keep if e - s >= MIN_KEEP_SEGMENT]
+    result["keepSegments"] = [{"start": round(s, 3), "end": round(e, 3)} for s, e in keep]
+    kept = sum(e - s for s, e in keep)
+    result["removedSec"] = round(max(0.0, duration - kept), 3) if duration > 0 else 0.0
+    return result
+
+
 _FPS_SYNC_CACHE: dict[str, tuple[str, str]] = {}
 
 

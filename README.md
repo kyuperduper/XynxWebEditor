@@ -119,6 +119,28 @@ GitHub Pages 라이브(14·15) · 엔진 동봉 앱(16) · **비주얼 이펙트
 - 브라우저 AI 는 CDN 을 못 쓰는 오프라인/차단 환경에서 **자동 폴백**되고 시트에 안내가 표시됩니다.
   내보낼 때는 엔진 `rembg` 가 처리하므로 결과는 같습니다.
 
+### 프로젝트 보관함 (멀티 프로젝트)
+| 항목 | 내용 |
+|---|---|
+| **여는 곳** | 상단 왼쪽 **브랜드 버튼**(로고 + ▾) → 프로젝트 보관함 모달 · `Esc` 로 닫기 |
+| **카드** | 첫 프레임 썸네일 · 이름 · 수정 시각 · 길이 · 비율 · 클립 수 · `사용 중` 표시 |
+| **하는 일** | `+ 새 프로젝트` · 열기(전환) · 이름 바꾸기(Enter 저장) · 복제 · 삭제(확인 한 번) |
+| **저장** | IndexedDB `xynx_studio_db` **v2** — `projects` 스토어 + `state.activeProjectId`. 자동 저장은 **지금 연 프로젝트**에만 쓰고, 한 프로젝트를 열면 그 클립·자막·BGM 이 그대로 돌아온다 |
+| **옛 저장본** | 예전 단일 `state.project`(또는 localStorage 미러)는 첫 실행 때 `내 프로젝트 1` 로 자동 이전 (하위 호환 키도 계속 기록) |
+| **미디어 공유** | 미디어는 보관함 전체가 함께 쓴다 — `pruneUnusedMedia` 는 **모든 프로젝트가 참조하는 미디어를 빼고** 미사용만 지운다 (다른 프로젝트의 미디어가 날아가지 않음) |
+
+### 3차 AI 확장 — 무음 구간 자동 컷 (자동 편집)
+| 단계 | 내용 |
+|---|---|
+| **여는 곳** | 클립을 선택 → 클립 시트의 **AI 자동 편집 · 무음 컷** → `무음 구간 자동 컷`(또는 `V1 전체`) |
+| **감도** | 소음 기준 `-35dB` · 최소 무음 길이 `0.45초` · 앞뒤 여유 `0.08초` (슬라이더, localStorage 에 기억) |
+| **엔진** | `POST /auto-cut`(별칭 `/detect-silence`) — FFmpeg `silencedetect` 만 사용(추가 패키지 없음) → `{ok, durationSec, silences[], keepSegments[], removedSec}` · `/health features.autoCut` |
+| **타임라인** | `keepSegments` 대로 V1 클립을 **분할 → 무음 삭제 → 빈틈 당김(ripple)**. 뒤따르는 자막·PIP·효과음·V2 레이어·오디오 트랙·BGM 시작점도 잘린 만큼 당겨지고, 겹친 자막/PIP/오디오는 짧아진다 |
+| **되돌리기** | 전체가 **Undo 1회**(`Ctrl+Z`) — `SE.history.before('무음 구간 자동 컷')` |
+| **이어서** | `무음 컷 후 자동 자막까지 만들기` 체크 → 자른 결과에 `POST /auto-captions` 로 타임코드 자막 |
+| **안전장치** | 전부 무음인 클립·사진 클립은 건드리지 않고 건너뜀 · 엔진 미연결/필터 없음이면 실행 전에 안내 토스트 |
+| **계산 위치** | `js/autocut.js` — 순수 함수(`planPieces`·`planRemovals`·`shiftTime`·`applyRipple`·`cutClip`)로 DOM 없이 단위 테스트 |
+
 ### 내보내기
 | 경로 | 방식 | 결과 |
 |---|---|---|
@@ -328,7 +350,10 @@ python3 tests/test_setup_pipe.py    # curl … | bash 설치 → 모듈 4개 + /
 python3 tests/review_check.py       # 리뷰 수정 회귀 — 숨긴 V1·자막 트랙·V1 이후 트랙·libass·V1 없는 PIP (43 체크)
 python3 tests/review_browser.py     # 리뷰 수정 회귀(Chromium) — 줌 토스트·V1 빈 저장본·삭제한 <video>·libass 경고 (26 체크)
 python3 tests/engine_ui_check.py    # 엔진 설정 — 로컬 우선·모드 칩·자동 폴백·팝오버 레이아웃 (44 체크)
-python3 tests/ui_flow_check.py      # 상단바 선명도·빈 화면 안전영역·첫 미디어 비율 자동·미디어 모달 (37 체크)
+python3 tests/ui_flow_check.py      # 상단바 선명도·빈 화면 안전영역·첫 미디어 비율 자동·미디어 모달 (66 체크)
+python3 tests/autocut_projects_browser.py --shot  # 프로젝트 보관함(멀티 프로젝트) + 무음 자동 컷 브라우저 검증 (46 체크 · 1280×800 · 390×844 스크린샷)
+node --test tests/projects.test.js  # 멀티 프로젝트 저장·전환·이름·복제·삭제·마이그레이션·미디어 보존 (12 체크)
+node --test tests/autocut.test.js   # 무음 자동 컷 타임라인(ripple) + POST /auto-cut 실제 ffmpeg 감지 (9 체크)
 node --test tests/engine-modes.test.js   # 엔진 모드 해석(auto/local/remote)·자동 폴백·?engine= 호환 (21 체크)
 node --test tests/aspect-auto.test.js    # 첫 미디어 비율 자동 선택·빈 캔버스 판단 (12 체크)
 python3 tests/mcp_security_check.py # MCP 토큰·Host/Origin · 프로젝트/미디어 경로 제한 (27 체크)

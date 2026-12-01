@@ -4,12 +4,15 @@
    저장하는 것
      1) 엔진 설정       localStorage['xynx_engine_url' · 'xynx_remote_engine_url' ·
                         'xynx_engine_mode' · 'xynx_engine_fallback'] + IndexedDB(state.engineUrl·engineConfig)
-     2) 편집 프로젝트   비율·클립·전환·자막·BGM 설정 (state.project)
+     2) 편집 프로젝트   projects 스토어 — 여러 프로젝트(멀티 프로젝트 보관함)
+                        + 지금 연 프로젝트(state.activeProjectId)
+                        + 예전 단일 저장본(state.project) 하위 호환
      3) 미디어 파일     여러 개 (media:{id}) — 영상·사진·BGM 원본 Blob
    설계 원칙
      · 저장 실패(용량 초과 등)로 편집이 멈추지 않는다 → 토스트만.
      · 프로젝트 JSON 은 localStorage 에도 미러링해 탭이 갑자기 닫혀도 되살린다.
-     · 지워진 클립의 미디어는 저장 공간을 아끼기 위해 정리한다.
+     · 지워진 클립의 미디어는 저장 공간을 아끼기 위해 정리한다 — 단, 다른 프로젝트가
+       참조하는 미디어는 절대 지우지 않는다 (pruneMedia).
    ============================================================ */
 (function (global) {
   'use strict';
@@ -17,9 +20,10 @@
   const SE = (global.SE = global.SE || {});
 
   const DB_NAME = 'xynx_studio_db';
-  const DB_VERSION = 1;
+  const DB_VERSION = 2;              /* v2: projects 스토어(멀티 프로젝트) 추가 */
   const STORE_STATE = 'state';
   const STORE_MEDIA = 'media';
+  const STORE_PROJECTS = 'projects';
 
   const ENGINE_KEY = 'xynx_engine_url';
   const REMOTE_ENGINE_KEY = 'xynx_remote_engine_url';
@@ -29,6 +33,8 @@
   const ENGINE_MIRROR_KEY = 'xynx_studio_engine_url';
   const ENGINE_CONFIG_ID = 'engineConfig';
   const PROJECT_ID = 'project';
+  const ACTIVE_PROJECT_KEY = 'activeProjectId';
+  const DEFAULT_PROJECT_NAME = '내 프로젝트';
   const BGM_ID = 'bgm';
   const LEGACY_VIDEO_ID = 'current-video';
   const LEGACY_BGM_ID = 'current-bgm';
@@ -83,6 +89,8 @@
         const db = req.result;
         if (!db.objectStoreNames.contains(STORE_STATE)) db.createObjectStore(STORE_STATE);
         if (!db.objectStoreNames.contains(STORE_MEDIA)) db.createObjectStore(STORE_MEDIA);
+        /* v2 — 프로젝트 보관함. 기존 state.project 는 그대로 두고 첫 실행 때 옮긴다. */
+        if (!db.objectStoreNames.contains(STORE_PROJECTS)) db.createObjectStore(STORE_PROJECTS);
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => { dbFailed = true; reject(req.error || new Error('IndexedDB 열기 실패')); };
@@ -284,11 +292,38 @@
     } catch (e) { return []; }
   }
 
-  /* 프로젝트가 참조하는 mediaId 만 남기고 지운다 (저장 공간 회수) */
+  /* 프로젝트가 참조하는 mediaId 만 남기고 지운다 (저장 공간 회수).
+     보관함에 저장된 모든 프로젝트가 쓰는 미디어는 절대 지우지 않는다. */
+  function collectMediaIds(json, out) {
+    if (!json || typeof json !== 'object') return out;
+    const push = (v) => { if (v && typeof v === 'string') out.add(v); };
+    for (const c of json.clips || []) push(c && c.mediaId);
+    for (const p of json.pips || []) push(p && p.mediaId);
+    for (const t of json.tracks || []) for (const it of (t && t.items) || []) push(it && it.mediaId);
+    if (json.bgm) push(json.bgm.mediaId);
+    return out;
+  }
+
+  async function referencedMediaIds() {
+    const out = new Set();
+    try {
+      const records = await listProjectRecords();
+      for (const rec of records) collectMediaIds(rec && rec.project, out);
+    } catch (e) { /* ignore */ }
+    try {
+      const legacy = await idbGet(STORE_STATE, PROJECT_ID);
+      if (legacy && legacy.project) collectMediaIds(legacy.project, out);
+    } catch (e) { /* ignore */ }
+    return out;
+  }
+
   async function pruneMedia(keepIds) {
     const keep = new Set(keepIds || []);
     keep.add(BGM_ID);
     try {
+      /* 다른 프로젝트가 쓰는 미디어는 남긴다 — 프로젝트를 오갈 때 미디어가 사라지면 안 된다 */
+      const referenced = await referencedMediaIds();
+      for (const id of referenced) keep.add(id);
       const keys = await idbKeys(STORE_MEDIA);
       for (const key of keys) {
         if (!keep.has(key) && key !== LEGACY_VIDEO_ID && key !== LEGACY_BGM_ID) {
@@ -299,6 +334,14 @@
   }
 
   /* ---------------------------------------------------------------- 프로젝트 */
+  let activeId = '';            /* 지금 열어 둔 프로젝트 id */
+  let ensurePromise = null;     /* 첫 실행 마이그레이션 1회 */
+
+  function num(v, d) {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : (d === undefined ? 0 : d);
+  }
+
   function serializeProject(project) {
     if (!project || !SE.state) return null;
     try { return SE.state.toJSON(project); } catch (e) { return null; }
@@ -321,14 +364,337 @@
     return false;
   }
 
+  function newProjectId() {
+    return 'p_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
+  }
+
+  /* 첫 클립의 썸네일(data URL)을 프로젝트 카드용으로 빌린다 */
+  function projectThumb(json) {
+    try {
+      let clip = ((json && json.clips) || [])[0];
+      if (!clip) {
+        for (const t of (json && json.tracks) || []) {
+          if (t && t.type === 'video' && !t.legacy && (t.items || []).length) { clip = t.items[0]; break; }
+        }
+      }
+      if (!clip || !clip.mediaId) return '';
+      const item = SE.library && SE.library.get ? SE.library.get(clip.mediaId) : null;
+      const t = item && item.thumb ? String(item.thumb) : '';
+      return t.indexOf('data:') === 0 ? t : '';
+    } catch (e) { return ''; }
+  }
+
+  function projectMeta(json, project, prev) {
+    prev = prev || {};
+    let durationSec = num(prev.durationSec, 0);
+    let clipCount = num(prev.clipCount, 0);
+    let ratio = String((project && project.aspect) || (json && json.aspect) || prev.ratio || '');
+    if (project && SE.state) {
+      try {
+        durationSec = SE.state.duration(project);
+        clipCount = SE.state.timeline(project).items.length;
+      } catch (e) { /* 이전 값 유지 */ }
+    } else if (json && SE.state) {
+      try {
+        const p = SE.state.fromJSON(json);
+        durationSec = SE.state.duration(p);
+        clipCount = SE.state.timeline(p).items.length;
+        ratio = p.aspect || ratio;
+      } catch (e) { /* 이전 값 유지 */ }
+    }
+    return {
+      durationSec: Math.round(durationSec * 10) / 10,
+      clipCount,
+      ratio,
+      thumb: projectThumb(json) || prev.thumb || '',
+    };
+  }
+
+  function nextProjectName(records) {
+    let max = 0;
+    for (const rec of records || []) {
+      const m = /^내 프로젝트\s*(\d+)$/.exec(String((rec && rec.name) || ''));
+      if (m) max = Math.max(max, parseInt(m[1], 10) || 0);
+    }
+    return DEFAULT_PROJECT_NAME + ' ' + (max + 1);
+  }
+
+  function copyName(name, records) {
+    const base = String(name || DEFAULT_PROJECT_NAME).replace(/\s*사본(\s*\d+)?$/, '');
+    const used = new Set((records || []).map(r => String((r && r.name) || '')));
+    let candidate = base + ' 사본';
+    let n = 1;
+    while (used.has(candidate)) { n += 1; candidate = base + ' 사본 ' + n; }
+    return candidate;
+  }
+
+  function buildRecord(id, json, project, extra) {
+    extra = extra || {};
+    const now = Date.now();
+    const meta = projectMeta(json, project, extra);
+    return {
+      id,
+      name: String(extra.name || DEFAULT_PROJECT_NAME).slice(0, 80),
+      createdAt: num(extra.createdAt, now),
+      updatedAt: num(extra.updatedAt, now),
+      durationSec: meta.durationSec,
+      ratio: meta.ratio,
+      clipCount: meta.clipCount,
+      thumb: meta.thumb,
+      project: json,
+      savedAt: now,
+    };
+  }
+
+  async function listProjectRecords() {
+    try {
+      const keys = await idbKeys(STORE_PROJECTS);
+      const out = [];
+      for (const key of keys) {
+        const rec = await idbGet(STORE_PROJECTS, key);
+        if (rec && rec.id) out.push(rec);
+      }
+      return out;
+    } catch (e) { return []; }
+  }
+
+  async function setActiveProject(id) {
+    activeId = String(id || '');
+    if (!activeId) return '';
+    try { await idbPut(STORE_STATE, ACTIVE_PROJECT_KEY, { id: activeId, savedAt: Date.now() }); } catch (e) { /* ignore */ }
+    return activeId;
+  }
+
+  function getActiveProjectId() { return activeId; }
+
+  /* 예전 단일 저장본(state.project 또는 localStorage 미러) */
+  async function legacySavedProject() {
+    let raw = null;
+    let savedAt = 0;
+    try {
+      const rec = await idbGet(STORE_STATE, PROJECT_ID);
+      if (rec && rec.project) { raw = rec.project; savedAt = num(rec.savedAt, 0); }
+    } catch (e) { /* ignore */ }
+    if (!raw) {
+      const mirror = lsGet(PROJECT_MIRROR_KEY);
+      if (mirror) { try { raw = JSON.parse(mirror); } catch (e) { raw = null; } }
+    }
+    if (!raw) return null;
+    /* 저장된 JSON 자체로 판단한다 — fromJSON 은 옛 BGM 트랙 때문에 bgm.mediaId 를 'bgm' 으로
+       채워 hasContent 가 빈 프로젝트도 내용 있음으로 볼 수 있다. */
+    if (!jsonHasContent(raw)) return null;
+    let project = null;
+    try { project = SE.state.fromJSON(raw); } catch (e) { project = null; }
+    return { json: raw, project, savedAt };
+  }
+
+  /* 지금 열어 둔 프로젝트 id 보장 + 예전 단일 저장본을 첫 프로젝트로 마이그레이션 */
+  function ensureActiveProject() {
+    if (activeId) return Promise.resolve(activeId);
+    if (ensurePromise) return ensurePromise;
+    ensurePromise = (async () => {
+      try {
+        let records = await listProjectRecords();
+        let id = '';
+        if (!records.length) {
+          const legacy = await legacySavedProject();
+          if (legacy) {
+            id = newProjectId();
+            const rec = buildRecord(id, legacy.json, legacy.project, {
+              name: DEFAULT_PROJECT_NAME + ' 1',
+              createdAt: legacy.savedAt || Date.now(),
+              updatedAt: legacy.savedAt || Date.now(),
+            });
+            await idbPut(STORE_PROJECTS, id, rec);
+            records = [rec];
+          }
+        } else {
+          let stored = '';
+          try {
+            const rec = await idbGet(STORE_STATE, ACTIVE_PROJECT_KEY);
+            stored = rec && rec.id ? String(rec.id) : '';
+          } catch (e) { stored = ''; }
+          const hit = records.find(r => r.id === stored);
+          if (hit) id = hit.id;
+          else {
+            records.sort((a, b) => num(b.updatedAt, 0) - num(a.updatedAt, 0));
+            id = records[0].id;
+          }
+        }
+        if (id) await setActiveProject(id);
+        return activeId;
+      } catch (err) {
+        reportError(err, '프로젝트 보관함 열기');
+        return activeId;
+      }
+    })().then((id) => { ensurePromise = null; return id; });
+    return ensurePromise;
+  }
+
+  /* 보관함 목록 — 최근에 고친 순 */
+  async function listProjects() {
+    try {
+      const active = await ensureActiveProject();
+      const records = await listProjectRecords();
+      return records.map(rec => ({
+        id: rec.id,
+        name: rec.name || DEFAULT_PROJECT_NAME,
+        createdAt: num(rec.createdAt, 0),
+        updatedAt: num(rec.updatedAt, rec.savedAt),
+        durationSec: num(rec.durationSec, 0),
+        ratio: rec.ratio || '',
+        clipCount: num(rec.clipCount, 0),
+        thumb: rec.thumb || '',
+        active: rec.id === (active || activeId),
+      })).sort((a, b) => (b.updatedAt - a.updatedAt) || String(a.name).localeCompare(String(b.name)));
+    } catch (err) {
+      reportError(err, '프로젝트 목록');
+      return [];
+    }
+  }
+
+  /* 지정한 id 로 저장한다 (없으면 만든다). 활성 프로젝트는 바꾸지 않는다. */
+  async function saveProjectAs(id, project, meta) {
+    meta = meta || {};
+    const json = serializeProject(project) || ((project && project.app && project.clips) ? project : null);
+    if (!json) return { ok: false, error: '저장할 프로젝트가 없습니다.' };
+    const pid = String(id || meta.id || '').trim() || newProjectId();
+    let prev = null;
+    try { prev = await idbGet(STORE_PROJECTS, pid); } catch (e) { prev = null; }
+    const merged = Object.assign({}, prev || {}, meta, { id: pid });
+    merged.createdAt = (prev && prev.createdAt) || num(meta.createdAt, Date.now());
+    merged.updatedAt = num(meta.updatedAt, Date.now());
+    if (!merged.name) merged.name = nextProjectName(await listProjectRecords());
+    const rec = buildRecord(pid, json, project, merged);
+    try {
+      await idbPut(STORE_PROJECTS, pid, rec);
+    } catch (err) {
+      reportError(err, '프로젝트 저장');
+      return { ok: false, error: lastError };
+    }
+    return { ok: true, id: pid, name: rec.name, record: rec };
+  }
+
+  /* 새 빈 프로젝트를 만들어 바로 연다 */
+  async function createProject(name) {
+    let records = await listProjectRecords();
+    let json = null;
+    let project = null;
+    try {
+      project = SE.state.createProject();
+      json = SE.state.toJSON(project);
+    } catch (e) { json = null; }
+    const id = newProjectId();
+    const rec = buildRecord(id, json, project, {
+      name: String(name || '').trim() || nextProjectName(records),
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    try {
+      await idbPut(STORE_PROJECTS, id, rec);
+    } catch (err) {
+      reportError(err, '새 프로젝트');
+      return { ok: false, error: lastError };
+    }
+    await setActiveProject(id);
+    return { ok: true, id, name: rec.name, record: rec };
+  }
+
+  async function switchProject(id) {
+    const pid = String(id || '').trim();
+    if (!pid) return { ok: false, error: '프로젝트를 찾지 못했습니다.' };
+    let rec = null;
+    try { rec = await idbGet(STORE_PROJECTS, pid); } catch (e) { rec = null; }
+    if (!rec) return { ok: false, error: '프로젝트를 찾지 못했습니다.' };
+    await setActiveProject(pid);
+    return { ok: true, id: pid, name: rec.name || DEFAULT_PROJECT_NAME };
+  }
+
+  async function renameProject(id, name) {
+    const pid = String(id || '').trim();
+    const next = String(name || '').trim().slice(0, 80);
+    if (!pid) return { ok: false, error: '프로젝트를 찾지 못했습니다.' };
+    if (!next) return { ok: false, error: '이름을 입력하세요.' };
+    let rec = null;
+    try { rec = await idbGet(STORE_PROJECTS, pid); } catch (e) { rec = null; }
+    if (!rec) return { ok: false, error: '프로젝트를 찾지 못했습니다.' };
+    rec.name = next;
+    try { await idbPut(STORE_PROJECTS, pid, rec); } catch (err) {
+      reportError(err, '이름 바꾸기');
+      return { ok: false, error: lastError };
+    }
+    return { ok: true, id: pid, name: next };
+  }
+
+  async function duplicateProject(id) {
+    const pid = String(id || '').trim();
+    let rec = null;
+    try { rec = await idbGet(STORE_PROJECTS, pid); } catch (e) { rec = null; }
+    if (!rec) return { ok: false, error: '프로젝트를 찾지 못했습니다.' };
+    const records = await listProjectRecords();
+    const nid = newProjectId();
+    const copy = Object.assign({}, rec, {
+      id: nid,
+      name: copyName(rec.name, records),
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      savedAt: Date.now(),
+    });
+    try { await idbPut(STORE_PROJECTS, nid, copy); } catch (err) {
+      reportError(err, '프로젝트 복제');
+      return { ok: false, error: lastError };
+    }
+    return { ok: true, id: nid, name: copy.name };
+  }
+
+  /* 프로젝트 삭제 — 지금 연 프로젝트를 지우면 가장 최근 것을 연다. 미디어는 지우지 않는다. */
+  async function deleteProject(id) {
+    const pid = String(id || '').trim();
+    let rec = null;
+    try { rec = await idbGet(STORE_PROJECTS, pid); } catch (e) { rec = null; }
+    if (!rec) return { ok: false, error: '프로젝트를 찾지 못했습니다.' };
+    try { await idbDelete(STORE_PROJECTS, pid); } catch (err) {
+      reportError(err, '프로젝트 삭제');
+      return { ok: false, error: lastError };
+    }
+    const wasActive = pid === activeId;
+    let next = activeId;
+    if (wasActive) {
+      /* 지금 연 프로젝트의 예전 단일 저장본·미러도 같이 비운다 (지운 프로젝트가 되살아나지 않게) */
+      lsDel(PROJECT_MIRROR_KEY);
+      try { await idbDelete(STORE_STATE, PROJECT_ID); } catch (e) { /* ignore */ }
+      const records = await listProjectRecords();
+      records.sort((a, b) => num(b.updatedAt, 0) - num(a.updatedAt, 0));
+      next = records.length ? records[0].id : '';
+      if (next) await setActiveProject(next);
+      else { activeId = ''; try { await idbDelete(STORE_STATE, ACTIVE_PROJECT_KEY); } catch (e) { /* ignore */ } }
+    }
+    return { ok: true, id: pid, deletedActive: wasActive, activeId: next, name: rec.name || '' };
+  }
+
   function saveProjectNow(project) {
     const json = serializeProject(project);
-    if (!jsonHasContent(json)) { clearProject(); return Promise.resolve(false); }
+    if (!json) return Promise.resolve(false);
     lsSet(PROJECT_MIRROR_KEY, JSON.stringify(json));
     lastSaveAt = Date.now();
-    return idbPut(STORE_STATE, PROJECT_ID, { project: json, savedAt: Date.now() })
-      .then(() => true)
-      .catch((err) => { reportError(err, '편집 내용 저장'); return false; });
+    const hasContent = jsonHasContent(json);
+    return ensureActiveProject().then((id) => {
+      const pid = id || (hasContent ? newProjectId() : '');
+      if (!pid) return false;             /* 빈 새 편집 — 보관함에 유령 프로젝트를 만들지 않는다 */
+      return idbGet(STORE_PROJECTS, pid).catch(() => null).then((prev) => {
+        if (!prev && !hasContent) return false;
+        const rec = buildRecord(pid, json, project, {
+          name: (prev && prev.name) || nextProjectName(prev ? [prev] : []),
+          createdAt: (prev && prev.createdAt) || Date.now(),
+          updatedAt: Date.now(),
+        });
+        return Promise.all([
+          idbPut(STORE_PROJECTS, pid, rec),
+          /* 예전 버전 호환 — 마지막으로 저장한 프로젝트를 단일 키에도 남긴다 */
+          idbPut(STORE_STATE, PROJECT_ID, { project: json, savedAt: rec.savedAt }),
+        ]).then(() => setActiveProject(pid)).then(() => true);
+      });
+    }).catch((err) => { reportError(err, '편집 내용 저장'); return false; });
   }
 
   function saveProjectSoon(getProject) {
@@ -352,7 +718,7 @@
     pendingGetter = null;
     if (!project) return false;
     const json = serializeProject(project);
-    if (!jsonHasContent(json)) { clearProject(); return false; }
+    if (!json) return false;
     lsSet(PROJECT_MIRROR_KEY, JSON.stringify(json));
     saveProjectNow(project);
     lastSaveAt = Date.now();
@@ -360,12 +726,22 @@
   }
 
   async function loadProject() {
+    const id = await ensureActiveProject();
     let raw = null;
     let source = '';
-    try {
-      const rec = await idbGet(STORE_STATE, PROJECT_ID);
-      if (rec && rec.project) { raw = rec.project; source = 'indexedDB'; }
-    } catch (e) { /* IDB 없음 → 미러 */ }
+    let savedAt = 0;
+    if (id) {
+      try {
+        const rec = await idbGet(STORE_PROJECTS, id);
+        if (rec && rec.project) { raw = rec.project; source = 'project'; savedAt = num(rec.updatedAt, 0); }
+      } catch (e) { /* ignore */ }
+    }
+    if (!raw) {
+      try {
+        const rec = await idbGet(STORE_STATE, PROJECT_ID);
+        if (rec && rec.project) { raw = rec.project; source = 'indexedDB'; savedAt = num(rec.savedAt, 0); }
+      } catch (e) { /* IDB 없음 → 미러 */ }
+    }
     if (!raw) {
       const mirror = lsGet(PROJECT_MIRROR_KEY);
       if (mirror) {
@@ -373,10 +749,11 @@
       }
     }
     if (!raw) return null;
+    /* 저장된 JSON 기준으로 판단한다 (fromJSON 은 옛 BGM 자리를 'bgm' 으로 채워 빈 프로젝트도 내용 있음으로 본다) */
+    if (!jsonHasContent(raw)) return null;
     const project = SE.state.fromJSON(raw);
-    /* V1 이 비어 있어도 V2 레이어·자막·오디오가 있는 v3 프로젝트는 복원한다 */
-    if (!SE.state.hasContent(project)) return null;
-    return { project, source, savedAt: (raw && raw.exportedAt) || '' };
+    if (!SE.state.hasContent(project) && !jsonHasContent(raw)) return null;
+    return { project, source, savedAt, id };
   }
 
   function clearProject() {
@@ -389,8 +766,13 @@
   /* 예전(v1) 저장 키와의 호환 */
   async function loadLegacyVideo() { return loadMedia(LEGACY_VIDEO_ID); }
 
+  /* 작업 공간 비우기 — 모든 프로젝트·미디어·저장본을 지운다 (?new=1 · 처음부터) */
   async function clearWorkspace() {
     await clearProject();
+    try { await idbClear(STORE_PROJECTS); } catch (e) { /* ignore */ }
+    activeId = '';
+    ensurePromise = null;
+    try { await idbDelete(STORE_STATE, ACTIVE_PROJECT_KEY); } catch (e) { /* ignore */ }
     try { await idbClear(STORE_MEDIA); } catch (e) { /* ignore */ }
     return true;
   }
@@ -403,13 +785,18 @@
   }
 
   SE.storage = {
-    DB_NAME, DB_VERSION, STORE_STATE, STORE_MEDIA,
+    DB_NAME, DB_VERSION, STORE_STATE, STORE_MEDIA, STORE_PROJECTS,
     ENGINE_KEY, REMOTE_ENGINE_KEY, ENGINE_MODE_KEY, ENGINE_FALLBACK_KEY,
-    PROJECT_MIRROR_KEY, PROJECT_ID, BGM_ID, LEGACY_VIDEO_ID, LEGACY_BGM_ID, SAVE_DELAY,
+    PROJECT_MIRROR_KEY, PROJECT_ID, ACTIVE_PROJECT_KEY, DEFAULT_PROJECT_NAME,
+    BGM_ID, LEGACY_VIDEO_ID, LEGACY_BGM_ID, SAVE_DELAY,
     ready, isAvailable: () => !dbFailed,
     saveEngineUrl, loadEngineUrl, clearEngineUrl,
     saveEngineConfig, loadEngineConfig, clearEngineConfig, readEngineConfig,
-    saveMedia, loadMedia, deleteMedia, listMedia, pruneMedia, loadLegacyVideo,
+    saveMedia, loadMedia, deleteMedia, listMedia, pruneMedia, pruneUnusedMedia: pruneMedia,
+    referencedMediaIds, loadLegacyVideo,
+    /* 멀티 프로젝트 보관함 */
+    listProjects, getActiveProjectId, ensureActiveProject, saveProjectAs,
+    createProject, switchProject, renameProject, duplicateProject, deleteProject,
     saveProjectNow, saveProjectSoon, flushProject, loadProject, clearProject,
     clearWorkspace, clearAll,
     lastError: () => lastError,

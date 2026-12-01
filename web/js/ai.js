@@ -29,6 +29,7 @@
       url: base(), info,
       autoCaptions: f.autoCaptions || { installed: false, engine: 'unknown' },
       backgroundRemoval: f.backgroundRemoval || { installed: false, engine: 'unknown' },
+      autoCut: f.autoCut || { installed: false, engine: 'unknown' },
     };
   }
 
@@ -63,6 +64,17 @@
       language: opts.language || 'auto',
       model: opts.model || null,
     }, opts.signal);
+  }
+
+  /* 무음 구간 감지 (자동 컷) — 파일 또는 엔진 mediaId. FFmpeg silencedetect 만 쓴다. */
+  async function autoCut(opts) {
+    opts = opts || {};
+    const mediaId = await uploadIfNeeded(opts.file, opts.mediaId);
+    const payload = { mediaId };
+    if (opts.noiseDb !== undefined) payload.noiseDb = Number(opts.noiseDb);
+    if (opts.minSilenceSec !== undefined) payload.minSilenceSec = Number(opts.minSilenceSec);
+    if (opts.padSec !== undefined) payload.padSec = Number(opts.padSec);
+    return postJson('/auto-cut', payload, opts.signal);
   }
 
   /* 누끼 마스크 — 영상이면 MP4 경로, 이미지면 PNG 경로 */
@@ -137,5 +149,5 @@
     return out;
   }
 
-  SE.ai = { LANGUAGES, features, autoCaptions, removeBackground, ensureMasks, segmentsToSubtitles };
+  SE.ai = { LANGUAGES, features, autoCaptions, autoCut, removeBackground, ensureMasks, segmentsToSubtitles };
 })(window);

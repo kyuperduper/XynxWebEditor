@@ -19,6 +19,12 @@ v1.7(2026-12)은 **HEIC/HEIF 미리보기(`POST /preview/heic`)** 를 추가했�
 크롬·윈도우·안드로이드는 HEIC 사진을 `<img>` 로 못 그리므로, 편집기가 한 장을 이 엔드포인트로 보내
 고화질 JPEG 을 받아 썸네일·캔버스에 썹니다(변환기: pillow-heif → macOS sips → ffmpeg, 모두 선택).
 
+v1.8(2026-12)은 **무음 구간 자동 컷(`POST /auto-cut`, 별칭 `/detect-silence`)** 을 추가했습니다.
+FFmpeg `silencedetect` 필터만 쓰므로 **추가 파이썬 패키지가 필요 없습니다** — `render.py` 의
+`detect_silence()` 가 무음 구간과 남길 구간(keepSegments), 제거한 초를 돌려주고,
+편집기가 그대로 V1 클립을 나누고 빈틈을 당깁니다. `/health` 의 `features.autoCut` 에
+설치 여부·기본 감도(-35dB · 0.45초 · 0.08초)가 들어 있습니다.
+
 `mcp_server.py` 는 같은 엔진을 **MCP(Model Context Protocol) 서버**로 노출합니다 —
 Claude Desktop·Claude Code·Cursor 가 영상 편집 툴 16종을 직접 호출할 수 있습니다(로컬 stdio / 원격 `/mcp`).
 → [§8 MCP 서버](#8-mcp-서버-claude--cursor)
@@ -156,6 +162,7 @@ python3 render.py --clip clip.mp4 --extract-audio --audio-format mp3 --start 2.5
 | `POST` | `/auto-captions` | **AI 자동 자막** — JSON `{mediaId\|path, language:"auto\|ko\|en", model}` 또는 multipart `file` → `{segments[{start,end,text}], srt}` |
 | `POST` | `/remove-bg` | **AI 누끼** — 이미지는 누끼 PNG(`Content-Type: image/png`), 영상은 마스크 MP4 경로(`maskPath`) |
 | `POST` | `/preview/heic` | **HEIC/HEIF → 고화질 JPEG** — JSON `{mediaId\|path}` 또는 multipart `file` → `Content-Type: image/jpeg` (`?format=json` 이면 `{engine,bytes,width,height}`) |
+| `POST` | `/auto-cut` · `/detect-silence` | **무음 구간 자동 컷** — JSON `{mediaId\|path, noiseDb:-35, minSilenceSec:0.45, padSec:0.08}` 또는 multipart `file` → `{ok, durationSec, silences[{start,end}], keepSegments[{start,end}], removedSec, hasAudio}` |
 | `POST` | `/mcp` | MCP(JSON-RPC 2.0) — 원격 AI 클라이언트. `initialize`·`tools/list`·`tools/call` |
 | `GET` | `/upload/stats` | 업로드 횟수·바이트·캐시 히트 |
 | `GET` | `/app/` | 웹 편집기 정적 파일 (엔진과 같은 오리진) |
@@ -202,6 +209,25 @@ curl -X POST -H 'Content-Type: application/json' \
 ```
 
 AI 패키지가 없으면 두 엔드포인트 모두 `200 {ok:false, installed:false, hint, installCommand}` 를 돌려줍니다.
+
+### 무음 구간 자동 컷 (`POST /auto-cut`)
+
+말이 없는 구간을 찾아 잘라내는 데 필요한 정보만 돌려줍니다 (편집은 편집기가 합니다).
+`padSec` 는 **말소리 앞뒤로 남겨 둘 여유(초)** — 무음 양 끝에서 그만큼은 지우지 않습니다.
+
+```bash
+# mediaId(청크 업로드) 또는 path(허용 폴더 안 미디어) 로 호출
+curl -X POST -H 'Content-Type: application/json' \
+  -d '{"path":"/abs/talk.mp4","noiseDb":-35,"minSilenceSec":0.45,"padSec":0.08}' \
+  http://127.0.0.1:4789/auto-cut
+# → {"ok":true,"durationSec":42.1,"silences":[{"start":1.5,"end":3.0},…],
+#    "keepSegments":[{"start":0,"end":1.58},…],"removedSec":11.8,"hasAudio":true}
+```
+
+- 오디오 트랙이 없으면 `hasAudio:false` + 무음 0개 · `keepSegments:[{0, length}]` 로 답합니다.
+- `padSec:0` 이면 무음을 그대로 지우고, 키우면 말소리 옆 숨 쉴 틈을 더 남깁니다.
+- 0.12초보다 짧은 남길 조각은 버려 1~2프레임짜리 클립이 양산되지 않습니다.
+- `mediaId` 는 `/upload/chunk` 로 올린 것만, `path` 는 허용 미디어 폴더 안만 (`/auto-captions`·`/remove-bg` 와 같은 검증).
 
 multipart 로 한 번에 보내는 예전 방식도 그대로 지원합니다(클라이언트 폴백용).
 

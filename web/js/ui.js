@@ -17,6 +17,27 @@
   let aiLang = 'auto';   /* AI 자동 자막 언어 (자동/한국어/영어) */
   let pendingTrack = { id: '', kind: '' };   /* 트랙에 파일을 놓을 때 대상 */
   let aiStatus = { text: '', kind: '' };   /* 시트를 다시 그려도 남는 AI 자막 상태 */
+  /* 무음 구간 자동 컷 설정 — 시트를 닫았다 열어도 유지 (localStorage 에도 저장) */
+  const AC_KEY = 'xynx_autocut_settings';
+  const autoCut = { noiseDb: -35, minSilenceSec: 0.45, padSec: 0.08, scope: 'clip', autoCaption: false, status: '', kind: '', busy: false };
+  try {
+    const savedAc = JSON.parse((global.localStorage && global.localStorage.getItem(AC_KEY)) || 'null');
+    if (savedAc && typeof savedAc === 'object') {
+      if (Number.isFinite(Number(savedAc.noiseDb))) autoCut.noiseDb = Math.max(-60, Math.min(-15, Number(savedAc.noiseDb)));
+      if (Number.isFinite(Number(savedAc.minSilenceSec))) autoCut.minSilenceSec = Math.max(0.2, Math.min(2, Number(savedAc.minSilenceSec)));
+      if (Number.isFinite(Number(savedAc.padSec))) autoCut.padSec = Math.max(0, Math.min(0.5, Number(savedAc.padSec)));
+      autoCut.autoCaption = !!savedAc.autoCaption;
+      autoCut.scope = savedAc.scope === 'all' ? 'all' : 'clip';
+    }
+  } catch (e) { /* ignore */ }
+  function saveAutoCutSettings() {
+    try {
+      global.localStorage.setItem(AC_KEY, JSON.stringify({
+        noiseDb: autoCut.noiseDb, minSilenceSec: autoCut.minSilenceSec, padSec: autoCut.padSec,
+        autoCaption: autoCut.autoCaption, scope: autoCut.scope,
+      }));
+    } catch (e) { /* ignore */ }
+  }
 
   const app = {
     project: S.createProject(),
@@ -205,6 +226,270 @@
   function flushSave() {
     if (!app.sessionReady || saveSuspended || app.restoring || !SE.storage) return;
     SE.storage.flushProject(() => app.project);
+  }
+
+  /* ---------------------------------------------------------------- 프로젝트 보관함
+     편집은 프로젝트마다 따로 저장된다 (SE.storage 의 projects 스토어).
+     · 열기/전환: 지금 작업을 먼저 저장하고, 보관함의 그 프로젝트를 앱으로 불러온다.
+     · 새로 만들기 / 이름 바꾸기 / 복제 / 삭제(확인 한 번) 를 이 모달에서 한다. */
+  const projectsView = { renameId: '', confirmId: '', items: [] };
+
+  function fmtProjWhen(ms) {
+    const t = Number(ms) || 0;
+    if (!t) return '';
+    const d = new Date(t);
+    const now = new Date();
+    const pad = (n) => (n < 10 ? '0' + n : String(n));
+    const hm = pad(d.getHours()) + ':' + pad(d.getMinutes());
+    const sameDay = d.getFullYear() === now.getFullYear()
+      && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+    if (sameDay) return '오늘 ' + hm;
+    if (d.getFullYear() === now.getFullYear()) return (d.getMonth() + 1) + '월 ' + d.getDate() + '일 ' + hm;
+    return d.getFullYear() + '. ' + (d.getMonth() + 1) + '. ' + d.getDate() + '.';
+  }
+  function fmtProjLen(sec) {
+    const s = Math.max(0, Number(sec) || 0);
+    const m = Math.floor(s / 60);
+    const r = Math.floor(s % 60);
+    return m + ':' + (r < 10 ? '0' + r : String(r));
+  }
+  function projMetaLine(p) {
+    const bits = [];
+    if (p.updatedAt) bits.push(fmtProjWhen(p.updatedAt) + ' 수정');
+    bits.push(p.durationSec ? fmtProjLen(p.durationSec) : '0:00');
+    if (p.ratio) bits.push(String(p.ratio));
+    bits.push('클립 ' + (Number(p.clipCount) || 0));
+    return bits.join(' · ');
+  }
+
+  function projCardHtml(p) {
+    const active = !!p.active;
+    const thumb = p.thumb
+      ? `<img src="${esc(p.thumb)}" alt="">`
+      : SE.icons.icon('film', '', 20);
+    const editing = projectsView.renameId === p.id;
+    const confirming = projectsView.confirmId === p.id;
+    const head = editing ? `
+      <div class="proj-rename">
+        <label class="proj-name-field"><span>프로젝트 이름</span>
+          <input type="text" class="proj-name-input" maxlength="80" value="${esc(p.name)}" aria-label="프로젝트 이름">
+        </label>
+        <div class="proj-row">
+          <button class="proj-btn primary" type="button" data-proj="save">저장</button>
+          <button class="proj-btn ghost" type="button" data-proj="cancel">취소</button>
+        </div>
+      </div>` : `
+      <button class="proj-open" type="button" data-proj="open" aria-label="${esc(p.name)} 열기">
+        <span class="proj-thumb${p.thumb ? '' : ' empty'}">${thumb}</span>
+        <span class="proj-body">
+          <b class="proj-name">${esc(p.name)}</b>
+          <em class="proj-meta">${esc(projMetaLine(p))}</em>
+        </span>
+        ${active ? '<span class="proj-now">사용 중</span>' : ''}
+      </button>
+      <div class="proj-row">
+        <button class="proj-btn" type="button" data-proj="rename">이름 바꾸기</button>
+        <button class="proj-btn" type="button" data-proj="duplicate">복제</button>
+        <button class="proj-btn danger" type="button" data-proj="delete">삭제</button>
+      </div>`;
+    return `<article class="proj-card${active ? ' sel' : ''}${editing ? ' renaming' : ''}" data-project-id="${esc(p.id)}" role="listitem">
+      ${head}
+      ${confirming ? `
+      <div class="proj-confirm">
+        <span>「${esc(p.name)}」을(를) 삭제할까요? 되돌릴 수 없습니다.</span>
+        <div class="proj-row">
+          <button class="proj-btn danger" type="button" data-proj="confirm-delete">삭제</button>
+          <button class="proj-btn ghost" type="button" data-proj="cancel">취소</button>
+        </div>
+      </div>` : ''}
+    </article>`;
+  }
+
+  function projectsOpen() {
+    const layer = $('projectLibrary');
+    return !!(layer && !layer.hidden);
+  }
+
+  async function openProjects() {
+    const layer = $('projectLibrary');
+    if (!layer) return;
+    /* 카드의 수정 시각·길이·클립 수가 지금 상태와 맞도록 한 번 저장하고 연다 */
+    flushSave();
+    if (app.sessionReady && !app.restoring && !saveSuspended && SE.storage) {
+      try { await SE.storage.saveProjectNow(app.project); } catch (e) { /* 저장 실패해도 목록은 연다 */ }
+    }
+    projectsView.renameId = '';
+    projectsView.confirmId = '';
+    await renderProjects();          /* 목록을 먼저 채우고 보여 준다 (빈 카드 깜박임 방지) */
+    layer.hidden = false;
+  }
+
+  function closeProjects() {
+    const layer = $('projectLibrary');
+    if (layer) layer.hidden = true;
+    projectsView.renameId = '';
+    projectsView.confirmId = '';
+  }
+
+  async function renderProjects() {
+    const list = $('projectsList');
+    if (!list) return;
+    const items = SE.storage ? await SE.storage.listProjects() : [];
+    projectsView.items = items;
+    if ($('projectsCount')) $('projectsCount').textContent = items.length + '개';
+    syncProjectBadge(items);
+    list.innerHTML = items.length
+      ? items.map(projCardHtml).join('')
+      : '<p class="proj-empty">아직 저장된 프로젝트가 없습니다.<br><b>+ 새 프로젝트</b>로 시작하세요.</p>';
+  }
+
+  /* 상단 브랜드 버튼 툴팁에 지금 연 프로젝트 이름을 보여 준다 */
+  function syncProjectBadge(items) {
+    const btn = $('btnProjects');
+    if (!btn) return;
+    const cur = (items || projectsView.items || []).find(p => p.active);
+    const name = cur ? cur.name : '';
+    btn.title = name
+      ? `프로젝트 보관함 — 지금: ${name}`
+      : '프로젝트 보관함 — 프로젝트 열기 · 새로 만들기';
+    btn.setAttribute('aria-label', '프로젝트 보관함' + (name ? ' — ' + name : ''));
+  }
+
+  /* 지금 작업을 프로젝트에 저장하고, 보관함의 프로젝트를 편집기에 올린다 */
+  async function loadActiveProjectFromStorage() {
+    if (!SE.storage) return false;
+    app.restoring = true;
+    try {
+      const saved = await SE.storage.loadProject();
+      SE.library.disposeAll();
+      if (app.bgm) app.bgm.clear();
+      try { app.player.pause(); app.player.t = 0; } catch (e) { /* ignore */ }
+      app.project = saved && saved.project ? saved.project : S.createProject();
+      app.selection = { kind: null, id: null };
+      /* 저장된 프로젝트는 그 비율을 그대로, 빈 새 프로젝트는 첫 미디어 비율을 따르게 */
+      app.aspectChosen = !!(saved && saved.project);
+      app.sheet = null;
+      if ($('sheetLayer')) $('sheetLayer').hidden = true;
+      if ($('sheetBody')) $('sheetBody').innerHTML = '';
+      if (SE.history && SE.history.reset) SE.history.reset();
+      syncCanvas();
+      app.timeline.render();
+      drawPreview();
+      updateTransport();
+      refreshToolbar();
+      refreshUndo();
+      await restoreProjectMedia(app.project);
+      app.bgm.apply(app.project);
+    } catch (err) {
+      toast('프로젝트를 열지 못했습니다: ' + (err && err.message ? err.message : err), 'err', 4600);
+    } finally {
+      app.restoring = false;
+    }
+    markDirty();
+    if (SE.storage) {
+      try { syncProjectBadge(await SE.storage.listProjects()); } catch (e) { /* ignore */ }
+    }
+    return true;
+  }
+
+  async function switchProjectTo(id) {
+    if (!SE.storage || !id) return false;
+    saveSuspended = true;
+    let ok = false;
+    try {
+      flushSave();
+      try { await SE.storage.saveProjectNow(app.project); } catch (e) { /* 저장 실패해도 전환은 계속 */ }
+      const res = await SE.storage.switchProject(id);
+      if (!res || !res.ok) {
+        toast((res && res.error) || '프로젝트를 열지 못했습니다.', 'err');
+        return false;
+      }
+      ok = await loadActiveProjectFromStorage();
+    } finally {
+      saveSuspended = false;
+    }
+    markDirty();
+    return ok;
+  }
+
+  async function newProject() {
+    if (!SE.storage) return null;
+    saveSuspended = true;
+    let res = null;
+    try {
+      flushSave();
+      try { await SE.storage.saveProjectNow(app.project); } catch (e) { /* ignore */ }
+      res = await SE.storage.createProject('');
+      if (!res || !res.ok) {
+        toast((res && res.error) || '새 프로젝트를 만들지 못했습니다.', 'err');
+        return null;
+      }
+      await loadActiveProjectFromStorage();
+    } finally {
+      saveSuspended = false;
+    }
+    markDirty();
+    closeProjects();
+    toast(`새 프로젝트 「${res.name}」 — 미디어를 추가해 시작하세요.`, 'ok', 3400);
+    return res;
+  }
+
+  async function handleProjectAction(action, card) {
+    const id = card && card.dataset ? card.dataset.projectId : '';
+    const hit = projectsView.items.find(p => p.id === id);
+    if (!id || !hit) return;
+    const list = $('projectsList');
+    if (action === 'open') {
+      if (hit.active) { closeProjects(); return; }
+      const ok = await switchProjectTo(id);
+      closeProjects();
+      if (ok) toast(`「${hit.name}」 프로젝트를 열었습니다.`, 'ok', 3200);
+      return;
+    }
+    if (action === 'rename') {
+      projectsView.renameId = id;
+      projectsView.confirmId = '';
+      await renderProjects();
+      const input = list && list.querySelector(`[data-project-id="${id}"] .proj-name-input`);
+      if (input) { try { input.focus(); input.select(); } catch (e) { /* ignore */ } }
+      return;
+    }
+    if (action === 'save') {
+      const input = card.querySelector('.proj-name-input');
+      const res = await SE.storage.renameProject(id, input ? input.value : '');
+      if (!res || !res.ok) { toast((res && res.error) || '이름을 바꾸지 못했습니다.', 'err', 3200); return; }
+      projectsView.renameId = '';
+      await renderProjects();
+      toast('프로젝트 이름을 바꿨습니다.', 'ok', 2200);
+      return;
+    }
+    if (action === 'duplicate') {
+      const res = await SE.storage.duplicateProject(id);
+      if (!res || !res.ok) { toast((res && res.error) || '복제하지 못했습니다.', 'err', 3200); return; }
+      await renderProjects();
+      toast(`「${res.name}」 로 복제했습니다.`, 'ok', 2600);
+      return;
+    }
+    if (action === 'delete') {
+      projectsView.confirmId = id;
+      projectsView.renameId = '';
+      await renderProjects();
+      return;
+    }
+    if (action === 'cancel') {
+      projectsView.confirmId = '';
+      projectsView.renameId = '';
+      await renderProjects();
+      return;
+    }
+    if (action === 'confirm-delete') {
+      const res = await SE.storage.deleteProject(id);
+      projectsView.confirmId = '';
+      if (!res || !res.ok) { toast((res && res.error) || '삭제하지 못했습니다.', 'err', 3200); return; }
+      if (res.deletedActive) await loadActiveProjectFromStorage();
+      await renderProjects();
+      toast(`「${hit.name}」 프로젝트를 삭제했습니다.`, 'ok', 2800);
+    }
   }
 
   /* ---------------------------------------------------------------- 그리기 */
@@ -1005,6 +1290,7 @@
     switch (action) {
       case 'escape':
         if ($('mediaImport') && !$('mediaImport').hidden) { closeMediaImport(); return; }
+        if ($('projectLibrary') && !$('projectLibrary').hidden) { closeProjects(); return; }
         if ($('shortcutsPopover') && !$('shortcutsPopover').hidden) { closeShortcutsModal(); return; }
         if (!$('enginePopover').hidden) { closeEngineSettings(); return; }
         if (app.sheet) { closeSheet(); return; }
@@ -1453,6 +1739,222 @@
     }
   }
 
+  /* ---------- AI 자동 편집 — 무음 구간 자동 컷 ---------- */
+  function acStatus(text, kind) {
+    autoCut.status = text || '';
+    autoCut.kind = kind || '';
+    const el = $('acStatus');
+    if (!el) return;
+    el.textContent = autoCut.status;
+    el.style.color = kind === 'err' ? '#ff9db5' : (kind === 'ok' ? '#9ef0c0' : '');
+  }
+
+  function acTargets(scope) {
+    const clips = (app.project.clips || []).filter(c => c && c.kind === 'video');
+    if (scope === 'all') return clips.slice();
+    const cur = activeClip();
+    return cur && clips.some(c => c.id === cur.id) ? [cur] : (clips[0] ? [clips[0]] : []);
+  }
+
+  function acTargetHint() {
+    const list = acTargets(autoCut.scope);
+    if (!list.length) return '무음 컷을 적용할 영상 클립이 없습니다 — 먼저 영상을 추가하세요.';
+    if (autoCut.scope === 'all') return `V1 영상 클립 ${list.length}개의 무음을 차례로 찾아 자릅니다.`;
+    const c = list[0];
+    const idx = (app.project.clips || []).indexOf(c);
+    return `선택한 클립 ${idx + 1} (${c.name || '이름 없음'}) 의 무음을 찾아 자릅니다.`;
+  }
+
+  function renderAutoCutSheet() {
+    $('sheetTitle').textContent = '자동 편집 · 무음 컷';
+    $('sheetBody').innerHTML = `
+      <div class="sheet-note">말이 없는 구간을 찾아 <b>잘라내고 빈틈을 당깁니다</b>. 자막·레이어·효과음도 함께 당겨지고, <b>실행 취소(Ctrl+Z) 한 번</b>으로 통째로 되돌립니다.</div>
+      <div class="section" id="sec-ac-scope">
+        <p class="section-title">대상</p>
+        <div class="chip-row">
+          <button class="chip-btn${autoCut.scope === 'clip' ? ' sel' : ''}" data-acscope="clip" type="button">선택 클립</button>
+          <button class="chip-btn${autoCut.scope === 'all' ? ' sel' : ''}" data-acscope="all" type="button">V1 전체</button>
+        </div>
+        <p class="hint" id="acTargetHint">${esc(acTargetHint())}</p>
+      </div>
+      <div class="section" id="sec-ac-sense">
+        <p class="section-title">무음 감도</p>
+        <div class="field">
+          <div class="field-head"><label for="acNoise">소음 기준</label><output id="acNoiseVal">${autoCut.noiseDb} dB</output></div>
+          <input type="range" id="acNoise" min="-60" max="-15" step="1" value="${autoCut.noiseDb}">
+        </div>
+        <div class="field">
+          <div class="field-head"><label for="acMin">최소 무음 길이</label><output id="acMinVal">${autoCut.minSilenceSec.toFixed(2)}초</output></div>
+          <input type="range" id="acMin" min="0.2" max="2" step="0.05" value="${autoCut.minSilenceSec}">
+        </div>
+        <div class="field">
+          <div class="field-head"><label for="acPad">앞뒤 여유</label><output id="acPadVal">${autoCut.padSec.toFixed(2)}초</output></div>
+          <input type="range" id="acPad" min="0" max="0.5" step="0.01" value="${autoCut.padSec}">
+        </div>
+        <p class="hint">소음 기준보다 조용한 구간이 최소 무음 길이 이상 이어지면 잘라냅니다. 앞뒤 여유는 말소리 옆에 남겨 둘 숨 쉴 틈입니다. 엔진의 FFmpeg silencedetect 가 실제 파형으로 판단합니다.</p>
+      </div>
+      <div class="section" id="sec-ac-together">
+        <p class="section-title">함께 실행</p>
+        <label class="switch"><input type="checkbox" id="acAutoCaption" ${autoCut.autoCaption ? 'checked' : ''}><span>무음 컷 후 자동 자막까지 만들기</span></label>
+        <p class="hint">자르고 남은 말소리를 faster-whisper 로 받아써 자막을 붙입니다 (엔진에 자막 엔진도 필요).</p>
+      </div>
+      <div class="section">
+        <div class="row wrap">
+          <button class="btn primary" id="btnRunAutoCut" type="button" ${autoCut.busy ? 'disabled' : ''}>${SE.icons.icon('cut', '', 14)}<span>${autoCut.busy ? '무음 찾는 중…' : '무음 구간 자동 컷'}</span></button>
+          <button class="btn ghost small" id="btnAutoCutReset" type="button">기본값</button>
+        </div>
+        <p class="hint" id="acStatus" ${autoCut.kind === 'err' ? 'style="color:#ff9db5"' : (autoCut.kind === 'ok' ? 'style="color:#9ef0c0"' : '')}>${esc(autoCut.status || '자동 편집은 선택한 클립(또는 V1 전체)을 원본 미디어 기준으로 분석합니다.')}</p>
+      </div>`;
+
+    $('sheetBody').querySelectorAll('[data-acscope]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        autoCut.scope = btn.dataset.acscope === 'all' ? 'all' : 'clip';
+        saveAutoCutSettings();
+        renderAutoCutSheet();
+      });
+    });
+    const bind = (id, key, fmt, outId, min, max) => {
+      const el = $(id);
+      if (!el) return;
+      el.addEventListener('input', () => {
+        const v = Math.max(min, Math.min(max, Number(el.value)));
+        autoCut[key] = v;
+        if ($(outId)) $(outId).textContent = fmt(v);
+        saveAutoCutSettings();
+      });
+    };
+    bind('acNoise', 'noiseDb', (v) => `${Math.round(v)} dB`, 'acNoiseVal', -60, -15);
+    bind('acMin', 'minSilenceSec', (v) => `${v.toFixed(2)}초`, 'acMinVal', 0.2, 2);
+    bind('acPad', 'padSec', (v) => `${v.toFixed(2)}초`, 'acPadVal', 0, 0.5);
+    if ($('acAutoCaption')) {
+      $('acAutoCaption').addEventListener('change', (e) => {
+        autoCut.autoCaption = !!e.target.checked;
+        saveAutoCutSettings();
+      });
+    }
+    if ($('btnRunAutoCut')) $('btnRunAutoCut').addEventListener('click', () => runAutoCut());
+    if ($('btnAutoCutReset')) {
+      $('btnAutoCutReset').addEventListener('click', () => {
+        autoCut.noiseDb = -35;
+        autoCut.minSilenceSec = 0.45;
+        autoCut.padSec = 0.08;
+        saveAutoCutSettings();
+        acStatus('기본값으로 되돌렸습니다 (소음 -35dB · 최소 0.45초 · 여유 0.08초).', 'ok');
+        renderAutoCutSheet();
+      });
+    }
+  }
+
+  function openAutoCutSheet(scope) {
+    if (scope) {
+      autoCut.scope = scope === 'all' ? 'all' : 'clip';
+      saveAutoCutSettings();
+    }
+    if (!acTargets(autoCut.scope).length) {
+      toast('무음 컷을 적용할 영상 클립이 없습니다 — 영상을 먼저 추가하세요.', 'err', 3400);
+      return;
+    }
+    openSheet('autocut');
+  }
+
+  /* 무음 구간 자동 컷 실행 — 엔진 감지 → 클립 분할·무음 삭제·ripple → (선택) 자동 자막 */
+  async function runAutoCut(scopeArg) {
+    if (autoCut.busy) return;
+    const scope = scopeArg || autoCut.scope;
+    const targets = acTargets(scope);
+    if (!targets.length) {
+      acStatus('무음 컷을 적용할 영상 클립이 없습니다 — 영상을 먼저 추가하세요.', 'err');
+      toast('무음 컷을 적용할 영상 클립이 없습니다.', 'err', 3400);
+      return;
+    }
+    autoCut.busy = true;
+    acStatus('렌더 엔진에 연결하는 중…');
+    if ($('btnRunAutoCut')) $('btnRunAutoCut').disabled = true;
+    try {
+      let feats = null;
+      try { feats = await SE.ai.features(); } catch (e) {
+        acStatus('렌더 엔진에 연결하지 못했습니다 — 상단 엔진 배지에서 주소를 확인하세요.', 'err');
+        toast('렌더 엔진에 연결하지 못했습니다 — 무음 컷은 로컬 엔진이 필요합니다.', 'err', 5200);
+        return;
+      }
+      const st = (feats && feats.autoCut) || {};
+      if (!st.installed) {
+        acStatus(st.warning || '엔진의 ffmpeg 에 silencedetect 필터가 없어 무음 컷을 쓸 수 없습니다.', 'err');
+        toast(st.warning || '무음 컷 엔진(ffmpeg silencedetect)이 설치되어 있지 않습니다.', 'err', 5200);
+        return;
+      }
+
+      const ids = targets.map(c => c.id);
+      let cutClips = 0;
+      let removed = 0;
+      let pieces = 0;
+      let scanned = 0;
+      const warns = [];
+      SE.history.before('무음 구간 자동 컷');
+      for (let i = 0; i < ids.length; i++) {
+        const clip = (app.project.clips || []).find(c => c.id === ids[i]);
+        if (!clip) continue;
+        const name = clip.name || '클립';
+        const item = SE.library.get(clip.mediaId);
+        if (!item || !item.file) { warns.push(`${name}: 원본 파일이 없어 건너뛰었습니다.`); continue; }
+        acStatus(`${name} 무음 분석 중… (${i + 1}/${ids.length})`);
+        let res = null;
+        try {
+          res = await SE.ai.autoCut({
+            file: item.file, noiseDb: autoCut.noiseDb,
+            minSilenceSec: autoCut.minSilenceSec, padSec: autoCut.padSec,
+          });
+        } catch (e) {
+          warns.push(`${name}: ${e && e.message ? e.message : e}`);
+          continue;
+        }
+        if (!res || !res.ok) {
+          const why = (res && (res.error || res.hint)) || '무음 구간을 찾지 못했습니다.';
+          warns.push(`${name}: ${why}`);
+          if (res && res.status === 'engine-missing') break;
+          continue;
+        }
+        if (res.hasAudio === false) { warns.push(`${name}: 오디오 트랙이 없습니다.`); continue; }
+        scanned += 1;
+        const out = SE.autocut.cutClip(app.project, clip.id, res.keepSegments || []);
+        if (!out.ok) {
+          if (out.reason === 'all-silence') warns.push(`${name}: 전부 무음이라 건너뛰었습니다.`);
+          else if (out.reason === 'static') warns.push(`${name}: 사진 클립은 무음 컷 대상이 아닙니다.`);
+          continue;
+        }
+        if (out.changed) {
+          cutClips += 1;
+          removed += out.removedSec || 0;
+          pieces += out.count || 0;
+          if (out.firstId) app.selection = { kind: 'clip', id: out.firstId };
+        }
+      }
+      commit();
+
+      if (cutClips) {
+        const summary = `무음 ${cutClips}클립 자동 컷 · ${removed.toFixed(1)}초 제거 · 클립 ${pieces}개로 나눴습니다.`;
+        acStatus(warns.length ? `${summary} ${warns[0]}` : summary, 'ok');
+        toast(`무음 자동 컷 — ${removed.toFixed(1)}초를 덜어냈습니다. 실행 취소로 되돌릴 수 있어요.`, 'ok', 4600);
+      } else if (warns.length) {
+        acStatus(warns[0], 'err');
+        toast(warns[0], 'err', 5200);
+      } else {
+        acStatus(scanned ? '자를 만한 무음 구간이 없었습니다 — 감도를 낮춰(소음 기준을 올려) 다시 시도해 보세요.' : '분석한 클립이 없습니다.', '');
+        toast('무음 구간을 찾지 못했습니다 — 소음 기준을 -30dB 정도로 올려 보세요.', '', 4200);
+      }
+
+      if (cutClips && autoCut.autoCaption) {
+        acStatus('자동 자막을 만드는 중…');
+        await runAutoCaptions(scope === 'all' ? 'all' : 'clip');
+        if (autoCut.status.indexOf('자막') < 0) acStatus('무음 컷 완료 · 자막 생성 결과는 자막 시트에서 확인하세요.', 'ok');
+      }
+    } finally {
+      autoCut.busy = false;
+      if (projectsOpen()) await renderProjects();
+      refreshSheet();
+    }
+  }
+
   function addSubtitleAtPlayhead() {
     if (!app.project.clips.length) { toast('먼저 미디어를 추가하세요.', 'err'); return null; }
     const total = S.duration(app.project);
@@ -1552,6 +2054,7 @@
     else if (s.kind === 'pip') renderPipSheet(s.id);
     else if (s.kind === 'sfx') renderSfxSheet(s.id);
     else if (s.kind === 'aitem') renderAudioItemSheet(s.id);
+    else if (s.kind === 'autocut') renderAutoCutSheet();
   }
 
   function openClipSheet(id, focus) {
@@ -2016,6 +2519,15 @@
         <label class="switch" style="margin-top:10px"><input type="checkbox" id="clipDenoise" ${c.denoise ? 'checked' : ''}><span>노이즈 감소 (highpass·afftdn)</span></label>
       </div>
 
+      <div class="section" id="sec-autocut">
+        <p class="section-title">AI 자동 편집 · 무음 컷</p>
+        <div class="row wrap">
+          <button class="btn small" id="btnOpenAutoCut" type="button">${SE.icons.icon('cut', '', 13)}<span>무음 구간 자동 컷</span></button>
+          <button class="btn ghost small" id="btnOpenAutoCutAll" type="button">V1 전체</button>
+        </div>
+        <p class="hint">말이 없는 구간을 찾아 잘라내고 빈틈을 당깁니다 (엔진의 FFmpeg silencedetect). 감도·최소 무음 길이·앞뒤 여유를 조절하려면 열어서 실행하세요.</p>
+      </div>
+
       <div class="section" id="sec-keyframe">
         <p class="section-title">키프레임 (위치·크기·투명도)</p>
         <div class="row wrap">
@@ -2229,6 +2741,8 @@
       $('bgFeatherVal').textContent = Math.round(v);
     });
     if ($('btnKfAdd')) $('btnKfAdd').addEventListener('click', () => { addKeyframe(c); renderClipSheet(c.id); });
+    if ($('btnOpenAutoCut')) $('btnOpenAutoCut').addEventListener('click', () => openAutoCutSheet('clip'));
+    if ($('btnOpenAutoCutAll')) $('btnOpenAutoCutAll').addEventListener('click', () => openAutoCutSheet('all'));
     if ($('btnKfClear')) $('btnKfClear').addEventListener('click', () => {
       SE.history.before('키프레임');
       c.keyframes = [];
@@ -3765,69 +4279,77 @@
 
       let saved = null;
       try { saved = await SE.storage.loadProject(); } catch (e) { saved = null; }
-      if (saved && saved.project) {
-        app.project = saved.project;
-        out.project = true;
-      }
-
-      /* 미디어 복원 — 진행 바에 파일명·단계를 보여 준다 */
-      const ids = new Set();
-      for (const c of app.project.clips || []) if (c.mediaId) ids.add(c.mediaId);
-      for (const p of app.project.pips || []) if (p.mediaId) ids.add(p.mediaId);
-      for (const tr of S.tracksOf(app.project, 'video')) {
-        if (tr.legacy === 'clips') continue;
-        for (const it of S.trackItems(app.project, tr)) if (it.mediaId) ids.add(it.mediaId);
-      }
-      for (const tr of S.tracksOf(app.project, 'audio')) {
-        if (tr.legacy) continue;
-        for (const it of S.trackItems(app.project, tr)) if (it.mediaId) ids.add(it.mediaId);
-      }
-      if (app.project.bgm.mediaId && app.project.bgm.mediaId !== 'bgm') ids.add(app.project.bgm.mediaId);
-      if (ids.size) {
-        const job = SE.importProgress.begin({ total: ids.size, label: '저장된 작업 복원 중' });
-        try {
-          for (const id of ids) {
-            if (SE.library.get(id)) continue;
-            try {
-              const rec = await SE.storage.loadMedia(id);
-              if (!rec || !rec.file) continue;
-              const it = await openMedia(rec.file, job, { id, persist: false });
-              if (it) out.media += 1;
-            } catch (e) { /* ignore */ }
-          }
-        } finally {
-          job.finish();
-        }
-      }
-      /* BGM: 예전 키(current-bgm) 호환 */
-      if (app.project.bgm.mediaId) {
-        let bitem = SE.library.get(app.project.bgm.mediaId);
-        if (!bitem) {
-          const legacy = await SE.storage.loadMedia(SE.storage.LEGACY_BGM_ID);
-          if (legacy) bitem = await openMedia(legacy.file, null, { id: app.project.bgm.mediaId, persist: true, label: 'BGM 복원' });
-        }
-        if (bitem) {
-          app.bgm.loadUrl(bitem.url, bitem.name, bitem.id);
-          app.project.bgm.name = app.project.bgm.name || bitem.name;
-          if (!app.project.bgm.duration) {
-            app.project.bgm.duration = bitem.duration || 0;
-            app.project.bgm.trimEnd = bitem.duration || 0;
-          }
-          out.bgm = true;
-        }
-      }
-      /* v1 저장본: current-video → 비어 있는 클립에 연결 */
-      if (unboundClips().length) {
-        const legacy = await SE.storage.loadLegacyVideo();
-        if (legacy && legacy.file) {
-          const item = await openMedia(legacy.file, null, { id: 'legacy-video', persist: true, label: '영상 복원' });
-          if (bindMediaToUnbound(item)) out.media += 1;
-        }
-      }
-      app.bgm.apply(app.project);
+      const restored = await restoreProjectMedia(saved ? saved.project : null);
+      out.project = restored.project;
+      out.media = restored.media;
+      out.bgm = restored.bgm;
     } finally {
       app.restoring = false;
     }
+    return out;
+  }
+
+  /* 프로젝트 JSON 을 앱에 올리고 그 프로젝트가 쓰는 미디어를 IndexedDB 에서 다시 연다.
+     · 첫 실행 복원과 프로젝트 전환이 같은 규칙을 쓴다. */
+  async function restoreProjectMedia(project) {
+    const out = { project: false, media: 0, bgm: false };
+    if (project) { app.project = project; out.project = true; }
+
+    /* 미디어 복원 — 진행 바에 파일명·단계를 보여 준다 */
+    const ids = new Set();
+    for (const c of app.project.clips || []) if (c.mediaId) ids.add(c.mediaId);
+    for (const p of app.project.pips || []) if (p.mediaId) ids.add(p.mediaId);
+    for (const tr of S.tracksOf(app.project, 'video')) {
+      if (tr.legacy === 'clips') continue;
+      for (const it of S.trackItems(app.project, tr)) if (it.mediaId) ids.add(it.mediaId);
+    }
+    for (const tr of S.tracksOf(app.project, 'audio')) {
+      if (tr.legacy) continue;
+      for (const it of S.trackItems(app.project, tr)) if (it.mediaId) ids.add(it.mediaId);
+    }
+    if (app.project.bgm.mediaId && app.project.bgm.mediaId !== 'bgm') ids.add(app.project.bgm.mediaId);
+    if (ids.size) {
+      const job = SE.importProgress.begin({ total: ids.size, label: '저장된 작업 복원 중' });
+      try {
+        for (const id of ids) {
+          if (SE.library.get(id)) continue;
+          try {
+            const rec = await SE.storage.loadMedia(id);
+            if (!rec || !rec.file) continue;
+            const it = await openMedia(rec.file, job, { id, persist: false });
+            if (it) out.media += 1;
+          } catch (e) { /* ignore */ }
+        }
+      } finally {
+        job.finish();
+      }
+    }
+    /* BGM: 예전 키(current-bgm) 호환 */
+    if (app.project.bgm.mediaId) {
+      let bitem = SE.library.get(app.project.bgm.mediaId);
+      if (!bitem) {
+        const legacy = await SE.storage.loadMedia(SE.storage.LEGACY_BGM_ID);
+        if (legacy) bitem = await openMedia(legacy.file, null, { id: app.project.bgm.mediaId, persist: true, label: 'BGM 복원' });
+      }
+      if (bitem) {
+        app.bgm.loadUrl(bitem.url, bitem.name, bitem.id);
+        app.project.bgm.name = app.project.bgm.name || bitem.name;
+        if (!app.project.bgm.duration) {
+          app.project.bgm.duration = bitem.duration || 0;
+          app.project.bgm.trimEnd = bitem.duration || 0;
+        }
+        out.bgm = true;
+      }
+    }
+    /* v1 저장본: current-video → 비어 있는 클립에 연결 */
+    if (unboundClips().length) {
+      const legacy = await SE.storage.loadLegacyVideo();
+      if (legacy && legacy.file) {
+        const item = await openMedia(legacy.file, null, { id: 'legacy-video', persist: true, label: '영상 복원' });
+        if (bindMediaToUnbound(item)) out.media += 1;
+      }
+    }
+    app.bgm.apply(app.project);
     return out;
   }
 
@@ -3849,6 +4371,7 @@
       updateTransport();
       refreshToolbar();
       closeSheet();
+      closeProjects();
       toast('저장된 영상과 편집 내용을 지웠습니다.', 'ok', 3600);
     } finally {
       saveSuspended = false;
@@ -4058,6 +4581,42 @@
     $('engineUrl').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); saveEngineInput(); } });
     $('enginePopover').addEventListener('click', (e) => { if (e.target === $('enginePopover')) closeEngineSettings(); });
 
+    /* 프로젝트 보관함 — 상단 브랜드 버튼으로 열고, 카드에서 열기·이름·복제·삭제 */
+    if ($('btnProjects')) $('btnProjects').addEventListener('click', () => { openProjects(); });
+    if ($('btnProjectsClose')) $('btnProjectsClose').addEventListener('click', closeProjects);
+    if ($('projectLibrary')) {
+      $('projectLibrary').addEventListener('click', (e) => {
+        if (e.target === $('projectLibrary')) closeProjects();
+      });
+    }
+    if ($('btnProjectNew')) $('btnProjectNew').addEventListener('click', () => { newProject(); });
+    if ($('projectsList')) {
+      const onProj = (e) => {
+        const btn = e.target.closest('[data-proj]');
+        if (!btn) return;
+        const card = e.target.closest('[data-project-id]');
+        const action = btn.dataset.proj;
+        if (!card) return;
+        if (action === 'save' || action === 'cancel') { e.preventDefault(); }
+        handleProjectAction(action, card);
+      };
+      $('projectsList').addEventListener('click', onProj);
+      /* 이름 입력 중 Enter 로 저장 */
+      $('projectsList').addEventListener('keydown', (e) => {
+        if (!e.target.classList || !e.target.classList.contains('proj-name-input')) return;
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          const card = e.target.closest('[data-project-id]');
+          if (card) handleProjectAction('save', card);
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          const card = e.target.closest('[data-project-id]');
+          if (card) handleProjectAction('cancel', card);
+        }
+      });
+    }
+
     $('btnCancelExport').addEventListener('click', () => {
       if (app.abortCtrl) app.abortCtrl.abort();
       closeModal();
@@ -4107,6 +4666,9 @@
       if (qEngine.changed) toast('?engine= 주소를 저장했습니다: ' + qEngine.url, 'ok', 4000);
       if (fresh) toast('새 편집을 시작합니다.', '', 2400);
       if (res.project) toast('이전 작업을 복원했습니다 · 클립·자막·BGM 이 그대로 이어집니다.', 'ok', 3600);
+      if (SE.storage) {
+        SE.storage.listProjects().then((items) => syncProjectBadge(items)).catch(() => {});
+      }
       refreshEngine(false);
     }).catch(() => {
       app.sessionReady = true;
@@ -4136,6 +4698,11 @@
     addPipFiles, addPipFile, addSfx, openPipSheet, openSfxSheet, previewSfx,
     freezeFrame, setSpeedCurve, applyReverse, addKeyframe, keyframeSlot, getPipSource,
     runAutoCaptions, bgStatusText,
+    /* 프로젝트 보관함 (멀티 프로젝트) */
+    openProjects, closeProjects, renderProjects, newProject, switchProjectTo,
+    handleProjectAction, loadActiveProjectFromStorage, projectsOpen: () => projectsOpen(),
+    /* AI 자동 편집 — 무음 구간 자동 컷 */
+    openAutoCutSheet, runAutoCut, autoCutState: () => ({ ...autoCut, targets: acTargets(autoCut.scope).map(c => c.id) }),
     /* v3 트랙 */
     toggleTrack, addTrack, removeTrack, moveItemToTrack, splitItemAtTime,
     openAudioItemSheet, findLayer, layerTrackOf, selectedAudioItem,

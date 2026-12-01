@@ -59,6 +59,9 @@ from render import (  # noqa: E402
     ASPECTS,
     AUDIO_FORMATS,
     DEFAULT_ASPECT,
+    DEFAULT_MIN_SILENCE,
+    DEFAULT_NOISE_DB,
+    DEFAULT_PAD,
     HEIC_EXTENSIONS,
     HEIC_MIME,
     RenderError,
@@ -73,11 +76,13 @@ from render import (  # noqa: E402
     is_heic_path,
     probe_media as R_probe,
     render,
+    silencedetect_support,
+    detect_silence,
     subtitle_filter_support,
 )
 
 SERVICE = "xynx-editor-renderer"
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 HOST_DEFAULT = "127.0.0.1"
 PORT_DEFAULT = 4789
 
@@ -796,6 +801,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._remove_bg(query)
             if route == "/auto-captions":
                 return self._auto_captions(query)
+            if route in ("/auto-cut", "/detect-silence"):
+                return self._auto_cut(query)
             if route == "/preview/heic":
                 return self._preview_heic(query)
             if route not in ("/render", "/extract-audio"):
@@ -828,6 +835,22 @@ class Handler(BaseHTTPRequestHandler):
             "hits": STATE["uploadHits"],
             "cachedFiles": STATE["cacheCount"],
             "lastUpload": STATE["lastUpload"],
+        }
+
+    def _auto_cut_feature(self) -> dict:
+        """ /health features.autoCut — 무음 구간 자동 컷 지원 여부와 기본값 """
+        ffmpeg = STATE.get("ffmpeg") or ""
+        support = silencedetect_support(ffmpeg) if ffmpeg else {
+            "available": False, "engine": "ffmpeg-silencedetect",
+            "warning": "ffmpeg 를 찾지 못해 무음 구간 자동 컷을 쓸 수 없습니다.",
+        }
+        return {
+            "installed": bool(support.get("available")),
+            "engine": "ffmpeg-silencedetect",
+            "warning": support.get("warning") or "",
+            "endpoint": "/auto-cut",
+            "defaults": {"noiseDb": DEFAULT_NOISE_DB, "minSilenceSec": DEFAULT_MIN_SILENCE,
+                         "padSec": DEFAULT_PAD},
         }
 
     def _health(self) -> None:
@@ -884,6 +907,7 @@ class Handler(BaseHTTPRequestHandler):
                 "backgroundRemoval": {k: AI.bg_status()[k] for k in
                                       ("installed", "engine", "mocked", "model", "modes",
                                        "installCommand")},
+                "autoCut": self._auto_cut_feature(),
             },
             "upload": self._upload_stats(),
             "output": {"width": ASPECTS[DEFAULT_ASPECT][0], "height": ASPECTS[DEFAULT_ASPECT][1],
@@ -1382,6 +1406,44 @@ class Handler(BaseHTTPRequestHandler):
             result["source"] = src
             result["name"] = name
             return self._send_json({"ok": True, **result})
+        finally:
+            cleanup()
+
+    def _auto_cut(self, query: dict) -> None:
+        """POST /auto-cut (별칭 /detect-silence) — 무음 구간과 남길 구간을 돌려준다.
+
+        ffmpeg silencedetect 만 쓴다 (추가 패키지 없음). mediaId / path 검증은 _ai_media 가
+        /auto-captions · /remove-bg 와 똑같이 적용한다 (캐시 미디어만, 경로는 허용 폴더 안만).
+        """
+        src, name, fields, cleanup = self._ai_media(query)
+        try:
+            def pick(key: str, default: float, lo: float, hi: float) -> float:
+                raw = fields.get(key)
+                if raw is None:
+                    raw = (query.get(key) or [None])[0]
+                try:
+                    val = float(raw)
+                except (TypeError, ValueError):
+                    val = float(default)
+                return max(lo, min(hi, val))
+
+            noise_db = pick("noiseDb", DEFAULT_NOISE_DB, -80.0, 0.0)
+            min_sil = pick("minSilenceSec", DEFAULT_MIN_SILENCE, 0.05, 10.0)
+            pad = pick("padSec", DEFAULT_PAD, 0.0, 2.0)
+            ffmpeg = STATE.get("ffmpeg") or ""
+            support = silencedetect_support(ffmpeg) if ffmpeg else {
+                "available": False, "warning": "ffmpeg 를 찾지 못했습니다."}
+            if not support.get("available"):
+                return self._send_json({
+                    "ok": False, "status": "engine-missing", "engine": "ffmpeg-silencedetect",
+                    "error": support.get("warning") or "무음 구간 자동 컷을 쓸 수 없습니다.",
+                    "hint": "표준 ffmpeg(silencedetect) 를 설치한 뒤 엔진을 다시 시작하세요.",
+                })
+            result = detect_silence(src, ffmpeg, noise_db=noise_db,
+                                    min_silence=min_sil, pad=pad)
+            result["source"] = src
+            result["name"] = name
+            return self._send_json(result)
         finally:
             cleanup()
 

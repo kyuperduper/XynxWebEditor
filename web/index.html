@@ -26,10 +26,13 @@
 <!-- ── 상단 슬림 바 ─────────────────────────────────────────────── -->
 <header class="topbar">
   <div class="brand">
-    <span class="logo" aria-hidden="true">
-      <svg class="ico" width="17" height="17" aria-hidden="true" focusable="false"><use href="#i-logo"/></svg>
-    </span>
-    <strong class="brand-name">XynxWebEditor</strong>
+    <button id="btnProjects" class="brand-btn" type="button" title="프로젝트 보관함 — 프로젝트 열기 · 새로 만들기" aria-label="프로젝트 보관함" aria-haspopup="dialog">
+      <span class="logo" aria-hidden="true">
+        <svg class="ico" width="17" height="17" aria-hidden="true" focusable="false"><use href="#i-logo"/></svg>
+      </span>
+      <strong class="brand-name">XynxWebEditor</strong>
+      <span class="brand-caret" aria-hidden="true">▾</span>
+    </button>
   </div>
 
   <div class="aspects" id="aspectChips" role="group" aria-label="출력 화면 비율">
@@ -213,6 +216,28 @@
   </div>
 </div>
 
+<!-- ── 프로젝트 보관함 (멀티 프로젝트) ───────────────────────── -->  
+<div class="popover-layer projects-layer" id="projectLibrary" hidden>
+  <div class="popover-card projects-card" role="dialog" aria-modal="true" aria-labelledby="projectsTitle">
+    <div class="popover-head">
+      <h3 id="projectsTitle">프로젝트 보관함</h3>
+      <button id="btnProjectsClose" class="icon-btn small" type="button" aria-label="닫기">
+        <svg class="ico" width="14" height="14" aria-hidden="true" focusable="false"><use href="#i-close"/></svg>
+      </button>
+    </div>
+    <p class="popover-desc">편집은 <b>프로젝트마다 따로</b> 저장됩니다. 카드를 눌러 열거나, 새 프로젝트로 시작하세요.</p>
+    <div class="projects-actions">
+      <button id="btnProjectNew" class="btn primary small" type="button">
+        <svg class="ico" width="13" height="13" aria-hidden="true" focusable="false"><use href="#i-plus"/></svg><span>새 프로젝트</span>
+      </button>
+      <span class="spacer"></span>
+      <span class="projects-count" id="projectsCount">0개</span>
+    </div>
+    <div class="projects-list" id="projectsList" role="list"></div>
+    <p class="hint projects-hint">프로젝트를 열면 그 프로젝트의 클립·자막·BGM 이 그대로 이어집니다. 미디어는 보관함 전체가 함께 쓰고, 다른 프로젝트의 미디어는 지워지지 않습니다.</p>
+  </div>
+</div>
+
 <!-- ── 렌더 엔진 설정 (로컬 우선 + 외부 서버) ──────────────────── -->
 <div class="popover-layer" id="enginePopover" hidden>
   <div class="popover-card engine-card" role="dialog" aria-modal="true" aria-labelledby="enginePopTitle">
@@ -383,6 +408,7 @@
 <script src="js/media.js"></script>
 <script src="js/segment.js"></script>
 <script src="js/ai.js"></script>
+<script src="js/autocut.js"></script>
 <script src="js/render-core.js"></script>
 <script src="js/player.js"></script>
 <script src="js/export.js"></script>

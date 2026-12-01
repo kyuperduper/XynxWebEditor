@@ -9,7 +9,11 @@
    ============================================================ */
 'use strict';
 
-/* v21 (2026-12-01): 빈 레인 안내 문구(+ PIP 오버레이 · 자막 추가 · BGM 추가 · + 효과음)가
+/* v22 (2026-12-01): 프로젝트 보관함(멀티 프로젝트 — 프로젝트마다 저장·전환·이름·복제·삭제,
+     상단 브랜드 버튼 → 모달) + AI 자동 편집(무음 구간 자동 컷 — 엔진 FFmpeg silencedetect
+     POST /auto-cut, 자른 만큼 자막·레이어·효과음까지 당기는 ripple, 선택 시 자동 자막까지).
+     js/autocut.js 추가 · /auto-cut 은 서비스 워커가 가로채지 않는다.
+   v21 (2026-12-01): 빈 레인 안내 문구(+ PIP 오버레이 · 자막 추가 · BGM 추가 · + 효과음)가
      타임라인을 가로로 스크롤해도 화면 가운데에 머문다 — 종전에는 트랙 전체 길이의 가운데에
      고정되어 줌·클립 길이에 따라 오른쪽으로 밀려 있었다(.lane-empty 를 화면 폭으로 놓고
      스크롤 위치마다 --tl-empty-x 로 맞춘다 · mobile_ui_check 회귀 테스트 추가).
@@ -43,7 +47,7 @@
    v10 (2026-12-01): 모바일 390px 가로 넘침 수정 · 정적 호스팅 /health 404 제거
    (js/engine-config.js 추가) — 설치된 사용자도 바로 받도록 캐시 이름을 올린다.
    v9 (2026-11-30): iOS 홈 화면 PWA 전체화면 — 상단바 safe-area·100dvh 셸. */
-const CACHE_NAME = 'xynx-studio-shell-v21';
+const CACHE_NAME = 'xynx-studio-shell-v22';
 const SHELL = [
   './',
   './index.html',
@@ -61,6 +65,7 @@ const SHELL = [
   './js/media.js',
   './js/segment.js',
   './js/ai.js',
+  './js/autocut.js',
   './js/render-core.js',
   './js/player.js',
   './js/export.js',
@@ -80,7 +85,8 @@ const SHELL = [
 
 /* 이 경로들은 API 이므로 절대 캐시하지 않는다 */
 const API_PATHS = [/\/health(\/|$|\?)/, /\/render(\/|$|\?)/, /\/extract-audio(\/|$|\?)/, /\/jobs?(\/|$|\?)/,
-  /\/auto-captions(\/|$|\?)/, /\/remove-bg(\/|$|\?)/, /\/preview\/heic(\/|$|\?)/];
+  /\/auto-captions(\/|$|\?)/, /\/auto-cut(\/|$|\?)/, /\/detect-silence(\/|$|\?)/,
+  /\/remove-bg(\/|$|\?)/, /\/preview\/heic(\/|$|\?)/];
 
 self.addEventListener('install', (event) => {
   event.waitUntil((async () => {
