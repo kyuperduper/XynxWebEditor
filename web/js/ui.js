@@ -2611,6 +2611,24 @@
     set('duplicate', !clip);
   }
 
+  /* 하단 툴바 가로 스크롤 — 끝까지 밀면 오른쪽 페이드를 감춘다(스와이프 힌트) */
+  function bindContextScroll() {
+    const bar = $('contextBar');
+    const sc = $('ctxScroll') || bar;
+    if (!bar || !sc) return;
+    const update = () => {
+      const max = sc.scrollWidth - sc.clientWidth;
+      bar.dataset.end = (max <= 1 || sc.scrollLeft >= max - 2) ? '1' : '0';
+    };
+    sc.addEventListener('scroll', update, { passive: true });
+    global.addEventListener('resize', update);
+    if (global.ResizeObserver) {
+      try { new global.ResizeObserver(update).observe(sc); } catch (_e) { /* ignore */ }
+    }
+    update();
+    SE.ui.updateContextScroll = update;
+  }
+
   function refreshUndo() {
     const h = SE.history;
     if ($('btnUndo')) $('btnUndo').disabled = !h.canUndo();
@@ -3409,6 +3427,7 @@
     document.querySelectorAll('.ctx-btn').forEach(btn => {
       btn.addEventListener('click', () => runCommand(btn.dataset.cmd));
     });
+    bindContextScroll();
 
     $('fileMedia').addEventListener('change', (e) => {
       const files = Array.from(e.target.files || []);

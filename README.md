@@ -45,6 +45,15 @@ GitHub Pages 라이브(14·15) · 엔진 동봉 앱(16) · **비주얼 이펙트
 | 하단 타임라인 | 눈금자 + 스크럽 플레이헤드 + 줌 슬라이더 · **자석 스냅 토글** · **V1·V2… 비디오 · PIP · S1·S2… 자막 · A1·A2… 오디오(BGM 파형) · 효과음** 트랙 — 헤더에서 `＋ 트랙`, 각 트랙에 **M / Solo / 눈 / 잠금** |
 | 맨 아래 툴바 | `미디어` `분할` `속도` `색감` `자막` `앞으로` `뒤로` `복제` `오디오` `비율` `삭제` |
 
+### 모바일(iPhone 세로 · 캡컷 톤)
+- **하단 툴바는 화면 바닥까지 이어지는 풀블리드** — 홈 인디케이터(안전영역)까지 배경이 채워
+  아래에 빈 띠가 남지 않습니다. 아이콘 24px · 라벨 11.5px · 버튼 60px 로 키우고,
+  **한 화면에 5~6개만 크게 보이고 나머지는 좌우 스와이프**(스크롤 막대 없음, 오른쪽 페이드가 스와이프 힌트).
+- **프리뷰는 카드 테두리·안쪽 여백 없이 화면 폭을 꽉 채우고**, 재생 버튼 44px · 전체화면/처음으로 42px.
+- **타임라인 트랙 헤더**: 좌측 열 106px · 트랙 토글(음소거/솔로/숨김/잠금) 22px · 행 높이 44px(비디오·자막·오디오) / 30px(PIP·효과음).
+- **앱 셸 높이는 JS 가 실제 보이는 높이(`--app-h` ←`window.innerHeight`)** 로 맞춥니다 —
+  iOS PWA 에서 `100dvh` 가 짧게 잡혀 하단이 비는 경우에도 툴바가 바닥에 붙습니다.
+
 ### 아이콘 · UI 톤
 - 이모지 대신 **커스텀 벡터 SVG 아이콘**(`web/js/icons.js`) — 24 그리드 · `stroke="currentColor"`
   1.6px · round cap/join. 한 곳(심볼 스프라이트)에서 정의해 상단 바·프리뷰·타임라인·시트가 같이 씁니다.
@@ -277,6 +286,7 @@ shorts-editor/
 cd shorts-editor
 python3 tests/e2e_web.py            # Chromium + FFmpeg 엔진 전체 검증 (173 체크, ~4분)
 python3 tests/ios_pwa_check.py --shot   # 아이폰 PWA 전체화면(안전 영역 인셋) 빠른 검증 (13 체크)
+python3 tests/mobile_ui_check.py --shot # 모바일 캡컷 UI — 풀블리드 하단 툴바·좌우 스와이프·터치 타깃 (32 체크)
 python3 tests/test_mcp.py           # MCP stdio + /mcp + AI 엔드포인트 (99 체크, 실제 MP4/M4A)
 python3 tests/render_check.py       # CLI 렌더 규격 + 1차 확장 + AI 누끼 픽셀 (32 체크)
 python3 tests/test_setup_pipe.py    # curl … | bash 설치 → 모듈 4개 + /health (파이프 실행)

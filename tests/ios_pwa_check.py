@@ -7,7 +7,7 @@ env(safe-area-inset-top/bottom/left/right) 를 실제 값으로 만들어 검사
 
   · 상단 .topbar 가 상태바(노치) 높이만큼 안쪽에서 시작하고, 배경은 화면 맨 위까지 깔린다
   · html/body 가 화면 전체 높이를 채운다(위아래 빈 여백 없음)
-  · 하단 .context-bar 가 홈 인디케이터 위에 있다
+  · 하단 .context-bar 가 화면 바닥까지 이어지고 홈 인디케이터를 padding 으로 품는다
   · 가로 모드에서 노치 좌우(47px)를 비켜난다
 
 사용:
@@ -66,6 +66,7 @@ PROBE_PORTRAIT = """() => {
     topbar: r('.topbar'), padTop: cs.paddingTop, padLeft: cs.paddingLeft, padRight: cs.paddingRight,
     logo: r('.brand .logo'), appMain: r('.app-main'), ctxBar: r('#contextBar'),
     mainPadBottom: main.paddingBottom,
+    ctxPadBottom: getComputedStyle(document.querySelector('#contextBar')).paddingBottom,
     htmlBg: getComputedStyle(document.documentElement).backgroundColor,
     atStatus: (document.elementFromPoint(innerWidth / 2, 20) || {}).className || '',
   };
@@ -123,9 +124,11 @@ def main() -> int:
               f"{p['scrollW']}x{p['scrollH']} / {p['vw']}x{p['vh']}")
         check("하단까지 꽉 참", abs(p["appMain"]["bottom"] - p["vh"]) <= 1,
               f"app-main.bottom={p['appMain']['bottom']:.1f}")
-        check("툴바가 홈 인디케이터(34px) 위",
-              p["ctxBar"]["bottom"] <= p["vh"] - 34 + 1 and p["mainPadBottom"] == "34px",
-              f"ctx.bottom={p['ctxBar']['bottom']:.1f} · pad={p['mainPadBottom']}")
+        # 모바일 하단 툴바는 풀블리드로 화면 바닥까지 이어지고, 홈 인디케이터(34px)는
+        # 툴바 자신의 padding-bottom 으로 품는다 (아래에 빈 여백이 남지 않는다)
+        check("하단 툴바가 화면 바닥 + 홈 인디케이터(34px)를 품는다",
+              abs(p["ctxBar"]["bottom"] - p["vh"]) <= 1 and p["ctxPadBottom"] == "34px",
+              f"ctx.bottom={p['ctxBar']['bottom']:.1f} / vh={p['vh']} · pad={p['ctxPadBottom']}")
         check("노치 자리 배경이 상단바 톤(검정 띠 없음)", p["htmlBg"] == "rgb(17, 20, 27)", p["htmlBg"])
 
         print("\n[iOS 가로 844×390 · 노치 좌우 47]")

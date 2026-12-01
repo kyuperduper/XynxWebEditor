@@ -15,8 +15,16 @@
   const BASE_PPS = 60;      /* 줌 1.0 일 때 1초 = 60px */
   const SNAP_PX = 9;
   const RULER_H = 18;
+  const RULER_H_M = 22;     /* 모바일: 눈금 글자가 읽히는 높이 */
   const ROW_GAP = 2;
   const ROW_H = { video: 40, audio: 38, subtitle: 26, pip: 24, sfx: 22 };
+  /* 모바일(iPhone 세로) — 트랙 이름 + 4개 토글이 손가락 크기(22px)로 들어가는 높이 */
+  const ROW_H_M = { video: 44, audio: 44, subtitle: 44, pip: 30, sfx: 30 };
+  const MOBILE_MQ = '(max-width:820px)';
+  const isMobile = () => !!(global.matchMedia && global.matchMedia(MOBILE_MQ).matches);
+  let mobileRows = isMobile();
+  const rowH = (type) => (mobileRows ? ROW_H_M : ROW_H)[type] || ROW_H[type];
+  const rulerH = () => (mobileRows ? RULER_H_M : RULER_H);
 
   const STEP_CANDIDATES = [0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300];
 
@@ -58,6 +66,13 @@
       this._rows = [];
       this.laneEls = new Map();
       this._bind();
+      /* 화면 폭이 820px 경계를 넘나들 때(회전·창 크기) 트랙 높이를 다시 계산한다 */
+      if (global.matchMedia) {
+        const mq = global.matchMedia(MOBILE_MQ);
+        const onMq = (e) => { mobileRows = e.matches; this._schedule(); };
+        if (mq.addEventListener) mq.addEventListener('change', onMq);
+        else if (mq.addListener) mq.addListener(onMq);
+      }
     }
 
     get total() { return Math.max(0.4, S.duration(this.opts.getProject())); }
@@ -719,11 +734,11 @@
       const subs = S.tracksOf(project, 'subtitle').slice().sort((a, b) => b.order - a.order);
       const auds = S.tracksOf(project, 'audio').filter(t => t.legacy !== 'sfx').sort((a, b) => a.order - b.order);
       const rows = [];
-      for (const track of vids) rows.push({ type: 'track', track, rowH: ROW_H.video });
-      rows.push({ type: 'pip', rowH: ROW_H.pip });
-      for (const track of subs) rows.push({ type: 'track', track, rowH: ROW_H.subtitle });
-      for (const track of auds) rows.push({ type: 'track', track, rowH: ROW_H.audio });
-      rows.push({ type: 'sfx', rowH: ROW_H.sfx });
+      for (const track of vids) rows.push({ type: 'track', track, rowH: rowH('video') });
+      rows.push({ type: 'pip', rowH: rowH('pip') });
+      for (const track of subs) rows.push({ type: 'track', track, rowH: rowH('subtitle') });
+      for (const track of auds) rows.push({ type: 'track', track, rowH: rowH('audio') });
+      rows.push({ type: 'sfx', rowH: rowH('sfx') });
       return rows;
     }
 
@@ -731,9 +746,9 @@
       const on = (k) => track[k] ? ' on' : '';
       const icon = track.type === 'video' ? 'film' : (track.type === 'audio' ? 'music' : 'captions');
       const canDelete = !track.legacy;
-      return `<div class="head head-${track.type}${track.hidden ? ' is-hidden' : ''}${track.locked ? ' is-locked' : ''}${ROW_H[track.type] < 32 ? ' compact' : ''}"
+      return `<div class="head head-${track.type}${track.hidden ? ' is-hidden' : ''}${track.locked ? ' is-locked' : ''}${rowH(track.type) < 32 ? ' compact' : ''}"
         data-track-id="${esc(track.id)}" data-track-type="${track.type}"
-        style="height:${ROW_H[track.type]}px;margin-bottom:${ROW_GAP}px">
+        style="height:${rowH(track.type)}px;margin-bottom:${ROW_GAP}px">
         <div class="head-line">
           <span class="track-dot t-${track.type}"></span>
           <span class="track-name" title="${esc(track.name)} · ${SE.state.TRACK_NAMES[track.type]} 트랙">${esc(track.name)}</span>
@@ -900,7 +915,7 @@
       this._rows = rows;
       const tl = S.timeline(p);
       const layerTracks = S.tracksOf(p, 'video').filter(t => t.legacy !== 'clips');
-      let heads = `<div class="head ruler-head" style="height:${RULER_H}px;margin-bottom:${ROW_GAP}px">
+      let heads = `<div class="head ruler-head" style="height:${rulerH()}px;margin-bottom:${ROW_GAP}px">
         ${SE.icons.icon('ruler', '', 12)}</div>`;
       let lanes = '';
       this.laneEls = new Map();
@@ -961,9 +976,9 @@
       }
 
       this.heads.innerHTML = heads;
-      this.lanes.innerHTML = `<div class="tl-lanes-inner" style="margin-top:${RULER_H + ROW_GAP}px">${lanes}</div>`;
+      this.lanes.innerHTML = `<div class="tl-lanes-inner" style="margin-top:${rulerH() + ROW_GAP}px">${lanes}</div>`;
       this.lanes.style.setProperty('--lane-total', String(rows.reduce((n, r) => n + r.rowH + ROW_GAP, 0)));
-      this.content.style.height = (RULER_H + ROW_GAP + rows.reduce((n, r) => n + r.rowH + ROW_GAP, 0)) + 'px';
+      this.content.style.height = (rulerH() + ROW_GAP + rows.reduce((n, r) => n + r.rowH + ROW_GAP, 0)) + 'px';
 
       this.laneEls = new Map();
       this.lanes.querySelectorAll('[data-track-id]').forEach(node => this.laneEls.set(node.dataset.trackId, node));

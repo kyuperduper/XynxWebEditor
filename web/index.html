@@ -157,7 +157,9 @@
   </section>
 
   <!-- ── 맨 아래 컨텍스트 툴바 ────────────────────────────────── -->
+  <!-- 모바일에서는 좌우로 밀어 쓰는 스크롤 행 (캡컷처럼 한 화면에 5~6개씩 크게) -->
   <nav class="context-bar" id="contextBar" aria-label="편집 도구">
+    <div class="ctx-scroll" id="ctxScroll" role="group" aria-label="편집 명령">
     <button class="ctx-btn" type="button" data-cmd="media" aria-label="미디어 추가">
       <i><svg class="ico" width="20" height="20" aria-hidden="true" focusable="false"><use href="#i-plus"/></svg></i><span>미디어</span>
     </button>
@@ -191,6 +193,8 @@
     <button class="ctx-btn danger" type="button" data-cmd="delete" aria-label="선택 항목 삭제">
       <i><svg class="ico" width="20" height="20" aria-hidden="true" focusable="false"><use href="#i-trash"/></svg></i><span>삭제</span>
     </button>
+    </div>
+    <span class="ctx-fade" id="ctxFade" aria-hidden="true"></span>
   </nav>
 </main>
 
