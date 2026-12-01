@@ -89,8 +89,9 @@
     if (forced === 'proxy') return true;
     if (/\.pages\.dev$/i.test(host) || /\.workers\.dev$/i.test(host) || /\.netlify\.app$/i.test(host)) return true;
     if (!/^https?:$/.test(global.location.protocol)) return false;
-    if (host === 'localhost' || /^127\./.test(host) || host === '[::1]' || host === '::1') return false;
-    return true;   /* 커스텀 도메인 — 백엔드 프록시가 있는지 한 번 확인해 본다 */
+    /* localhost 도 확인한다 — `wrangler pages dev` 는 http://localhost:8788 에서 /suno/* 를 서빙한다.
+       (엔진 확인이 먼저라, 엔진이 살아 있으면 이 경로로 오지 않는다) */
+    return true;   /* same-origin 에 백엔드 프록시가 있는지 한 번 확인해 본다 */
   }
 
   async function resolveBackend(force) {
