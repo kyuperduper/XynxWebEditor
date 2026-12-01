@@ -13,6 +13,9 @@
   · 가로 넘침(docScrollWidth > innerWidth)이 없다
   · 눈금자·플레이헤드 ▼ 손잡이를 손가락으로 끌면 재생 위치가 따라오고,
     타임라인 가로 스크롤과 섞이지 않는다 (v15 — 드래그 스크럽)
+  · 스크럽 중 두 번째 손가락이 내려와도 줌 배율·스크롤이 변하지 않고(v16),
+    플레이헤드는 손가락에 1:1 로 따라오고 비디오 탐색(seek)은 프레임당 1회로 합쳐진다
+  · 핀치 줌은 스크럽 중이 아닐 때 그대로 동작한다
   · UI 글씨(눈금자·타임코드·툴바)는 드래그해도 선택되지 않고, 입력창은 그대로 선택·입력된다
   · 데스크톱(1280×800) 레이아웃은 그대로 — 툴바 11개가 한 줄에 모두 보인다
 
@@ -429,6 +432,173 @@ def main() -> int:
                 else:
                     check(f"{label} 빈 레인 손가락 스와이프는 여전히 가로 스크롤", False, "빈 레인을 찾지 못함")
 
+        def run_scrub_guard_checks() -> None:
+            """v16 — 스크럽 중 핀치 줌 간섭 0 · 플레이헤드 1:1 · seek rAF 스로틀
+
+            사용자 피드백: 아이폰에서 눈금자를 끌면 "드래그는 되는데 느낌이 좀 이상하다".
+            원인은 (1) 스크럽 도중 두 번째 손가락이 닿으면 핀치 줌이 발동해 줌 배율·scrollLeft·
+            재생 위치가 한꺼번에 튀고 (2) pointermove 마다 seek 로 <video>.currentTime 을 바꾸던 것.
+            """
+            print("\n[모바일 — 스크럽 중 핀치 줌 간섭 차단 · 플레이헤드 1:1 · seek rAF 스로틀]")
+            g = ctx.new_cdp_session(page)
+            tid = [60]
+
+            def new_id() -> int:
+                tid[0] += 1
+                return tid[0]
+
+            def load_mobile() -> dict:
+                page.set_viewport_size({"width": 390, "height": 844})
+                page.goto(base, wait_until="load")
+                page.wait_for_function("window.__shorts && window.__shorts.ready === true", timeout=20000)
+                page.add_style_tag(content=":root{--sat:47px;--sab:34px;--sal:0px;--sar:0px}")
+                page.evaluate("p => { window.SE.ui.applyProject(window.SE.state.fromJSON(p)); }", timeline_project())
+                page.evaluate("""() => {
+                  const pl = window.__shorts.player; const orig = pl.seek.bind(pl);
+                  window.__seeks = [];
+                  pl.seek = (t) => { window.__seeks.push(t); return orig(t); };
+                }""")
+                page.wait_for_timeout(450)
+                return page.evaluate("""() => { const b = document.getElementById('tlRuler').getBoundingClientRect();
+                  return {x: b.left + 60, y: b.top + b.height / 2}; }""")
+
+            state_js = """() => ({
+              zoom: window.__shorts.timeline.zoom,
+              pps: window.__shorts.timeline.pps,
+              scrollLeft: document.getElementById('tlScroll').scrollLeft,
+              t: window.__shorts.player.currentTime(),
+              head: parseFloat(document.getElementById('playhead').style.left || '0'),
+              scrub: !!window.__shorts.timeline._scrub,
+              pointers: window.__shorts.timeline._pointers.size,
+              pinch: !!window.__shorts.timeline._pinch,
+            })"""
+
+            def expect_t(x: float) -> float:
+                return page.evaluate(
+                    "(x) => { const c = document.getElementById('tlContent').getBoundingClientRect();"
+                    " return (x - c.left) / window.__shorts.timeline.pps; }", x)
+
+            # ① 눈금자를 한 손가락으로 끌다가 두 번째 손가락으로 핀치 -> 줌·스크롤 불변
+            pt = load_mobile()
+            s0 = page.evaluate(state_js)
+            f1 = new_id()
+            g.send("Input.dispatchTouchEvent",
+                   {"type": "touchStart", "touchPoints": [{"x": pt["x"], "y": pt["y"], "id": f1}]})
+            for i in range(1, 6):
+                g.send("Input.dispatchTouchEvent", {"type": "touchMove",
+                       "touchPoints": [{"x": pt["x"] + i * 8, "y": pt["y"], "id": f1}]})
+                time.sleep(0.03)
+            mid = page.evaluate(state_js)
+            check("스크럽이 손가락을 따라간다",
+                  mid["t"] > s0["t"] + 0.3 and mid["scrub"],
+                  f"{s0['t']:.2f}s → {mid['t']:.2f}s · 플레이헤드 {mid['head']:.0f}px")
+
+            f2 = new_id()
+            g.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [
+                {"x": pt["x"] + 40, "y": pt["y"], "id": f1},
+                {"x": pt["x"] + 150, "y": pt["y"], "id": f2}]})
+            time.sleep(0.03)
+            for i in range(1, 7):
+                g.send("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [
+                    {"x": pt["x"] + 40, "y": pt["y"], "id": f1},
+                    {"x": pt["x"] + 150 + i * 15, "y": pt["y"], "id": f2}]})
+                time.sleep(0.03)
+            pinch = page.evaluate(state_js)
+            check("스크럽 중 두 번째 손가락(핀치)이 줌 배율을 바꾸지 않는다",
+                  abs(pinch["zoom"] - s0["zoom"]) < 1e-6,
+                  f"zoom {s0['zoom']:.2f} → {pinch['zoom']:.2f}")
+            check("스크럽 중 두 번째 손가락이 타임라인을 스크롤시키지 않는다",
+                  pinch["scrollLeft"] == mid["scrollLeft"],
+                  f"scrollLeft {mid['scrollLeft']:.0f} → {pinch['scrollLeft']:.0f}")
+            check("스크럽 중에는 핀치 상태·포인터 추적이 만들어지지 않는다",
+                  pinch["pinch"] is False and pinch["pointers"] == 0,
+                  f"pinch={pinch['pinch']} pointers={pinch['pointers']}")
+            check("두 번째 손가락이 와도 플레이헤드는 첫 손가락 위치 그대로",
+                  abs(pinch["head"] - mid["head"]) <= 1,
+                  f"{mid['head']:.0f}px → {pinch['head']:.0f}px")
+
+            g.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+            page.wait_for_timeout(150)
+            end = page.evaluate(state_js)
+            finger1_t = expect_t(pt["x"] + 40)
+            check("손을 뗀 뒤 재생 위치가 첫 손가락 위치로 확정된다",
+                  not end["scrub"] and abs(end["t"] - finger1_t) <= 0.06,
+                  f"{end['t']:.2f}s / 기대 {finger1_t:.2f}s · scrub={end['scrub']}")
+
+            # ② 한 프레임에 몰린 pointermove -> 플레이헤드는 1:1, seek 은 프레임당 1회
+            load_mobile()
+            burst = page.evaluate("""() => {
+              const tl = window.__shorts.timeline;
+              const ruler = document.getElementById('tlRuler');
+              const rect = document.getElementById('tlContent').getBoundingClientRect();
+              const id = 4242;
+              const mk = (type, x) => new PointerEvent(type, {
+                bubbles: true, cancelable: true, clientX: x, clientY: rect.top + 8,
+                pointerId: id, pointerType: 'touch', isPrimary: true,
+              });
+              const head = () => parseFloat(document.getElementById('playhead').style.left || '0');
+              const x0 = rect.left + 60;
+              ruler.dispatchEvent(mk('pointerdown', x0));
+              const afterDown = {seeks: window.__seeks.length, head: head(), scrub: !!tl._scrub};
+              const xs = [66, 72, 78, 84, 90].map(d => x0 + d);
+              xs.forEach(x => document.dispatchEvent(mk('pointermove', x)));
+              const inTask = {seeks: window.__seeks.length, head: head()};
+              window.__lastX = xs[xs.length - 1];
+              return {afterDown, inTask, lastX: xs[xs.length - 1], contentLeft: rect.left};
+            }""")
+            page.wait_for_timeout(140)
+            settled = page.evaluate(state_js)
+            settled_seeks = page.evaluate("() => window.__seeks.length")
+            page.evaluate("""() => {
+              document.dispatchEvent(new PointerEvent('pointerup', {
+                bubbles: true, clientX: window.__lastX, clientY: 0,
+                pointerId: 4242, pointerType: 'touch' }));
+            }""")
+            page.wait_for_timeout(80)
+            committed = page.evaluate(state_js)
+            want_px = burst["lastX"] - burst["contentLeft"]
+            check("플레이헤드 DOM 은 손가락 위치에 즉시 1:1 로 따라온다",
+                  abs(burst["inTask"]["head"] - want_px) <= 0.6,
+                  f"헤드 {burst['inTask']['head']:.1f}px / 손가락 {want_px:.1f}px")
+            check("한 프레임에 몰린 이동은 seek 을 한 번으로 합친다 (rAF 스로틀)",
+                  burst["inTask"]["seeks"] == burst["afterDown"]["seeks"]
+                  and settled_seeks - burst["afterDown"]["seeks"] == 1,
+                  f"5회 이동 → 대기 {burst['inTask']['seeks'] - burst['afterDown']['seeks']}회 · "
+                  f"한 프레임 뒤 {settled_seeks - burst['afterDown']['seeks']}회")
+            check("프레임이 지나면 그 프레임의 마지막 손가락 위치로 탐색한다",
+                  abs(settled["t"] - (want_px / settled["pps"])) <= 0.03,
+                  f"{settled['t']:.3f}s / 기대 {want_px / settled['pps']:.3f}s")
+            check("손을 뗀 뒤에도 마지막 위치로 정확히 확정된다",
+                  not committed["scrub"]
+                  and abs(committed["t"] - (want_px / committed["pps"])) <= 0.03,
+                  f"{committed['t']:.3f}s · scrub={committed['scrub']}")
+
+            # ③ 핀치 줌은 스크럽 중이 아닐 때 그대로 동작한다 (기능 유지)
+            load_mobile()
+            lane = page.evaluate("""() => {
+              const l = document.querySelector('.tl-lane.lane-pip') || document.querySelector('.tl-lane');
+              const b = l.getBoundingClientRect();
+              return {x: b.left + Math.min(120, b.width * 0.4), y: b.top + b.height / 2}; }""")
+            z0 = page.evaluate("() => window.__shorts.timeline.zoom")
+            p1, p2 = new_id(), new_id()
+            g.send("Input.dispatchTouchEvent",
+                   {"type": "touchStart", "touchPoints": [{"x": lane["x"] - 30, "y": lane["y"], "id": p1}]})
+            time.sleep(0.02)
+            g.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [
+                {"x": lane["x"] - 30, "y": lane["y"], "id": p1},
+                {"x": lane["x"] + 30, "y": lane["y"], "id": p2}]})
+            time.sleep(0.02)
+            for i in range(1, 8):
+                g.send("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [
+                    {"x": lane["x"] - 30 - i * 8, "y": lane["y"], "id": p1},
+                    {"x": lane["x"] + 30 + i * 8, "y": lane["y"], "id": p2}]})
+                time.sleep(0.02)
+            z1 = page.evaluate("() => window.__shorts.timeline.zoom")
+            g.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+            page.wait_for_timeout(120)
+            check("스크럽 중이 아닐 때 두 손가락 핀치 줌은 그대로 동작한다",
+                  z1 > z0 + 0.3, f"zoom {z0:.2f} → {z1:.2f}")
+
         if empty_lane:
             before = scroll_left()
             touch_swipe(empty_lane["x"] + 120, empty_lane["y"], -110)
@@ -498,6 +668,7 @@ def main() -> int:
                   f"tlStart {before_ts} → {after_ts}")
 
         run_scrub_checks()
+        run_scrub_guard_checks()
 
         print("\n[데스크톱 1280×800 — 기존 레이아웃 유지]")
         page.set_viewport_size({"width": 1280, "height": 800})

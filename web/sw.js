@@ -9,7 +9,12 @@
    ============================================================ */
 'use strict';
 
-/* v15 (2026-12-01): 실사용 피드백 2건 — 눈금자·플레이헤드 ▼ 손가락 드래그 스크럽(눈금자 touch-action:none,
+/* v16 (2026-12-01): 실사용 피드백 — "드래그는 되는데 느낌이 이상하다"(아이폰 실기 녹화).
+     스크럽 중 두 번째 손가락 핀치가 줌·scrollLeft 를 튀게 하던 간섭 차단(_pointers·_pinch 초기화),
+     플레이헤드 1:1 즉시 이동 + <video> 탐색(seek) requestAnimationFrame 프레임당 1회 스로틀,
+     스크럽 중 setPointerCapture 로 드래그 유지, 손가락 드래그는 자석 스냅 없이 연속 시간(떼는 순간
+     가까운 경계에만 얇게 스냅), 모바일 눈금자 높이·줌 슬라이더 사이 여백 확보.
+   v15 (2026-12-01): 실사용 피드백 2건 — 눈금자·플레이헤드 ▼ 손가락 드래그 스크럽(눈금자 touch-action:none,
      플레이헤드 36px 투명 히트 영역), 드래그 시 UI 글씨(눈금자 숫자·타임코드·버튼 라벨) 선택·긁힘 차단
      (user-select:none · 입력 요소만 text).
    v14 (2026-12-01): 코드 리뷰 6건 + 실사용 피드백 — 렌더 API 접근 제어(renderGuard)·미디어 경로 제한,
@@ -21,7 +26,7 @@
    v10 (2026-12-01): 모바일 390px 가로 넘침 수정 · 정적 호스팅 /health 404 제거
    (js/engine-config.js 추가) — 설치된 사용자도 바로 받도록 캐시 이름을 올린다.
    v9 (2026-11-30): iOS 홈 화면 PWA 전체화면 — 상단바 safe-area·100dvh 셸. */
-const CACHE_NAME = 'xynx-studio-shell-v15';
+const CACHE_NAME = 'xynx-studio-shell-v16';
 const SHELL = [
   './',
   './index.html',

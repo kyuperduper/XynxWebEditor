@@ -967,7 +967,7 @@ select{appearance:none;padding-right:26px;
      아이콘 24px · 라벨 11.5px · 버튼 높이 60px, 한 화면에 5~6개만 보이고 나머지는 좌우 스와이프
    ══════════════════════════════════════════════════════════════ */
 @media (max-width:820px){
-  :root{--ruler-h:22px;--bottom-bar-h:60px}
+  :root{--ruler-h:26px;--bottom-bar-h:60px}
 
   /* ── 셸 · 프리뷰 ─────────────────────────────────────────── */
   .app-main{padding:0;gap:0}
@@ -995,8 +995,11 @@ select{appearance:none;padding-right:26px;
     border:0;border-top:1px solid var(--line);border-radius:0;
   }
   .dock-body{flex:1 1 auto;min-height:0}
-  .tl-scroll{max-height:226px}
-  .dock-head{height:34px;gap:6px;margin-bottom:5px}
+  /* 눈금자가 22→26px 로 높아진 만큼 스크롤 창도 늘려 트랙이 보이는 높이는 그대로 둔다 */
+  .tl-scroll{max-height:230px}
+  /* 눈금자·플레이헤드 ▼ 를 잡는 손가락이 위쪽 자석·줌 슬라이더(.dock-head)에 닿지 않도록
+     사이 여백을 벌린다 — 스크럽 도중 줌이 같이 변하던 간섭의 한 원인 */
+  .dock-head{height:34px;gap:6px;margin-bottom:10px}
   .dock-title,.dock-total{display:none}
   #btnAddClip{display:none}                      /* 미디어는 하단 툴바에 있다 */
   .dock-head .btn.tiny{height:32px;padding:0 10px;font-size:11.5px;border-radius:8px}

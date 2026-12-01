@@ -286,7 +286,7 @@ shorts-editor/
 cd shorts-editor
 python3 tests/e2e_web.py            # Chromium + FFmpeg 엔진 전체 검증 (173 체크, ~4분)
 python3 tests/ios_pwa_check.py --shot   # 아이폰 PWA 전체화면(안전 영역 인셋) 빠른 검증 (13 체크)
-python3 tests/mobile_ui_check.py --shot # 모바일 캡컷 UI + 타임라인 손가락 스와이프·전체화면 버튼 (49 체크)
+python3 tests/mobile_ui_check.py --shot # 모바일 캡컷 UI + 타임라인 손가락 스와이프·드래그 스크럽·스크럽 중 핀치 간섭 (85 체크)
 python3 tests/test_mcp.py           # MCP stdio + /mcp + AI 엔드포인트 (107 체크, 실제 MP4/M4A)
 python3 tests/render_check.py       # CLI 렌더 규격 + 1차 확장 + AI 누끼 픽셀 (40 체크)
 python3 tests/test_setup_pipe.py    # curl … | bash 설치 → 모듈 4개 + /health (파이프 실행)
@@ -294,6 +294,7 @@ python3 tests/review_check.py       # 리뷰 수정 회귀 — 숨긴 V1·자막
 python3 tests/review_browser.py     # 리뷰 수정 회귀(Chromium) — 줌 토스트·V1 빈 저장본·삭제한 <video>·libass 경고 (26 체크)
 python3 tests/mcp_security_check.py # MCP 토큰·Host/Origin · 프로젝트/미디어 경로 제한 (27 체크)
 node --test tests/state-fixes.test.js tests/mcp-security.test.js   # 상태 모델 · MCP/렌더 보호 (17 체크)
+node --test tests/timeline-scrub.test.js   # 스크럽 감각 — 스크럽 중 핀치 차단·플레이헤드 1:1·seek rAF 스로틀·자석 (8 체크)
 node --test server.test.js          # 서버 정적 서빙 · /health 프록시 (1 체크)
 python3 local/render.py --check     # ffmpeg/폰트/기능 확인
 python3 tests/make_screenshots.py   # screenshots/ 01~13 · 17~25 재생성 (AI 누끼는 인물 사진으로)

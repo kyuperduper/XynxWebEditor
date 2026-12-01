@@ -15,7 +15,7 @@
   const BASE_PPS = 60;      /* 줌 1.0 일 때 1초 = 60px */
   const SNAP_PX = 9;
   const RULER_H = 18;
-  const RULER_H_M = 22;     /* 모바일: 눈금 글자가 읽히는 높이 */
+  const RULER_H_M = 26;     /* 모바일: 눈금 글자가 읽히고 손가락으로 잡기 좋은 높이 (CSS --ruler-h 와 같다) */
   const ROW_GAP = 2;
   const ROW_H = { video: 40, audio: 38, subtitle: 26, pip: 24, sfx: 22 };
   /* 모바일(iPhone 세로) — 트랙 이름 + 4개 토글이 손가락 크기(22px)로 들어가는 높이 */
@@ -62,6 +62,10 @@
       this._drag = null;
       this._raf = 0;
       this._pinch = null;
+      this._scrub = false;
+      this._scrubDrag = false;      /* 스크럽(플레이헤드 드래그) 중인가 — 이 때만 핀치 줌을 막는다 */
+      this._scrubTapCancel = null;  /* 톡 스크럽 대기 중에 핀치가 시작되면 톡을 취소한다 */
+      this._scrubReset = null;      /* 블러·백그라운드로 pointerup 을 놓쳤을 때 스크럽 상태를 푼다 */
       this._pointers = new Map();
       this._rows = [];
       this.laneEls = new Map();
@@ -118,21 +122,35 @@
         this.setZoom(this.zoom * factor, true, this.timeAt(e.clientX));
       }, { passive: false });
 
-      /* 두 손가락 핀치 줌 */
+      /* 두 손가락 핀치 줌 — 플레이헤드를 끌고 있는(스크럽) 중에는 절대 발동하지 않는다.
+         (스크럽 도중 두 번째 손가락이 룰러에 닿으면 종전에는 setZoom + scrollLeft 보정이
+          같이 튀어 줌 배율이 변했다 — 사용자 피드백의 핵심 원인 중 하나)
+         빈 레인을 잠시 눌렀을 때(톡 스크럽 대기)는 핀치를 허용하고, 그 톡은 취소한다. */
       this.scroll.addEventListener('pointerdown', (e) => {
+        if (this._scrubDrag || this._drag) return;
         this._pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
         if (this._pointers.size === 2) {
           const [a, b] = Array.from(this._pointers.values());
+          if (this._scrubTapCancel) { const c = this._scrubTapCancel; this._scrubTapCancel = null; c(); }
           this._pinch = { dist: Math.hypot(a.x - b.x, a.y - b.y) || 1, zoom: this.zoom };
         }
       });
+      /* 손가락이 스크롤 영역 밖에서 떨어져도(pointercancel · 요소 밖 pointerup) 추적이 남지 않게 */
       const drop = (e) => {
         this._pointers.delete(e.pointerId);
         if (this._pointers.size < 2) this._pinch = null;
       };
-      this.scroll.addEventListener('pointerup', drop);
-      this.scroll.addEventListener('pointercancel', drop);
+      global.addEventListener('pointerup', drop);
+      global.addEventListener('pointercancel', drop);
+      global.addEventListener('blur', () => {
+        this._pointers.clear();
+        this._pinch = null;
+        /* 앱이 백그라운드로 가면 pointerup 을 못 받을 수 있다 — 스크럽 상태가 굳지 않게 푼다 */
+        if (this._scrubTapCancel) { const c = this._scrubTapCancel; this._scrubTapCancel = null; c(); }
+        if (this._scrubReset) { const f = this._scrubReset; this._scrubReset = null; f({ type: 'blur' }); }
+      });
       this.scroll.addEventListener('pointermove', (e) => {
+        if (this._scrubDrag || this._drag) return;
         if (!this._pointers.has(e.pointerId)) return;
         this._pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
         if (this._pointers.size === 2 && this._pinch) {
@@ -309,6 +327,8 @@
 
     /* ------------------------------------------------------------ 드래그 */
     _onDown(e) {
+      /* 스크럽 중 들어온 두 번째 손가락은 무시 — 핀치 줌·블록 드래그로 번지지 않게 */
+      if (this._scrub) return;
       const trBtn = e.target.closest('.tr-btn');
       if (trBtn) {
         e.preventDefault();
@@ -751,38 +771,117 @@
     }
 
     /* ------------------------------------------------------------ 스크럽 */
+    /* 눈금자·플레이헤드 손잡이 손가락 드래그 스크럽.
+       · 플레이헤드(▼)는 pointermove 마다 손가락 위치에 즉시 1:1 로 따라온다
+       · 무거운 탐색(seek → <video>.currentTime · 프리뷰 재렌더)은 requestAnimationFrame 으로
+         프레임당 1회만 — iOS Safari 에서 이동마다 currentTime 을 바꿔 뚝뚝 끊기던 문제를 없앤다
+       · 스크럽 중에는 두 손가락 핀치 줌(setZoom)이 끼어들지 못한다
+       · 손가락 드래그는 자석(snapTime)에 끌리지 않고 연속 시간을 쓴다 — 캡컷처럼 부드럽게.
+         손을 뗄 때 아주 가까운(≤5px) 경계에만 얇게 붙이고, 마우스는 종전처럼 스냅한다 */
     _startScrub(e, opts) {
       const o = opts || {};
+      if (this._scrub) return;          /* 이미 스크럽 중 — 두 번째 손가락은 이 스크럽에 합류시키지 않는다 */
       const touch = e.pointerType === 'touch';
       /* drag: 눈금자·플레이헤드 손잡이에서 시작한 드래그 — 손가락도 플레이헤드가 따라온다.
          (그 밖의 빈 레인은 톡으로만 스크럽하고, 스와이프는 타임라인 가로 스크롤에 양보한다) */
       const drag = !touch || !!o.drag;
-      if (!drag) { /* 톡 스크(빈 레인)는 클립이 있어야 의미가 있다 */
-        if (!(this.opts.getProject().clips || []).length) return;
-      }
+      if (!drag && !(this.opts.getProject().clips || []).length) return;
       if (drag) e.preventDefault();
       const startX = e.clientX;
       const startY = e.clientY;
+      const pid = e.pointerId;
+      const softSnap = touch && drag;
       let moved = false;
-      const apply = (x) => this.opts.seek(this.snapTime(this.timeAt(x), null));
-      if (drag) apply(e.clientX);
+      let pending = 0;       /* 대기 중인 rAF id (0 = 없음) */
+      let pendingT = 0;
+      let lastT = null;
+
+      /* 스크럽 동안 핀치 줌 차단 — 플레이헤드를 끄는 동안 남아 있던 두 손가락 추적을 비운다 */
       this._scrub = true;
+      this._scrubDrag = drag;
+      this._scrubTapCancel = null;
+      if (drag) {
+        this._pointers.clear();
+        this._pinch = null;
+        this._hideSnapLine();
+      }
+
+      /* 손가락이 눈금자 높이를 살짝 벗어나도 드래그가 끊기지 않게 포인터 캡처 */
+      if (drag && pid != null) {
+        const cap = (e.currentTarget && e.currentTarget.setPointerCapture) ? e.currentTarget : e.target;
+        try { if (cap && cap.setPointerCapture) cap.setPointerCapture(pid); } catch (err) { /* 캡처 미지원 · 이미 해제된 포인터 */ }
+      }
+
+      const paint = (t) => { if (this.playhead) this.playhead.style.left = (t * this.pps).toFixed(1) + 'px'; };
+      const timeFor = (x) => {
+        const raw = this.timeAt(x);
+        return softSnap ? raw : this.snapTime(raw, null);
+      };
+      const flush = () => { pending = 0; this.opts.seek(pendingT); };
+      const apply = (x) => {
+        lastT = timeFor(x);
+        paint(lastT);            /* 플레이헤드는 손가락에 즉시 1:1 */
+        pendingT = lastT;
+        if (!pending) pending = requestAnimationFrame(flush);   /* 비디오 탐색은 프레임당 1회 */
+      };
+      if (drag) apply(e.clientX);
+
       const move = (ev) => {
+        if (pid != null && ev.pointerId != null && ev.pointerId !== pid) return;   /* 다른 손가락은 무시 */
         if (Math.abs(ev.clientX - startX) > 2 || Math.abs(ev.clientY - startY) > 2) moved = true;
-        /* 눈금자·플레이헤드를 잡은 손가락은 움직이는 대로 재생 위치를 따라간다 */
         if (drag) apply(ev.clientX);
       };
       const up = (ev) => {
         this._scrub = false;
-        this._hideSnapLine();
-        if (touch && !drag && !moved && ev && typeof ev.clientX === 'number') apply(ev.clientX);
+        this._scrubDrag = false;
+        this._scrubTapCancel = null;
+        if (this._scrubReset === up) this._scrubReset = null;
+        if (pending) { cancelAnimationFrame(pending); pending = 0; }
         document.removeEventListener('pointermove', move);
         document.removeEventListener('pointerup', up);
         document.removeEventListener('pointercancel', up);
+        const cancelled = !!(ev && ev.type === 'pointercancel');
+        const x = (!cancelled && ev && typeof ev.clientX === 'number') ? ev.clientX : null;
+
+        /* 빈 레인 톡 스크럽 (손가락, 움직이지 않음) — 예전처럼 그 자리로 이동 */
+        if (!drag) {
+          if (touch && !moved && x !== null) {
+            const t = this.snapTime(this.timeAt(x), null);
+            this._hideSnapLine();
+            this.opts.seek(t);
+            paint(t);
+            return;
+          }
+          this._hideSnapLine();
+          return;
+        }
+
+        /* 마지막 위치 확정 — 손가락 드래그는 아주 가까운 경계에만 얇게 자석으로 붙인다 */
+        let t = x !== null ? this.timeAt(x)
+          : (lastT !== null ? lastT : (this.opts.getTime ? this.opts.getTime() : 0));
+        if (this.snap) {
+          const snapped = this.snapTime(t, null);
+          if (!softSnap || Math.abs(snapped - t) * this.pps <= 5) t = snapped;
+        }
+        this._hideSnapLine();
+        this.opts.seek(t);
+        paint(t);
       };
       document.addEventListener('pointermove', move);
       document.addEventListener('pointerup', up);
       document.addEventListener('pointercancel', up);
+      this._scrubReset = up;
+
+      /* 빈 레인 톡 스크럽 대기 — 두 손가락 핀치가 시작되면 톡은 취소한다 (재생 위치를 건드리지 않게) */
+      if (!drag) {
+        this._scrubTapCancel = () => {
+          this._scrub = false;
+          this._scrubDrag = false;
+          document.removeEventListener('pointermove', move);
+          document.removeEventListener('pointerup', up);
+          document.removeEventListener('pointercancel', up);
+        };
+      }
     }
 
     /* ------------------------------------------------------------ 렌더 */
