@@ -9,7 +9,10 @@
    ============================================================ */
 'use strict';
 
-/* v16 (2026-12-01): 실사용 피드백 — "드래그는 되는데 느낌이 이상하다"(아이폰 실기 녹화).
+/* v17 (2026-12-01): PWA 아이콘을 시안 B(메탈릭 X + 시안 블루 플레이헤드)로 교체 — web/icons/*.png 5종과
+     icon.svg 를 새 원본에서 다시 뽑고, iOS 홈 화면·안드로이드 런처 캐시를 피하려고 index.html·manifest 아이콘
+     경로에 ?v=17 을 붙였다(프리캐시 목록도 같은 URL 로 맞춰 오프라인에서도 새 아이콘이 뜨게).
+   v16 (2026-12-01): 실사용 피드백 — "드래그는 되는데 느낌이 이상하다"(아이폰 실기 녹화).
      스크럽 중 두 번째 손가락 핀치가 줌·scrollLeft 를 튀게 하던 간섭 차단(_pointers·_pinch 초기화),
      플레이헤드 1:1 즉시 이동 + <video> 탐색(seek) requestAnimationFrame 프레임당 1회 스로틀,
      스크럽 중 setPointerCapture 로 드래그 유지, 손가락 드래그는 자석 스냅 없이 연속 시간(떼는 순간
@@ -26,7 +29,7 @@
    v10 (2026-12-01): 모바일 390px 가로 넘침 수정 · 정적 호스팅 /health 404 제거
    (js/engine-config.js 추가) — 설치된 사용자도 바로 받도록 캐시 이름을 올린다.
    v9 (2026-11-30): iOS 홈 화면 PWA 전체화면 — 상단바 safe-area·100dvh 셸. */
-const CACHE_NAME = 'xynx-studio-shell-v16';
+const CACHE_NAME = 'xynx-studio-shell-v17';
 const SHELL = [
   './',
   './index.html',
@@ -51,12 +54,12 @@ const SHELL = [
   './js/ui.js',
   './js/main.js',
   './js/pwa.js',
-  './icons/icon.svg',
-  './icons/icon-192.png',
-  './icons/icon-512.png',
-  './icons/icon-maskable-512.png',
-  './icons/apple-touch-icon.png',
-  './icons/favicon-32.png',
+  './icons/icon.svg?v=17',
+  './icons/icon-192.png?v=17',
+  './icons/icon-512.png?v=17',
+  './icons/icon-maskable-512.png?v=17',
+  './icons/apple-touch-icon.png?v=17',
+  './icons/favicon-32.png?v=17',
 ];
 
 /* 이 경로들은 API 이므로 절대 캐시하지 않는다 */
