@@ -46,18 +46,50 @@
     return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   }
 
-  function toast(message, kind, ms) {
+  /* 같은 키의 토스트는 새 노드를 쌓지 않고 한 자리에서 글자·타이머만 갱신한다.
+     (줌 % 처럼 연속 입력으로 계속 바뀌는 안내가 화면을 가득 채우지 않도록) */
+  const keyedToasts = new Map();   /* key → { el, hideTimer, removeTimer } */
+
+  function toast(message, kind, ms, opts) {
     const wrap = $('toastWrap');
-    if (!wrap) return;
+    if (!wrap) return null;
+    const key = opts && typeof opts === 'object' ? String(opts.key || '') : '';
+    const life = ms || 3200;
+    const paint = (el) => {
+      el.className = 'toast' + (kind ? ' ' + kind : '');
+      el.textContent = message;
+      el.style.opacity = '';
+      el.style.transition = '';
+    };
+    const schedule = (slot) => {
+      slot.hideTimer = setTimeout(() => {
+        slot.el.style.opacity = '0';
+        slot.el.style.transition = 'opacity .25s';
+        slot.removeTimer = setTimeout(() => {
+          slot.el.remove();
+          if (slot.key) keyedToasts.delete(slot.key);
+        }, 260);
+      }, life);
+    };
+
+    if (key) {
+      const live = keyedToasts.get(key);
+      if (live && live.el && live.el.isConnected) {
+        clearTimeout(live.hideTimer);
+        clearTimeout(live.removeTimer);
+        paint(live.el);
+        schedule(live);
+        return live.el;
+      }
+    }
+
     const el = document.createElement('div');
-    el.className = 'toast' + (kind ? ' ' + kind : '');
-    el.textContent = message;
+    paint(el);
     wrap.appendChild(el);
-    setTimeout(() => {
-      el.style.opacity = '0';
-      el.style.transition = 'opacity .25s';
-      setTimeout(() => el.remove(), 260);
-    }, ms || 3200);
+    const slot = { key, el, hideTimer: 0, removeTimer: 0 };
+    schedule(slot);
+    if (key) keyedToasts.set(key, slot);
+    return el;
   }
 
   function setProgress(p) {
@@ -71,14 +103,20 @@
     return map.clip;
   }
 
+  /* 클립·레이어는 슬롯별 <video> 를 쓴다 — 같은 원본이라도 클립마다 독립된 요소라
+     V1 과 V2 가 같은 영상을 다른 시점으로 동시에 재생해도 프레임이 겹치지 않는다. */
   function getSource(clip) {
-    const item = SE.library.get(clip && clip.mediaId);
+    if (!clip || !clip.mediaId) return null;
+    if (SE.media && SE.media.sourceFor) return SE.media.sourceFor(clip, 'clip');
+    const item = SE.library.get(clip.mediaId);
     if (!item) return null;
     return clip.kind === 'image' ? item.image : item.video;
   }
 
   function getPipSource(pip) {
-    const item = SE.library.get(pip && pip.mediaId);
+    if (!pip || !pip.mediaId) return null;
+    if (SE.media && SE.media.sourceFor) return SE.media.sourceFor(pip, 'pip');
+    const item = SE.library.get(pip.mediaId);
     if (!item) return null;
     return pip.kind === 'video' ? item.video : item.image;
   }
@@ -104,6 +142,26 @@
       if (S.trackItems(app.project, track).some(it => it.id === id)) return track;
     }
     return null;
+  }
+
+  /* 없어진 클립·레이어의 슬롯 <video> 를 정리한다 (메모리·디코더 회수) */
+  function pruneSurfaces(project) {
+    if (!SE.library || !SE.library.releaseSurfaces) return;
+    const alive = { clip: new Set(), pip: new Set() };
+    for (const c of (project && project.clips) || []) if (c && c.id) alive.clip.add('clip:' + c.id);
+    for (const track of S.tracksOf(project, 'video')) {
+      if (track.legacy === 'clips') continue;
+      for (const it of S.trackItems(project, track)) if (it && it.id) alive.clip.add('clip:' + it.id);
+    }
+    for (const p of (project && project.pips) || []) if (p && p.id) alive.pip.add('pip:' + p.id);
+    for (const item of SE.library.list()) {
+      if (!item.surfaces || !item.surfaces.size) continue;
+      const keep = new Set();
+      for (const key of item.surfaces.keys()) {
+        if (alive.clip.has(key) || alive.pip.has(key)) keep.add(key);
+      }
+      if (keep.size !== item.surfaces.size) SE.library.releaseSurfaces(item.id, keep);
+    }
   }
 
   function selectedAudioItem() {
@@ -237,7 +295,7 @@
       pvGuide.style.left = (cr.left - wr.left + cr.width / 2) + 'px';
     }
     const drop = $('dropHint');
-    if (drop) drop.hidden = (app.project.clips || []).length > 0;
+    if (drop) drop.hidden = S.hasContent(app.project);
   }
 
   function updateTransport() {
@@ -2523,7 +2581,7 @@
     $('btnDoLocal').addEventListener('click', () => runExport('local'));
     $('btnDoBrowser').addEventListener('click', () => runExport('browser'));
     $('btnSaveJson').addEventListener('click', () => {
-      if (!app.project.clips.length) { toast('먼저 미디어를 추가하세요.', 'err'); return; }
+      if (!S.hasContent(app.project)) { toast('먼저 미디어를 추가하세요.', 'err'); return; }
       X.saveProject(app.project);
       toast('project.json 을 저장했습니다.', 'ok');
     });
@@ -3072,6 +3130,7 @@
   function applyProject(project) {
     app.project = project;
     if (S.syncTracks) S.syncTracks(project);
+    pruneSurfaces(project);
     if (app.selection.kind === 'layer' && !findLayer(app.selection.id)) app.selection = { kind: null, id: null };
     if (app.selection.kind === 'aitem' && !selectedAudioItem()) app.selection = { kind: null, id: null };
     if (app.selection.kind === 'clip' && !project.clips.some(c => c.id === app.selection.id)) app.selection = { kind: null, id: null };

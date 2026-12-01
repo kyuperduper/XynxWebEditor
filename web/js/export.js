@@ -469,10 +469,16 @@
       if (track.legacy === 'clips') continue;
       for (const item of S.trackItems(project, track)) videoItems.push(item);
     }
+    /* 같은 원본을 쓰는 클립도 슬롯별 <video> 를 각각 탭한다 (한 요소를 공유하면 seek 가 겹친다) */
+    const keyOf = (clip) => (SE.clipKey ? SE.clipKey(clip) : (clip.id || clip.mediaId));
     for (const clip of videoItems) {
-      if (clip.kind !== 'video' || seen.has(clip.mediaId)) continue;
-      const item = SE.library.get(clip.mediaId);
-      if (item && item.video) { videos.push({ id: clip.mediaId, el: item.video }); seen.add(clip.mediaId); }
+      if (clip.kind !== 'video') continue;
+      const el = SE.media && SE.media.sourceFor
+        ? SE.media.sourceFor(clip, 'clip')
+        : (SE.library.get(clip.mediaId) || {}).video;
+      if (!el || seen.has(el)) continue;
+      videos.push({ id: keyOf(clip), el });
+      seen.add(el);
     }
     const audios = [];
     for (const track of (S.tracksOf ? S.tracksOf(project, 'audio') : [])) {
@@ -499,15 +505,12 @@
       rec.onstop = () => resolve(new Blob(chunks, { type: mime.split(';')[0] }));
     });
 
-    const getSource = (clip) => {
-      const item = SE.library.get(clip.mediaId);
-      return item ? (clip.kind === 'image' ? item.image : item.video) : null;
-    };
-    const getPipSource = (pip) => {
-      const item = SE.library.get(pip.mediaId);
-      if (!item) return null;
-      return pip.kind === 'video' ? item.video : item.image;
-    };
+    const getSource = (clip) => (SE.media && SE.media.sourceFor
+      ? SE.media.sourceFor(clip, 'clip')
+      : ((SE.library.get(clip && clip.mediaId) || {})[clip && clip.kind === 'image' ? 'image' : 'video'] || null));
+    const getPipSource = (pip) => (SE.media && SE.media.sourceFor
+      ? SE.media.sourceFor(pip, 'pip')
+      : ((SE.library.get(pip && pip.mediaId) || {})[pip && pip.kind === 'video' ? 'video' : 'image'] || null));
     let sfxHandle = null;
 
     const draw = () => {
@@ -517,7 +520,7 @@
       if (mix) {
         const master = project.audio.muted ? 0 : (project.audio.volume === undefined ? 1 : project.audio.volume);
         const gains = player.gains(player.map(t));
-        for (const clip of project.clips || []) mix.setClipGain(clip.mediaId, gains.get(clip.mediaId) || 0);
+        for (const clip of project.clips || []) mix.setClipGain(keyOf(clip), gains.get(keyOf(clip)) || 0);
         /* 자유 비디오 트랙의 소리 */
         for (const track of S.tracksOf ? S.tracksOf(project, 'video') : []) {
           if (track.legacy === 'clips') continue;
@@ -528,7 +531,7 @@
             const on = t >= start && t <= start + dur;
             const fade = on ? Math.min(1, Math.max(0, (t - start) / Math.max(0.01, item.fadeIn || 0.01)))
               * Math.min(1, Math.max(0, (start + dur - t) / Math.max(0.01, item.fadeOut || 0.01))) : 0;
-            mix.setClipGain(item.mediaId, on ? master * tg * (item.muted ? 0 : 1) * fade * (item.volume === undefined ? 1 : item.volume) : 0);
+            mix.setClipGain(keyOf(item), on ? master * tg * (item.muted ? 0 : 1) * fade * (item.volume === undefined ? 1 : item.volume) : 0);
           }
         }
         /* 자유 오디오 트랙 */

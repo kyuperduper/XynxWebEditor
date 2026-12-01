@@ -15,6 +15,9 @@
 
   function clamp(v, lo, hi) { return Math.min(hi, Math.max(lo, v)); }
 
+  /* 볼륨·요소 키: 클립마다 고유한 아이디(같은 원본을 여러 번 써도 구분) */
+  function clipKey(clip) { return (clip && (clip.id || clip.mediaId)) || ''; }
+
   /* 페이드 인/아웃 계수 (로컬 시간 기준) */
   function fadeFactor(clip, local) {
     if (!clip) return 1;
@@ -119,7 +122,8 @@
       ['seeked', 'loadeddata', 'canplay', 'pause'].forEach(ev => el.addEventListener(ev, redraw));
     }
 
-    /* 클립별 소리 크기: 마스터 × 클립 볼륨 × 페이드 (전환 중이면 크로스페이드) */
+    /* 클립별 소리 크기: 마스터 × 클립 볼륨 × 페이드 (전환 중이면 크로스페이드)
+       키는 클립 아이디 — 같은 원본(mediaId)을 쓰는 두 클립이 서로의 볼륨을 덮어쓰지 않는다. */
     gains(map) {
       const p = this._project();
       const master = p.audio.muted ? 0 : clamp(p.audio.volume, 0, 1);
@@ -131,11 +135,11 @@
       const baseA = map.clip.muted ? 0 : clamp(map.clip.volume, 0, 1);
       if (map.transition && map.transition.type !== 'none') {
         const pr = clamp(map.transition.progress, 0, 1);
-        out.set(map.clip.mediaId, master * baseA * (1 - pr) * fadeA);
+        out.set(clipKey(map.clip), master * baseA * (1 - pr) * fadeA);
         const nb = map.transition.nextClip;
-        out.set(nb.mediaId, master * trackGain * (nb.muted ? 0 : clamp(nb.volume, 0, 1)) * pr * fadeFactor(nb, map.transition.nextLocal));
+        out.set(clipKey(nb), master * trackGain * (nb.muted ? 0 : clamp(nb.volume, 0, 1)) * pr * fadeFactor(nb, map.transition.nextLocal));
       } else {
-        out.set(map.clip.mediaId, master * baseA * fadeA);
+        out.set(clipKey(map.clip), master * baseA * fadeA);
       }
       return out;
     }
@@ -164,14 +168,14 @@
       /* 활성 클립 */
       if (map.clip && map.clip.mediaId && map.clip.kind !== 'image') {
         const el = this.getSource(map.clip);
-        const g = gains.has(map.clip.mediaId) ? gains.get(map.clip.mediaId) : 0;
+        const g = gains.has(clipKey(map.clip)) ? gains.get(clipKey(map.clip)) : 0;
         if (map.clip.kind === 'freeze') this._applyFreeze(el, map.clip, g);
         else this._apply(el, map.clip, this._sourceAt(map.clip, map.srcTime), playing, g, scrubbing);
       }
       /* 들어오는 클립 (전환) */
       if (nextEl && map.transition) {
         const nc = map.transition.nextClip;
-        const g = gains.has(nc.mediaId) ? gains.get(nc.mediaId) : 0;
+        const g = gains.has(clipKey(nc)) ? gains.get(clipKey(nc)) : 0;
         if (nc.kind === 'freeze') this._applyFreeze(nextEl, nc, g);
         else this._apply(nextEl, nc, this._sourceAt(nc, map.transition.nextSrcTime), playing, g, scrubbing);
       }
@@ -347,5 +351,6 @@
   }
 
   SE.Player = Player;
+  SE.clipKey = clipKey;
   SE.playerFade = fadeFactor;
 })(window);

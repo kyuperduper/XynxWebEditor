@@ -146,6 +146,59 @@ def ffmpeg_version(ffmpeg: str) -> str:
         return "unknown"
 
 
+_FILTERS_CACHE: dict[str, set[str]] = {}
+
+
+def available_filters(ffmpeg: str) -> set[str]:
+    """`ffmpeg -filters` 로 이 빌드가 실제로 가진 필터 이름을 모은다 (경로별 캐시)."""
+    key = str(ffmpeg or "")
+    cached = _FILTERS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    names: set[str] = set()
+    try:
+        proc = subprocess.run([ffmpeg, "-hide_banner", "-nostdin", "-filters"],
+                              capture_output=True, text=True, timeout=30)
+        for line in (proc.stdout or "").splitlines():
+            parts = line.split()
+            # 예) " .. ass               V->V       Render ASS subtitles ..."
+            if len(parts) >= 3 and parts[1][:1] not in ("", "-") and not line.startswith("Filters:"):
+                cand = parts[1]
+                if re.fullmatch(r"[a-zA-Z0-9_]+", cand):
+                    names.add(cand)
+    except (OSError, subprocess.SubprocessError):
+        names = set()
+    _FILTERS_CACHE[key] = names
+    return names
+
+
+def subtitle_filter_support(ffmpeg: str) -> dict:
+    """자막 필터(libass) 지원 여부 — ass / subtitles 를 정확히 구분해 보고한다."""
+    names = available_filters(ffmpeg)
+    has_ass = "ass" in names
+    has_subs = "subtitles" in names
+    if has_ass:
+        current = "ass"
+    elif has_subs:
+        current = "subtitles"
+    else:
+        current = ""
+    warning = ""
+    if not current:
+        warning = ("이 ffmpeg 빌드에는 libass 자막 필터(ass/subtitles)가 없습니다 — "
+                   "자막이 있는 프로젝트는 렌더할 수 없습니다. libass 포함 ffmpeg 로 다시 설치하세요.")
+    elif not has_ass and has_subs:
+        warning = ("ass 필터가 없어 subtitles 필터로 자막을 렌더합니다 (같은 libass — 결과는 동일).")
+    return {
+        "assFilter": has_ass,
+        "subtitlesFilter": has_subs,
+        "subtitlesAss": has_ass,
+        "filter": current,
+        "ok": bool(current),
+        "warning": warning,
+    }
+
+
 _FPS_SYNC_CACHE: dict[str, tuple[str, str]] = {}
 
 
@@ -618,7 +671,21 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
             })
 
     if not clips:
-        raise RenderError("렌더할 클립이 없습니다. 편집기에 미디어를 추가하세요.")
+        # V1 이 비어 있어도 V2·V3 레이어나 자유 오디오가 있으면 검정 베이스로 렌더한다
+        has_track_media = False
+        for t in project.get("tracks") or []:
+            if not isinstance(t, dict) or str(t.get("type")) not in ("video", "audio"):
+                continue
+            if str(t.get("legacy") or "") in ("clips", "bgm", "sfx"):
+                continue
+            for it in t.get("items") or []:
+                if isinstance(it, dict) and str(it.get("mediaId") or ""):
+                    has_track_media = True
+                    break
+            if has_track_media:
+                break
+        if not has_track_media:
+            raise RenderError("렌더할 클립이 없습니다. 편집기에 미디어를 추가하세요.")
 
     for c in clips:
         c["duration"] = round(max(0.05, (c["end"] - c["start"]) / max(0.001, c["speed"])), 4)
@@ -675,44 +742,67 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
     if bgm["trim_end"] <= bgm["trim_start"]:
         bgm["trim_end"] = 0.0
 
+    flags = _track_flags(project)
+    v1_hidden = any(fl.get("legacy") == "clips" and fl.get("hidden") for fl in flags.values())
+    s1_hidden = any(fl.get("legacy") == "subtitles" and fl.get("hidden") for fl in flags.values())
+
     subs: list[dict] = []
-    for idx, s in enumerate(project.get("subtitles") or []):
-        if not isinstance(s, dict):
-            continue
-        text = str(s.get("text") or "").strip()
+    counter = {"n": 0}
+
+    def add_sub(raw) -> None:
+        if not isinstance(raw, dict):
+            return
+        text = str(raw.get("text") or "").strip()
         if not text:
-            continue
-        st = _num(s.get("start"), 0.0, 0.0)
-        en = _num(s.get("end"), st + 2.0, 0.0)
+            return
+        st = _num(raw.get("start"), 0.0, 0.0)
+        en = _num(raw.get("end"), st + 2.0, 0.0)
         if en - st < 0.05:
-            continue
-        pos = str(s.get("position") or "bottom").lower()
+            return
+        counter["n"] += 1
+        idx = counter["n"]
+        pos = str(raw.get("position") or "bottom").lower()
         if pos not in ("top", "middle", "bottom"):
             pos = "bottom"
         default_y = {"top": 0.16, "middle": 0.5, "bottom": 0.82}[pos]
-        bg = str(s.get("background") or "box").lower()
+        bg = str(raw.get("background") or "box").lower()
         if bg not in ("none", "box", "outline"):
             bg = "box"
         subs.append({
-            "id": str(s.get("id") or f"sub{idx + 1}"),
+            "id": str(raw.get("id") or f"sub{idx}"),
             "start": round(st, 3),
             "end": round(en, 3),
             "text": text,
-            "x": _num(s.get("x"), 0.5, 0.0, 1.0),
-            "y": _num(s.get("y"), default_y, 0.0, 1.0),
-            "fontSize": int(_num(s.get("fontSize"), 64, 16, 200)),
-            "color": _hex_color(s.get("color"), "#FFFFFF"),
-            "bold": bool(s.get("bold", True)),
+            "x": _num(raw.get("x"), 0.5, 0.0, 1.0),
+            "y": _num(raw.get("y"), default_y, 0.0, 1.0),
+            "fontSize": int(_num(raw.get("fontSize"), 64, 16, 200)),
+            "color": _hex_color(raw.get("color"), "#FFFFFF"),
+            "bold": bool(raw.get("bold", True)),
             "background": bg,
-            "bgColor": _hex_color(s.get("bgColor"), "#000000"),
-            "bgOpacity": _num(s.get("bgOpacity"), 0.55, 0.0, 1.0),
-            "anim": str(s.get("anim") or "none").lower() if str(s.get("anim") or "none").lower() in SUB_ANIMS else "none",
+            "bgColor": _hex_color(raw.get("bgColor"), "#000000"),
+            "bgOpacity": _num(raw.get("bgOpacity"), 0.55, 0.0, 1.0),
+            "anim": str(raw.get("anim") or "none").lower() if str(raw.get("anim") or "none").lower() in SUB_ANIMS else "none",
         })
+
+    # S1(project.subtitles) — 숨김 트랙이면 렌더에서 제외한다
+    if not s1_hidden:
+        for s in project.get("subtitles") or []:
+            add_sub(s)
+    # S2·S3… 자유 자막 트랙 — 숨김이 아닌 트랙의 자막을 모두 모은다
+    for t in project.get("tracks") or []:
+        if not isinstance(t, dict) or str(t.get("type")) != "subtitle":
+            continue
+        if str(t.get("legacy") or "") == "subtitles":
+            continue
+        fl = flags.get(str(t.get("id") or ""), {})
+        if fl.get("hidden"):
+            continue
+        for s in t.get("items") or []:
+            add_sub(s)
 
     total = timeline_duration({"clips": clips})
 
     # ---------- v3 자유 멀티트랙 (V2·V3… 비디오 레이어 · A2·A3… 오디오) ----------
-    flags = _track_flags(project)
     layers_raw: list[dict] = []
     audio_raw: list[dict] = []
     for t in project.get("tracks") or []:
@@ -788,10 +878,26 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
             "volume": _num(b.get("volume"), 0.8, 0.0, 1.0),
         })
 
+    # 표시되는 모든 트랙의 마지막 시각까지가 결과 길이다 —
+    # V1 보다 뒤에 놓인 A2·V2·자막이 잘리지 않도록 총 길이를 넓힌다.
+    bgm_len = max(0.0, bgm["trim_end"] - bgm["trim_start"])
+    if bgm_len <= 0 and bgm["duration"] > 0:
+        bgm_len = max(0.0, bgm["duration"] - bgm["trim_start"])
+    if not bgm["muted"] and not bgm["loop"] and bgm_len > 0:
+        total = max(total, bgm["track_start"] + bgm_len)
+    for p in pips:
+        total = max(total, p["start"] + p["duration"])
+    for b in sfx:
+        total = max(total, b["start"] + b["duration"])
+    for sub in subs:
+        total = max(total, sub["end"])
+    total = round(max(0.0, total), 4)
+
     return {
         "aspect": aspect,
         "output": {"width": ow, "height": oh, "fps": fps, "crf": crf, "preset": preset},
         "clips": clips,
+        "v1_hidden": v1_hidden,
         "track_count": len(project.get("tracks") or []),
         "layers": layers_raw,
         "audio_items": audio_raw,
@@ -1611,12 +1717,16 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
                   font_dir: str | None, bgm_path: str | None = None,
                   workdir: str | None = None, keep_source_audio: bool = True,
                   pip_paths: dict | None = None, sfx_dir: str | None = None,
-                  track_paths: dict | None = None) -> list[str]:
+                  track_paths: dict | None = None, sub_filter: str | None = None) -> list[str]:
     ow = project["output"]["width"]
     oh = project["output"]["height"]
     fps = project["output"]["fps"]
     clips = project["clips"]
     total = _num(project.get("total"), 0.0) or timeline_duration(project)
+    total = max(0.05, total)
+    v1_len = timeline_duration(project) if clips else 0.0
+    v1_hidden = bool(project.get("v1_hidden"))
+    sub_filter_name = (sub_filter or "ass").strip() or "ass"
     pip_paths = pip_paths or {}
     track_paths = track_paths or {}
     master = _num((project.get("audio") or {}).get("volume"), 1.0, 0.0, 2.0)
@@ -1668,11 +1778,12 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
         next_input += 1
 
         pfx = f"c{i}_"
-        mask_label = add_mask(c)
-        st, vlabel = _clip_video_stage(c, ow, oh, fps, pfx, add_black, f"{vi}:v",
-                                       mask_label=mask_label, add_solid=add_solid)
-        parts.extend(st)
-        video_labels.append(vlabel)
+        if not v1_hidden:
+            mask_label = add_mask(c)
+            st, vlabel = _clip_video_stage(c, ow, oh, fps, pfx, add_black, f"{vi}:v",
+                                           mask_label=mask_label, add_solid=add_solid)
+            parts.extend(st)
+            video_labels.append(vlabel)
 
         if c["has_audio"] and keep_source_audio:
             ast, alabel = _clip_audio_stage(c, pfx, f"{vi}:a")
@@ -1692,7 +1803,20 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
     groups = _transition_groups(clips)
     group_v: list[str] = []
     group_a: list[str] = []
-    for gi, group in enumerate(groups):
+    if clips and v1_hidden:
+        # V1 영상은 그리지 않는다 — 클립 소리만 순서대로(전환 구간은 크로스페이드)
+        cur_a = audio_labels[0]
+        for i in range(1, len(clips)):
+            td = clips[i - 1]["transition"]["duration"]
+            nxt = audio_labels[i]
+            label = f"ah{i}"
+            if td > 0:
+                parts.append(f"[{cur_a}][{nxt}]acrossfade=d={td:.3f}:c1=tri:c2=tri[{label}]")
+            else:
+                parts.append(f"[{cur_a}][{nxt}]concat=n=2:v=0:a=1[{label}]")
+            cur_a = label
+        asrc_only = cur_a
+    for gi, group in enumerate(groups if (clips and not v1_hidden) else []):
         cur_v, cur_a = video_labels[group[0]], audio_labels[group[0]] or ""
         acc = clips[group[0]]["duration"]
         for k in range(1, len(group)):
@@ -1709,12 +1833,39 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
         group_v.append(cur_v)
         group_a.append(cur_a)
 
-    if len(groups) > 1:
+    if not clips:
+        # V1 이 없는 프로젝트(V2 레이어·자막만) — 검정 베이스 + 무음
+        base_v = add_black()
+        parts.append(f"[{base_v}:v]trim=duration={total:.4f},setpts=PTS-STARTPTS,"
+                     f"fps={fps:g},format=yuv420p[vbase]")
+        inputs += ["-f", "lavfi", "-t", f"{total + 0.3:.3f}", "-i",
+                   "anullsrc=channel_layout=stereo:sample_rate=48000"]
+        base_a = next_input
+        next_input += 1
+        parts.append(f"[{base_a}:a]atrim=duration={total:.4f},asetpts=PTS-STARTPTS,"
+                     f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                     f"volume=0[aempty]")
+        vsrc, asrc = "vbase", "aempty"
+    elif v1_hidden:
+        asrc = asrc_only
+    elif len(groups) > 1:
         pairs = "".join(f"[{v}][{a}]" for v, a in zip(group_v, group_a))
         parts.append(f"{pairs}concat=n={len(groups)}:v=1:a=1[vcat][acat]")
         vsrc, asrc = "vcat", "acat"
     else:
         vsrc, asrc = group_v[0], group_a[0]
+
+    if clips and v1_hidden:
+        # V1 트랙 숨김 — 영상은 검정 베이스로(아래가 비친다), 클립 소리는 그대로 (V1 음소거 설정 따름)
+        base_v = add_black()
+        parts.append(f"[{base_v}:v]trim=duration={total:.4f},setpts=PTS-STARTPTS,"
+                     f"fps={fps:g},format=yuv420p[vhidden]")
+        vsrc = "vhidden"
+    elif clips and total > v1_len + 0.02:
+        # V1 보다 뒤까지 이어지는 레이어·오디오가 있으면 영상 베이스를 총 길이까지 늘린다
+        parts.append(f"[{vsrc}]tpad=stop_mode=add:stop_duration={total - v1_len:.4f}"
+                     f":color=black[vpad]")
+        vsrc = "vpad"
 
     # V2·V3… 자유 비디오 트랙 (아래에서 위로)
     cur_v = vsrc
@@ -1786,15 +1937,16 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
 
     vf = f"[{cur_v}]"
     if ass_name:
-        sub_filter = f"ass={ass_name}"
+        chain = f"{sub_filter_name}={ass_name}"
         if font_dir:
-            sub_filter += f":fontsdir={font_dir}"
-        vf += f"{sub_filter},"
+            chain += f":fontsdir={font_dir}"
+        vf += f"{chain},"
     vf += "format=yuv420p[vout]"
     parts.append(vf)
 
     # ---------- 오디오 믹스 ----------
-    parts.append(f"[{asrc}]volume=1.0[amain]")
+    # V1 소리가 짧아도 총 길이까지 무음으로 채운다 — amix 가 [amain] 길이에서 잘리지 않게
+    parts.append(f"[{asrc}]apad,atrim=duration={total:.4f},volume=1.0[amain]")
 
     mix_inputs = ["amain"]
     mix_parts = []
@@ -1877,7 +2029,7 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
         parts.append("[amain]alimiter=limit=0.98,aresample=48000[aout]")
     else:
         pairs = "".join(f"[{m}]" for m in mix_inputs)
-        parts.append(f"{pairs}amix=inputs={len(mix_inputs)}:duration=first:dropout_transition=0:normalize=0[amixed]")
+        parts.append(f"{pairs}amix=inputs={len(mix_inputs)}:duration=longest:dropout_transition=0:normalize=0[amixed]")
         parts.append("[amixed]alimiter=limit=0.98,aresample=48000[aout]")
 
     fps_sync = _fps_sync_args(ffmpeg)
@@ -1964,7 +2116,7 @@ def render(media_paths: list[str], project: dict, out_path: str | None = None,
     """
     ffmpeg = ffmpeg or find_ffmpeg()
     paths = [os.path.abspath(p) for p in (media_paths or []) if p]
-    if not paths:
+    if not paths and not (track_paths or {}):
         raise RenderError("미디어 파일이 없습니다.")
     if bgm:
         bgm = os.path.abspath(bgm)
@@ -1981,10 +2133,22 @@ def render(media_paths: list[str], project: dict, out_path: str | None = None,
     total = _num(norm.get("total"), 0.0) or timeline_duration(norm)
 
     if out_path is None:
-        base = os.path.splitext(os.path.basename(paths[0]))[0] or "shorts"
-        out_path = os.path.join(os.path.dirname(paths[0]), f"{base}_shorts.mp4")
+        base = (os.path.splitext(os.path.basename(paths[0]))[0] if paths else "") or "shorts"
+        folder = os.path.dirname(paths[0]) if paths else os.getcwd()
+        out_path = os.path.join(folder, f"{base}_shorts.mp4")
     out_path = os.path.abspath(out_path)
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+
+    # 자막을 그릴 수 있는 ffmpeg 인지 먼저 확인한다 (없으면 조용히 성공한 척하지 않는다)
+    sub_support = subtitle_filter_support(ffmpeg)
+    if norm["subtitles"] and not sub_support["ok"]:
+        raise RenderError(
+            f"이 ffmpeg 으로는 자막 {len(norm['subtitles'])}개를 그릴 수 없습니다 — "
+            "빌드에 libass 자막 필터(ass/subtitles)가 없습니다. libass 포함 ffmpeg 로 다시 설치하거나 "
+            "자막을 끄고 렌더하세요.")
+    for warn in ([sub_support.get("warning")] if norm["subtitles"] else []):
+        if warn:
+            norm.setdefault("warnings", []).append(warn)
 
     workdir = tempfile.mkdtemp(prefix="xynx_render_")
     ass_name = None
@@ -2001,7 +2165,8 @@ def render(media_paths: list[str], project: dict, out_path: str | None = None,
         cmd = build_command(ffmpeg, norm, out_path, ass_name, fontsdir_arg,
                             bgm_path=bgm if (bgm and os.path.isfile(bgm)) else None,
                             workdir=workdir, pip_paths=pip_paths or {}, sfx_dir=workdir,
-                            track_paths=track_paths or {})
+                            track_paths=track_paths or {},
+                            sub_filter=sub_support["filter"] or "ass")
         started = time.time()
         proc = subprocess.Popen(cmd, cwd=workdir, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, bufsize=1)
@@ -2031,6 +2196,7 @@ def render(media_paths: list[str], project: dict, out_path: str | None = None,
             "transitions": sum(1 for c in norm["clips"] if c["transition"]["duration"] > 0),
             "bgm": bool(bgm and os.path.isfile(bgm)),
             "subtitles": len(norm["subtitles"]),
+            "subtitleFilter": sub_support["filter"],
             "pips": len(norm.get("pips") or []),
             "sfx": len(norm.get("sfx") or []),
             "tracks": int(norm.get("track_count") or 0),
@@ -2165,10 +2331,16 @@ def main(argv=None) -> int:
 
     if args.check:
         family, fdir = detect_font(args.font_family, args.font_dir)
+        sub_support = subtitle_filter_support(ffmpeg)
         info = {"ok": True, "ffmpeg": ffmpeg, "version": ffmpeg_version(ffmpeg),
                 "ffprobe": find_ffprobe(ffmpeg), "font_family": family,
                 "font_file": find_font_file(args.font_file), "font_dir": fdir,
+                "warnings": [sub_support["warning"]] if sub_support["warning"] else [],
                 "features": {"multiClip": True, "transitions": list(TRANSITION_TYPES),
+                             "subtitlesAss": sub_support["assFilter"],
+                             "assFilter": sub_support["assFilter"],
+                             "subtitlesFilter": sub_support["subtitlesFilter"],
+                             "subtitleFilter": sub_support["filter"],
                              "filters": ["eq"], "freeSubtitlePos": True, "bgm": True,
                              "visualEffects": list(VISUAL_EFFECTS), "chromaKey": True,
                              "pip": True, "sfx": list(SFX_KINDS), "keyframes": True,
@@ -2183,7 +2355,10 @@ def main(argv=None) -> int:
     if not paths and args.video:
         paths = [args.video]
 
-    if not paths or (not args.project and not args.extract_audio):
+    if args.extract_audio and not paths:
+        ap.print_help()
+        return 2
+    if not args.project:
         ap.print_help()
         return 2
 

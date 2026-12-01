@@ -333,6 +333,14 @@ curl -s -X POST https://<기기>.<tailnet>.ts.net/mcp \
 - 알림(id 없는 메시지)은 `202 Accepted`, 파싱 오류는 `400` + JSON-RPC `-32700`.
 - `GET /mcp`(SSE 스트림)는 쓰지 않습니다 → `405`. `OPTIONS` 는 CORS 프리플라이트.
 
+**원격 노출 시 인증 (기본값은 로컬만)**
+- 기본 바인드는 `127.0.0.1` 이고 `/mcp` 는 루프백 요청만 받습니다.
+- 원격에서 쓰려면 `XYNX_MCP_TOKEN=<토큰>` 을 설정하고 `Authorization: Bearer <토큰>` 을 보냅니다(없거나 틀리면 `401`).
+- `Host`·`Origin` 검사가 있어 DNS 리바인딩을 막습니다. 리버스 프록시(Tailscale 등)로 다른 이름을 쓴다면
+  `XYNX_ALLOWED_HOSTS=<기기>.<tailnet>.ts.net` · `XYNX_ALLOWED_ORIGINS=https://...` 로 허용하세요(쉼표 구분).
+- MCP 프로젝트 도구는 허용 폴더(기본: 작업 폴더 · 저장소 · 홈 · 임시 폴더) 아래 `.json` 만 다룹니다.
+  `XYNX_PROJECT_ROOT=/path` 로 바꿀 수 있고, `..`·심볼릭 링크 탈출과 `.ssh`·`.aws`·`.config` 는 거부합니다.
+
 ### 예시 대화
 > **사용자**: `tests/media/clip_portrait.mp4` 앞 2초랑 `photo_portrait.png` 2초로 9:16 쇼츠 만들어서
 > 디졸브 전환, 아래쪽 자막 "오늘의 한 컷", BGM 은 `bgm_loop.m4a` 30%로 넣고 `out/shorts.mp4` 로 렌더해줘.

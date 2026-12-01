@@ -286,7 +286,10 @@ def main() -> int:
     mobile_errors: list[str] = []
     try:
         with sync_playwright() as pw:
-            browser = pw.chromium.launch(args=["--autoplay-policy=no-user-gesture-required"])
+            # XYNX_CHROME 로 설치된 Chromium 경로를 지정할 수 있다 (CI·컨테이너)
+            browser = pw.chromium.launch(executable_path=os.environ.get("XYNX_CHROME") or None,
+                                         args=["--autoplay-policy=no-user-gesture-required",
+                                               "--disable-dev-shm-usage"])
             ctx = browser.new_context(viewport={"width": 1440, "height": 900},
                                       accept_downloads=True)
             page = ctx.new_page()

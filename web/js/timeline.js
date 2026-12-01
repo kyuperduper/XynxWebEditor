@@ -140,7 +140,7 @@
       this.snap = !this.snap;
       this._paintSnapBtn();
       if (!silent && this.opts.toast) {
-        this.opts.toast(this.snap ? '자석 스냅 켜짐 (S) — 플레이헤드·경계에 붙습니다.' : '자석 스냅 꺼짐 (S).', '', 1600);
+        this.opts.toast(this.snap ? '자석 스냅 켜짐 (S) — 플레이헤드·경계에 붙습니다.' : '자석 스냅 꺼짐 (S).', '', 1600, { key: 'snap' });
       }
       return this.snap;
     }
@@ -212,7 +212,7 @@
       const t = this.opts.getTime ? this.opts.getTime() : 0;
       this.setZoom(this.zoom * factor, true, t);
       if (announce && this.opts.toast) {
-        this.opts.toast(`타임라인 줌 ${Math.round(this.zoom * 100)}%`, '', 1000);
+        this.opts.toast(`타임라인 줌 ${Math.round(this.zoom * 100)}%`, '', 1000, { key: 'zoom' });
       }
     }
 
@@ -224,7 +224,7 @@
       this.setZoom(fit, true);
       if (this.scroll) this.scroll.scrollLeft = 0;
       if (announce && this.opts.toast) {
-        this.opts.toast(`전체 타임라인 맞춤 (${Math.round(this.zoom * 100)}%)`, '', 1200);
+        this.opts.toast(`전체 타임라인 맞춤 (${Math.round(this.zoom * 100)}%)`, '', 1200, { key: 'zoom' });
       }
       return this.zoom;
     }

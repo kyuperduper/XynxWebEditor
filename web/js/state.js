@@ -759,8 +759,14 @@
   }
 
   /* ---------------------------------------------------------------- 자막 */
-  function normalizeSubtitle(raw, project) {
-    const total = Math.max(0.1, duration(project) || num(raw && raw.end, 2));
+  /* clampTo:false — 복원 중(V1 보다 긴 트랙이 아직 붙기 전)에는 자막 시간을 프로젝트
+     길이로 자르지 않는다. 트랙을 모두 합친 뒤 prepareSubtitles 가 전체 길이로 정리한다. */
+  function normalizeSubtitle(raw, project, opts) {
+    const clampTo = !(opts && opts.clampTo === false);
+    const fallback = num(raw && raw.end, 2);
+    const total = clampTo
+      ? Math.max(0.1, duration(project) || fallback)
+      : Math.max(0.1, fallback + 3600);
     let start = clamp(num(raw && raw.start, 0), 0, total);
     let end = clamp(num(raw && raw.end, start + 2), 0, total);
     if (end - start < 0.1) end = Math.min(total, start + 0.5);
@@ -784,6 +790,26 @@
       bgOpacity: clamp(num(raw && raw.bgOpacity, 0.55), 0, 1),
       anim: SUB_ANIM_IDS.includes(raw && raw.anim) ? raw.anim : 'none',
     };
+  }
+
+  /* 모든 트랙을 합친 뒤 자막 시간을 전체 타임라인 길이 안으로 맞춘다 */
+  function fitSubtitles(project) {
+    const total = Math.max(0.1, duration(project) || 0.1);
+    const fit = (list) => {
+      for (const s of list || []) {
+        if (!s) continue;
+        s.start = round(clamp(num(s.start, 0), 0, Math.max(0, total - 0.05)), 2);
+        s.end = round(clamp(Math.max(num(s.end, s.start + 0.5), s.start + 0.1),
+                          s.start + 0.05, Math.max(total, s.start + 0.1)), 2);
+      }
+      return list;
+    };
+    fit(project.subtitles);
+    for (const track of tracksOf(project, 'subtitle')) {
+      if (track.legacy === 'subtitles') continue;
+      fit(trackItems(project, track));
+    }
+    return project.subtitles;
   }
 
   function prepareSubtitles(project) {
@@ -976,7 +1002,7 @@
 
     base.subtitles = (Array.isArray(raw.subtitles) ? raw.subtitles : [])
       .filter(s => s && typeof s === 'object')
-      .map(s => normalizeSubtitle(s, base));
+      .map(s => normalizeSubtitle(s, base, { clampTo: false }));
     base.pips = (Array.isArray(raw.pips) ? raw.pips : [])
       .filter(p => p && typeof p === 'object' && p.mediaId)
       .map(p => normalizePip(p));
@@ -989,6 +1015,9 @@
     /* 레거시 배열을 새로 만들었어도 코어 트랙 items 가 같은 배열을 가리키게 한다 */
     syncTracks(base);
 
+    /* 모든 트랙을 합친 뒤에 자막 시간을 전체 타임라인 기준으로 정리한다 —
+       V1 보다 긴 V2·A2 가 있는 프로젝트에서 V1 이후 자막이 잘리지 않도록 */
+    fitSubtitles(base);
     prepareSubtitles(base);
     preparePips(base);
     prepareSfx(base);
@@ -1089,22 +1118,40 @@
     const flagsOf = (rt) => ({ muted: !!rt.muted, solo: !!rt.solo, hidden: !!rt.hidden, locked: !!rt.locked });
     let videoFilled = !!(base.clips && base.clips.length);
     let subFilled = !!(base.subtitles && base.subtitles.length);
-    let audioFilled = !!base.bgm.mediaId;
+    let audioFilled = !!(base.bgm && base.bgm.mediaId);
+    /* v3 JSON 은 코어 트랙(V1·S1·A1)을 legacy 로 표시한다. legacy 코어가 이미 있는데
+       빈 V1 을 이유로 V2 레이어를 V1 으로 승격하면 위치·크기·타임라인 좌표가 사라진다. */
+    const hasCore = (marker) => list.some(t => t && t.legacy === marker);
+    const explicitLayer = (rt) => num(rt.order, 0) >= 2;
 
     for (const rt of list) {
       const type = TRACK_TYPES.includes(rt.type) ? rt.type : '';
       if (!type) continue;
       const legacy = ['clips', 'subtitles', 'bgm', 'sfx'].includes(rt.legacy) ? rt.legacy : '';
+      const items = Array.isArray(rt.items) ? rt.items.filter(x => x && typeof x === 'object') : [];
       if (legacy) {
         const core = coreOf(legacy);
         if (core) Object.assign(core, flagsOf(rt));
+        /* 코어 트랙 items 만 있고 레거시 배열이 없는 JSON(예: clips 없이 tracks 만)도 살린다 */
+        if (items.length) {
+          if (legacy === 'clips' && !base.clips.length) {
+            base.clips = items.map(it => normalizeClip(it));
+            videoFilled = true;
+          } else if (legacy === 'subtitles' && !base.subtitles.length) {
+            base.subtitles = items.map(s => normalizeSubtitle(s, base, { clampTo: false }));
+            subFilled = true;
+          } else if (legacy === 'sfx' && !base.sfx.length) {
+            base.sfx = items.map(s => normalizeSfx(s));
+          }
+        }
         continue;
       }
-      const items = Array.isArray(rt.items) ? rt.items.filter(x => x && typeof x === 'object') : [];
       const order = Math.max(2, Math.round(num(rt.order, 2)));
 
       if (type === 'video') {
-        if (!videoFilled && items.length) {
+        /* legacy 없는 아주 오래된 JSON 호환: V1 표시가 없고 order 도 없는 첫 비디오 트랙만
+           V1 으로 읽는다. order >= 2 로 표시된 레이어 트랙은 V1 이 비어 있어도 승격하지 않는다. */
+        if (!videoFilled && items.length && !hasCore('clips') && !explicitLayer(rt)) {
           base.clips = items.map(it => normalizeClip(it));
           videoFilled = true;
           const v1 = coreOf('clips'); if (v1) Object.assign(v1, flagsOf(rt));
@@ -1117,7 +1164,7 @@
       }
 
       if (type === 'audio') {
-        if (!audioFilled && items.length) {
+        if (!audioFilled && items.length && !hasCore('bgm') && !explicitLayer(rt)) {
           const first = items[0];
           base.bgm = normalizeBgm({
             volume: num(first.volume, DEFAULT_BGM.volume), loop: first.loop !== false,
@@ -1142,14 +1189,14 @@
       }
 
       /* subtitle */
-      if (!subFilled && items.length) {
-        base.subtitles = items.map(s => normalizeSubtitle(s, base));
+      if (!subFilled && items.length && !hasCore('subtitles') && !explicitLayer(rt)) {
+        base.subtitles = items.map(s => normalizeSubtitle(s, base, { clampTo: false }));
         subFilled = true;
         const s1 = coreOf('subtitles'); if (s1) Object.assign(s1, flagsOf(rt));
         continue;
       }
       const track = createTrack('subtitle', order, { ...flagsOf(rt), name: String(rt.name || ''), id: rt.id || '' });
-      track.items = items.map(s => normalizeSubtitle(s, base));
+      track.items = items.map(s => normalizeSubtitle(s, base, { clampTo: false }));
       extras.push(track);
     }
     base.tracks.push(...extras);
@@ -1195,6 +1242,23 @@
     return { name: c.name, width: c.width, height: c.height, duration: c.sourceDuration, fps: 30 };
   }
 
+  /* 프로젝트에 실제 내용이 있는지 — V1 클립이 비어도 V2 레이어·자막·오디오가 있으면 살아 있는 프로젝트다.
+     자동 저장본을 지울지 판단할 때 clips 길이만 보면 V2 만 있는 v3 프로젝트가 사라진다. */
+  function hasContent(project) {
+    if (!project) return false;
+    if ((project.clips || []).length) return true;
+    if ((project.subtitles || []).length) return true;
+    if ((project.pips || []).length) return true;
+    if ((project.sfx || []).length) return true;
+    const bgm = project.bgm || {};
+    if (bgm.mediaId || bgm.name) return true;
+    for (const track of project.tracks || []) {
+      if (!track || track.legacy) continue;
+      if (Array.isArray(track.items) && track.items.length) return true;
+    }
+    return false;
+  }
+
   /* 저장/히스토리용 깊은 복사 */
   function clone(project) {
     return JSON.parse(JSON.stringify(toJSON(project)));
@@ -1228,7 +1292,7 @@
     normalizeClip, clipDuration, normalizeTransition, transitionDuration, transitionLabel,
     normalizeVisual, normalizeChroma, normalizeKeyframes, normalizeSpeedCurve, keyframeAt,
     timeline, duration, mapOutputTime, clipStart,
-    normalizeSubtitle, prepareSubtitles, activeSubtitles,
+    normalizeSubtitle, fitSubtitles, prepareSubtitles, activeSubtitles, hasContent,
     normalizePip, preparePips, activePips, pipEnd,
     normalizeSfx, prepareSfx, activeSfx,
     normalizeBgm, bgmLength, normalizeAudio,

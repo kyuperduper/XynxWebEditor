@@ -242,9 +242,26 @@
     try { return SE.state.toJSON(project); } catch (e) { return null; }
   }
 
+  /* 저장본에 내용이 있는지 — V1(clips)이 비어 있어도 V2 레이어·자막·오디오·BGM 이 있으면
+     빈 프로젝트가 아니다. clips 길이만 보면 V2 만 있는 v3 프로젝트가 자동 저장에서 지워진다. */
+  function jsonHasContent(json) {
+    if (!json || typeof json !== 'object') return false;
+    if ((json.clips || []).length) return true;
+    if ((json.subtitles || []).length) return true;
+    if ((json.pips || []).length) return true;
+    if ((json.sfx || []).length) return true;
+    const bgm = json.bgm || {};
+    if (bgm.mediaId || bgm.name) return true;
+    for (const track of json.tracks || []) {
+      if (!track || typeof track !== 'object' || track.legacy) continue;
+      if (Array.isArray(track.items) && track.items.length) return true;
+    }
+    return false;
+  }
+
   function saveProjectNow(project) {
     const json = serializeProject(project);
-    if (!json || !(json.clips || []).length) { clearProject(); return Promise.resolve(false); }
+    if (!jsonHasContent(json)) { clearProject(); return Promise.resolve(false); }
     lsSet(PROJECT_MIRROR_KEY, JSON.stringify(json));
     lastSaveAt = Date.now();
     return idbPut(STORE_STATE, PROJECT_ID, { project: json, savedAt: Date.now() })
@@ -273,7 +290,7 @@
     pendingGetter = null;
     if (!project) return false;
     const json = serializeProject(project);
-    if (!json || !(json.clips || []).length) { clearProject(); return false; }
+    if (!jsonHasContent(json)) { clearProject(); return false; }
     lsSet(PROJECT_MIRROR_KEY, JSON.stringify(json));
     saveProjectNow(project);
     lastSaveAt = Date.now();
@@ -295,7 +312,8 @@
     }
     if (!raw) return null;
     const project = SE.state.fromJSON(raw);
-    if (!project.clips.length) return null;
+    /* V1 이 비어 있어도 V2 레이어·자막·오디오가 있는 v3 프로젝트는 복원한다 */
+    if (!SE.state.hasContent(project)) return null;
     return { project, source, savedAt: (raw && raw.exportedAt) || '' };
   }
 

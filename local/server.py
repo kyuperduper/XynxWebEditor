@@ -29,6 +29,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
+import ipaddress
 import json
 import os
 import re
@@ -62,10 +64,11 @@ from render import (  # noqa: E402
     find_font_file,
     probe_media as R_probe,
     render,
+    subtitle_filter_support,
 )
 
 SERVICE = "xynx-editor-renderer"
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 HOST_DEFAULT = "127.0.0.1"
 PORT_DEFAULT = 4789
 
@@ -89,6 +92,83 @@ MAX_MCP_BYTES = 8 * 1024 * 1024
 MAX_AI_BYTES = 512 * 1024 * 1024            # /auto-captions · /remove-bg 업로드 상한
 JOB_TTL_SECONDS = 60 * 60
 CHUNK_MAX_BYTES = 64 * 1024 * 1024          # 청크 한 개 상한
+
+# ---------------------------------------------------------------------------
+# MCP 접근 보호 (네트워크에 노출해도 인증 없이 편집 권한이 열리지 않게)
+#   · XYNX_MCP_TOKEN 이 있으면 Authorization: Bearer <토큰> 을 요구한다
+#   · 토큰이 없으면 루프백(127.0.0.1·::1) 요청만 허용한다
+#   · Host / Origin 이 허용 목록 밖이면 거부한다 (DNS 리바인딩·교차 사이트 호출 차단)
+#   · 허용 호스트·오리진은 XYNX_ALLOWED_HOSTS · XYNX_ALLOWED_ORIGINS (쉼표 구분)로 넓힌다
+# ---------------------------------------------------------------------------
+
+def _env_list(name: str) -> list[str]:
+    raw = os.environ.get(name) or ""
+    return [item.strip().lower() for item in raw.split(",") if item.strip()]
+
+
+def mcp_token() -> str:
+    return (os.environ.get("XYNX_MCP_TOKEN") or "").strip()
+
+
+def client_is_loopback(addr: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(str(addr or "").split("%")[0])
+    except ValueError:
+        return False
+    if ip.is_loopback:
+        return True
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return bool(mapped and mapped.is_loopback)
+
+
+def host_is_allowed(host_header: str) -> bool:
+    """Host 헤더가 루프백·로컬 이름 또는 명시 허용 목록인지."""
+    host = str(host_header or "").strip().lower()
+    if not host:
+        return False
+    if host.startswith("["):
+        name = host[: host.find("]") + 1].strip("[]")
+    else:
+        name = host.split(":")[0]
+    if name in ("localhost", "127.0.0.1", "::1", "0.0.0.0"):
+        return True
+    if name in ("host.docker.internal", "gateway.docker.internal"):
+        return True
+    return name in _env_list("XYNX_ALLOWED_HOSTS")
+
+
+def origin_is_allowed(origin: str) -> bool:
+    """Origin 헤더 — 없으면(비브라우저 클라이언트) 통과, 있으면 목록/루프백/동일 호스트만."""
+    raw = str(origin or "").strip().lower()
+    if not raw or raw == "null":
+        return not raw
+    parsed = urlparse(raw)
+    name = (parsed.hostname or "").lower()
+    if name in ("localhost", "127.0.0.1", "::1"):
+        return True
+    allowed = _env_list("XYNX_ALLOWED_ORIGINS")
+    if raw in allowed or (name and name in allowed):
+        return True
+    return name in _env_list("XYNX_ALLOWED_HOSTS")
+
+
+def mcp_auth_error(headers, remote_addr: str) -> tuple[int, str] | None:
+    """MCP 요청을 거부해야 하면 (status, message), 통과면 None."""
+    if not host_is_allowed(headers.get("Host")):
+        return (403, "허용되지 않은 Host 입니다 — XYNX_ALLOWED_HOSTS 로 허용할 호스트를 지정하세요.")
+    if not origin_is_allowed(headers.get("Origin")):
+        return (403, "허용되지 않은 Origin 입니다 — XYNX_ALLOWED_ORIGINS 로 허용할 오리진을 지정하세요.")
+    token = mcp_token()
+    if token:
+        auth = str(headers.get("Authorization") or "")
+        given = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        if not given or not hmac.compare_digest(given, token):
+            return (401, "MCP 인증이 필요합니다 — Authorization: Bearer <XYNX_MCP_TOKEN>")
+        return None
+    if not client_is_loopback(remote_addr):
+        return (403, "원격 MCP 접근은 XYNX_MCP_TOKEN 을 설정해야 합니다 (미설정 시 루프백만 허용).")
+    return None
+
 
 STATE = {
     "ffmpeg": None,
@@ -506,7 +586,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header(
             "Access-Control-Allow-Headers",
-            "Content-Type, Accept, Range, Origin, X-Requested-With, "
+            "Content-Type, Accept, Range, Origin, Authorization, X-Requested-With, "
             "X-Upload-Key, X-Upload-Name, X-Upload-Index, X-Upload-Total, X-Upload-Size, "
             "Mcp-Protocol-Version, Mcp-Session-Id",
         )
@@ -517,12 +597,14 @@ class Handler(BaseHTTPRequestHandler):
         if (self.headers.get("Access-Control-Request-Private-Network") or "").lower() == "true":
             self.send_header("Access-Control-Allow-Private-Network", "true")
 
-    def _send_json(self, payload: dict, status: int = 200) -> None:
+    def _send_json(self, payload: dict, status: int = 200, extra: dict | None = None) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        for key, value in (extra or {}).items():
+            self.send_header(key, value)
         self._cors()
         self.end_headers()
         self.wfile.write(body)
@@ -578,6 +660,9 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path.startswith("/app/"):
             return self._serve_app(parsed.path)
         if parsed.path == "/mcp":
+            denied = mcp_auth_error(self.headers, self.client_address[0] if self.client_address else "")
+            if denied:
+                return self._send_json({"ok": False, "error": denied[1]}, status=denied[0])
             return self._send_json(
                 {"ok": False, "error": "MCP 는 POST 로만 받습니다 (Streamable HTTP, SSE 스트림 없음).",
                  "hint": "POST /mcp  Content-Type: application/json"},
@@ -643,6 +728,9 @@ class Handler(BaseHTTPRequestHandler):
         _cleanup_jobs()
         with JOBS_LOCK:
             running = sum(1 for j in JOBS.values() if j["state"] in ("queued", "running"))
+        sub_support = subtitle_filter_support(STATE["ffmpeg"]) if STATE.get("ffmpeg") else {
+            "assFilter": False, "subtitlesFilter": False, "subtitlesAss": False,
+            "filter": "", "ok": False, "warning": "ffmpeg 를 찾지 못했습니다."}
         payload = {
             "status": "ok",
             "ok": True,
@@ -652,12 +740,17 @@ class Handler(BaseHTTPRequestHandler):
             "ffmpegVersion": STATE["ffmpeg_version"],
             "ffprobe": STATE.get("ffprobe"),
             "font": {"family": STATE["font_family"], "file": STATE["font_file"]},
+            "warnings": [sub_support["warning"]] if sub_support.get("warning") else [],
             "features": {
                 "multiClip": True,
                 "clips": "영상 + 사진",
                 "transitions": ["none", "fade", "dissolve", "wipeleft"],
                 "filters": ["eq"],
                 "freeSubtitlePos": True,
+                "subtitlesAss": sub_support["assFilter"],
+                "assFilter": sub_support["assFilter"],
+                "subtitlesFilter": sub_support["subtitlesFilter"],
+                "subtitleFilter": sub_support["filter"],
                 "bgm": True,
                 "visualEffects": ["none", "vignette", "blur", "glitch", "grain", "shake", "retro", "mirror"],
                 "chromaKey": True,
@@ -702,7 +795,13 @@ class Handler(BaseHTTPRequestHandler):
         · 알림(id 없음)  → 202 Accepted, 본문 없음
         · 파싱 실패     → 400 + JSON-RPC -32700
         세션을 두지 않는 stateless 서버라 Mcp-Session-Id 를 요구하지 않는다.
+        인증·Host·Origin 검사는 mcp_auth_error 가 담당한다(XYNX_MCP_TOKEN).
         """
+        denied = mcp_auth_error(self.headers, self.client_address[0] if self.client_address else "")
+        if denied:
+            status, message = denied
+            extra = {"WWW-Authenticate": 'Bearer realm="xynx-mcp"'} if status == 401 else None
+            return self._send_json({"ok": False, "error": message}, status=status, extra=extra)
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:

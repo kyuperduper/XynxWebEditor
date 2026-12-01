@@ -46,7 +46,7 @@ import ai as AI  # noqa: E402  (배경 제거 · 자동 자막 — 선택 패키
 import sfx as SFX  # noqa: E402  (내장 효과음 12종)
 
 SERVICE = "xynx-web-editor"
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 
 # 지원하는 MCP 프로토콜 버전 (최신이 기본)
 MCP_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -100,6 +100,59 @@ def _ffmpeg() -> str:
 
 def _abs(path: str) -> str:
     return os.path.abspath(os.path.expanduser(str(path)))
+
+
+# ---------------------------------------------------------------------------
+# 프로젝트 파일 경로 제한
+#   MCP 도구는 프로젝트 JSON 만 읽고 쓴다. 임의 경로(..·절대경로·심볼릭 링크)로
+#   기기 안의 다른 파일을 건드리지 못하도록 허용 폴더 아래 .json 만 받는다.
+#   허용 폴더: XYNX_PROJECT_ROOT (여러 개는 ':' 또는 ',' 구분)
+#              — 미설정 시 현재 작업 폴더 · 저장소 · 홈 · 임시 폴더
+# ---------------------------------------------------------------------------
+
+PROJECT_EXTENSIONS = (".json",)
+# 허용 폴더 안이라도 자격 증명·설정이 모인 숨김 폴더는 건드리지 않는다
+DENIED_SEGMENTS = {".ssh", ".aws", ".gnupg", ".kube", ".docker", ".password-store",
+                   ".config", ".gnome", ".mozilla", ".git"}
+
+
+def project_roots(env=None) -> list:
+    env = env if env is not None else os.environ
+    raw = (env.get("XYNX_PROJECT_ROOT") or env.get("XYNX_WORKSPACE") or "").strip()
+    roots = []
+    if raw:
+        for item in re.split(r"[:,]", raw):
+            item = item.strip()
+            if item:
+                roots.append(os.path.realpath(_abs(item)))
+    if not roots:
+        for cand in (os.getcwd(), HERE, os.path.dirname(HERE),
+                     os.path.expanduser("~"), tempfile.gettempdir()):
+            try:
+                roots.append(os.path.realpath(cand))
+            except OSError:
+                continue
+    return roots
+
+
+def guard_project_path(path: str, env=None) -> str:
+    """프로젝트 파일 경로를 검사해 절대 경로를 돌려준다 (허용 밖이면 ToolError)."""
+    full = _abs(path)
+    ext = os.path.splitext(full)[1].lower()
+    if ext not in PROJECT_EXTENSIONS:
+        raise ToolError("프로젝트 파일은 .json 만 다룹니다 (받은 경로: "
+                        + full + "). project_path 를 .json 파일로 지정하세요.")
+    real = os.path.realpath(full)
+    for part in real.split(os.sep):
+        if part.lower() in DENIED_SEGMENTS:
+            raise ToolError("자격 증명·설정 폴더는 MCP 로 열 수 없습니다: " + real)
+    for root in project_roots(env):
+        if real == root or real.startswith(root.rstrip(os.sep) + os.sep):
+            return full
+    roots = ", ".join(project_roots(env)[:4])
+    raise ToolError("허용된 작업 폴더 밖의 경로입니다: " + real
+                    + " — 허용: " + roots
+                    + " …  다른 폴더를 쓰려면 XYNX_PROJECT_ROOT 로 지정하세요.")
 
 
 def _num(value, default: float, lo: float | None = None, hi: float | None = None) -> float:
@@ -278,7 +331,7 @@ def _timeline_total(project: dict) -> float:
 # ---------------------------------------------------------------------------
 
 def _read_project(path: str) -> tuple[dict, str]:
-    full = _abs(path)
+    full = guard_project_path(path)
     if not os.path.isfile(full):
         raise ToolError(f"프로젝트 파일을 찾을 수 없습니다: {full}")
     try:
@@ -312,6 +365,7 @@ def _read_project(path: str) -> tuple[dict, str]:
 
 
 def _write_project(project: dict, path: str) -> None:
+    path = guard_project_path(path)
     folder = os.path.dirname(path) or "."
     os.makedirs(folder, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".project_", suffix=".json", dir=folder)

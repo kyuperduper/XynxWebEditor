@@ -34,6 +34,43 @@ function ensurePythonEngine() {
   }
 }
 
+function isLoopback(addr) {
+  const raw = String(addr || '').split('%')[0];
+  if (!raw) return false;
+  if (raw === '::1' || raw === '127.0.0.1') return true;
+  if (raw.startsWith('::ffff:')) return raw.slice(7) === '127.0.0.1' || raw.slice(7).startsWith('127.');
+  return raw.startsWith('127.');
+}
+
+/* /mcp 는 편집 권한(프로젝트 읽기·쓰기·렌더)을 그대로 넘긴다.
+   · XYNX_MCP_TOKEN 이 있으면 Authorization: Bearer <토큰> 필수
+   · 없으면 루프백 요청만 허용 — 0.0.0.0 등으로 열어도 원격에서 MCP 가 열리지 않는다 */
+function mcpGuard(req, res, next) {
+  /* CORS 프리플라이트에는 자격 증명이 실리지 않는다 → 그대로 통과시킨다 */
+  if (req.method === 'OPTIONS') return next();
+  const token = String(process.env.XYNX_MCP_TOKEN || '').trim();
+  if (token) {
+    const auth = String(req.headers.authorization || '');
+    const given = auth.toLowerCase().startsWith('bearer ') ? auth.slice(7).trim() : '';
+    if (!given || given !== token) {
+      res.setHeader('WWW-Authenticate', 'Bearer realm="xynx-mcp"');
+      return res.status(401).json({
+        ok: false,
+        error: 'MCP 인증이 필요합니다 — Authorization: Bearer <XYNX_MCP_TOKEN>',
+      });
+    }
+    return next();
+  }
+  const remote = (req.socket && req.socket.remoteAddress) || '';
+  if (!isLoopback(remote)) {
+    return res.status(403).json({
+      ok: false,
+      error: '원격 MCP 접근은 XYNX_MCP_TOKEN 을 설정해야 합니다 (미설정 시 루프백만 허용).',
+    });
+  }
+  return next();
+}
+
 function proxyToEngine(req, res) {
   ensurePythonEngine();
   const options = {
@@ -96,11 +133,12 @@ function createApp({ startEngine = true } = {}) {
     '/api/auto-captions',
     '/remove-bg',
     '/api/remove-bg',
-    '/mcp',
-    '/api/mcp',
   ];
   for (const route of engineRoutes) {
     app.all(route, proxyToEngine);
+  }
+  for (const route of ['/mcp', '/api/mcp']) {
+    app.all(route, mcpGuard, proxyToEngine);
   }
 
   /* 같은 오리진 동봉 엔진 표시 — 정적 호스팅은 web/js/engine-config.js(false)를 그대로 쓴다.
@@ -147,7 +185,9 @@ function stopPythonEngine() {
 
 if (require.main === module) {
   const port = Number(process.env.PORT) || 3000;
-  const host = '0.0.0.0';
+  /* 기본은 로컬만 — 외부에 열려면 XYNX_BIND_HOST(또는 HOST)를 직접 지정한다.
+     그때도 /mcp 는 XYNX_MCP_TOKEN 없이는 원격에서 열리지 않는다. */
+  const host = process.env.XYNX_BIND_HOST || process.env.HOST || '127.0.0.1';
   const app = createApp({ startEngine: true });
   const srv = app.listen(port, host, () => {
     console.log(`XynxWebEditor server listening on http://${host}:${port} (FFmpeg engine on ${ENGINE_HOST}:${ENGINE_PORT})`);
@@ -161,4 +201,4 @@ if (require.main === module) {
   process.on('exit', stopPythonEngine);
 }
 
-module.exports = { createApp, WEB_DIR, ensurePythonEngine, stopPythonEngine };
+module.exports = { createApp, WEB_DIR, ensurePythonEngine, stopPythonEngine, mcpGuard, isLoopback };

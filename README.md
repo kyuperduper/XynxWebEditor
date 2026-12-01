@@ -280,6 +280,10 @@ python3 tests/ios_pwa_check.py --shot   # 아이폰 PWA 전체화면(안전 영�
 python3 tests/test_mcp.py           # MCP stdio + /mcp + AI 엔드포인트 (99 체크, 실제 MP4/M4A)
 python3 tests/render_check.py       # CLI 렌더 규격 + 1차 확장 + AI 누끼 픽셀 (32 체크)
 python3 tests/test_setup_pipe.py    # curl … | bash 설치 → 모듈 4개 + /health (파이프 실행)
+python3 tests/review_check.py       # 리뷰 수정 회귀 — 숨긴 V1·자막 트랙·V1 이후 트랙·libass 감지 (29 체크)
+python3 tests/review_browser.py     # 리뷰 수정 회귀(Chromium) — 줌 토스트·V1 빈 저장본·클립별 <video> (15 체크)
+python3 tests/mcp_security_check.py # MCP 토큰·Host/Origin 검사 · 프로젝트 경로 제한 (18 체크)
+node --test tests/state-fixes.test.js tests/mcp-security.test.js   # 상태 모델 · MCP 보호 (10 체크)
 python3 local/render.py --check     # ffmpeg/폰트/기능 확인
 python3 tests/make_screenshots.py   # screenshots/ 01~13 · 17~25 재생성 (AI 누끼는 인물 사진으로)
                                     # 26(아이폰 PWA 전체화면)은 tests/ios_pwa_check.py --shot
@@ -406,6 +410,19 @@ curl -s -X POST https://<기기>.<tailnet>.ts.net/mcp \
   -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
 stateless 라서 세션 id 가 필요 없고, 알림은 `202`, 파싱 오류는 `400`, `GET /mcp`(SSE)는 `405` 입니다.
+
+**MCP 접근 보호 (기본값은 로컬만)**
+- `local/server.py` 는 `127.0.0.1` 에만 바인드하고, `/mcp` 는 **루프백 요청만** 통과시킵니다.
+  원격에 열려면 `XYNX_MCP_TOKEN=<토큰>` 을 설정하고 요청에 `Authorization: Bearer <토큰>` 을 붙이세요.
+- `Host`·`Origin` 이 허용 목록 밖이면 `403` 입니다(DNS 리바인딩·교차 사이트 호출 차단).
+  Tailscale 처럼 다른 호스트 이름으로 들어오는 경우 `XYNX_ALLOWED_HOSTS=<기기>.<tailnet>.ts.net`
+  (여러 개는 쉼표) · 브라우저 오리진은 `XYNX_ALLOWED_ORIGINS=https://...` 로 허용합니다.
+- `server.js`(Express) 기본 바인드도 `127.0.0.1` 이고, 외부에 열려면 `XYNX_BIND_HOST=0.0.0.0` 처럼
+  직접 지정해야 합니다. 그때도 `/mcp`·`/api/mcp` 는 토큰이 없으면 원격에서 열리지 않습니다.
+- MCP 프로젝트 도구(`create_project`·`add_clip`·`render_video` …)는 **허용 폴더 아래 `.json`** 만
+  다룹니다. 기본 허용 폴더는 현재 작업 폴더 · 저장소 · 홈 · 임시 폴더이고,
+  `XYNX_PROJECT_ROOT=/path/to/projects` 로 바꿀 수 있습니다. `..`·심볼릭 링크로 빠져나가는 경로와
+  `.ssh`·`.aws`·`.config` 같은 자격 증명 폴더는 거부합니다.
 
 ---
 

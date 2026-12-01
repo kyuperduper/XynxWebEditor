@@ -54,6 +54,47 @@
     has(id) { return !!(id && this.items.has(id)); }
     list() { return Array.from(this.items.values()); }
 
+    /* 같은 원본(mediaId)을 여러 클립·레이어가 동시에 다른 시점으로 쓸 수 있도록
+       슬롯(클립/레이어/ PIP 아이디)마다 독립된 <video> 를 돌려준다.
+       하나의 요소를 공유하면 서로의 seek·재생 상태를 덮어써 프레임이 겹친다.
+       slot 이 없으면 원본 요소(item.video)를 그대로 쓴다(썸네일·필름스트립용). */
+    elementFor(id, slot) {
+      const item = this.get(id);
+      if (!item || !item.video) return null;
+      const key = String(slot || '');
+      if (!key || key === 'main') return item.video;
+      if (!item.surfaces) item.surfaces = new Map();
+      const live = item.surfaces.get(key);
+      if (live) return live;
+      const d = global.document;
+      if (!d) return item.video;
+      const el = d.createElement('video');
+      el.playsInline = true;
+      el.preload = 'auto';
+      el.crossOrigin = 'anonymous';
+      el.muted = true;
+      el.dataset.xynxSlot = key;
+      elsHost(el);
+      el.src = item.url;
+      try { el.load(); } catch (e) { /* ignore */ }
+      item.surfaces.set(key, el);
+      return el;
+    }
+
+    /* 슬롯 요소 정리 (미디어를 닫거나 클립이 사라졌을 때) */
+    releaseSurfaces(id, keep) {
+      const item = this.get(id);
+      if (!item || !item.surfaces) return;
+      const keepSet = keep ? new Set(Array.from(keep)) : null;
+      for (const [key, el] of Array.from(item.surfaces.entries())) {
+        if (keepSet && keepSet.has(key)) continue;
+        try { el.pause(); } catch (e) { /* ignore */ }
+        try { el.removeAttribute('src'); el.load(); } catch (e) { /* ignore */ }
+        try { el.remove(); } catch (e) { /* ignore */ }
+        item.surfaces.delete(key);
+      }
+    }
+
     /* 파일을 라이브러리에 연다. persist=true 면 IndexedDB 에도 저장한다.
        opts.report(stage, pct, detail) 로 읽기·썸네일·파형·저장 단계를 알린다. */
     async add(file, opts) {
@@ -248,6 +289,14 @@
         try { item.video.load(); } catch (e) { /* ignore */ }
         item.video.remove();
       }
+      if (item.surfaces) {
+        for (const [key, el] of Array.from(item.surfaces.entries())) {
+          try { el.pause(); } catch (e) { /* ignore */ }
+          try { el.removeAttribute('src'); el.load(); } catch (e) { /* ignore */ }
+          try { el.remove(); } catch (e) { /* ignore */ }
+          item.surfaces.delete(key);
+        }
+      }
       if (item.audioEl) { try { item.audioEl.pause(); } catch (e) { /* ignore */ } item.audioEl.remove(); }
       this._emit();
     }
@@ -284,7 +333,18 @@
     });
   }
 
-  SE.media = { MediaLibrary, kindOf, seekTo };
+  /* 클립·레이어·PIP → 재생 요소. kind==='image' 는 공유 <img>, 영상은 슬롯별 <video>. */
+  function sourceFor(clip, prefix) {
+    if (!clip || !clip.mediaId) return null;
+    const item = SE.library.get(clip.mediaId);
+    if (!item) return null;
+    const kind = clip.kind || (item.kind === 'image' ? 'image' : 'video');
+    if (kind === 'image') return item.image;
+    const slot = (prefix || 'item') + ':' + (clip.id || clip.mediaId);
+    return SE.library.elementFor(clip.mediaId, slot);
+  }
+
+  SE.media = { MediaLibrary, kindOf, seekTo, sourceFor };
 
   /* 미디어 라이브러리 단일 인스턴스 */
   SE.library = new MediaLibrary();
