@@ -380,7 +380,7 @@ shorts-editor/
 cd shorts-editor
 python3 tests/e2e_web.py            # Chromium + FFmpeg 엔진 전체 검증 (173 체크, ~4분)
 python3 tests/ios_pwa_check.py --shot   # 아이폰 PWA 전체화면(안전 영역 인셋) 빠른 검증 (13 체크)
-python3 tests/mobile_ui_check.py --shot # 모바일 캡컷 UI + 타임라인 손가락 스와이프·드래그 스크럽·스크럽 중 핀치 간섭 (85 체크)
+python3 tests/mobile_ui_check.py --shot # 모바일 캡컷 UI + 타임라인 손가락 스와이프·드래그 스크럽·빈 레인 고정 (130 체크)
 python3 tests/test_mcp.py           # MCP stdio + /mcp + AI 엔드포인트 (107 체크, 실제 MP4/M4A)
 python3 tests/render_check.py       # CLI 렌더 규격 + 1차 확장 + AI 누끼 픽셀 (40 체크)
 python3 tests/test_setup_pipe.py    # curl … | bash 설치 → 모듈 4개 + /health (파이프 실행)

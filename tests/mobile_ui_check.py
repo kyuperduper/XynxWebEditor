@@ -750,6 +750,12 @@ def main() -> int:
             사용자 피드백: 아이폰 실기 스크린샷에서 안내 문구가 화면 가운데가 아니라 오른쪽에
             박혀 있는 것처럼 보였다 — 종전에는 트랙 전체 길이의 가운데에 절대배치되어
             스크롤·줌에 따라 중앙을 벗어났다.
+
+            v26 — 아이폰 실기 피드백: "플레이헤드는 괜찮은데 빈 레인 안내 문구는 스크롤할 때
+            여전히 부들부들 떨린다". 글자를 스크롤 컨테이너(.tl-scroll) 바깥 .dock-body
+            오버레이(.tl-empty-layer)로 옮겼다 — X 는 좌우 0 의 순수 CSS 라 스크롤 중 JS 가
+            좌표를 다시 쓰지 않는다. 톡·스와이프는 글자 뒤 레인(.tl-lane[data-add] · 모바일
+            왼쪽 여백은 .tl-pad-hit)이 받는다(스크롤 컨테이너 안이라 손가락 스크롤이 그대로).
             """
             print("\n[타임라인 — 빈 레인 안내 문구가 스크롤 창 가운데에 고정 (v21)]")
             lane_probe = """() => {
@@ -765,7 +771,10 @@ def main() -> int:
                         textCx: +hx.toFixed(1), textCy: +hy.toFixed(1),
                         boxLeft: +box.left.toFixed(1), boxRight: +box.right.toFixed(1),
                         asBtn: e.classList.contains('as-btn'),
-                        hit: hit ? (hit.closest('.lane-empty') ? 'lane-empty' : (hit.className || hit.tagName)) : null};
+                        hit: hit ? (hit.closest('.lane-empty') ? 'lane-empty'
+                                /* v26 — 글자는 pointer-events:none 고정 오버레이이고 톡은 뒤 레인이 받는다
+                                   (.tl-lane[data-add] · .tl-pad-hit) — 추가 영역에 닿으면 같은 것으로 본다 */
+                                : (hit.closest('[data-add]') ? 'lane-empty' : (hit.className || hit.tagName))) : null};
               });
               return {cx: +cx.toFixed(1), left: +scr.left.toFixed(1), right: +scr.right.toFixed(1),
                       scrollLeft: +sc.scrollLeft.toFixed(1), scrollW: sc.scrollWidth, clientW: sc.clientWidth,
@@ -782,6 +791,42 @@ def main() -> int:
                 check(f"{label} {tag} 안내 문구가 스크롤 창 가운데 (±4px)",
                       not bad, ", ".join(f"{t} {dd:+.1f}px" for t, dd in bad)
                       or f"{len(d['rows'])}개 · 중앙 {d['cx']:.0f}")
+
+            # v26 — 글자는 스크롤 컨테이너 밖 고정 오버레이(.tl-empty-layer)에 산다.
+            #   스크롤 중 JS 가 좌표(--tl-empty-x·left·transform)를 다시 쓰지 않는 구조인지,
+            #   터치를 막지 않는지(pointer-events:none · 톡 영역은 뒤 레인)를 먼저 확인한다.
+            page.set_viewport_size({"width": 390, "height": 844})
+            page.goto(base, wait_until="load")
+            page.wait_for_function("window.__shorts && window.__shorts.ready === true", timeout=20000)
+            page.add_style_tag(content=":root{--sat:47px;--sab:34px;--sal:0px;--sar:0px}")
+            page.evaluate("p => { window.SE.ui.applyProject(window.SE.state.fromJSON(p)); }",
+                          timeline_project())
+            page.wait_for_timeout(400)
+            lay = page.evaluate("""() => {
+              const layer = document.getElementById('tlEmptyLayer');
+              const lab = document.querySelector('.lane-empty');
+              const sc = document.getElementById('tlScroll');
+              const cs = lab ? getComputedStyle(lab) : null;
+              return {layer: !!layer, inScroll: document.querySelectorAll('#tlScroll .lane-empty').length,
+                      parent: layer ? layer.parentElement.className : '',
+                      pe: layer ? getComputedStyle(layer).pointerEvents : '',
+                      labelPe: cs ? cs.pointerEvents : '', left: cs ? cs.left : '',
+                      labels: document.querySelectorAll('.lane-empty').length,
+                      padHits: document.querySelectorAll('.tl-pad-hit').length,
+                      emptyX: cs ? cs.getPropertyValue('--tl-empty-x').trim() : '',
+                      scrollW: sc.scrollWidth, clientW: sc.clientWidth};
+            }""")
+            print("\n[타임라인 — 빈 레인 안내 문구를 스크롤 밖 순수 CSS 고정 오버레이로 (v26)]")
+            check("안내 문구가 스크롤 컨테이너 밖(.dock-body 오버레이)에 있다",
+                  lay["layer"] and lay["inScroll"] == 0 and "dock-body" in lay["parent"]
+                  and lay["labels"] > 0, str(lay))
+            check("오버레이·글자는 터치를 막지 않는다 (pointer-events:none)",
+                  lay["pe"] == "none" and lay["labelPe"] == "none",
+                  f"layer={lay['pe']} label={lay['labelPe']}")
+            check("글자 X 는 CSS 좌우 0 (스크롤 좌표 변수 없음)",
+                  lay["left"] == "0px" and not lay["emptyX"], f"left={lay['left']} emptyX={lay['emptyX']!r}")
+            check("모바일 왼쪽 여백(0초 앞)도 빈 레인 톡 영역이다",
+                  lay["padHits"] >= 2, f"pad hit {lay['padHits']}개")
 
             for label, vp, top in (("390×844", (390, 844), 47), ("1280×800", (1280, 800), 0)):
                 page.set_viewport_size({"width": vp[0], "height": vp[1]})
@@ -832,6 +877,38 @@ def main() -> int:
                 check(f"{label} 스크롤한 뒤에도 PIP 안내 버튼이 눌린다 (히트 영역)",
                       bool(pip) and pip["asBtn"] and pip["hit"] == "lane-empty",
                       str(pip)[:120] if pip else "PIP 안내 없음")
+
+                # v26 — 손가락으로 미는 동안·관성 스크롤 동안 안내 문구 X 는 흔들리지 않는다.
+                #   글자는 스크롤 컨테이너 밖 고정 오버레이라 scrollLeft 와 무관해야 한다.
+                page.evaluate("""() => {
+                  window.__laneSamples = [];
+                  const t0 = performance.now();
+                  const step = () => {
+                    for (const e of document.querySelectorAll('.lane-empty')) {
+                      window.__laneSamples.push(+e.getBoundingClientRect().left.toFixed(2));
+                    }
+                    if (performance.now() - t0 < 1100) requestAnimationFrame(step);
+                  };
+                  requestAnimationFrame(step);
+                }""")
+                swipe_y = pip["textCy"] if pip else (z["rows"][0]["textCy"] if z["rows"] else 400)
+                swipe_x = min(z["cx"] + 90, z["right"] - 30)
+                cdp_lane = ctx.new_cdp_session(page)
+                cdp_lane.send("Input.dispatchTouchEvent",
+                              {"type": "touchStart", "touchPoints": [{"x": swipe_x, "y": swipe_y, "id": 3}]})
+                for i in range(1, 15):
+                    cdp_lane.send("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [
+                        {"x": swipe_x - 120 * i / 14, "y": swipe_y, "id": 3}]})
+                    time.sleep(0.02)
+                cdp_lane.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+                cdp_lane.detach()
+                page.wait_for_timeout(900)
+                samples = page.evaluate("() => window.__laneSamples || []")
+                spread = (max(samples) - min(samples)) if samples else 999
+                check(f"{label} 스크롤(관성 포함) 중 빈 레인 안내 문구 X 흔들림 0.00px",
+                      len(samples) > 20 and spread < 0.01,
+                      f"샘플 {len(samples)}개 · 흔들림 {spread:.2f}px ("
+                      f"{min(samples) if samples else 0}~{max(samples) if samples else 0})")
 
             # 실제 손가락 톡 → PIP 파일 선택이 열린다 (모바일)
             page.set_viewport_size({"width": 390, "height": 844})

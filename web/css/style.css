@@ -403,22 +403,33 @@ select{appearance:none;padding-right:26px;
 .lane-subs{top:calc(var(--ruler-h) + var(--video-gap) + var(--lane-video-h) + var(--lane-pip-h) + var(--lane-gap) * 2);height:var(--lane-subs-h)}
 .lane-audio{top:calc(var(--ruler-h) + var(--video-gap) + var(--lane-video-h) + var(--lane-pip-h) + var(--lane-subs-h) + var(--lane-gap) * 3);height:var(--lane-audio-h)}
 .lane-sfx{top:calc(var(--ruler-h) + var(--video-gap) + var(--lane-video-h) + var(--lane-pip-h) + var(--lane-subs-h) + var(--lane-audio-h) + var(--lane-gap) * 4);height:var(--lane-sfx-h)}
-.lane-empty.as-btn{pointer-events:auto;cursor:pointer;border-radius:5px;color:#7d8ba2}
-.lane-empty.as-btn:hover{background:rgba(76,141,255,.1);color:#cfe0ff}
+.lane-empty.as-btn{color:#7d8ba2;border-radius:5px}
 .mini{display:inline-block;vertical-align:-1px;margin-left:2px;opacity:.9}
-/* 빈 레인 안내 문구(+ PIP 오버레이 · 자막 추가 · BGM 추가 · + 효과음 …)
-   는 트랙 전체 길이의 가운데가 아니라 **지금 보이는 스크롤 창(.tl-scroll)의 가로 가운데**에
-   머문다. 폭(--tl-view-w)과 좌표(--tl-empty-x)는 timeline.js 가 render·리사이즈·가로 스크롤마다
-   실제 좌표를 재서 맞춘다. (position:sticky 로는 스크롤 창 왼쪽에 sticky 로 붙은 트랙 헤더
-   열(.head-col) 폭만큼 중앙이 어긋나고, 줌·클립 길이에 따라 어긋남이 달라진다) */
+/* ── 빈 레인 안내 문구(+ PIP 오버레이 · 자막 추가 · BGM 추가 · + 효과음 …) ──
+   스크롤 컨테이너(.tl-scroll) **바깥** .dock-body 오버레이(.tl-empty-layer)에 놓는다.
+   가로 스크롤·줌·클립 길이와 무관하게 X 는 순수 CSS(좌우 0)로 고정 — 스크롤 중에 JS 가
+   좌표(left·transform·--tl-empty-x)를 다시 쓰지 않으므로 iOS 관성 스크롤에서도 0px 떨림.
+   세로 위치(top·height)만 render() 가 레인과 같은 값으로 한 번 맞춘다(스크롤 중 변경 없음).
+   톡·스와이프는 글자가 아니라 뒤쪽 레인(.tl-lane[data-add])이 받는다 — 스크롤 컨테이너 안이라
+   손가락 가로 스크롤이 그대로 살아 있다. 글자 자체는 pointer-events:none 으로 통과시킨다. */
+.tl-empty-layer{
+  position:absolute;inset:0;z-index:8;overflow:hidden;pointer-events:none;
+}
 .lane-empty{
-  position:absolute;top:0;bottom:0;left:var(--tl-empty-x,0px);width:var(--tl-view-w,100%);
+  position:absolute;left:0;right:0;top:0;height:0;
   display:flex;align-items:center;justify-content:center;gap:5px;
   /* 왼쪽 아이콘(11px) + gap(5px) 만큼 오른쪽에 여백을 두어 **글자**가 정확히 가운데에 온다 */
   padding-right:16px;
   font-size:10px;color:#5b6678;pointer-events:none;white-space:nowrap;overflow:hidden;
 }
 .lane-empty .ico{opacity:.8}
+.lane-empty.hidden-track{opacity:.5}
+/* 빈 레인 톡 영역 — 레인 자체가 버튼이다(스크롤 컨테이너 안 · 손가락 가로 스크롤 유지)
+   .tl-lanes .tl-lane 의 배경 규칙보다 우선하도록 특이도를 올린다 */
+.tl-lane[data-add]{cursor:pointer}
+.tl-lanes .tl-lane[data-add]:not(.drop-target):not(.locked):hover{background:rgba(76,141,255,.07);box-shadow:inset 0 0 0 1px rgba(120,172,255,.28)}
+/* 모바일 중앙 고정 모드의 왼쪽 여백(0초 앞)도 같은 톡 영역 — 레인 밖이라 따로 세운다 */
+.tl-pad-hit{position:absolute;left:calc(-1 * var(--tl-pad, 0px));width:calc(var(--tl-pad, 0px));cursor:pointer}
 
 /* 타임라인 블록 — 손가락으로 밀면 가로 스크롤(pan-x), 선택된 블록과 트림 손잡이만
    그 자리에서 드래그(none) 한다. 데스크톱 마우스는 touch-action 과 무관하게 종전과 동일. */
@@ -578,9 +589,9 @@ select{appearance:none;padding-right:26px;
 .tl-content.center-head .tl-playhead{pointer-events:none}
 .tl-content.center-head .tl-playhead .ph-hit{display:none}
 .tl-content.center-head .tl-ruler{touch-action:pan-x}
-/* 빈 레인 안내 문구는 중앙 플레이헤드 뒤(아래)에 깔아 선이 글자를 자르지 않게 한다 */
-.tl-content.center-head .lane-empty{z-index:8}
-.tl-content.center-head .lane-empty span{
+/* 빈 레인 안내 문구는 중앙 플레이헤드(z-index 7)보다 위에 깔아 선이 글자를 자르지 않게 한다 */
+.tl-empty-layer.center-head{z-index:8}
+.tl-empty-layer.center-head .lane-empty span{
   background:rgba(8,11,17,.72);border-radius:6px;padding:1px 7px;
 }
 /* 타임라인 맨 앞·맨 뒤 페이드 핸들(◐/◑) */

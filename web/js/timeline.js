@@ -53,6 +53,7 @@
       this.lanes = document.getElementById('tlLanes');
       this.playhead = document.getElementById('playhead');
       this.dockBody = document.querySelector('.dock-body');   /* 모바일 고정 플레이헤드가 붙는 곳 */
+      this.emptyLayer = document.getElementById('tlEmptyLayer'); /* 빈 레인 안내 문구 고정 오버레이 */
       this.snapLine = document.getElementById('snapLine');
       this.razorLine = document.getElementById('razorLine');
       this.zoomInput = document.getElementById('tlZoom');
@@ -77,8 +78,7 @@
       this._pointers = new Map();
       this._rows = [];
       this.laneEls = new Map();
-      this._emptyEls = [];          /* 지금 그려진 .lane-empty 들 — 가로 스크롤 때 이것만 움직인다 */
-      this._emptyBase = null;       /* scrollLeft 0 일 때 콘텐츠가 스크롤 창 왼쪽에서 떨어진 거리 */
+      this._emptyTop = 0;           /* .tl-scroll 세로 스크롤 위치(가로 스크롤과 무관 — 보통 0) */
       this._bind();
       /* 화면 폭이 820px 경계를 넘나들 때(회전·창 크기) 트랙 높이를 다시 계산한다 */
       if (global.matchMedia) {
@@ -133,8 +133,10 @@
           }
           this._onCenterScroll();
         }
-        /* 빈 레인 안내 문구는 스크롤을 따라 움직이지 않고 화면 가운데에 머문다 */
-        this._syncEmptyX();
+        /* 빈 레인 안내 문구는 스크롤 컨테이너 밖 고정 오버레이라 가로 스크롤에 아무것도 하지 않는다.
+           (.tl-scroll 이 세로로 스크롤되는 경우에만 오버레이를 세로로 같이 밀어 준다 — 보통 0) */
+        const st = this.scroll.scrollTop;
+        if (st !== this._emptyTop) { this._emptyTop = st; this._syncEmptyY(); }
       });
       this._scrollLeftCache = 0;
       /* 회전·창 크기 변화로 스크롤 창 폭이 바뀌면 안내 문구 폭도 다시 맞춘다 */
@@ -409,8 +411,8 @@
         const act = () => {
           if (addBtn.dataset.add === 'pip' && this.opts.addPip) this.opts.addPip();
           if (addBtn.dataset.add === 'sfx' && this.opts.openSfx) this.opts.openSfx();
-          if (addBtn.dataset.add === 'track-media' && this.opts.addTrackMedia) this.opts.addTrackMedia(addBtn.dataset.track);
-          if (addBtn.dataset.add === 'track-audio' && this.opts.addTrackAudio) this.opts.addTrackAudio(addBtn.dataset.track);
+          if (addBtn.dataset.add === 'track-media' && this.opts.addTrackMedia) this.opts.addTrackMedia(addBtn.dataset.track || addBtn.dataset.trackId);
+          if (addBtn.dataset.add === 'track-audio' && this.opts.addTrackAudio) this.opts.addTrackAudio(addBtn.dataset.track || addBtn.dataset.trackId);
         };
         /* 빈 레인 안내 버튼은 레인 가운데 넓게 놓인다 — 손가락으로 밀 때는 스크롤을 막지 않게 톡만 받는다 */
         if (e.pointerType === 'touch') { this._armTap(e, act); return; }
@@ -1012,21 +1014,37 @@
       </div>`;
     }
 
+    /* 빈 레인 안내 — 글자는 고정 오버레이(.tl-empty-layer)에, 톡 영역은 레인(.tl-lane[data-add])에.
+       반환: {add, cls, icon, size, text} — add 가 있으면 그 레인 전체가 톡 = 추가 버튼이다. */
     _emptyLane(project, row) {
-      if (row.type === 'pip') return `<div class="lane-empty as-btn" data-add="pip">${SE.icons.icon('pip', '', 11)}<span>＋ PIP 오버레이</span></div>`;
-      if (row.type === 'sfx') return `<div class="lane-empty as-btn" data-add="sfx">${SE.icons.icon('sparkle', '', 11)}<span>＋ 효과음</span></div>`;
+      if (row.type === 'pip') return { add: 'pip', cls: 'as-btn', icon: 'pip', text: '＋ PIP 오버레이' };
+      if (row.type === 'sfx') return { add: 'sfx', cls: 'as-btn', icon: 'sparkle', text: '＋ 효과음' };
       const track = row.track;
       if (track.type === 'video') {
         return track.legacy === 'clips'
-          ? `<div class="lane-empty">${SE.icons.icon('plus', '', 12)}<span>클립을 올려놓으세요</span></div>`
-          : `<div class="lane-empty as-btn" data-add="track-media" data-track="${esc(track.id)}">${SE.icons.icon('plus', '', 11)}<span>${esc(track.name)} — 클립 추가 · V1 클립을 끌어다 놓아도 됩니다</span></div>`;
+          ? { icon: 'plus', size: 12, text: '클립을 올려놓으세요' }
+          : { add: 'track-media', cls: 'as-btn', icon: 'plus', text: `${track.name} — 클립 추가 · V1 클립을 끌어다 놓아도 됩니다` };
       }
       if (track.type === 'audio') {
         return track.legacy === 'bgm'
-          ? `<div class="lane-empty">${SE.icons.icon('music', '', 11)}<span>BGM 추가</span></div>`
-          : `<div class="lane-empty as-btn" data-add="track-audio" data-track="${esc(track.id)}">${SE.icons.icon('plus', '', 11)}<span>${esc(track.name)} — 오디오 클립 추가</span></div>`;
+          ? { icon: 'music', text: 'BGM 추가' }
+          : { add: 'track-audio', cls: 'as-btn', icon: 'plus', text: `${track.name} — 오디오 클립 추가` };
       }
-      return `<div class="lane-empty">${SE.icons.icon('captions', '', 11)}<span>자막 추가</span></div>`;
+      return { icon: 'captions', text: '자막 추가' };
+    }
+
+    /* 빈 레인이 톡 = 추가 버튼이면 레인 자체에 data-add · role · aria-label 을 준다
+       (글자는 순수 CSS 오버레이라 손가락이 닿지 않는다 — 스크린리더에는 레인 이름으로 읽힌다) */
+    _addAttrs(empty) {
+      if (!empty.add) return '';
+      return ` data-add="${empty.add}" role="button" aria-label="${esc(empty.text)}"`;
+    }
+
+    /* 고정 오버레이의 한 줄 HTML — data-row 는 레인 순서(render 가 top·height 를 맞출 때 쓴다) */
+    _emptyHtml(empty, rowIdx, dim) {
+      const cls = 'lane-empty' + (empty.cls ? ' ' + empty.cls : '') + (dim ? ' hidden-track' : '');
+      return `<div class="${cls}" data-row="${rowIdx}">${SE.icons.icon(empty.icon, '', empty.size || 11)}`
+        + `<span>${esc(empty.text)}</span></div>`;
     }
 
     _clipBlockHtml(project, it, i, sel, count) {
@@ -1241,32 +1259,71 @@
       this._centerSmooth = requestAnimationFrame(step);
     }
 
-    /* ---------- 빈 레인 안내 문구: 스크롤 창 가운데 고정 ---------- */
-    /* 스크롤 창(.tl-scroll)의 폭을 --tl-view-w 로 내려 .lane-empty 가 화면 폭만큼 넓게 놓이게 한다.
-       render · 리사이즈 · 폭 변화(ResizeObserver) 마다 동기화한다. */
-    _syncViewW(viewW) {
+    /* ---------- 빈 레인 안내 문구: 스크롤 창 가운데 고정 (순수 CSS) ---------- */
+    /* 폭이 바뀌면(render · 리사이즈 · ResizeObserver) 트랙 헤더 폭만 다시 맞춘다.
+       안내 문구 X 는 .tl-empty-layer 의 좌우 0(순수 CSS)이라 스크롤·줌·리사이즈에 손댈 것이 없다. */
+    _syncViewW() {
       if (!this.content) return;
-      const w = viewW || (this.scroll ? this.scroll.clientWidth : 0);
-      if (w > 0) this.content.style.setProperty('--tl-view-w', Math.round(w) + 'px');
       this._syncHeadW();
-      this._syncEmptyX(true);
+      this._placeEmpty();   /* 리사이즈·패널 열림으로 레인 좌표가 밑렸을 때 오버레이도 따라간다 */
     }
 
-    /* 콘텐츠 좌표계에서 '스크롤 창 왼쪽 끝'이 놓이는 x — 여기에 화면 폭만큼 놓으면
-       안내 문구 중심이 늘 스크롤 창 가운데에 온다(scrollLeft·줌·클립 길이 무관).
-       스크롤 중에는 레이아웃을 다시 읽지 않고 scrollLeft 로만 계산한다. */
-    _syncEmptyX(remeasure) {
-      if (!this.content || !this.scroll) return;
-      const els = this._emptyEls;
-      if (els && !els.length) return;              /* 빈 레인이 없으면 할 일 없음 */
-      if (remeasure || this._emptyBase == null) {
-        const s = this.scroll.getBoundingClientRect();
-        const c = this.content.getBoundingClientRect();
-        this._emptyBase = (c.left - s.left) + this.scroll.scrollLeft;
-        if (!els) return;
+    /* 안내 문구 오버레이의 세로 위치 — .tl-scroll 이 세로로 스크롤될 때만(보통 0) */
+    _syncEmptyY() {
+      if (!this.emptyLayer) return;
+      this.emptyLayer.style.transform = this._emptyTop ? `translateY(${-this._emptyTop}px)` : '';
+    }
+
+    /* 레인들의 실제 좌표를 재서(top·height) 오버레이의 각 줄을 같은 자리에 놓는다.
+       render() 에서만 호출된다 — 가로 스크롤 중에는 아무것도 다시 쓰지 않는다. */
+    _placeEmpty() {
+      const layer = this.emptyLayer;
+      if (!layer) return;
+      const sr = this.scroll.getBoundingClientRect();
+      const db = this.dockBody ? this.dockBody.getBoundingClientRect() : null;
+      if (db) {   /* 오버레이는 스크롤 창(.tl-scroll)과 정확히 같은 상자 — 넘치지 않게 자른다 */
+        layer.style.left = (sr.left - db.left).toFixed(2) + 'px';
+        layer.style.top = (sr.top - db.top).toFixed(2) + 'px';
+        layer.style.width = sr.width.toFixed(2) + 'px';
+        layer.style.height = sr.height.toFixed(2) + 'px';
       }
-      const x = (this.scroll.scrollLeft - this._emptyBase).toFixed(1) + 'px';
-      for (const el of els) el.style.setProperty('--tl-empty-x', x);
+      const lanes = this.lanes.querySelectorAll('.tl-lane');
+      if (!lanes.length || !layer.children.length) return;
+      const originTop = sr.top - this.scroll.scrollTop;   /* 스크롤 내용의 맨 위(클라이언트 좌표) */
+      for (const node of layer.children) {
+        const lane = lanes[Number(node.dataset.row)];
+        if (!lane) continue;
+        const r = lane.getBoundingClientRect();
+        node.style.top = (r.top - originTop).toFixed(2) + 'px';
+        node.style.height = r.height.toFixed(2) + 'px';
+      }
+      this._syncEmptyY();
+      this._placePadHits();
+    }
+
+    /* 모바일 중앙 고정 모드의 왼쪽 여백(--tl-pad, 0초 앞)은 레인 박스 바깥이라 톡이 비는 자리다.
+       스크롤 컨테이너 안(.tl-content 의 자식)에 투명 톡 영역을 세워 손가락 가로 스크롤과
+       레인 톡(= 추가)을 그대로 살린다. 패딩이 없으면(데스크톱) 만들지 않는다. */
+    _placePadHits() {
+      const host = this.lanes ? this.lanes.querySelector('.tl-lanes-inner') : null;
+      if (!host) return;
+      host.querySelectorAll('.tl-pad-hit').forEach(n => n.remove());
+      const pad = this._centerOn() ? this._centerPad() : 0;
+      if (!(pad > 4) || !this.emptyLayer) return;
+      const lanes = this.lanes.querySelectorAll('.tl-lane');
+      const origin = this.lanes.getBoundingClientRect().top;   /* 절대 위치 기준 = 가장 가까운 position:relative(.tl-lanes) */
+      for (const node of this.emptyLayer.children) {
+        const lane = lanes[Number(node.dataset.row)];
+        if (!lane || !lane.dataset.add) continue;
+        const lr = lane.getBoundingClientRect();
+        const hit = document.createElement('div');
+        hit.className = 'tl-pad-hit';
+        hit.dataset.add = lane.dataset.add;
+        if (lane.dataset.trackId) hit.dataset.track = lane.dataset.trackId;
+        hit.style.top = (lr.top - origin).toFixed(2) + 'px';
+        hit.style.height = lr.height.toFixed(2) + 'px';
+        host.appendChild(hit);
+      }
     }
 
     render() {
@@ -1307,6 +1364,8 @@
       let heads = `<div class="head ruler-head" style="height:${rulerH()}px;margin-bottom:${ROW_GAP}px">
         ${SE.icons.icon('ruler', '', 12)}</div>`;
       let lanes = '';
+      const empties = [];       /* 고정 오버레이(.tl-empty-layer)에 올릴 빈 레인 안내 줄 */
+      let laneIdx = 0;          /* 레인 순서 — 오버레이 줄과 .tl-lane 을 짝지을 때 쓴다 */
       this.laneEls = new Map();
 
       for (const row of rows) {
@@ -1317,8 +1376,10 @@
           </div>`;
           let ph = '';
           (p.pips || []).slice().sort((a, b) => a.start - b.start).forEach(pip => { ph += this._pipBlockHtml(p, pip, sel); });
-          if (!ph) ph = this._emptyLane(p, row);
-          lanes += `<div class="tl-lane lane-pip" data-lane="pip" style="height:${h}px;margin-bottom:${ROW_GAP}px">${ph}</div>`;
+          const empty = ph ? null : this._emptyLane(p, row);
+          lanes += `<div class="tl-lane lane-pip" data-lane="pip"${empty ? this._addAttrs(empty) : ''} style="height:${h}px;margin-bottom:${ROW_GAP}px">${ph}</div>`;
+          if (empty) empties.push(this._emptyHtml(empty, laneIdx));
+          laneIdx++;
           continue;
         }
         if (row.type === 'sfx') {
@@ -1327,8 +1388,10 @@
           </div>`;
           let fh = '';
           (p.sfx || []).slice().sort((a, b) => a.start - b.start).forEach(b => { fh += this._sfxBlockHtml(b, sel); });
-          if (!fh) fh = this._emptyLane(p, row);
-          lanes += `<div class="tl-lane lane-sfx" data-lane="sfx" style="height:${h}px;margin-bottom:${ROW_GAP}px">${fh}</div>`;
+          const empty = fh ? null : this._emptyLane(p, row);
+          lanes += `<div class="tl-lane lane-sfx" data-lane="sfx"${empty ? this._addAttrs(empty) : ''} style="height:${h}px;margin-bottom:${ROW_GAP}px">${fh}</div>`;
+          if (empty) empties.push(this._emptyHtml(empty, laneIdx));
+          laneIdx++;
           continue;
         }
 
@@ -1358,22 +1421,30 @@
           const list = S.trackItems(p, track).slice().sort((a, b) => a.start - b.start);
           for (const sub of list) body += this._subBlockHtml(track, sub, sel);
         }
-        if (!body) body = this._emptyLane(p, row);
+        if (!body) body = '';
+        const empty = body ? null : this._emptyLane(p, row);
         lanes += `<div class="tl-lane lane-${track.type}${track.locked ? ' locked' : ''}${track.hidden ? ' hidden-track' : ''}"
-          data-lane="${track.type}" data-track-id="${esc(track.id)}" data-track-type="${track.type}"
+          data-lane="${track.type}" data-track-id="${esc(track.id)}" data-track-type="${track.type}"${empty ? this._addAttrs(empty) : ''}
           style="height:${h}px;margin-bottom:${ROW_GAP}px">${body}</div>`;
+        if (empty) empties.push(this._emptyHtml(empty, laneIdx, track.hidden));
+        laneIdx++;
       }
 
       this.heads.innerHTML = heads;
       this.lanes.innerHTML = `<div class="tl-lanes-inner" style="margin-top:${rulerH() + ROW_GAP}px">${lanes}</div>`;
+      this._syncHeadW();
       this.lanes.style.setProperty('--lane-total', String(rows.reduce((n, r) => n + r.rowH + ROW_GAP, 0)));
       this.content.style.height = (rulerH() + ROW_GAP + rows.reduce((n, r) => n + r.rowH + ROW_GAP, 0)) + 'px';
 
       this.laneEls = new Map();
       this.lanes.querySelectorAll('[data-track-id]').forEach(node => this.laneEls.set(node.dataset.trackId, node));
-      /* 빈 레인 안내 문구 목록 — 스크롤·즈음이 바뀌면 이것들의 좌표만 다시 맞춘다 */
-      this._emptyEls = Array.from(this.lanes.querySelectorAll('.lane-empty'));
-      this._syncEmptyX();
+      /* 빈 레인 안내 문구 — 스크롤 컨테이너 밖 고정 오버레이에 같은 세로 위치로 올린다.
+         가로 좌표는 CSS 좌우 0 이라 스크롤·줌과 무관하게 고정(스크롤 중 JS 쓰기 없음). */
+      if (this.emptyLayer) {
+        this.emptyLayer.innerHTML = empties.join('');
+        this.emptyLayer.classList.toggle('center-head', center);
+      }
+      this._placeEmpty();
       this.heads.querySelectorAll('[data-track-id]').forEach(node => {
         node.addEventListener('contextmenu', (ev) => { ev.preventDefault(); });
       });

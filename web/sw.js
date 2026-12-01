@@ -9,7 +9,12 @@
    ============================================================ */
 'use strict';
 
-/* v25 (2026-12-02): 모바일 중앙 고정 플레이헤드 떨림 수정 — 플레이헤드를 스크롤 컨테이너(.tl-content) 밖
+/* v26 (2026-12-02): 빈 레인 안내 문구 떨림 수정 — 글자를 스크롤 컨테이너(.tl-scroll) 밖
+     .dock-body 오버레이(.tl-empty-layer)로 옮겨 X 를 순수 CSS(좌우 0)로 고정. 스크롤 이벤트마다
+     --tl-empty-x 를 다시 쓰던 _syncEmptyX() 를 없애 iOS 관성 스크롤에서도 0.00px 떨림
+     (mobile_ui_check rAF 샘플러로 검증). 톡·스와이프는 글자 뒤 레인(.tl-lane[data-add] ·
+     모바일 0초 앞 여백은 .tl-pad-hit)이 받아 손가락 가로 스크롤·추가 동작은 그대로.
+   v25 (2026-12-02): 모바일 중앙 고정 플레이헤드 떨림 수정 — 플레이헤드를 스크롤 컨테이너(.tl-content) 밖
      .dock-body 로 옮기고 순수 CSS(calc(50% + --tl-head-w/2))로 레인 가운데 고정. 스크롤 이벤트마다
      style.left 를 다시 쓰지 않아 iOS 관성 스크롤에서도 0px 떨림. 스크롤→seek 되먹임(_fromCenterScroll)과
      관성 스크롤 중 프로그램 스크롤 차단(_userScrollUntil 연장)으로 스크롤 진동 제거.
@@ -68,7 +73,7 @@
    v10 (2026-12-01): 모바일 390px 가로 넘침 수정 · 정적 호스팅 /health 404 제거
    (js/engine-config.js 추가) — 설치된 사용자도 바로 받도록 캐시 이름을 올린다.
    v9 (2026-11-30): iOS 홈 화면 PWA 전체화면 — 상단바 safe-area·100dvh 셸. */
-const CACHE_NAME = 'xynx-studio-shell-v25';
+const CACHE_NAME = 'xynx-studio-shell-v26';
 const SHELL = [
   './',
   './index.html',
