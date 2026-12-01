@@ -749,6 +749,10 @@ Cloudflare Pages 는 **출력 디렉터리 `web`** + 저장소 루트의 **`func
 - **주의**: Suno MCP 는 **계정 OAuth 만** 지원합니다(서비스 계정·API 키 없음). 상시 무인 파이프라인이 아니라
   사람이 한 번 로그인해 두는 방식이고, 만료되면 `refresh_token` 으로 자동 갱신합니다.
   곡의 상업적 이용 범위는 Suno 요금제 약관을 따릅니다.
+- **노출 범위**: 엔진은 기본이 `127.0.0.1` 바인딩이고, `server.js` 는 `/suno/*` 에 렌더 가드(같은 오리진·허용 Host)를
+  겁니다. `server.py --host 0.0.0.0` 처럼 직접 열 때는 `/render`·`/ai/chat` 과 같은 노출이 되므로
+  `XYNX_ALLOWED_ORIGINS`/`XYNX_ALLOWED_HOSTS` 로 좁히세요. Pages Function 은 `SameSite=Lax` 쿠키라
+  교차 사이트 POST 에 토큰이 실리지 않습니다.
 
 ### 엔드포인트 (`/suno/*` — 엔진과 Pages Function 동일)
 
