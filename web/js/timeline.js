@@ -69,6 +69,8 @@
       this._pointers = new Map();
       this._rows = [];
       this.laneEls = new Map();
+      this._emptyEls = [];          /* 지금 그려진 .lane-empty 들 — 가로 스크롤 때 이것만 움직인다 */
+      this._emptyBase = null;       /* scrollLeft 0 일 때 콘텐츠가 스크롤 창 왼쪽에서 떨어진 거리 */
       this._bind();
       /* 화면 폭이 820px 경계를 넘나들 때(회전·창 크기) 트랙 높이를 다시 계산한다 */
       if (global.matchMedia) {
@@ -111,8 +113,19 @@
       this._paintToolBtns();
       this.content.addEventListener('pointermove', (e) => this._onHover(e));
       this.content.addEventListener('pointerleave', () => this._hideRazorLine());
-      this.scroll.addEventListener('scroll', () => this._scrollLeftCache = this.scroll.scrollLeft);
+      this.scroll.addEventListener('scroll', () => {
+        this._scrollLeftCache = this.scroll.scrollLeft;
+        /* 빈 레인 안내 문구는 스크롤을 따라 움직이지 않고 화면 가운데에 머문다 */
+        this._syncEmptyX();
+      });
       this._scrollLeftCache = 0;
+      /* 회전·창 크기 변화로 스크롤 창 폭이 바뀌면 안내 문구 폭도 다시 맞춘다 */
+      global.addEventListener('resize', () => this._syncViewW());
+      if (global.ResizeObserver) {
+        try {
+          new global.ResizeObserver(() => this._syncViewW()).observe(this.scroll);
+        } catch (_e) { /* ignore */ }
+      }
 
       /* Ctrl(⌘)+휠 → 줄임/늘임 · 트랙패드 핀치(Ctrl+휠)도 같은 길 */
       this.scroll.addEventListener('wheel', (e) => {
@@ -1053,6 +1066,33 @@
         </div>`;
     }
 
+    /* ---------- 빈 레인 안내 문구: 스크롤 창 가운데 고정 ---------- */
+    /* 스크롤 창(.tl-scroll)의 폭을 --tl-view-w 로 내려 .lane-empty 가 화면 폭만큼 넓게 놓이게 한다.
+       render · 리사이즈 · 폭 변화(ResizeObserver) 마다 동기화한다. */
+    _syncViewW(viewW) {
+      if (!this.content) return;
+      const w = viewW || (this.scroll ? this.scroll.clientWidth : 0);
+      if (w > 0) this.content.style.setProperty('--tl-view-w', Math.round(w) + 'px');
+      this._syncEmptyX(true);
+    }
+
+    /* 콘텐츠 좌표계에서 '스크롤 창 왼쪽 끝'이 놓이는 x — 여기에 화면 폭만큼 놓으면
+       안내 문구 중심이 늘 스크롤 창 가운데에 온다(scrollLeft·줌·클립 길이 무관).
+       스크롤 중에는 레이아웃을 다시 읽지 않고 scrollLeft 로만 계산한다. */
+    _syncEmptyX(remeasure) {
+      if (!this.content || !this.scroll) return;
+      const els = this._emptyEls;
+      if (els && !els.length) return;              /* 빈 레인이 없으면 할 일 없음 */
+      if (remeasure || this._emptyBase == null) {
+        const s = this.scroll.getBoundingClientRect();
+        const c = this.content.getBoundingClientRect();
+        this._emptyBase = (c.left - s.left) + this.scroll.scrollLeft;
+        if (!els) return;
+      }
+      const x = (this.scroll.scrollLeft - this._emptyBase).toFixed(1) + 'px';
+      for (const el of els) el.style.setProperty('--tl-empty-x', x);
+    }
+
     render() {
       const p = this.opts.getProject();
       S.syncTracks(p);
@@ -1061,6 +1101,7 @@
       const viewW = this.scroll.clientWidth || 320;
       const contentW = Math.max(viewW - 2, total * this.pps + 2);
       this.content.style.width = Math.round(contentW) + 'px';
+      this._syncViewW(viewW);
 
       /* 눈금 */
       const step = STEP_CANDIDATES.find(s => s * this.pps >= 54) || 600;
@@ -1143,6 +1184,9 @@
 
       this.laneEls = new Map();
       this.lanes.querySelectorAll('[data-track-id]').forEach(node => this.laneEls.set(node.dataset.trackId, node));
+      /* 빈 레인 안내 문구 목록 — 스크롤·즈음이 바뀌면 이것들의 좌표만 다시 맞춘다 */
+      this._emptyEls = Array.from(this.lanes.querySelectorAll('.lane-empty'));
+      this._syncEmptyX();
       this.heads.querySelectorAll('[data-track-id]').forEach(node => {
         node.addEventListener('contextmenu', (ev) => { ev.preventDefault(); });
       });

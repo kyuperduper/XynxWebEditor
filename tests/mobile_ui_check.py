@@ -667,8 +667,122 @@ def main() -> int:
                   before_ts is not None and after_ts is not None and after_ts > before_ts + 0.05,
                   f"tlStart {before_ts} → {after_ts}")
 
+        def run_empty_lane_checks() -> None:
+            """v21 — 빈 레인 안내 문구(+ PIP 오버레이 · 자막 추가 · BGM 추가 · + 효과음)가
+            타임라인을 가로로 스크롤하거나 줌을 키워도 늘 스크롤 창(.tl-scroll) 가운데에 머문다.
+
+            사용자 피드백: 아이폰 실기 스크린샷에서 안내 문구가 화면 가운데가 아니라 오른쪽에
+            박혀 있는 것처럼 보였다 — 종전에는 트랙 전체 길이의 가운데에 절대배치되어
+            스크롤·줌에 따라 중앙을 벗어났다.
+            """
+            print("\n[타임라인 — 빈 레인 안내 문구가 스크롤 창 가운데에 고정 (v21)]")
+            lane_probe = """() => {
+              const sc = document.getElementById('tlScroll');
+              const scr = sc.getBoundingClientRect();
+              const cx = scr.left + scr.width / 2;
+              const rows = [...document.querySelectorAll('.lane-empty')].map(e => {
+                const sp = (e.querySelector('span') || e).getBoundingClientRect();
+                const box = e.getBoundingClientRect();
+                const hx = sp.left + sp.width / 2, hy = sp.top + sp.height / 2;
+                const hit = document.elementFromPoint(hx, hy);
+                return {txt: (e.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 18),
+                        textCx: +hx.toFixed(1), textCy: +hy.toFixed(1),
+                        boxLeft: +box.left.toFixed(1), boxRight: +box.right.toFixed(1),
+                        asBtn: e.classList.contains('as-btn'),
+                        hit: hit ? (hit.closest('.lane-empty') ? 'lane-empty' : (hit.className || hit.tagName)) : null};
+              });
+              return {cx: +cx.toFixed(1), left: +scr.left.toFixed(1), right: +scr.right.toFixed(1),
+                      scrollLeft: +sc.scrollLeft.toFixed(1), scrollW: sc.scrollWidth, clientW: sc.clientWidth,
+                      contentW: +document.getElementById('tlContent').getBoundingClientRect().width.toFixed(1),
+                      rows};
+            }"""
+
+            def centered(tag: str, label: str, d: dict) -> None:
+                if not d["rows"]:
+                    check(f"{label} {tag} 빈 레인 안내 문구가 있다", False, ".lane-empty 없음")
+                    return
+                bad = [(r["txt"], round(r["textCx"] - d["cx"], 1)) for r in d["rows"]
+                       if abs(r["textCx"] - d["cx"]) > 4]
+                check(f"{label} {tag} 안내 문구가 스크롤 창 가운데 (±4px)",
+                      not bad, ", ".join(f"{t} {dd:+.1f}px" for t, dd in bad)
+                      or f"{len(d['rows'])}개 · 중앙 {d['cx']:.0f}")
+
+            for label, vp, top in (("390×844", (390, 844), 47), ("1280×800", (1280, 800), 0)):
+                page.set_viewport_size({"width": vp[0], "height": vp[1]})
+                page.goto(base, wait_until="load")
+                page.wait_for_function("window.__shorts && window.__shorts.ready === true", timeout=20000)
+                if top:
+                    page.add_style_tag(content=f":root{{--sat:{top}px;--sab:34px;--sal:0px;--sar:0px}}")
+                page.evaluate("p => { window.SE.ui.applyProject(window.SE.state.fromJSON(p)); }",
+                              timeline_project())
+                page.wait_for_timeout(450)
+                if vp[0] >= 1000:
+                    # 데스크톱은 화면이 넓어 기본 줌에서 스크롤 여유가 100px 남짓이다 — 줌 2배로 길게 만든다
+                    page.evaluate("() => { window.__shorts.timeline.setZoom(2, true); }")
+                    page.wait_for_timeout(300)
+                a = page.evaluate(lane_probe)
+                check(f"{label} 긴 타임라인 (가로 스크롤 여유 {a['scrollW'] - a['clientW']}px)",
+                      a["scrollW"] > a["clientW"] + 150, f"{a['scrollW']}/{a['clientW']}")
+                centered("scrollLeft=0", label, a)
+
+                page.evaluate("() => { document.getElementById('tlScroll').scrollLeft = 180; }")
+                page.wait_for_timeout(250)
+                b = page.evaluate(lane_probe)
+                check(f"{label} 가로 스크롤 150px 이상 ", b["scrollLeft"] >= 150,
+                      f"scrollLeft {a['scrollLeft']:.0f} → {b['scrollLeft']:.0f}")
+                centered(f"scrollLeft={b['scrollLeft']:.0f}", label, b)
+                check(f"{label} 스크롤해도 안내 문구는 같은 자리에 머문다",
+                      bool(a["rows"]) and all(abs(x["textCx"] - y["textCx"]) <= 1
+                                             for x, y in zip(a["rows"], b["rows"])),
+                      f"최대 이동 {max((abs(x['textCx'] - y['textCx']) for x, y in zip(a['rows'], b['rows'])), default=-1):.1f}px")
+                check(f"{label} 안내 문구가 스크롤 창 밖으로 나가지 않는다",
+                      all(r["boxLeft"] >= b["left"] - 1 and r["boxRight"] <= b["right"] + 1
+                          for r in b["rows"]),
+                      f"창 {b['left']:.0f}~{b['right']:.0f} · 문구 " +
+                      ", ".join(f"{r['boxLeft']:.0f}~{r['boxRight']:.0f}" for r in b["rows"][:2]))
+
+                # 줌을 키워 콘텐츠가 길어져도 같은 자리 (scrollLeft 유지)
+                page.evaluate("() => { window.__shorts.timeline.setZoom(2, true);"
+                              " document.getElementById('tlScroll').scrollLeft = 300; }")
+                page.wait_for_timeout(350)
+                z = page.evaluate(lane_probe)
+                check(f"{label} 줌 2배 · scrollLeft {z['scrollLeft']:.0f} 에서도 가운데",
+                      bool(z["rows"]) and all(abs(r["textCx"] - z["cx"]) <= 4 for r in z["rows"]),
+                      f"{z['scrollW']}/{z['clientW']} · " +
+                      ", ".join(f"{r['txt']} {r['textCx'] - z['cx']:+.1f}px" for r in z["rows"][:2]))
+
+                # 안내 문구 버튼은 스크롤한 뒤에도 손가락/마우스로 짚인다
+                pip = next((r for r in b["rows"] if "PIP" in r["txt"]), None)
+                check(f"{label} 스크롤한 뒤에도 PIP 안내 버튼이 눌린다 (히트 영역)",
+                      bool(pip) and pip["asBtn"] and pip["hit"] == "lane-empty",
+                      str(pip)[:120] if pip else "PIP 안내 없음")
+
+            # 실제 손가락 톡 → PIP 파일 선택이 열린다 (모바일)
+            page.set_viewport_size({"width": 390, "height": 844})
+            page.goto(base, wait_until="load")
+            page.wait_for_function("window.__shorts && window.__shorts.ready === true", timeout=20000)
+            page.add_style_tag(content=":root{--sat:47px;--sab:34px;--sal:0px;--sar:0px}")
+            page.evaluate("p => { window.SE.ui.applyProject(window.SE.state.fromJSON(p)); }",
+                          timeline_project())
+            page.evaluate("() => { document.getElementById('tlScroll').scrollLeft = 180; }")
+            page.wait_for_timeout(450)
+            t = page.evaluate(lane_probe)
+            pip = next((r for r in t["rows"] if "PIP" in r["txt"]), None)
+            if pip:
+                try:
+                    with page.expect_file_chooser(timeout=4000):
+                        page.touchscreen.tap(pip["textCx"], pip["textCy"])
+                    opened = True
+                except Exception:  # noqa: BLE001 - 열리지 않으면 실패로 기록
+                    opened = False
+                check("390×844 스크롤 뒤 빈 레인 안내를 톡하면 PIP 파일 선택이 열린다", opened,
+                      f"톡 지점 {pip['textCx']:.0f},{pip['textCy']:.0f}")
+            else:
+                check("390×844 스크롤 뒤 빈 레인 안내를 톡하면 PIP 파일 선택이 열린다", False, "PIP 안내 없음")
+
         run_scrub_checks()
         run_scrub_guard_checks()
+        run_empty_lane_checks()
 
         print("\n[데스크톱 1280×800 — 기존 레이아웃 유지]")
         page.set_viewport_size({"width": 1280, "height": 800})

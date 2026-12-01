@@ -394,8 +394,16 @@ select{appearance:none;padding-right:26px;
 .lane-empty.as-btn{pointer-events:auto;cursor:pointer;border-radius:5px;color:#7d8ba2}
 .lane-empty.as-btn:hover{background:rgba(76,141,255,.1);color:#cfe0ff}
 .mini{display:inline-block;vertical-align:-1px;margin-left:2px;opacity:.9}
+/* 빈 레인 안내 문구(+ PIP 오버레이 · 자막 추가 · BGM 추가 · + 효과음 …)
+   는 트랙 전체 길이의 가운데가 아니라 **지금 보이는 스크롤 창(.tl-scroll)의 가로 가운데**에
+   머문다. 폭(--tl-view-w)과 좌표(--tl-empty-x)는 timeline.js 가 render·리사이즈·가로 스크롤마다
+   실제 좌표를 재서 맞춘다. (position:sticky 로는 스크롤 창 왼쪽에 sticky 로 붙은 트랙 헤더
+   열(.head-col) 폭만큼 중앙이 어긋나고, 줌·클립 길이에 따라 어긋남이 달라진다) */
 .lane-empty{
-  position:absolute;inset:0;display:flex;align-items:center;justify-content:center;gap:5px;
+  position:absolute;top:0;bottom:0;left:var(--tl-empty-x,0px);width:var(--tl-view-w,100%);
+  display:flex;align-items:center;justify-content:center;gap:5px;
+  /* 왼쪽 아이콘(11px) + gap(5px) 만큼 오른쪽에 여백을 두어 **글자**가 정확히 가운데에 온다 */
+  padding-right:16px;
   font-size:10px;color:#5b6678;pointer-events:none;white-space:nowrap;overflow:hidden;
 }
 .lane-empty .ico{opacity:.8}
