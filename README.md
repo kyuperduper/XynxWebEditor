@@ -182,6 +182,22 @@ GitHub Pages 라이브(14·15) · 엔진 동봉 앱(16) · **비주얼 이펙트
 
 **모델 불러오기**를 누른 뒤 편집 채팅에 사용할 모델을 선택합니다. 편집기는 모델 조회와 채팅을 입력한 주소에 직접 보냅니다. 원격 브라우저에서 연결하려면 OpenCodex나 해당 HTTPS 터널이 편집기 오리진의 CORS 요청을 허용해야 합니다. 모의 응답은 AI 패널 상단에서 켜고 끕니다.
 
+#### Tailscale에서 OpenCodex 연결
+
+OpenCodex가 `127.0.0.1:10100`에서 실행 중인 기기에서 다음 명령으로 릴레이를 실행합니다. `XYNX_EDITOR_ORIGIN`은 편집기 주소의 오리진이며 경로는 제외합니다. `XYNX_TAILSCALE_LOGIN`에는 허용할 Tailscale 계정의 로그인 이름을 넣습니다.
+
+```sh
+XYNX_EDITOR_ORIGIN=https://example.github.io XYNX_TAILSCALE_LOGIN=you@example.com node local/opencodex-relay.cjs
+```
+
+다른 터미널에서 비어 있는 HTTPS 포트를 Tailscale Serve에 연결합니다.
+
+```sh
+tailscale serve --bg --https=9443 http://127.0.0.1:19443
+```
+
+휴대폰에서 같은 Tailscale 계정으로 연결하고, Serve가 표시한 HTTPS 주소를 편집기의 **OpenCodex 주소**에 입력합니다. Node 릴레이는 실행 상태를 유지해야 합니다. 릴레이는 Tailscale Serve가 붙인 사용자 정보를 사용하므로 루프백에만 바인딩하고 Serve 뒤에서 사용합니다.
+
 ### 내보내기
 | 경로 | 방식 | 결과 |
 |---|---|---|
