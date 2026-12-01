@@ -255,8 +255,10 @@ test('index.html — 순서 지정 대기열 요소와 모듈이 배선되어 �
   assert.ok(orderAt > 0 && uiAt > orderAt, 'import-order.js 가 ui.js 보다 먼저 로드돼야 한다');
 });
 
-test('sw.js — 캐시 v23 + import-order.js · autocut.js 셸 등록', () => {
-  assert.match(SW_JS, /xynx-studio-shell-v23/);
+test('sw.js — 캐시 v25 + import-order.js · autocut.js · ai-editor.js 셸 등록', () => {
+  assert.match(SW_JS, /xynx-studio-shell-v25/);
   assert.ok(SW_JS.includes("./js/import-order.js"), '셸 목록에 import-order.js 가 없다');
+  assert.ok(SW_JS.includes("./js/ai-editor.js"), '셸 목록에 ai-editor.js 가 없다');
   assert.ok(SW_JS.includes('/preview\\/heic'), 'API 경로에 /preview/heic 이 없다');
+  assert.ok(SW_JS.includes('/ai\\/chat'), 'API 경로에 /ai/chat 이 없다 (AI 프록시는 캐시 금지)');
 });

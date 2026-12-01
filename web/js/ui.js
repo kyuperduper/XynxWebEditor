@@ -372,6 +372,8 @@
       if ($('sheetLayer')) $('sheetLayer').hidden = true;
       if ($('sheetBody')) $('sheetBody').innerHTML = '';
       if (SE.history && SE.history.reset) SE.history.reset();
+      /* 프로젝트가 바뀌면 AI 편집 대화도 새로 시작한다 */
+      if (SE.aiEditor && SE.aiEditor.reset) SE.aiEditor.reset();
       syncCanvas();
       app.timeline.render();
       drawPreview();
@@ -1336,6 +1338,7 @@
     const frame = SE.shortcuts ? SE.shortcuts.FRAME_SECONDS : (1 / 30);
     switch (action) {
       case 'escape':
+        if (SE.aiEditor && SE.aiEditor.isOpen && SE.aiEditor.isOpen()) { SE.aiEditor.close(); return; }
         if ($('mediaImport') && !$('mediaImport').hidden) { closeMediaImport(); return; }
         if ($('projectLibrary') && !$('projectLibrary').hidden) { closeProjects(); return; }
         if ($('shortcutsPopover') && !$('shortcutsPopover').hidden) { closeShortcutsModal(); return; }
@@ -4630,6 +4633,18 @@
     });
 
     bindPreview();
+
+    /* 내장 AI 편집 채팅 — 타임라인을 보고 말로 고치는 에이전트 */
+    if (SE.aiEditor && SE.aiEditor.init) {
+      SE.aiEditor.init({
+        getProject: () => app.project,
+        getSelection: () => app.selection,
+        getPlayhead: () => (app.player ? app.player.currentTime() : 0),
+        seek: (t) => { if (app.player) app.player.seek(t); requestDraw(); updateTransport(); },
+        commit: () => commit(),
+        toast: (m, k, ms) => toast(m, k, ms),
+      });
+    }
 
     /* 썸네일·필름스트립·파형이 준비되면 타임라인과 프리뷰를 갱신한다 */
     SE.library.onChange(() => {

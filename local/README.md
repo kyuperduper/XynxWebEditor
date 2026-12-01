@@ -1,4 +1,4 @@
-# 로컬 FFmpeg 렌더러 (v1.6)
+# 로컬 FFmpeg 렌더러 (v1.9)
 
 편집 내역(`project.json`)과 미디어(영상·사진)를 받아 **선택한 비율(9:16·4:5·1:1·16:9)의
 H.264/AAC MP4** 를 만드는 로컬 도구입니다. 외부 패키지 없이
@@ -163,6 +163,7 @@ python3 render.py --clip clip.mp4 --extract-audio --audio-format mp3 --start 2.5
 | `POST` | `/remove-bg` | **AI 누끼** — 이미지는 누끼 PNG(`Content-Type: image/png`), 영상은 마스크 MP4 경로(`maskPath`) |
 | `POST` | `/preview/heic` | **HEIC/HEIF → 고화질 JPEG** — JSON `{mediaId\|path}` 또는 multipart `file` → `Content-Type: image/jpeg` (`?format=json` 이면 `{engine,bytes,width,height}`) |
 | `POST` | `/auto-cut` · `/detect-silence` | **무음 구간 자동 컷** — JSON `{mediaId\|path, noiseDb:-35, minSilenceSec:0.45, padSec:0.08}` 또는 multipart `file` → `{ok, durationSec, silences[{start,end}], keepSegments[{start,end}], removedSec, hasAudio}` |
+| `POST` | `/ai/chat` | **내장 AI 편집 채팅용 LLM 프록시** — `{provider, baseUrl, apiKey, model, messages, system}` → `{ok, reply, model, usage}` (Anthropic 등 CORS 차단 우회, 키는 저장하지 않음) |
 | `POST` | `/mcp` | MCP(JSON-RPC 2.0) — 원격 AI 클라이언트. `initialize`·`tools/list`·`tools/call` |
 | `GET` | `/upload/stats` | 업로드 횟수·바이트·캐시 히트 |
 | `GET` | `/app/` | 웹 편집기 정적 파일 (엔진과 같은 오리진) |
@@ -247,6 +248,37 @@ curl -X POST --data-binary @IMG_0001.heic \
 변환기는 **① `pillow-heif`(선택 설치) → ② macOS `sips` → ③ `ffmpeg`** 순서로 시도하고,
 실제로 쓴 것을 `X-Preview-Engine` 헤더로 알려줍니다. 셋 다 없으면 `422` + 설치 안내입니다.
 가장 화질이 좋은 것은 pillow-heif 이므로, 가능하면 `pip install pillow-heif` 를 권합니다.
+
+### 내장 AI 편집 프록시 (`POST /ai/chat`)
+
+편집기 상단바 **[AI]** 채팅이 쓰는 통로입니다. 브라우저는 Anthropic 처럼 CORS 를 막는 API 를
+직접 부를 수 없고, 커스텀/로컬 서버 주소도 그대로 열려 있지 않습니다. 엔진이 대신 호출합니다.
+
+```bash
+curl -X POST -H 'Content-Type: application/json' \
+  -d '{
+    "provider": "anthropic",
+    "apiKey": "sk-ant-...",
+    "model": "claude-sonnet-4-5",
+    "system": "너는 영상 편집 도우미다. JSON 으로만 답한다.",
+    "messages": [{"role": "user", "content": "맨 앞 0.8초 페이드 넣어줘"}]
+  }' \
+  http://127.0.0.1:4789/ai/chat
+# → {"ok":true,"proxy":true,"provider":"anthropic","model":"claude-sonnet-4-5","reply":"{...}","usage":{...}}
+```
+
+| 제공자 | 주소 | 준비물 |
+|---|---|---|
+| `openai` | `https://api.openai.com/v1/chat/completions` | `apiKey`, `model` |
+| `anthropic` | `https://api.anthropic.com/v1/messages` (`x-api-key`·`anthropic-version` 자동) | `apiKey`, `model` |
+| `custom` | `baseUrl` (예: `http://127.0.0.1:11434/v1` → `/chat/completions` 자동) | `baseUrl`, `model` (키는 선택) |
+
+- **키는 요청 본문에서만** 쓰고 로그·디스크·응답에 남기지 않습니다(`/health`·캐시·stderr 어디에도 없음).
+- **보호**는 `/mcp` 와 같은 가드입니다 — `Host`·`Origin` 이 허용 목록 밖이면 `403`, 원격(비루프백)은 `XYNX_MCP_TOKEN` 필요.
+  GitHub Pages 의 편집기에서 부르려면 `XYNX_ALLOWED_ORIGINS=https://<아이디>.github.io` 를 설정하세요.
+  (같은 오리진 `/app/` 으로 열면 설정 없이 됩니다. 키가 없어도 OpenAI 는 브라우저가 직접 부를 수 있습니다.)
+- **주소 제한**: `http`/`https` 만, URL 안의 사용자·비밀번호 금지, `169.254.x`·클라우드 메타데이터 주소 거부, 리다이렉트 미추적.
+- 요청은 `messages` 최대 24개·본문 512KB, 응답 대기 60초. 업스트림 오류는 `502 {ok:false, error}` 로 그대로 전달합니다.
 임시 파일은 요청마다 지우고, 업로드 상한은 64MB 입니다.
 
 ## 5. 렌더 규격
@@ -288,63 +320,89 @@ curl -X POST --data-binary @IMG_0001.heic \
 | 렌더가 느림 | `--preset veryfast`, 짧은 클립, 낮은 `--crf` 숫자(고화질) 주의 |
 | 디스크가 참 | `--cache-dir` 를 바꾸거나 `media/`·`parts/` 정리 |
 
-## 8. MCP 서버 (Claude · Cursor)
+## 8. MCP 서버 (Claude Desktop · Claude Code · Cursor)
 
-`mcp_server.py` 하나가 **stdio**(로컬 프로세스)와 **HTTP `/mcp`**(원격 · Streamable HTTP)를
+`local/mcp_server.py` 하나가 **stdio**(로컬 프로세스)와 **HTTP `/mcp`**(원격 · Streamable HTTP)를
 같은 JSON-RPC 핸들러로 처리합니다. 외부 패키지 없이 Python 3.8+ 표준 라이브러리만 씁니다.
+외부 AI 가 **project.json 파일**을 직접 만들고 고치고 렌더합니다.
+
+> 편집기 안에서 말로 고치는 기능은 **내장 AI 편집**(상단바 `[AI]`, 위 `POST /ai/chat`)입니다.
+> MCP 는 Claude Desktop·Cursor 처럼 **편집기 밖의 AI** 가 같은 엔진을 쓰게 하는 통로입니다.
+
+### 툴 20종 (project.json v3 와 100% 호환)
 
 | 툴 | 파라미터 | 하는 일 |
 |---|---|---|
 | `inspect_media` | `path` | 영상·사진·오디오 메타데이터(해상도·길이·fps·오디오 유무) |
 | `create_project` | `project_path`, `aspect="9:16"`, `fps=30` | 빈 v3 프로젝트 생성 (덮어쓰지 않음) |
-| `get_project` | `project_path` | 클립·전환·자막·BGM·PIP·효과음·총 길이 요약 (읽기 전용) |
+| `get_project` | `project_path` | 클립·전환·자막·BGM·PIP·효과음·트랙·총 길이 요약 (읽기 전용) |
 | `add_clip` | `project_path`, `media_path`, `src_start=0`, `src_end`, `speed=1.0`, `color_preset="none"`, `zoom=1.0`, `pan_x=0.0`, `pan_y=0.0` | 영상/사진 클립 추가 (사진은 `src_end`=표시 초) |
 | `set_transition` | `project_path`, `clip_index`, `type="dissolve"`, `duration=0.5` | clip_index → 다음 클립 전환 (none/fade/dissolve/wipeleft) |
 | `add_subtitle` | `project_path`, `text`, `start`, `end`, `x=0.5`, `y=0.78`, `font_size=64`, `color="#FFFFFF"` | 자유 좌표 자막 |
+| `set_subtitle_animation` | `project_path`, `sub_index`, `animation="pop"` | 자막 애니메이션 (none/fade/pop/slideUp/typewriter) |
 | `set_bgm` | `project_path`, `audio_path`, `volume=0.35`, `loop=True`, `track_start=0` | BGM 설정 |
-| `render_video` | `project_path`, `output_mp4` | 실제 FFmpeg 렌더 → 해상도·길이 재검증 |
-| `extract_audio` | `media_path`, `output_path`, `format="m4a"`, `start`, `end` | 오디오 추출 (m4a/mp3/wav) |
 | `add_sfx` | `project_path`, `sfx_id`, `track_start`, `volume=0.8` | 내장 효과음 12종 배치 |
 | `set_effect` | `project_path`, `clip_index`, `effect`, `intensity=0.7` | 비주얼 이펙트 8종 |
 | `add_pip` | `project_path`, `media_path`, `track_start=0`, `duration=3.0`, `x=0.5`, `y=0.5`, `scale=0.35`, `opacity=1.0` | PIP 오버레이 |
-| `set_subtitle_animation` | `project_path`, `sub_index`, `animation="pop"` | 자막 애니메이션 |
 | `set_chromakey` | `project_path`, `clip_index`, `color="#00FF00"`, `similarity=0.3`, `blend=0.1` | 크로마키 |
 | `auto_captions` | `project_path`, `language="ko"`, `clip_index`, `model`, `overwrite` | **AI 자동 자막** (미설치 시 isError + 설치 안내) |
 | `remove_background` | `project_path`, `clip_index`, `bg_mode="blur"`, `color`, `feather`, `mask_fps` | **AI 누끼** (마스크 생성 + 배경 모드) |
+| `list_tracks` | `project_path` | V1·V2…·S1·S2…·A1·A2… 트랙과 상태(음소거·솔로·숨김·잠금)·아이템 수 |
+| `add_track` | `project_path`, `type="video"`, `name` | 자유 트랙 추가 (video→V2·V3…, audio→A2·A3…, subtitle→S2·S3…) |
+| `set_track` | `project_path`, `track`, `muted`, `solo`, `hidden`, `locked`, `name` | 트랙 상태 변경 (`track` 은 id 또는 이름 `V2`) |
+| `add_track_item` | `project_path`, `track`, `media_path`\|`text`, `track_start`, `duration`, `source_start`, `trim_start`, `trim_end`, `volume`, `loop`, `x`, `y`, `scale`, `opacity`, `fade_in`, `fade_out` | 트랙에 레이어 클립·오디오·자막 배치 |
+| `render_video` | `project_path`, `output_mp4` | 실제 FFmpeg 렌더 → 해상도·길이 재검증 |
+| `extract_audio` | `media_path`, `output_path`, `format="m4a"`, `start`, `end` | 오디오 추출 (m4a/mp3/wav) |
 
 - 클립 파일 경로는 project.json 의 `clips[].path` 에 저장됩니다(웹의 `mediaId` 옆에 추가되는 필드).
   그래서 `render_video` / `render.py` 가 업로드 없이 로컬 파일을 그대로 읽습니다.
 - `start`/`end`(자막)는 **결과 타임라인 초**, `src_start`/`src_end`(클립)는 **원본 초**입니다.
+- `add_track_item` 의 `track_start`·`duration` 은 **결과 타임라인 초**, `source_start`·`trim_start`/`trim_end` 는 **원본 초**입니다.
 - AI 툴은 `XYNX_AI_MOCK=1`(모델 없이 결정론적 결과) / `XYNX_AI_DISABLE=1`(미설치 안내 경로)로 테스트합니다.
 - 렌더 진행률은 stdio 에서는 `notifications/progress`(요청에 `_meta.progressToken` 이 있을 때),
   HTTP 에서는 서버 로그로만 나가며 stdout 은 프로토콜 전용입니다.
 
 ### 준비
+
 ```bash
-python3 local/mcp_server.py --check     # 툴 16종 · ffmpeg · 프로토콜 버전 확인
+python3 local/mcp_server.py --check     # 툴 20종 · ffmpeg · 프로토콜 버전 확인
 python3 tests/test_mcp.py               # stdio + /mcp 전체 시나리오 (실제 MP4/M4A 생성)
 ```
 
+`--check` 가 `tools: 20` 과 ffmpeg 경로를 보여 주면 준비 끝입니다. ffmpeg 가 PATH 에 없으면
+`env` 의 `FFMPEG_BIN` 으로 절대 경로를 넣어 주세요(아래 설정 예시의 `env`).
+
 ### Claude Desktop (`claude_desktop_config.json`)
-경로: macOS `~/Library/Application Support/Claude/claude_desktop_config.json`,
+
+설정 파일 위치 — macOS `~/Library/Application Support/Claude/claude_desktop_config.json`,
 Windows `%APPDATA%\Claude\claude_desktop_config.json`.
+
 ```json
 {
   "mcpServers": {
     "xynx-editor": {
       "command": "python3",
-      "args": ["/ABSOLUTE/PATH/shorts-editor/local/mcp_server.py"],
-      "env": { "FFMPEG_BIN": "/usr/local/bin/ffmpeg" }
+      "args": ["/ABSOLUTE/PATH/XynxWebEditor/local/mcp_server.py"],
+      "env": {
+        "FFMPEG_BIN": "/usr/local/bin/ffmpeg",
+        "XYNX_PROJECT_ROOT": "/Users/me/Movies/xynx"
+      }
     }
   }
 }
 ```
-(`env` 는 ffmpeg 가 PATH 에 없을 때만. 앱을 완전히 종료했다 다시 열면 툴 9종이 보입니다.)
+
+- `args` 는 **절대 경로**여야 합니다(`~` 는 앱이 펼치지 않는 경우가 있습니다).
+- `env` 는 둘 다 선택입니다. `XYNX_PROJECT_ROOT` 를 주면 그 폴더 밖의 project.json 은 거부합니다.
+- 저장한 뒤 앱을 **완전히 종료했다 다시 열면** 도구 목록에 `xynx-editor` 가 20개 툴로 보입니다.
+- 처음 대화에서 "xynx-editor 툴로 …" 처럼 이름을 한 번 불러 주면 잘 붙습니다.
 
 ### Claude Code
+
 ```bash
-# 로컬 stdio
-claude mcp add xynx-editor -- python3 /ABSOLUTE/PATH/shorts-editor/local/mcp_server.py
+# 로컬 stdio — 프로젝트 폴더에서
+claude mcp add xynx-editor -- python3 "$PWD/local/mcp_server.py"
+claude mcp add xynx-editor --env FFMPEG_BIN=/usr/local/bin/ffmpeg -- python3 "$PWD/local/mcp_server.py"
 
 # 원격 (Tailscale HTTPS 로 감싼 엔진)
 claude mcp add --transport http xynx-editor https://<기기>.<tailnet>.ts.net/mcp
@@ -353,53 +411,95 @@ claude mcp list          # 연결 확인
 ```
 
 ### Cursor (`~/.cursor/mcp.json` 또는 프로젝트 `.cursor/mcp.json`)
+
 ```json
 {
   "mcpServers": {
     "xynx-editor": {
       "command": "python3",
-      "args": ["/ABSOLUTE/PATH/shorts-editor/local/mcp_server.py"]
+      "args": ["/ABSOLUTE/PATH/XynxWebEditor/local/mcp_server.py"]
     },
     "xynx-editor-remote": {
-      "url": "https://<기기>.<tailnet>.ts.net/mcp"
+      "url": "https://<기기>.<tailnet>.ts.net/mcp",
+      "headers": { "Authorization": "Bearer <XYNX_MCP_TOKEN>" }
     }
   }
 }
 ```
 
-### 원격 `/mcp` (Tailscale)
+### 원격 `/mcp` (Tailscale · 토큰)
+
 ```bash
-python3 local/server.py                          # 127.0.0.1:4789
-curl -fsSL https://raw.githubusercontent.com/kyuperduper/XynxWebEditor/main/local/setup-tx2.sh | bash
-tailscale serve --bg 4789                        # → https://<기기>.<tailnet>.ts.net
+python3 local/server.py                    # 127.0.0.1:4789
+tailscale serve --bg 4789                   # → https://<기기>.<tailnet>.ts.net/mcp
+export XYNX_MCP_TOKEN=$(python3 -c 'import secrets;print(secrets.token_urlsafe(24))')
+XYNX_ALLOWED_HOSTS=<기기>.<tailnet>.ts.net XYNX_MCP_TOKEN=$XYNX_MCP_TOKEN python3 local/server.py
 ```
+
 ```bash
 curl -s -X POST https://<기기>.<tailnet>.ts.net/mcp \
   -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $XYNX_MCP_TOKEN" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
+
 - stateless 라서 세션 id 가 필요 없고, `POST /mcp` 는 `application/json` 으로 답합니다.
 - 알림(id 없는 메시지)은 `202 Accepted`, 파싱 오류는 `400` + JSON-RPC `-32700`.
 - `GET /mcp`(SSE 스트림)는 쓰지 않습니다 → `405`. `OPTIONS` 는 CORS 프리플라이트.
 
-**원격 노출 시 인증 (기본값은 로컬만)**
-- 기본 바인드는 `127.0.0.1` 이고 `/mcp` 는 루프백 요청만 받습니다.
-- 원격에서 쓰려면 `XYNX_MCP_TOKEN=<토큰>` 을 설정하고 `Authorization: Bearer <토큰>` 을 보냅니다(없거나 틀리면 `401`).
-- `Host`·`Origin` 검사가 있어 DNS 리바인딩을 막습니다. 리버스 프록시(Tailscale 등)로 다른 이름을 쓴다면
-  `XYNX_ALLOWED_HOSTS=<기기>.<tailnet>.ts.net` · `XYNX_ALLOWED_ORIGINS=https://...` 로 허용하세요(쉼표 구분).
+**접근 보호 (기본값은 이 컴퓨터만)**
+
+| 조건 | 결과 |
+|---|---|
+| `Host` 가 루프백·로컬 이름·허용 목록 밖 | `403` (DNS 리바인딩 차단) |
+| `Origin` 이 루프백·허용 목록 밖 | `403` (교차 사이트 호출 차단) |
+| `XYNX_MCP_TOKEN` 설정 + `Authorization: Bearer` 없음/불일치 | `401` |
+| 토큰 없음 + 비루프백 클라이언트 | `403` (원격은 토큰 필수) |
+| 통과 | 정상 JSON-RPC 응답 |
+
+- 다른 이름으로 노출한다면 `XYNX_ALLOWED_HOSTS=<기기>.<tailnet>.ts.net`,
+  브라우저에서 부른다면 `XYNX_ALLOWED_ORIGINS=https://...`(쉼표 구분)를 함께 주세요.
 - MCP 프로젝트 도구는 허용 폴더(기본: 작업 폴더 · 저장소 · 홈 · 임시 폴더) 아래 `.json` 만 다룹니다.
   `XYNX_PROJECT_ROOT=/path` 로 바꿀 수 있고, `..`·심볼릭 링크 탈출과 `.ssh`·`.aws`·`.config` 는 거부합니다.
 
 **렌더 API 경로 제한**
+
 - `POST /render` 의 `videoPath`·`bgmPath`, AI 엔드포인트의 `path` 는 **미디어 파일만** 받습니다.
   허용 폴더(업로드 캐시 · 작업 폴더 · 저장소 · 홈 · 임시 폴더) 밖의 경로나 미디어 확장자가 아니면 `400`
   (`videoPath 는 미디어 파일이어야 합니다 …`) 으로 거부합니다. `XYNX_MEDIA_ROOT=/path1:/path2` 로 허용 폴더를 지정할 수 있습니다.
 - 웹 편집기는 경로 대신 `mediaId`(업로드 캐시)만 보내므로 영향이 없습니다.
 
-### 예시 대화
-> **사용자**: `tests/media/clip_portrait.mp4` 앞 2초랑 `photo_portrait.png` 2초로 9:16 쇼츠 만들어서
-> 디졸브 전환, 아래쪽 자막 "오늘의 한 컷", BGM 은 `bgm_loop.m4a` 30%로 넣고 `out/shorts.mp4` 로 렌더해줘.
->
-> **모델**: `inspect_media` → `create_project(aspect="9:16")` → `add_clip`×2 → `set_transition(0, "dissolve", 0.5)`
-> → `add_subtitle(y=0.8)` → `set_bgm(volume=0.3)` → `render_video` (1080×1920 · 3.5초).
+### 예시 프롬프트
 
+**1) 한 번에 쇼츠 만들기**
+> `~/Movies/my.mp4` 앞 2초랑 `~/Pictures/photo.png` 2초로 9:16 쇼츠 만들어서 디졸브 전환,
+> 아래쪽 자막 "오늘의 한 컷", BGM 은 `bgm_loop.m4a` 30%로 넣고 `out/shorts.mp4` 로 렌더해줘.
+
+→ `inspect_media` → `create_project(aspect="9:16")` → `add_clip`×2 → `set_transition(0,"dissolve",0.5)`
+→ `add_subtitle(y=0.8)` → `set_bgm(volume=0.3)` → `render_video` (1080×1920 · 3.5초).
+
+**2) 이미 만든 프로젝트 손보기**
+> `out/myshorts.json` 열어서 2번 클립을 1.5배로 빠르게 하고, 3번 클립은 흑백으로,
+> 자막 폰트를 72로 키운 다음 다시 렌더해줘.
+
+→ `get_project` → `add_clip`/`set_effect` 대신 기존 값을 확인하고 `render_video`.
+(클립 속도·색감은 v3 JSON 필드라 `get_project` 로 구조를 본 뒤 `render_video` 로 반영합니다.)
+
+**3) 자막·트랙 자동화**
+> `talk.mp4` 로 프로젝트 만들고 자동 자막(한국어) 넣은 다음, V2 에 로고 PNG 를 오른쪽 위에
+> 0.25 크기로 0~5초 띄워서 렌더해줘.
+
+→ `create_project` → `add_clip` → `auto_captions(language="ko")` → `add_track(type="video")`
+→ `add_track_item(track="V2", media_path="logo.png", track_start=0, duration=5, x=0.82, y=0.16, scale=0.25)`
+→ `render_video`.
+
+### 문제 해결
+
+| 증상 | 확인 |
+|---|---|
+| 툴이 안 보인다 | 설정 JSON 경로·`args` 절대 경로 · 앱 완전 재시작 · `python3 local/mcp_server.py --check` |
+| `spawn python3 ENOENT` | Claude Desktop 은 PATH 가 짧습니다 — `command` 에 파이썬 절대 경로(`/opt/homebrew/bin/python3`) |
+| `ffmpeg 를 찾지 못했습니다` | `env.FFMPEG_BIN` 에 ffmpeg 절대 경로 |
+| `허용 폴더 밖` | 프로젝트를 `XYNX_PROJECT_ROOT` 안으로 옮기거나 환경변수를 그 폴더로 |
+| 원격에서 `401`/`403` | `XYNX_MCP_TOKEN` + `Authorization: Bearer`, `XYNX_ALLOWED_HOSTS`/`ORIGINS` |
+| 렌더가 오래 걸린다 | `render_video` 는 완료까지 기다립니다(진행률은 notification/로그) — 긴 영상은 미리 잘라 두세요 |

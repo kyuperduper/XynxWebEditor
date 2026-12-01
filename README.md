@@ -13,6 +13,11 @@
 클립·PIP 시트에 붙었습니다. 프리뷰는 브라우저 AI(MediaPipe Selfie Segmentation)가 실시간으로 인물을 오리고,
 내보내기는 로컬 엔진의 `rembg` · `faster-whisper` 가 처리합니다(선택 설치, 없으면 설치 안내).
 
+4차 AI 확장(2026-12)으로 상단바 **`[AI]`** 버튼에 **내장 AI 편집 채팅**이 붙었습니다 —
+"맨 앞뒤 0.8초 페이드", "무음 구간 자동 컷", "3초 지점 분할", "4:5로 바꿔줘" 처럼 말하면
+LLM 이 돌려준 JSON 액션이 **지금 타임라인에 바로 적용**되고 **Undo 1회**로 통째로 되돌아갑니다.
+키는 이 기기에만 저장하고, 키가 없으면 **모의 응답**으로 액션 실행을 그대로 시험할 수 있습니다.
+
 불러오기는 **캡컷식 순서 지정**입니다 — 사진첩·파일에서 여러 개를 고르면 바로 타임라인에 들어가지 않고
 모달 안 **대기열에 썸네일로 쌓이고**, 톡톡 탭한 순서대로 `1 → 2 → 3` 번호가 매겨집니다(`◀`/`▶` · 전체 선택/해제 ·
 순서 초기화). **`N개 순서대로 넣기`** 를 누르면 그 순서 그대로 V1 에 붙고, 첫 미디어 해상도로 화면 비율도 자동 선택됩니다.
@@ -25,7 +30,10 @@
   원격 엔진에는 **바뀐 미디어만 4MB 청크로 병렬 업로드**하고, 이미 올린 파일은
   해시로 확인해 **다시 보내지 않습니다**(Cyberduck 식 캐시).
 - **MCP 서버**(`local/mcp_server.py`) — Claude Desktop · Claude Code · Cursor 가 영상 편집 툴 20종을
-  직접 호출합니다(로컬 stdio · 원격 `POST /mcp`). [→ §8](#8-mcp-서버-claude--claude-code--cursor)
+  직접 호출합니다(로컬 stdio · 원격 `POST /mcp`). [→ §8](#8-mcp-서버-claude-desktop--claude-code--cursor)
+- **내장 AI 편집 채팅**(2026-12) — 상단바 `[AI]` 에 말로 편집을 부탁하면(**OpenAI · Anthropic · 로컬 LLM**)
+  돌아온 JSON 액션이 타임라인에 바로 적용되고 **Undo 1회**로 되돌아갑니다. 키는 이 기기에만,
+  키가 없으면 **모의 응답**으로 그대로 시험합니다. (엔진 `POST /ai/chat` 프록시가 CORS 를 대신 푼다)
 - **v3 자유 멀티트랙**(2026-12) — 비디오 `V1·V2·V3…`, 자막 `S1·S2…`, 오디오 `A1·A2…` 를 직접 추가·삭제하고
   같은 타입의 위아래 트랙으로 블록을 끌어 옮깁니다. 트랙마다 **음소거 · 솔로 · 눈(숨김) · 잠금**,
   잠긴 트랙은 이동·트림·자르기가 막힙니다. 프리뷰는 `V1 → V2 → V3…` 아래→위로 합성하고,
@@ -46,7 +54,7 @@ GitHub Pages 라이브(14·15) · 엔진 동봉 앱(16) · **비주얼 이펙트
 ### 화면 구성 (100dvh · 세로 스크롤 없음)
 | 영역 | 내용 |
 |---|---|
-| 상단 슬림 바 | `XynxWebEditor` · 비율 `9:16 / 4:5 / 1:1 / 16:9` · `↩ 실행취소` `↪ 다시실행` · FFmpeg 엔진 배지/설정(⚙, `?engine=`) · `내보내기` |
+| 상단 슬림 바 | `XynxWebEditor` · 비율 `9:16 / 4:5 / 1:1 / 16:9` · **`AI`** · `↩ 실행취소` `↪ 다시실행` · FFmpeg 엔진 배지/설정(⚙, `?engine=`) · `내보내기` |
 | 미디어 불러오기 | `＋ 미디어` → **보관함 · 파일 앱 · 프로젝트** 카드 모달 → 고르면 **순서 지정 대기열**(썸네일 + `1·2·3` 번호 · `◀`/`▶` · `+ 더 추가` · `N개 순서대로 넣기`), 드래그&드롭도 대기열로 |
 | 중앙 프리뷰 | 캔버스 직접 조작: **자막·PIP 드래그 이동(중앙 스냅 가이드)** · **클립 드래그 팬 / 휠·핀치 줌** · 재생/일시정지 · 현재시간/총길이 · 안전영역 토글 · 전체화면 |
 | 하단 타임라인 | 눈금자 + 스크럽 플레이헤드 + 줌 슬라이더 · **자석 스냅 토글** · **V1·V2… 비디오 · PIP · S1·S2… 자막 · A1·A2… 오디오(BGM 파형) · 효과음** 트랙 — 헤더에서 `＋ 트랙`, 각 트랙에 **M / Solo / 눈 / 잠금** |
@@ -64,6 +72,9 @@ GitHub Pages 라이브(14·15) · 엔진 동봉 앱(16) · **비주얼 이펙트
   타임라인 트랙을 좌우로 밀면 그 자리의 시간이 재생 위치가 됩니다(좌우 패딩으로 0.00초·마지막 초도 중앙,
   재생·외부 seek 는 스크롤이 부드럽게 따라오고, 미는 동안에는 되먹임이 없습니다). 데스크톱은 종전처럼
   플레이헤드를 끌어 스크럽합니다.
+  세로선은 스크롤 컨테이너 바깥(`.dock-body`)의 **고정 오버레이**로 옮겨 `calc(50% + --tl-head-w/2)` 로
+  자리를 잡습니다 — 스크롤 중에 JS 가 `left` 를 다시 쓰지 않으므로 **iOS 관성 스크롤에서도 0px 떨림**이고,
+  스크롤→seek 되먹임(`_fromCenterScroll`)·관성 스크롤 중 프로그램 스크롤 차단으로 스크롤 진동도 없습니다.
 - 재생 바 오른쪽 **◆+** = 선택한 클립·PIP 의 플레이헤드 위치에 **키프레임 추가/삭제 토글**(있으면 강조).
 
 ### 아이콘 · UI 톤
@@ -151,6 +162,21 @@ GitHub Pages 라이브(14·15) · 엔진 동봉 앱(16) · **비주얼 이펙트
 | **이어서** | `무음 컷 후 자동 자막까지 만들기` 체크 → 자른 결과에 `POST /auto-captions` 로 타임코드 자막 |
 | **안전장치** | 전부 무음인 클립·사진 클립은 건드리지 않고 건너뜀 · 엔진 미연결/필터 없음이면 실행 전에 안내 토스트 |
 | **계산 위치** | `js/autocut.js` — 순수 함수(`planPieces`·`planRemovals`·`shiftTime`·`applyRipple`·`cutClip`)로 DOM 없이 단위 테스트 |
+
+### 4차 AI 확장 — 내장 AI 편집 채팅 (`[AI]`)
+| 단계 | 내용 |
+|---|---|
+| **여는 곳** | 상단바 **`AI`** 버튼(내보내기 왼쪽) → 대화 패널. 휴대폰은 아래에서 올라오는 시트(82dvh), 데스크톱은 오른쪽 408px · `Esc` 로 닫기 |
+| **LLM 연결** | 접이식 **LLM 연결** — `OpenAI` · `Anthropic Claude` · `커스텀/로컬(OpenAI 호환: Ollama·vLLM)`. 모델명·API 키·Base URL 을 넣고 저장 |
+| **키 보관** | API 키는 **이 기기 localStorage 에만** (`xynx_ai_settings`). project.json·엔진 로그·엔진 디스크 어디에도 남기지 않는다 (`POST /ai/chat` 본문으로만 전달) |
+| **모의 응답** | 키가 없어도 `모의 응답` 토글 하나로 액션 파싱·실행을 그대로 시험 (같은 문장 → 같은 액션) |
+| **컨텍스트** | 보낼 때마다 현재 프로젝트 요약(비율·총 길이·플레이헤드·선택 클립·V1 클립 목록·자막·BGM·엔진 상태)을 시스템 프롬프트로 함께 보낸다 |
+| **액션** | `set_ratio` `seek` `split_clip` `delete_clip` `set_clip_speed` `set_clip_fade` `set_clip_volume` `set_clip_transform` `set_transition` `add_subtitle` `add_keyframe` `auto_cut_silence` `auto_captions` |
+| **적용** | 돌아온 JSON 액션을 **지금 타임라인에 바로 적용**하고 영수증(무엇을 바꿨는지)을 대화에 남긴다. 한 배치 = **Undo 1회** (`↩ 되돌리기` 버튼 또는 `Ctrl+Z`) |
+| **빠른 예시** | `맨 앞/뒤 0.8초 페이드` · `무음 구간 자동 컷` · `3초 지점 분할` · `자막 추가` · `4:5로 바꾸기` — 한 번 탭하면 바로 실행 |
+| **연결 경로** | 엔진이 켜져 있으면 **`POST /ai/chat` 프록시**(Anthropic 등 CORS 우회·커스텀 주소 중계), 없으면 제공자 **직접 호출**(OpenAI·Anthropic 브라우저 모드) |
+| **안전** | 엔진 미연결·키 없음이면 실행 전에 친절한 안내 · 클립 인덱스는 배치 시작 시점 기준(분할로 밀리지 않음) · 범위 밖 값은 잘라 넣고 경고 |
+| **코드** | `js/ai-editor.js` — 파서·실행기(`parseReply`·`applyActions`)는 DOM 없이 단위 테스트, 화면은 `init(ctx)` |
 
 ### 내보내기
 | 경로 | 방식 | 결과 |
@@ -363,7 +389,9 @@ python3 tests/review_browser.py     # 리뷰 수정 회귀(Chromium) — 줌 토
 python3 tests/engine_ui_check.py    # 엔진 설정 — 로컬 우선·모드 칩·자동 폴백·팝오버 레이아웃 (44 체크)
 python3 tests/ui_flow_check.py      # 상단바 선명도·빈 화면 안전영역·첫 미디어 비율 자동·미디어 모달 (66 체크)
 python3 tests/autocut_projects_browser.py --shot  # 프로젝트 보관함(멀티 프로젝트) + 무음 자동 컷 브라우저 검증 (46 체크 · 1280×800 · 390×844 스크린샷)
+python3 tests/ai_editor_browser.py --shot  # 내장 AI 편집 채팅 — 상단바·패널·설정·모의 응답·Undo·/ai/chat 프록시 (52 체크)
 node --test tests/projects.test.js  # 멀티 프로젝트 저장·전환·이름·복제·삭제·마이그레이션·미디어 보존 (12 체크)
+node --test tests/ai-editor.test.js # AI 편집 — 응답 파싱·액션 실행·Undo 1회·컨텍스트·프롬프트·배선 (39 체크)
 node --test tests/autocut.test.js   # 무음 자동 컷 타임라인(ripple) + POST /auto-cut 실제 ffmpeg 감지 (9 체크)
 node --test tests/engine-modes.test.js   # 엔진 모드 해석(auto/local/remote)·자동 폴백·?engine= 호환 (21 체크)
 node --test tests/aspect-auto.test.js    # 첫 미디어 비율 자동 선택·빈 캔버스 판단 (12 체크)
@@ -398,6 +426,9 @@ E2E 가 확인하는 것(173개 체크):
   프리즈 프레임 1.5초 · 역재생 · 오디오 페이드 · 자석 스냅 · Ctrl+휠 줌 · 확장 기능 FFmpeg 렌더
 - **2차 AI 확장**: 클립/PIP 누끼 토글·배경 3모드·색상 저장 · MediaPipe 마스크 생성 · 누끼 프리뷰 픽셀 ·
   AI 자동 자막(언어 선택 → 팝 자막) · 엔진 미연결 안내 · 누끼 마스크 자동 생성 후 FFmpeg 렌더 픽셀
+- **내장 AI 편집**(`tests/ai_editor_browser.py`): `[AI]` 버튼 레이아웃(1280×800 · 390×844 가로 넘침 0) ·
+  설정 저장(키는 localStorage, project.json 에 없음) · 엔진 `/ai/chat` 프록시로 액션 적용 · 모의 응답 ·
+  **Undo 1회** 복구 · 키가 엔진 로그·디스크에 남지 않음 · 교차 사이트 Origin 403
 
 ### CLI 렌더 (엔진 없이)
 ```bash
@@ -412,11 +443,14 @@ python3 local/render.py --clip a.mp4 --project project.json \
 
 ---
 
-## 8. MCP 서버 (Claude · Claude Code · Cursor)
+## 8. MCP 서버 (Claude Desktop · Claude Code · Cursor)
 
 `local/mcp_server.py` 가 같은 엔진을 **MCP(Model Context Protocol) 서버**로 노출합니다.
 외부 패키지 없이 Python 3 표준 라이브러리만 쓰고, **stdio**(로컬 프로세스)와
 **HTTP `POST /mcp`**(원격 · Streamable HTTP)를 같은 JSON-RPC 핸들러로 처리합니다.
+
+> 편집기 **안에서** 말로 고치는 기능은 **내장 AI 편집**(상단바 `[AI]`, `web/js/ai-editor.js` + 엔진 `POST /ai/chat`)입니다.
+> MCP 는 Claude Desktop·Cursor 처럼 **편집기 밖의 AI** 가 같은 엔진과 project.json 을 쓰게 하는 통로입니다.
 
 ### 툴 20종 (project.json v3 와 100% 호환)
 | 툴 | 하는 일 |
@@ -450,12 +484,10 @@ python3 local/render.py --clip a.mp4 --project project.json \
   **설정 저장 + warnings**(누끼)를 돌려줍니다. 테스트는 `XYNX_AI_MOCK=1`(결정론적 결과) /
   `XYNX_AI_DISABLE=1`(미설치 경로) 로 검증합니다.
 
-- `add_clip` 의 `color_preset` 은 웹과 같은 6종(`none/vivid/cinema/mono/soft/punch`), `zoom`·`pan` 은 크롭입니다.
-
 ### 연결하기
 ```bash
-python3 local/mcp_server.py --check    # 툴 16종 · ffmpeg 확인
-python3 tests/test_mcp.py              # stdio + /mcp 전체 시나리오
+python3 local/mcp_server.py --check    # 툴 20종 · ffmpeg 확인
+python3 tests/test_mcp.py              # stdio + /mcp 전체 시나리오 (실제 MP4/M4A)
 ```
 
 **Claude Desktop** — `claude_desktop_config.json` (macOS `~/Library/Application Support/Claude/`, Windows `%APPDATA%\Claude\`)
@@ -464,17 +496,21 @@ python3 tests/test_mcp.py              # stdio + /mcp 전체 시나리오
   "mcpServers": {
     "xynx-editor": {
       "command": "python3",
-      "args": ["/ABSOLUTE/PATH/shorts-editor/local/mcp_server.py"],
-      "env": { "FFMPEG_BIN": "/usr/local/bin/ffmpeg" }
+      "args": ["/ABSOLUTE/PATH/XynxWebEditor/local/mcp_server.py"],
+      "env": {
+        "FFMPEG_BIN": "/usr/local/bin/ffmpeg",
+        "XYNX_PROJECT_ROOT": "/Users/me/Movies/xynx"
+      }
     }
   }
 }
 ```
-
+저장한 뒤 앱을 완전히 종료했다 다시 열면 `xynx-editor` 가 **툴 20개**로 보입니다.
 **Claude Code**
 ```bash
-claude mcp add xynx-editor -- python3 /ABSOLUTE/PATH/shorts-editor/local/mcp_server.py
+claude mcp add xynx-editor -- python3 /ABSOLUTE/PATH/XynxWebEditor/local/mcp_server.py
 claude mcp add --transport http xynx-editor https://<기기>.<tailnet>.ts.net/mcp   # 원격
+claude mcp list                                                                  # 연결 확인
 ```
 
 **Cursor** — `~/.cursor/mcp.json` (또는 프로젝트 `.cursor/mcp.json`)
@@ -483,12 +519,26 @@ claude mcp add --transport http xynx-editor https://<기기>.<tailnet>.ts.net/mc
   "mcpServers": {
     "xynx-editor": {
       "command": "python3",
-      "args": ["/ABSOLUTE/PATH/shorts-editor/local/mcp_server.py"]
+      "args": ["/ABSOLUTE/PATH/XynxWebEditor/local/mcp_server.py"]
     },
-    "xynx-editor-remote": { "url": "https://<기기>.<tailnet>.ts.net/mcp" }
+    "xynx-editor-remote": {
+      "url": "https://<기기>.<tailnet>.ts.net/mcp",
+      "headers": { "Authorization": "Bearer <XYNX_MCP_TOKEN>" }
+    }
   }
 }
 ```
+
+**사용 예시 프롬프트**
+> `~/Movies/my.mp4` 앞 2초랑 `~/Pictures/photo.png` 2초로 9:16 쇼츠 만들어서 디졸브 전환,
+> 아래쪽 자막 "오늘의 한 컷", BGM 은 `bgm_loop.m4a` 30%로 넣고 `out/shorts.mp4` 로 렌더해줘.
+
+> `out/myshorts.json` 열어서 자동 자막(한국어) 넣고, V2 에 `logo.png` 를 오른쪽 위 0.25 크기로
+> 0~5초 띄운 다음 다시 렌더해줘.
+
+→ 모델이 `inspect_media` → `create_project` → `add_clip`×2 → `set_transition` → `add_subtitle`
+→ `set_bgm` → `auto_captions` → `add_track("video")` → `add_track_item(V2, …)` → `render_video`
+순서로 스스로 호출합니다.
 
 **원격 `/mcp`** — `server.py` 가 `127.0.0.1:4789` 에서 열리고 Tailscale serve 가 HTTPS 로 감쌉니다.
 ```bash
@@ -574,3 +624,7 @@ stateless 라서 세션 id 가 필요 없고, 알림은 `202`, 파싱 오류는 
 - AI 기능은 선택 패키지입니다. 누끼는 `rembg`, 자동 자막은 `faster-whisper` 가 없으면 안내만 하고,
   브라우저 프리뷰 누끼(MediaPipe CDN)는 네트워크가 막히면 자동 폴백합니다.
 - 누끼 마스크 첫 생성은 영상 길이만큼 걸립니다(10fps · 짧은 변 480px). 이후에는 `maskPath` 캐시를 재사용합니다.
+- **내장 AI 편집**은 모델이 돌려준 액션 목록 **안에서만** 움직입니다(임의 코드 실행 없음). 범위 밖 인덱스·값은
+  경고를 남기고 건너뛰거나 잘라 넣으므로, 잘못 적용해도 `Ctrl+Z` 한 번이면 편집 전으로 돌아갑니다.
+  자유 서술은 모델 품질에 달려 있고, Anthropic 처럼 CORS 를 막는 제공자는 **엔진 `/ai/chat` 프록시**가 필요합니다.
+- API 키는 브라우저 `localStorage` 에 저장됩니다 — 공용 컴퓨터에서는 `설정 지우기` 로 지우세요.

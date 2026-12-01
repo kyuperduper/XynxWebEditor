@@ -18,6 +18,9 @@ fetch 로 호출할 수 있도록 CORS 를 허용한다.
   POST /preview/heic                HEIC/HEIF 사진 → 고화질 JPEG (브라우저 미리보기용)
        - multipart(file) 또는 application/json {mediaId|path}
        - pillow-heif → macOS sips → ffmpeg 순서로 변환해 image/jpeg 로 돌려준다
+  POST /ai/chat                     내장 AI 편집 채팅용 LLM 프록시 (브라우저 CORS 우회)
+       - { provider, baseUrl, apiKey, model, messages, system }
+       - apiKey 는 로그·디스크에 남기지 않는다
   POST /mcp                         MCP(JSON-RPC 2.0) — 원격 AI 클라이언트 연결
   GET  /render?job=<id>             진행률/결과 상태
   GET  /render?job=<id>&download=1  완성된 MP4 다운로드
@@ -44,6 +47,8 @@ import tempfile
 import threading
 import time
 import traceback
+import urllib.error
+import urllib.request
 import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -82,7 +87,7 @@ from render import (  # noqa: E402
 )
 
 SERVICE = "xynx-editor-renderer"
-VERSION = "1.8.0"
+VERSION = "1.9.0"
 HOST_DEFAULT = "127.0.0.1"
 PORT_DEFAULT = 4789
 
@@ -105,6 +110,8 @@ MAX_JSON_BYTES = 16 * 1024 * 1024
 MAX_MCP_BYTES = 8 * 1024 * 1024
 MAX_AI_BYTES = 512 * 1024 * 1024            # /auto-captions · /remove-bg 업로드 상한
 MAX_PREVIEW_BYTES = 64 * 1024 * 1024        # /preview/heic 업로드 상한
+MAX_AI_CHAT_BYTES = 512 * 1024              # /ai/chat 요청 상한 (대화 몇 턴 + 시스템 프롬프트)
+AI_CHAT_TIMEOUT = 60.0                      # LLM 응답 대기(초)
 JOB_TTL_SECONDS = 60 * 60
 CHUNK_MAX_BYTES = 64 * 1024 * 1024          # 청크 한 개 상한
 
@@ -183,6 +190,143 @@ def mcp_auth_error(headers, remote_addr: str) -> tuple[int, str] | None:
     if not client_is_loopback(remote_addr):
         return (403, "원격 MCP 접근은 XYNX_MCP_TOKEN 을 설정해야 합니다 (미설정 시 루프백만 허용).")
     return None
+
+
+# ---------------------------------------------------------------------------
+# AI 편집 채팅 프록시 (POST /ai/chat)
+#   브라우저는 Anthropic 처럼 CORS 를 막는 API 를 직접 부를 수 없다. 편집기가
+#   { provider, baseUrl, apiKey, model, messages, system } 을 보내면 엔진이 대신
+#   호출해 { ok, reply, ... } 로 돌려준다.
+#     · apiKey 는 요청 본문에서만 쓰고 로그·디스크·응답에 남기지 않는다.
+#     · Host/Origin/토큰 가드(mcp_auth_error)를 그대로 적용한다.
+#     · baseUrl 은 http/https 만, 자격 증명이 들어간 URL·클라우드 메타데이터 주소는 거부한다.
+#     · 리다이렉트는 따라가지 않는다(SSRF 피벗 방지).
+# ---------------------------------------------------------------------------
+
+AI_CHAT_PROVIDERS = {
+    "openai": {"endpoint": "https://api.openai.com/v1/chat/completions"},
+    "anthropic": {"endpoint": "https://api.anthropic.com/v1/messages", "version": "2023-06-01"},
+    "custom": {},
+}
+AI_CHAT_BLOCKED_HOSTS = {
+    "metadata", "metadata.google.internal", "instance-data",
+    "metadata.azure.com", "100.100.100.200",
+}
+
+
+def ai_chat_endpoint(provider: str, base_url: str = "") -> str:
+    """제공자 · 커스텀 주소 → 실제로 부를 채팅 완성 엔드포인트. 없으면 ""."""
+    provider = str(provider or "openai").strip().lower()
+    preset = AI_CHAT_PROVIDERS.get(provider)
+    if preset is None:
+        return ""
+    if provider != "custom":
+        return preset["endpoint"]
+    base = str(base_url or "").strip().rstrip("/")
+    if not base:
+        return ""
+    if base.endswith("/chat/completions"):
+        return base
+    if re.search(r"/v\d+$", base):
+        return base + "/chat/completions"
+    return base + "/v1/chat/completions"
+
+
+def ai_chat_target_error(url: str) -> str:
+    """AI 서버 주소 검사 — 문제가 있으면 이유, 괜찮으면 ""."""
+    if not url:
+        return "AI 서버 주소가 비었습니다."
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return "AI 서버 주소는 http 또는 https 여야 합니다."
+    if parsed.username or parsed.password:
+        return "AI 서버 주소에 사용자·비밀번호를 넣을 수 없습니다."
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return "AI 서버 주소에 호스트가 없습니다."
+    if host in AI_CHAT_BLOCKED_HOSTS:
+        return f"{host} 는 클라우드 메타데이터 주소라 부를 수 없습니다."
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return ""          # 이름은 urllib 이 DNS 로 푼다
+    if ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
+        return f"{host} 는 링크로컬·예약 주소라 부를 수 없습니다."
+    return ""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """리다이렉트를 따라가지 않는다 — 다른 호스트로 넘겨 SSRF 피벗하는 것을 막는다."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401,ANN001
+        return None
+
+
+def ai_http_post(url: str, headers: dict, payload: dict,
+                 timeout: float = AI_CHAT_TIMEOUT) -> tuple[int, dict]:
+    """JSON POST 한 번. (status, body) 를 돌려주고, 연결 실패는 RenderError."""
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    status = 0
+    raw = b""
+    try:
+        with opener.open(req, timeout=timeout) as res:
+            status = int(getattr(res, "status", 200) or 200)
+            raw = res.read()
+    except urllib.error.HTTPError as exc:
+        status = int(exc.code or 0)
+        try:
+            raw = exc.read()
+        except Exception:  # noqa: BLE001
+            raw = b""
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise RenderError(f"AI 서버에 연결하지 못했습니다: {reason}") from exc
+    try:
+        body = json.loads(raw.decode("utf-8")) if raw else {}
+    except (ValueError, UnicodeDecodeError):
+        body = {"raw": raw[:1500].decode("utf-8", "replace")}
+    if not isinstance(body, dict):
+        body = {"raw": body}
+    return status, body
+
+
+def ai_reply_text(provider: str, body: dict) -> str:
+    """제공자 응답 → 평문 답변(JSON 액션이 들어 있는 문자열)."""
+    if provider == "anthropic":
+        parts = body.get("content") if isinstance(body.get("content"), list) else []
+        text = "\n".join(str(p.get("text") or "") for p in parts
+                          if isinstance(p, dict) and p.get("type") == "text").strip()
+        if text:
+            return text
+        if body.get("completion"):
+            return str(body["completion"])
+    choices = body.get("choices") if isinstance(body.get("choices"), list) else []
+    if choices:
+        first = choices[0] if isinstance(choices[0], dict) else {}
+        message = first.get("message") if isinstance(first.get("message"), dict) else {}
+        if isinstance(message.get("content"), str):
+            return message["content"]
+        if isinstance(first.get("text"), str):
+            return first["text"]
+    if isinstance(body.get("reply"), str):
+        return body["reply"]
+    return ""
+
+
+def ai_upstream_error(provider: str, status: int, body: dict) -> str:
+    """업스트림 오류 → 사람이 읽을 한 줄 (키·헤더는 절대 넣지 않는다)."""
+    detail = ""
+    err = body.get("error")
+    if isinstance(err, dict):
+        detail = str(err.get("message") or err.get("type") or "")
+    elif isinstance(err, str):
+        detail = err
+    if not detail:
+        detail = str(body.get("message") or body.get("raw") or "")[:300]
+    name = {"openai": "OpenAI", "anthropic": "Anthropic", "custom": "AI 서버"}.get(provider, "AI 서버")
+    return f"{name} 응답 {status}" + (f" — {detail}" if detail else "")
 
 
 STATE = {
@@ -805,6 +949,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._auto_cut(query)
             if route == "/preview/heic":
                 return self._preview_heic(query)
+            if route == "/ai/chat":
+                return self._ai_chat()
             if route not in ("/render", "/extract-audio"):
                 return self._send_json({"ok": False, "error": "not found"}, status=404)
             ctype = (self.headers.get("Content-Type") or "").lower()
@@ -908,6 +1054,9 @@ class Handler(BaseHTTPRequestHandler):
                                       ("installed", "engine", "mocked", "model", "modes",
                                        "installCommand")},
                 "autoCut": self._auto_cut_feature(),
+                "aiEditor": {"installed": True, "proxy": True, "endpoint": "/ai/chat",
+                             "providers": sorted(AI_CHAT_PROVIDERS.keys()),
+                             "note": "내장 AI 편집 채팅용 LLM 프록시 — 키는 저장하지 않습니다."},
             },
             "upload": self._upload_stats(),
             "output": {"width": ASPECTS[DEFAULT_ASPECT][0], "height": ASPECTS[DEFAULT_ASPECT][1],
@@ -1447,6 +1596,110 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             cleanup()
 
+    def _ai_chat(self) -> None:
+        """POST /ai/chat — 내장 AI 편집 채팅용 LLM 프록시.
+
+        브라우저가 CORS 로 막히는 제공자(Anthropic 등)와 커스텀/로컬 서버를 대신 불러
+        { ok, provider, model, reply, usage } 를 돌려준다. apiKey 는 이 요청 안에서만
+        쓰고 로그·디스크·응답에 남기지 않는다(가드·주소 제한은 모듈 함수가 담당).
+        """
+        denied = mcp_auth_error(self.headers, self.client_address[0] if self.client_address else "")
+        if denied:
+            status, message = denied
+            extra = {"WWW-Authenticate": 'Bearer realm="xynx-ai"'} if status == 401 else None
+            return self._send_json({
+                "ok": False, "error": message,
+                "hint": ("엔진은 기본적으로 루프백만 받습니다 — 원격에서 쓰려면 XYNX_MCP_TOKEN, "
+                         "GitHub Pages 의 편집기에서 부르려면 XYNX_ALLOWED_ORIGINS 를 설정하세요."),
+            }, status=status, extra=extra)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0:
+            return self._send_json({"ok": False, "error": "본문이 비었습니다."}, status=400)
+        if length > MAX_AI_CHAT_BYTES:
+            return self._send_json({"ok": False, "error": "요청이 너무 큽니다 (대화를 줄여 주세요)."},
+                                   status=413)
+        raw = self.rfile.read(length)
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            return self._send_json({"ok": False, "error": f"JSON 본문을 해석하지 못했습니다: {exc}"}, status=400)
+        if not isinstance(body, dict):
+            return self._send_json({"ok": False, "error": "JSON 본문은 객체여야 합니다."}, status=400)
+
+        provider = str(body.get("provider") or "openai").strip().lower()
+        if provider not in AI_CHAT_PROVIDERS:
+            return self._send_json({"ok": False, "error": f"지원하지 않는 제공자: {provider}",
+                                    "providers": sorted(AI_CHAT_PROVIDERS)}, status=400)
+        model = str(body.get("model") or "").strip()
+        if not model:
+            return self._send_json({"ok": False, "error": "model 이 필요합니다."}, status=400)
+        api_key = str(body.get("apiKey") or "")
+        system = str(body.get("system") or "")[:20000]
+        messages = body.get("messages")
+        if not isinstance(messages, list) or not messages:
+            return self._send_json({"ok": False, "error": "messages 배열이 필요합니다."}, status=400)
+        clean: list[dict] = []
+        for item in messages[:24]:
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get("role") or "")
+            if role not in ("user", "assistant"):
+                continue
+            content = item.get("content")
+            if not isinstance(content, str) or not content.strip():
+                continue
+            clean.append({"role": role, "content": content[:8000]})
+        if not clean:
+            return self._send_json({"ok": False, "error": "쓸 수 있는 대화 메시지가 없습니다."}, status=400)
+
+        url = ai_chat_endpoint(provider, str(body.get("baseUrl") or ""))
+        if not url:
+            return self._send_json({"ok": False, "error": "AI 서버 주소(Base URL)가 필요합니다."}, status=400)
+        target_error = ai_chat_target_error(url)
+        if target_error:
+            return self._send_json({"ok": False, "error": target_error}, status=400)
+        if provider != "custom" and not api_key:
+            return self._send_json({"ok": False, "error": f"{provider} API 키가 필요합니다."}, status=400)
+
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if provider == "anthropic":
+            payload = {"model": model, "max_tokens": 1600, "messages": clean}
+            if system:
+                payload["system"] = system
+            headers["x-api-key"] = api_key
+            headers["anthropic-version"] = AI_CHAT_PROVIDERS["anthropic"]["version"]
+        else:
+            msgs = ([{"role": "system", "content": system}] if system else []) + clean
+            payload = {"model": model, "messages": msgs, "temperature": 0.2}
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+
+        try:
+            status, upstream = ai_http_post(url, headers, payload)
+        except RenderError as exc:
+            return self._send_json({"ok": False, "error": str(exc), "provider": provider}, status=502)
+
+        if status < 200 or status >= 300:
+            return self._send_json({
+                "ok": False, "provider": provider, "model": model, "status": status,
+                "error": ai_upstream_error(provider, status, upstream),
+            }, status=502)
+
+        reply = ai_reply_text(provider, upstream)
+        if not reply:
+            return self._send_json({
+                "ok": False, "provider": provider, "model": model,
+                "error": "AI 응답에 답변 텍스트가 없습니다.",
+            }, status=502)
+        out = {"ok": True, "proxy": True, "provider": provider,
+               "model": str(upstream.get("model") or model), "reply": reply}
+        if isinstance(upstream.get("usage"), dict):
+            out["usage"] = upstream["usage"]
+        return self._send_json(out)
+
     def _preview_heic(self, query: dict) -> None:
         """POST /preview/heic — HEIC/HEIF 사진 → 고화질 JPEG (편집기 미리보기·썸네일용).
 
@@ -1550,7 +1803,9 @@ border-radius:6px}a{color:#7cd8ff}h1{font-size:22px}li{margin:4px 0}</style>
 <li><code>POST /upload/chunk</code> — 4MB 청크 업로드 (헤더 X-Upload-*)</li>
 <li><code>POST /render</code> — JSON(media 매핑) 또는 multipart(clip_0…)</li>
 <li><code>POST /extract-audio</code> — 오디오만 추출</li>
-<li><code>POST /mcp</code> — MCP 서버 (Claude·Cursor 원격 연결, 툴 9종)</li>
+<li><code>POST /auto-cut</code> — 무음 구간 자동 컷</li>
+<li><code>POST /ai/chat</code> — 내장 AI 편집 채팅용 LLM 프록시</li>
+<li><code>POST /mcp</code> — MCP 서버 (Claude·Cursor 원격 연결, 툴 20종)</li>
 <li><code>GET /render?job=ID</code> — 진행률, <code>&amp;download=1</code> — 결과 다운로드</li>
 </ul>
 <p>웹 편집기를 열고 상단 배지가 <b>FFmpeg 연결됨</b>으로 바뀌는지 확인하세요.</p>

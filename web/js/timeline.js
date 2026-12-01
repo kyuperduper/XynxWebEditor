@@ -52,6 +52,7 @@
       this.heads = document.getElementById('trackHeads');
       this.lanes = document.getElementById('tlLanes');
       this.playhead = document.getElementById('playhead');
+      this.dockBody = document.querySelector('.dock-body');   /* 모바일 고정 플레이헤드가 붙는 곳 */
       this.snapLine = document.getElementById('snapLine');
       this.razorLine = document.getElementById('razorLine');
       this.zoomInput = document.getElementById('tlZoom');
@@ -72,6 +73,7 @@
       this._centerSmooth = 0;       /* seek(t) → scrollLeft 부드러운 이동 rAF */
       this._centerRetry = 0;        /* 손가락이 미는 동안 미뤄 둔 동기화 타이머 */
       this._userScrollUntil = 0;    /* 손가락으로 미는 동안에는 seek 가 scrollLeft 를 되돌리지 않는다 */
+      this._fromCenterScroll = false; /* 스크롤→seek 로 생긴 시간 변경 — scrollLeft 를 되돌리지 않는다 */
       this._pointers = new Map();
       this._rows = [];
       this.laneEls = new Map();
@@ -122,7 +124,15 @@
       this.scroll.addEventListener('scroll', () => {
         this._scrollLeftCache = this.scroll.scrollLeft;
         /* 모바일(<=820px): 중앙 고정 플레이헤드 — 스크롤 위치가 곧 재생 시간 */
-        if (this._centerOn()) this._onCenterScroll();
+        if (this._centerOn()) {
+          /* 손가락·iOS 관성 스크롤이 이어지는 동안에는 프로그램 스크롤이 끼어들지 못하게
+             스크롤 이벤트마다 만료 시각을 연장한다. 우리가 옮긴 스크롤은 _centerSyncUntil
+             구간이라 여기에 해당하지 않는다(재생 중 자동 스크롤이 스스로를 막지 않게). */
+          if (!this._centerSmooth && Date.now() >= this._centerSyncUntil) {
+            this._userScrollUntil = Math.max(this._userScrollUntil, Date.now() + 280);
+          }
+          this._onCenterScroll();
+        }
         /* 빈 레인 안내 문구는 스크롤을 따라 움직이지 않고 화면 가운데에 머문다 */
         this._syncEmptyX();
       });
@@ -265,7 +275,6 @@
         /* 중앙 고정 플레이헤드: 줌을 바꿔도 지금 시간이 중앙에 그대로 머문다 */
         if (this._centerOn()) {
           this._setScroll(clamp((this.opts.getTime ? this.opts.getTime() : 0) * this.pps, 0, this._maxScroll()));
-          this._paintCenterHead();
         } else if (anchor !== null && prevOffset !== null && this.scroll) {
           const maxScroll = Math.max(0, this.scroll.scrollWidth - this.scroll.clientWidth);
           this.scroll.scrollLeft = clamp(anchor * this.pps - prevOffset, 0, maxScroll);
@@ -887,7 +896,10 @@
         try { if (cap && cap.setPointerCapture) cap.setPointerCapture(pid); } catch (err) { /* 캡처 미지원 · 이미 해제된 포인터 */ }
       }
 
-      const paint = (t) => { if (this.playhead) this.playhead.style.left = (t * this.pps).toFixed(1) + 'px'; };
+      const paint = (t) => {
+        if (this._centerOn()) return;   /* 중앙 고정 모드 — 선은 CSS 가 잡고 있다 */
+        if (this.playhead) this.playhead.style.left = (t * this.pps).toFixed(1) + 'px';
+      };
       const timeFor = (x) => {
         const raw = this.timeAt(x);
         return softSnap ? raw : this.snapTime(raw, null);
@@ -1167,22 +1179,26 @@
     _onCenterScroll() {
       if (Date.now() < this._centerSyncUntil) return;   /* 프로그램이 옮긴 스크롤 — 되먹임 금지 */
       if (this._centerSmooth) return;
-      if (this.playhead) this.playhead.style.left = (this.scroll.scrollLeft).toFixed(1) + 'px';
+      /* 플레이헤드는 여기서 그리지 않는다 — .dock-body 위 고정 오버레이라 CSS 가 자리를 잡는다.
+         (스크롤 이벤트마다 style.left 를 다시 쓰면 iOS 관성 스크롤에서 좌우로 떨린다) */
       if (this._centerRaf) return;
       this._centerRaf = requestAnimationFrame(() => {
         this._centerRaf = 0;
         if (!this._centerOn() || !this.scroll) return;
+        if (Date.now() < this._centerSyncUntil) return;
         const t = clamp(this.scroll.scrollLeft / this.pps, 0, this.total);
         const cur = this.opts.getTime ? this.opts.getTime() : 0;
         if (Math.abs(t - cur) < 0.004) return;
-        this._fromScroll = true;
-        try { this.opts.seek(t); } finally { this._fromScroll = false; }
+        /* 이 seek 로 생긴 시간 변경이 다시 scrollLeft 를 옮기지 못하게 가드한다 */
+        this._fromCenterScroll = true;
+        try { this.opts.seek(t); } finally { this._fromCenterScroll = false; }
       });
     }
 
     /* 시간 → 스크롤 (재생·탭 이동·외부 seek). 평소에는 즉시, 큰 점프는 부드럽게 */
     _centerScrollTo(t) {
       if (!this.scroll) return;
+      if (this._fromCenterScroll) return;   /* 스크롤이 만든 시간 변경 — 되먹임 금지 */
       const target = clamp((t || 0) * this.pps, 0, this._maxScroll());
       const from = this.scroll.scrollLeft;
       if (Math.abs(target - from) < 0.9) return;
@@ -1205,7 +1221,6 @@
       if (!this.scroll) return;
       this._centerSyncUntil = Date.now() + 90;
       this.scroll.scrollLeft = x;
-      if (this.playhead) this.playhead.style.left = (this.scroll.scrollLeft).toFixed(1) + 'px';
     }
 
     _smoothScroll(target) {
@@ -1233,6 +1248,7 @@
       if (!this.content) return;
       const w = viewW || (this.scroll ? this.scroll.clientWidth : 0);
       if (w > 0) this.content.style.setProperty('--tl-view-w', Math.round(w) + 'px');
+      this._syncHeadW();
       this._syncEmptyX(true);
     }
 
@@ -1267,6 +1283,7 @@
         ? Math.ceil(total * this.pps + pad)
         : Math.max(viewW - 2, total * this.pps + 2);
       this.content.classList.toggle('center-head', center);
+      this._mountCenterHead(center);
       this.content.style.minWidth = center ? '0' : '';
       this.content.style.marginLeft = center ? pad + 'px' : '';
       this.content.style.setProperty('--tl-pad', center ? pad + 'px' : '0px');
@@ -1412,11 +1429,10 @@
     updatePlayhead() {
       const t = this.opts.getTime();
       if (this._centerOn()) {
-        /* 중앙 고정 플레이헤드 — 선은 언제나 스크롤 창(트랙 헤더 제외)의 가로 중앙에 있고,
-           위치는 scrollLeft 로만 정해진다(내용 좌표계 x = scrollLeft).
-           재생·외부 seek 로 시간이 바뀌면 scrollLeft 를 그 시간으로 부드럽게 맞춘다. */
-        this._paintCenterHead();
-        const busy = this._fromScroll || this._centerSmooth || this._drag
+        /* 중앙 고정 플레이헤드 — 선 자리는 CSS(.dock-body > .tl-playhead)가 잡고 있으므로
+           스크롤·재생 중에 style.left 를 다시 쓰지 않는다(떨림 없음).
+           재생·외부 seek 로 시간이 바뀌면 scrollLeft 만 그 시간으로 맞춘다. */
+        const busy = this._fromCenterScroll || this._centerSmooth || this._drag
           || this._userScrollUntil > Date.now();
         if (!busy) this._centerScrollTo(t);
         return;
@@ -1432,9 +1448,23 @@
       }
     }
 
-    _paintCenterHead() {
-      if (!this.playhead || !this.scroll) return;
-      this.playhead.style.left = this.scroll.scrollLeft.toFixed(1) + 'px';
+    /* 모바일: 플레이헤드를 스크롤 컨테이너(.tl-content) 밖 .dock-body 로 옮겨
+       순수 CSS 로 레인 가로 중앙에 고정한다. DOM 이동은 render(모드 전환)에서만 일어나고
+       스크롤 중에는 아무것도 건드리지 않는다. */
+    _mountCenterHead(on) {
+      const ph = this.playhead;
+      if (!ph) return;
+      const target = (on && this.dockBody) ? this.dockBody : this.content;
+      if (target && ph.parentElement !== target) target.appendChild(ph);
+      ph.classList.toggle('center-fixed', !!(on && this.dockBody));
+      if (!on) ph.style.left = '';   /* 데스크톱으로 돌아오면 위치는 updatePlayhead 가 다시 그린다 */
+    }
+
+    /* CSS 가 중앙을 계산할 때 쓰는 트랙 헤더 폭 (--tl-head-w) — render·리사이즈에서만 갱신 */
+    _syncHeadW() {
+      if (!this.dockBody || !this.heads) return;
+      const w = this.heads.getBoundingClientRect().width;
+      if (w > 0) this.dockBody.style.setProperty('--tl-head-w', Math.round(w) + 'px');
     }
   }
 

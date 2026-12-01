@@ -43,6 +43,9 @@
   </div>
 
   <div class="top-actions">
+    <button id="btnAi" class="ai-btn" type="button" title="AI 편집 — 말로 타임라인 고치기" aria-label="AI 편집" aria-haspopup="dialog">
+      <svg class="ico" width="14" height="14" aria-hidden="true" focusable="false"><use href="#i-sparkle"/></svg><span>AI</span>
+    </button>
     <button id="btnUndo" class="icon-btn" type="button" title="실행취소 (Ctrl+Z)" aria-label="실행취소" disabled>
       <svg class="ico" width="17" height="17" aria-hidden="true" focusable="false"><use href="#i-undo"/></svg>
     </button>
@@ -362,6 +365,68 @@
   </div>
 </div>
 
+<!-- ── AI 편집 채팅 (내장 AI 편집 에이전트) ───────────────────── -->
+<div class="ai-layer" id="aiLayer" hidden>
+  <div class="ai-backdrop" id="aiBackdrop"></div>
+  <section class="ai-card" id="aiCard" role="dialog" aria-modal="true" aria-labelledby="aiTitle">
+    <div class="ai-grip" aria-hidden="true"></div>
+    <header class="ai-head">
+      <span class="ai-mark" aria-hidden="true">
+        <svg class="ico" width="15" height="15" focusable="false"><use href="#i-sparkle"/></svg>
+      </span>
+      <h2 id="aiTitle">AI 편집</h2>
+      <span class="ai-state" id="aiState" data-state="setup">설정 필요</span>
+      <button id="aiClose" class="icon-btn small" type="button" aria-label="닫기">
+        <svg class="ico" width="14" height="14" aria-hidden="true" focusable="false"><use href="#i-close"/></svg>
+      </button>
+    </header>
+
+    <details class="ai-setup" id="aiSetup">
+      <summary>
+        <span>LLM 연결</span>
+        <em id="aiSetupSummary">OpenAI · 키 없음</em>
+      </summary>
+      <div class="ai-setup-body">
+        <label class="field"><span>제공자</span>
+          <select id="aiProvider">
+            <option value="openai">OpenAI</option>
+            <option value="anthropic">Anthropic Claude (엔진 프록시)</option>
+            <option value="custom">커스텀 / 로컬 (OpenAI 호환)</option>
+          </select>
+        </label>
+        <label class="field"><span>모델</span>
+          <input type="text" id="aiModel" placeholder="gpt-4o-mini" spellcheck="false" autocomplete="off" autocapitalize="off">
+        </label>
+        <div class="field ai-key-field"><span>API 키</span>
+          <div class="ai-key-row">
+            <input type="password" id="aiKey" placeholder="sk-…" spellcheck="false" autocomplete="off" autocapitalize="off" aria-describedby="aiSetupHint">
+            <button class="btn ghost tiny" id="aiKeyToggle" type="button" aria-pressed="false">보기</button>
+          </div>
+        </div>
+        <label class="field" id="aiBaseRow" hidden><span>Base URL</span>
+          <input type="text" id="aiBaseUrl" placeholder="http://127.0.0.1:11434/v1" spellcheck="false" autocomplete="off" autocapitalize="off" inputmode="url">
+        </label>
+        <label class="switch ai-mock-row"><input type="checkbox" id="aiMock"><span>모의 응답 — 키 없이 액션 실행만 시험</span></label>
+        <p class="hint" id="aiSetupHint">키는 이 기기 브라우저(localStorage)에만 저장하고, 프로젝트 JSON·엔진 로그에는 남기지 않습니다.</p>
+        <div class="row">
+          <button class="btn primary small" id="aiSaveSettings" type="button">저장</button>
+          <button class="btn ghost small" id="aiResetSettings" type="button">설정 지우기</button>
+          <span class="spacer"></span>
+          <span class="ai-engine" id="aiEngine" data-state="checking">엔진 확인 중…</span>
+        </div>
+      </div>
+    </details>
+
+    <div class="ai-chat" id="aiChat" role="log" aria-live="polite" aria-label="AI 편집 대화"></div>
+    <div class="ai-chips" id="aiChips" role="group" aria-label="빠른 예시"></div>
+    <form class="ai-compose" id="aiCompose">
+      <textarea id="aiInput" rows="1" placeholder="무엇을 편집할까요? 예) 맨 앞뒤 0.8초 페이드" aria-label="AI에게 편집 요청" spellcheck="false"></textarea>
+      <button class="btn primary ai-send" id="aiSend" type="submit">보내기</button>
+    </form>
+    <p class="ai-foot">AI가 만든 편집은 지금 타임라인에 바로 적용됩니다 — 실수하면 ↶ 또는 Ctrl+Z 한 번으로 되돌립니다.</p>
+  </section>
+</div>
+
 <!-- ── 진행 모달 ────────────────────────────────────────────── -->
 <div class="modal" id="renderModal" hidden>
   <div class="modal-card">
@@ -417,6 +482,7 @@
 <script src="js/segment.js"></script>
 <script src="js/ai.js"></script>
 <script src="js/autocut.js"></script>
+<script src="js/ai-editor.js"></script>
 <script src="js/render-core.js"></script>
 <script src="js/player.js"></script>
 <script src="js/export.js"></script>

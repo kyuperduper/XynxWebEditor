@@ -9,7 +9,18 @@
    ============================================================ */
 'use strict';
 
-/* v23 (2026-12-01): 모바일 중앙 고정 플레이헤드 + 프리뷰 선택 바운딩 박스 + ◆+ 키프레임 + 화면 페이드.
+/* v25 (2026-12-02): 모바일 중앙 고정 플레이헤드 떨림 수정 — 플레이헤드를 스크롤 컨테이너(.tl-content) 밖
+     .dock-body 로 옮기고 순수 CSS(calc(50% + --tl-head-w/2))로 레인 가운데 고정. 스크롤 이벤트마다
+     style.left 를 다시 쓰지 않아 iOS 관성 스크롤에서도 0px 떨림. 스크롤→seek 되먹임(_fromCenterScroll)과
+     관성 스크롤 중 프로그램 스크롤 차단(_userScrollUntil 연장)으로 스크롤 진동 제거.
+   v24 (2026-12-01): 내장 AI 편집 채팅 — 상단바 [AI] → 채팅 패널에서 말로 타임라인 편집.
+     · LLM 연결(OpenAI · Anthropic Claude · 커스텀/로컬 OpenAI 호환) 설정은 접이식,
+       API 키는 이 기기 localStorage 에만 저장(프로젝트 JSON·엔진 로그에 남기지 않음)
+     · 현재 프로젝트 요약을 시스템 프롬프트로 보내고 돌아온 JSON 액션(비율·분할·삭제·속도·페이드·
+       볼륨·화면맞춤·전환·자막·키프레임·무음 자동 컷·자동 자막)을 지금 타임라인에 즉시 적용,
+       한 배치 = Undo 1회
+     · js/ai-editor.js 추가 · 엔진 POST /ai/chat 프록시(Anthropic 등 CORS 우회)는 서비스 워커가 가로채지 않는다
+   v23 (2026-12-01): 모바일 중앙 고정 플레이헤드 + 프리뷰 선택 바운딩 박스 + ◆+ 키프레임 + 화면 페이드.
      · (<=820px) 플레이헤드가 레인 가로 가운데에 고정되고 타임라인을 밀면 재생 시간이 따라온다
        (좌우 패딩으로 0초·끝까지 중앙 · scroll↔seek 되먹임 차단 · rAF 스로틀 · 데스크톱은 그대로)
      · 선택한 클립·PIP·자유 레이어 위에 하늘색 바운딩 박스 + 모서리 핸들 (DOM 오버레이 — 내보내기 제외)
@@ -57,7 +68,7 @@
    v10 (2026-12-01): 모바일 390px 가로 넘침 수정 · 정적 호스팅 /health 404 제거
    (js/engine-config.js 추가) — 설치된 사용자도 바로 받도록 캐시 이름을 올린다.
    v9 (2026-11-30): iOS 홈 화면 PWA 전체화면 — 상단바 safe-area·100dvh 셸. */
-const CACHE_NAME = 'xynx-studio-shell-v23';
+const CACHE_NAME = 'xynx-studio-shell-v25';
 const SHELL = [
   './',
   './index.html',
@@ -76,6 +87,7 @@ const SHELL = [
   './js/segment.js',
   './js/ai.js',
   './js/autocut.js',
+  './js/ai-editor.js',
   './js/render-core.js',
   './js/player.js',
   './js/export.js',
@@ -96,7 +108,7 @@ const SHELL = [
 /* 이 경로들은 API 이므로 절대 캐시하지 않는다 */
 const API_PATHS = [/\/health(\/|$|\?)/, /\/render(\/|$|\?)/, /\/extract-audio(\/|$|\?)/, /\/jobs?(\/|$|\?)/,
   /\/auto-captions(\/|$|\?)/, /\/auto-cut(\/|$|\?)/, /\/detect-silence(\/|$|\?)/,
-  /\/remove-bg(\/|$|\?)/, /\/preview\/heic(\/|$|\?)/];
+  /\/remove-bg(\/|$|\?)/, /\/preview\/heic(\/|$|\?)/, /\/ai\/chat(\/|$|\?)/];
 
 self.addEventListener('install', (event) => {
   event.waitUntil((async () => {

@@ -4,6 +4,8 @@
 
 Chromium 의 CDP `Emulation.setSafeAreaInsetsOverride` 로 iOS 의
 env(safe-area-inset-top/bottom/left/right) 를 실제 값으로 만들어 검사한다.
+(그 CDP 메서드가 없는 Chromium 빌드에서는 :root 의 --sat/--sab/--sal/--sar CSS 변수를
+ 같은 값으로 덮어써 동일한 레이아웃을 만든다 — 앱 CSS 가 그 변수를 safe-area 폴백으로 쓴다.)
 
   · 상단 .topbar 가 상태바(노치) 높이만큼 안쪽에서 시작하고, 배경은 화면 맨 위까지 깔린다
   · html/body 가 화면 전체 높이를 채운다(위아래 빈 여백 없음)
@@ -64,6 +66,7 @@ PROBE_PORTRAIT = """() => {
     scrollH: document.documentElement.scrollHeight,
     scrollW: document.documentElement.scrollWidth,
     topbar: r('.topbar'), padTop: cs.paddingTop, padLeft: cs.paddingLeft, padRight: cs.paddingRight,
+    topbarBg: cs.backgroundColor,
     logo: r('.brand .logo'), appMain: r('.app-main'), ctxBar: r('#contextBar'),
     mainPadBottom: main.paddingBottom,
     ctxPadBottom: getComputedStyle(document.querySelector('#contextBar')).paddingBottom,
@@ -102,14 +105,38 @@ def main() -> int:
         page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
         page.on("pageerror", lambda e: errors.append("pageerror: " + str(e)))
         cdp = ctx.new_cdp_session(page)
+        native_insets = {"ok": True}
+
+        current = {"top": 0, "bottom": 0, "left": 0, "right": 0}
+
+        def css_insets() -> None:
+            """CDP 가 없을 때 — 앱 CSS 가 그대로 쓰는 :root 변수를 같은 값으로 덮어쓴다."""
+            page.add_style_tag(content=(
+                f":root{{--sat:{current['top']}px;--sab:{current['bottom']}px;"
+                f"--sal:{current['left']}px;--sar:{current['right']}px}}"))
 
         def insets(top=0, bottom=0, left=0, right=0) -> None:
-            cdp.send("Emulation.setSafeAreaInsetsOverride",
-                     {"insets": {"top": top, "bottom": bottom, "left": left, "right": right}})
+            """iOS 안전영역 인셋 — CDP 우선, 없으면 같은 값의 CSS 변수로 대체."""
+            current.update({"top": top, "bottom": bottom, "left": left, "right": right})
+            if native_insets["ok"]:
+                try:
+                    cdp.send("Emulation.setSafeAreaInsetsOverride",
+                             {"insets": {"top": top, "bottom": bottom, "left": left, "right": right}})
+                    return
+                except Exception as exc:  # noqa: BLE001 — 이 빌드에 CDP 메서드가 없을 수 있다
+                    native_insets["ok"] = False
+                    print(f"  (CDP setSafeAreaInsetsOverride 없음 — CSS 변수 폴백: {str(exc)[:60]})")
+            css_insets()
+
+        def load(url: str) -> None:
+            """페이지를 열고, 폴백 모드에서는 새 문서에 인셋 변수를 다시 심는다."""
+            page.goto(url, wait_until="load")
+            if not native_insets["ok"]:
+                css_insets()
 
         print("\n[iOS 세로 390×844 · 인셋 상단 59 / 하단 34]")
         insets(top=59, bottom=34)
-        page.goto(base, wait_until="load")
+        load(base)
         page.wait_for_function("window.__shorts && window.__shorts.ready === true", timeout=20000)
         page.wait_for_timeout(600)
         p = page.evaluate(PROBE_PORTRAIT)
@@ -129,7 +156,10 @@ def main() -> int:
         check("하단 툴바가 화면 바닥 + 홈 인디케이터(34px)를 품는다",
               abs(p["ctxBar"]["bottom"] - p["vh"]) <= 1 and p["ctxPadBottom"] == "34px",
               f"ctx.bottom={p['ctxBar']['bottom']:.1f} / vh={p['vh']} · pad={p['ctxPadBottom']}")
-        check("노치 자리 배경이 상단바 톤(검정 띠 없음)", p["htmlBg"] == "rgb(17, 20, 27)", p["htmlBg"])
+        # 상태바(노치) 자리는 상단바 배경이 그대로 이어져야 한다 — html 배경이
+        # 상단바 톤과 같으면 위쪽에 검은 띠가 생기지 않는다 (톤이 바뀌어도 이 비교는 유지된다)
+        check("노치 자리 배경이 상단바 톤(검정 띠 없음)", p["htmlBg"] == p["topbarBg"],
+              f"html={p['htmlBg']} topbar={p['topbarBg']}")
 
         print("\n[iOS 가로 844×390 · 노치 좌우 47]")
         insets(top=0, bottom=21, left=47, right=47)

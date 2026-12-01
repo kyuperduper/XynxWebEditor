@@ -1286,13 +1286,32 @@ def main() -> int:
             mpage.on("pageerror", lambda e: mobile_errors.append("pageerror: " + str(e)))
             mcdp = mctx.new_cdp_session(mpage)
 
+            native_insets = {"ok": True}
+            current_insets = {"top": 0, "bottom": 0, "left": 0, "right": 0}
+
+            def css_insets():
+                """CDP 메서드가 없는 Chromium 빌드용 — 앱 CSS 가 쓰는 :root 변수를 같은 값으로."""
+                mpage.add_style_tag(content=(
+                    f":root{{--sat:{current_insets['top']}px;--sab:{current_insets['bottom']}px;"
+                    f"--sal:{current_insets['left']}px;--sar:{current_insets['right']}px}}"))
+
             def ios_insets(top=0, bottom=0, left=0, right=0):
                 """아이폰 노치·홈 인디케이터의 env(safe-area-inset-*) 값을 재현한다."""
-                mcdp.send("Emulation.setSafeAreaInsetsOverride",
-                          {"insets": {"top": top, "bottom": bottom, "left": left, "right": right}})
+                current_insets.update({"top": top, "bottom": bottom, "left": left, "right": right})
+                if native_insets["ok"]:
+                    try:
+                        mcdp.send("Emulation.setSafeAreaInsetsOverride",
+                                  {"insets": {"top": top, "bottom": bottom, "left": left, "right": right}})
+                        return
+                    except Exception as exc:  # noqa: BLE001 — 이 빌드에 CDP 메서드가 없을 수 있다
+                        native_insets["ok"] = False
+                        print(f"  (CDP setSafeAreaInsetsOverride 없음 — CSS 변수 폴백: {str(exc)[:60]})")
+                css_insets()
 
             ios_insets(top=59, bottom=34)
             mpage.goto(base, wait_until="load")
+            if not native_insets["ok"]:
+                css_insets()
             wait_ready(mpage)
             mpage.wait_for_timeout(600)
             ios = mpage.evaluate("""() => {
@@ -1330,8 +1349,9 @@ def main() -> int:
             check("iOS 세로: 툴바가 홈 인디케이터(34px) 위",
                   ios["ctxBar"]["bottom"] <= ios["vh"] - 34 + 1 and ios["mainPadBottom"] == "34px",
                   f"ctx.bottom={ios['ctxBar']['bottom']:.1f} · pad={ios['mainPadBottom']}")
+            topbar_bg = mpage.evaluate("() => getComputedStyle(document.querySelector('.topbar')).backgroundColor")
             check("iOS 세로: 노치 자리 배경이 상단바 톤(검정 띠 없음)",
-                  ios["htmlBg"] == "rgb(17, 20, 27)", ios["htmlBg"])
+                  ios["htmlBg"] == topbar_bg, f"html={ios['htmlBg']} topbar={topbar_bg}")
             shot(mpage, "20-iOS-PWA-전체화면.png")
 
             # 가로 모드(노치 좌우 47px)

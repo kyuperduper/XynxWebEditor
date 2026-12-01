@@ -434,6 +434,38 @@ def main() -> int:
                     check(f"{label} 미는 동안에도 플레이헤드는 가운데 고정",
                           abs(h1["phX"] - h1["laneCenter"]) <= 1.5,
                           f"playhead {h1['phX']:.1f} · center {h1['laneCenter']:.1f}")
+
+                    # ①-a 손가락으로 미는 동안·관성 스크롤 동안 플레이헤드는 1px 도 흔들리지 않는다
+                    #      (페이지 안 rAF 샘플러로 스와이프와 같은 시간대의 x 를 모은다)
+                    page.evaluate("""() => {
+                      window.__phSamples = [];
+                      const t0 = performance.now();
+                      const tick = () => {
+                        const r = document.getElementById('playhead').getBoundingClientRect();
+                        window.__phSamples.push(+(r.left + r.width / 2).toFixed(2));
+                        if (performance.now() - t0 < 1000) requestAnimationFrame(tick);
+                      };
+                      requestAnimationFrame(tick);
+                    }""")
+                    touch_swipe(st["rulerPt"]["x"], st["rulerPt"]["y"], -70)
+                    page.wait_for_timeout(700)
+                    samples = page.evaluate("() => window.__phSamples || []")
+                    spread = (max(samples) - min(samples)) if samples else 999
+                    check(f"{label} 스크롤(관성 포함) 중 플레이헤드 흔들림 0px",
+                          len(samples) > 5 and spread < 1.0,
+                          f"샘플 {len(samples)}개 · 흔들림 {spread:.2f}px ({min(samples) if samples else 0}~{max(samples) if samples else 0})")
+
+                    # ①-b 여러 스크롤 위치에서도 화면 좌표는 고정 (순수 CSS 위치)
+                    xs = []
+                    for x in range(0, 9):
+                        page.evaluate(f"() => {{ document.getElementById('tlScroll').scrollLeft = {x * 41}; }}")
+                        page.wait_for_timeout(30)
+                        xs.append(page.evaluate("() => { const r = document.getElementById('playhead').getBoundingClientRect(); return +(r.left + r.width / 2).toFixed(2); }"))
+                    check(f"{label} 스크롤 9곳 모두 플레이헤드 x 동일",
+                          max(xs) - min(xs) < 1.0, f"{min(xs):.1f}~{max(xs):.1f} (폭 {max(xs) - min(xs):.2f}px)")
+                    # 다음 단계(반대로 밀기)가 이어서 비교할 수 있게 스와이프 직후 위치로 되돌린다
+                    page.evaluate(f"() => {{ document.getElementById('tlScroll').scrollLeft = {s1['s']:.0f}; }}")
+                    page.wait_for_timeout(260)
                     check(f"{label} 트랙을 밀어도 UI 글씨가 선택되지 않는다",
                           not str(sel_text).strip(), repr(str(sel_text)[:40]))
 
@@ -595,14 +627,21 @@ def main() -> int:
             a1 = page.evaluate("""() => ({s: document.getElementById('tlScroll').scrollLeft,
               t: window.__shorts.player.currentTime()})""")
             page.wait_for_timeout(700)
-            a2 = page.evaluate("""() => ({s: document.getElementById('tlScroll').scrollLeft,
-              t: window.__shorts.player.currentTime(),
-              ph: parseFloat(document.getElementById('playhead').style.left || '0')})""")
+            a2 = page.evaluate("""() => {
+              const r = document.getElementById('playhead').getBoundingClientRect();
+              const heads = document.getElementById('trackHeads').getBoundingClientRect();
+              const sc = document.getElementById('tlScroll').getBoundingClientRect();
+              return {s: document.getElementById('tlScroll').scrollLeft,
+                      t: window.__shorts.player.currentTime(),
+                      ph: r.left + r.width / 2, center: (heads.right + sc.right) / 2,
+                      parent: document.getElementById('playhead').parentElement.className};
+            }""")
             page.evaluate("() => window.__shorts.player.pause()")
             check("재생 중 scrollLeft 가 시간을 따라 흐른다",
                   a2["s"] > a1["s"] + 10, f"scrollLeft {a1['s']:.0f} → {a2['s']:.0f} (t {a1['t']:.2f} → {a2['t']:.2f})")
-            check("재생 중에도 플레이헤드는 scrollLeft 자리(가운데)에 머문다",
-                  abs(a2["ph"] - a2["s"]) <= 1.5, f"ph {a2['ph']:.0f} vs s {a2['s']:.0f}")
+            check("재생 중에도 플레이헤드는 화면 가운데에 머문다",
+                  abs(a2["ph"] - a2["center"]) <= 1.5 and "dock-body" in a2["parent"],
+                  f"ph {a2['ph']:.1f} · center {a2['center']:.1f} · parent {a2['parent']}")
 
             # ④ 데스크톱은 종전 그대로 — 플레이헤드가 시간 위치로 움직이고 드래그 스크럽된다
             page.set_viewport_size({"width": 1280, "height": 800})
