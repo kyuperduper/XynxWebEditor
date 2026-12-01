@@ -72,7 +72,11 @@
       <canvas id="preview" width="1080" height="1920" aria-label="미리보기"></canvas>
 
       <div class="pv-layer" id="pvLayer">
-        <div class="pv-sel" id="pvSel" hidden><span class="pv-tag" id="pvTag">자막</span></div>
+        <div class="pv-sel" id="pvSel" hidden>
+          <span class="pv-tag" id="pvTag">자막</span>
+          <i class="pv-h tl" aria-hidden="true"></i><i class="pv-h tr" aria-hidden="true"></i>
+          <i class="pv-h bl" aria-hidden="true"></i><i class="pv-h br" aria-hidden="true"></i>
+        </div>
         <div class="pv-guide" id="pvGuide" hidden></div>
         <div class="pv-drop" id="dropHint">
           <div class="dz-icon">
@@ -96,6 +100,10 @@
       <span class="chip subtle" id="clipChip">클립 0</span>
       <span class="spacer"></span>
       <label class="switch tiny" title="안전영역 가이드"><input type="checkbox" id="safeZone" checked><span>안전영역</span></label>
+      <button id="btnKeyframe" class="kf-btn" type="button" hidden title="현재 위치에 키프레임 추가 ◆+"
+              aria-label="키프레임 추가/제거" aria-pressed="false" data-state="off">
+        <svg class="ico" width="12" height="12" aria-hidden="true" focusable="false"><use href="#i-keyframe"/></svg><b aria-hidden="true">+</b>
+      </button>
       <button id="btnFullscreen" class="icon-btn small" type="button" title="전체화면 미리보기" aria-label="전체화면 미리보기">
         <svg class="ico" width="14" height="14" aria-hidden="true" focusable="false"><use href="#i-expand"/></svg>
       </button>

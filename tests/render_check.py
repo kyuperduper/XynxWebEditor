@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """CLI 렌더 검증 — 기본(전환·자막·BGM) + 1차 확장(이펙트·크로마키·PIP·키프레임·SFX·페이드·역재생·프리즈·자막 애니메이션)
-+ 2차 확장(AI 누끼: 단색·블러 배경, 마스크 없는 폴백 경고).
++ 2차 확장(AI 누끼: 단색·블러 배경, 마스크 없는 폴백 경고)
++ 3차(v23): 화면 페이드 인/아웃(실제 프레임 밝기) · V1 축소(줌 0.5 = 화면 가운데 작게).
 
 `local/render.py` 를 브라우저 없이 실행해 결과 규격(해상도·길이·오디오)과
 **실제 픽셀**(비네트·크로마키·PIP·키프레임)을 확인한다.
@@ -378,6 +379,97 @@ def main() -> int:
               f0 < 30 and f1 > 200 and r0 > 200 and r1 < 30,
               f"fwd {f0:.0f}→{f1:.0f} · rev {r0:.0f}→{r1:.0f}")
 
+
+
+    # ------------------------------------------------------------------ 3) 화면 페이드 · 축소(줌<1)
+    print("\n· 화면 페이드 인/아웃 + V1 축소(줌 0.5) 렌더 (v23)")
+    RAMP2 = os.path.join(OUT_DIR, "fade-zoom-source.mp4")
+    if not os.path.isfile(RAMP2):
+        subprocess.run([ffmpeg_bin(), "-hide_banner", "-y", "-f", "lavfi",
+                        "-i", "color=c=white:s=320x240:r=30:d=2",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", RAMP2], check=True, capture_output=True)
+    base_fade = {
+        "app": "shorts-editor", "version": 3, "aspect": "16:9",
+        "output": {"width": 320, "height": 240, "fps": 30, "crf": 28, "preset": "veryfast"},
+        "audio": {"volume": 1, "muted": True},
+        "bgm": {"volume": 0, "loop": False, "muted": True, "name": "", "mediaId": "",
+                "duration": 0, "trackStart": 0, "trimStart": 0, "trimEnd": 0},
+        "clips": [], "pips": [], "sfx": [], "subtitles": [],
+    }
+    fade_clip = {"id": "f1", "kind": "video", "mediaId": "m1", "name": "white.mp4",
+                 "start": 0, "end": 2, "speed": 1,
+                 "crop": {"zoom": 1, "panX": 0, "panY": 0},
+                 "filter": {"preset": "none", "brightness": 0, "contrast": 1, "saturation": 1},
+                 "fadeIn": 0.6, "fadeOut": 0.5,
+                 "transition": {"type": "none", "duration": 0}}
+    prog = dict(base_fade)
+    prog["clips"] = [fade_clip]
+    pj_fade = os.path.join(OUT_DIR, "render-fade.json")
+    with open(pj_fade, "w", encoding="utf-8") as fh:
+        json.dump(prog, fh, ensure_ascii=False)
+    out_fade = os.path.join(OUT_DIR, "render-fade.mp4")
+    pr_fade = subprocess.run([sys.executable, os.path.join(ROOT, "local", "render.py"),
+                              "--clip", RAMP2, "--project", pj_fade, "--out", out_fade, "--json"],
+                             capture_output=True, text=True)
+    ok_fade = pr_fade.returncode == 0
+    check("페이드 렌더 성공", ok_fade, "" if ok_fade else pr_fade.stderr[-300:])
+    if ok_fade:
+        def mean_lum(t):
+            fr = frame_at(out_fade, t, os.path.join(OUT_DIR, f"fade-{t}.png"))
+            gb = gray_bytes(fr) if fr else b""
+            return (sum(gb) / len(gb)) if gb else 0.0
+        l0, l1, l2, l3 = mean_lum(0.05), mean_lum(0.35), mean_lum(1.0), mean_lum(1.93)
+        check("페이드 인: 0초 근처는 어둡고 중간은 밝다", l0 < 60 < l1 < 200,
+              f"{l0:.0f} → {l1:.0f} (중간 {l2:.0f})")
+        check("페이드 아웃: 끝 근처는 다시 어둡다", l3 < 110 < l2, f"{l2:.0f} → {l3:.0f}")
+        check("페이드 가운데는 원본 밝기 그대로", l2 > 235, f"{l2:.0f}")
+
+    # 축소(줌 0.5) — 흰 영상이 화면 가운데 작게 놓이고 가장자리는 검은 배경
+    shrink_clip = dict(fade_clip)
+    shrink_clip = {k: v for k, v in shrink_clip.items() if k not in ("fadeIn", "fadeOut")}
+    shrink_clip["crop"] = {"zoom": 0.5, "panX": 0, "panY": 0}
+    prog2 = dict(base_fade)
+    prog2["clips"] = [shrink_clip]
+    pj_sh = os.path.join(OUT_DIR, "render-shrink.json")
+    with open(pj_sh, "w", encoding="utf-8") as fh:
+        json.dump(prog2, fh, ensure_ascii=False)
+    out_sh = os.path.join(OUT_DIR, "render-shrink.mp4")
+    pr_sh = subprocess.run([sys.executable, os.path.join(ROOT, "local", "render.py"),
+                            "--clip", RAMP2, "--project", pj_sh, "--out", out_sh, "--json"],
+                           capture_output=True, text=True)
+    ok_sh = pr_sh.returncode == 0
+    check("축소(줌 0.5) 렌더 성공", ok_sh, "" if ok_sh else pr_sh.stderr[-300:])
+    if ok_sh:
+        shr = probe(out_sh)
+        sw_, sh_ = shr["width"] or 1920, shr["height"] or 1080
+        fr = frame_at(out_sh, 1.0, os.path.join(OUT_DIR, "shrink-frame.png"))
+        if fr:
+            center = px(fr, sw_ / 2, sh_ / 2)
+            corner = px(fr, 3, 3)
+            check("축소: 가운데에 영상이 있다 (밝다)", min(center) > 180, str(center))
+            check("축소: 모서리는 배경(검정)", max(corner) < 60, str(corner))
+            # 실제 픽셀의 밝은 영역 = compute_crop 이 계산한 자리 (웹 render-core.js 와 같은 식)
+            sys.path.insert(0, os.path.join(ROOT, "local"))
+            import render as REND  # noqa: E402
+            crop = REND.compute_crop(320, 240, sw_, sh_, 0.5, 0, 0)
+            gb = gray_bytes(fr)
+            wq, hq = sw_, sh_
+            rows = [i for i in range(hq) if gb[i * wq:(i + 1) * wq].count(0) != wq]
+            cols = [x for x in range(wq)
+                    if any(gb[y * wq + x] > 120 for y in range(0, hq, max(1, hq // 120)))]
+            if rows and cols:
+                mx0, mx1 = min(cols), max(cols)
+                my0, my1 = min(rows), max(rows)
+                check("축소: 그려진 사각형이 compute_crop 과 일치 (좌우)",
+                      abs(mx0 - crop["ox"]) <= 3 and abs((mx1 - mx0 + 1) - crop["dw"]) <= 3,
+                      f"pixel {mx0}..{mx1} vs expect {crop['ox']}..{crop['ox'] + crop['dw']}")
+                check("축소: 그려진 사각형이 compute_crop 과 일치 (상하)",
+                      abs(my0 - crop["oy"]) <= 3 and abs((my1 - my0 + 1) - crop["dh"]) <= 3,
+                      f"pixel {my0}..{my1} vs expect {crop['oy']}..{crop['oy'] + crop['dh']}")
+                check("축소: 화면의 일부만 차지한다", (mx1 - mx0 + 1) < sw_ * 0.9,
+                      f"{mx1 - mx0 + 1}px / {sw_}px")
+            else:
+                check("축소: 그려진 사각형이 compute_crop 과 일치 (좌우)", False, "밝은 영역 없음")
 
     # ------------------------------------------------------------------ 3) AI 누끼
     print("\n· AI 누끼 렌더 (단색·블러 배경 · 마스크 없는 폴백)")

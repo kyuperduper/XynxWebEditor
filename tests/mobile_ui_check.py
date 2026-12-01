@@ -11,11 +11,9 @@
   · 프리뷰가 카드 테두리·여백 없이 화면 폭을 꽉 채운다
   · 재생 44px · 트랙 토글 22px 등 터치 타깃이 커졌다
   · 가로 넘침(docScrollWidth > innerWidth)이 없다
-  · 눈금자·플레이헤드 ▼ 손잡이를 손가락으로 끌면 재생 위치가 따라오고,
-    타임라인 가로 스크롤과 섞이지 않는다 (v15 — 드래그 스크럽)
-  · 스크럽 중 두 번째 손가락이 내려와도 줌 배율·스크롤이 변하지 않고(v16),
-    플레이헤드는 손가락에 1:1 로 따라오고 비디오 탐색(seek)은 프레임당 1회로 합쳐진다
-  · 핀치 줌은 스크럽 중이 아닐 때 그대로 동작한다
+  · (v23) 플레이헤드가 래인 가로 가운데에 고정되고, 타임라인을 좌우로 밀면 재생 시간이 따라온다
+    (스크롤 → seek 되먹임 0 · rAF 스로틀 · 0초/끝까지 중앙에 정확히 · 핀치 줌은 시간을 바꾸지 않는다)
+  · 데스크톱은 종전 그대로 — 플레이헤드가 시간 위치로 움직이고 눈금자 드래그 스크럽이 동작한다
   · UI 글씨(눈금자·타임코드·툴바)는 드래그해도 선택되지 않고, 입력창은 그대로 선택·입력된다
   · 데스크톱(1280×800) 레이아웃은 그대로 — 툴바 11개가 한 줄에 모두 보인다
 
@@ -302,46 +300,51 @@ def main() -> int:
             cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
             page.wait_for_timeout(120)
 
-        def run_scrub_checks() -> None:
-            """v15 — 눈금자·플레이헤드 손가락 드래그 스크럽 · UI 글씨 선택 차단"""
-            print("\n[모바일 — 눈금자·플레이헤드 드래그 스크럽 · UI 글씨 선택 차단]")
-            cdp_s = ctx.new_cdp_session(page)
-            touch_id = [10]
+        def run_center_playhead_checks() -> None:
+            """v23 — 모바일 중앙 고정 플레이헤드 (캡컷식)
 
-            def flick(x: float, y: float, dx: float, steps: int = 10, hold: float = 0.02) -> None:
-                touch_id[0] += 1
-                tid = touch_id[0]
-                cdp_s.send("Input.dispatchTouchEvent",
-                           {"type": "touchStart", "touchPoints": [{"x": x, "y": y, "id": tid}]})
-                for i in range(1, steps + 1):
-                    cdp_s.send("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [
-                        {"x": x + dx * i / steps, "y": y, "id": tid}]})
-                    time.sleep(hold)
-                cdp_s.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
-                page.wait_for_timeout(150)
+            <=820px 에서는 플레이헤드 세로선이 래인 영역의 가로 가운데에 고정되고,
+            타임라인 트랙을 좌우로 밀면(scrollLeft) 재생 시간이 따라온다.
+            · 눈금자·빈 레인의 스와이프는 스크럽이 아니라 타임라인 가로 스크롤이다
+            · 좌우 패딩 덕분에 0.00초와 총 길이 끝도 중앙에 정확히 온다
+            · 외부 seek(t)·재생은 scrollLeft 를 그 시간으로 맞춘다
+            · UI 글씨는 드래그해도 선택되지 않는다 (입력창은 그대로)
+            """
+            print("\n[모바일 — 중앙 고정 플레이헤드 · 트랙을 밀면 시간이 따라온다 (v23)]")
+            g = ctx.new_cdp_session(page)
+            tid = [120]
 
             style_probe = """() => {
               const info = (sel) => { const e = document.querySelector(sel); if (!e) return null;
                 const cs = getComputedStyle(e);
                 return {u: cs.userSelect, wu: cs.webkitUserSelect}; };
-              const ruler = document.getElementById('tlRuler');
+              const sc = document.getElementById('tlScroll');
+              const c = document.getElementById('tlContent');
               const ph = document.getElementById('playhead');
+              const heads = document.getElementById('trackHeads');
               const hit = document.querySelector('.tl-playhead .ph-hit');
+              const sr = sc.getBoundingClientRect(), cr = c.getBoundingClientRect();
+              const hr = heads.getBoundingClientRect(), pr = ph.getBoundingClientRect();
+              const tl = window.__shorts.timeline;
               const lane = document.querySelector('.tl-lane');
-              const rb = ruler.getBoundingClientRect();
-              const pb = ph.getBoundingClientRect();
-              const hb = hit ? hit.getBoundingClientRect() : null;
               const lb = lane ? lane.getBoundingClientRect() : null;
+              const hb = hit ? hit.getBoundingClientRect() : null;
               const hcs = hit ? getComputedStyle(hit) : null;
               return {
-                rulerTouch: getComputedStyle(ruler).touchAction,
-                phTouch: getComputedStyle(ph).touchAction,
-                hitW: hb ? +hb.width.toFixed(1) : 0,
-                hitPe: hcs ? hcs.pointerEvents : null,
-                hitTouch: hcs ? hcs.touchAction : null,
+                centerOn: !!tl._centerOn(), pps: tl.pps, total: tl.total,
+                cls: c.className,
+                headW: +hr.width.toFixed(1), pad: tl._centerPad(),
+                marginLeft: parseFloat(getComputedStyle(c).marginLeft || '0'),
+                contentW: +cr.width.toFixed(1),
+                scrollW: sc.scrollWidth, clientW: sc.clientWidth,
+                phX: +(pr.left + pr.width / 2).toFixed(1),
+                laneCenter: +((hr.right + sr.right) / 2).toFixed(1),
+                scrollCenter: +(sr.left + sr.width / 2).toFixed(1),
+                rulerTouch: getComputedStyle(document.getElementById('tlRuler')).touchAction,
+                hitDisplay: hcs ? getComputedStyle(hit).display : null,
                 hitBottom: hb ? +hb.bottom.toFixed(1) : null,
                 laneTop: lb ? +lb.top.toFixed(1) : null,
-                rulerPt: {x: rb.left + Math.min(150, rb.width * 0.6), y: rb.top + rb.height / 2},
+                rulerPt: {x: sr.left + hr.width + 120, y: sr.top + 13},
                 ui: {ruler: info('#tlRuler'), tick: info('.tl-tick'), timecode: info('.timecode'),
                      cur: info('#timeCur'), ctx: info('.ctx-btn'), trackName: info('.track-name'),
                      head: info('.head')},
@@ -349,6 +352,24 @@ def main() -> int:
                 textarea: info('textarea'),
               };
             }"""
+
+            def state() -> dict:
+                return page.evaluate("""() => ({
+                  t: window.__shorts.player.currentTime(),
+                  s: document.getElementById('tlScroll').scrollLeft,
+                  pps: window.__shorts.timeline.pps,
+                  max: (() => { const sc = document.getElementById('tlScroll');
+                    return sc.scrollWidth - sc.clientWidth; })(),
+                  ph: parseFloat(document.getElementById('playhead').style.left || '0'),
+                })""")
+
+            def head_probe() -> dict:
+                return page.evaluate("""() => {
+                  const ph = document.getElementById('playhead').getBoundingClientRect();
+                  const heads = document.getElementById('trackHeads').getBoundingClientRect();
+                  const sc = document.getElementById('tlScroll').getBoundingClientRect();
+                  return {phX: ph.left + ph.width / 2, laneCenter: (heads.right + sc.right) / 2};
+                }""")
 
             for label, vp, top in (("390×844", (390, 844), 47), ("375×812", (375, 812), 50)):
                 page.set_viewport_size({"width": vp[0], "height": vp[1]})
@@ -359,16 +380,22 @@ def main() -> int:
                 page.wait_for_timeout(450)
                 st = page.evaluate(style_probe)
 
-                check(f"{label} 눈금자 touch-action:none — 가로 스크롤에 안 빼앗긴다",
-                      st["rulerTouch"] == "none", str(st["rulerTouch"]))
-                check(f"{label} 플레이헤드 ▼ 손잡이 36px 투명 히트 영역",
-                      st["hitPe"] == "auto" and st["hitTouch"] == "none" and st["hitW"] >= 32,
-                      f"w={st['hitW']} pe={st['hitPe']} touch={st['hitTouch']}")
-                check(f"{label} 히트 영역이 트랙 블록을 가리지 않는다 (눈금자 높이까지)",
-                      st["hitBottom"] is not None and st["laneTop"] is not None
-                      and st["hitBottom"] <= st["laneTop"] + 0.5,
-                      f"hitBottom={st['hitBottom']} laneTop={st['laneTop']}")
-
+                check(f"{label} 중앙 고정 플레이헤드 모드", st["centerOn"] and "center-head" in st["cls"],
+                      f"centerOn={st['centerOn']} cls={st['cls']}")
+                check(f"{label} 플레이헤드가 래인 가로 가운데에 고정",
+                      abs(st["phX"] - st["laneCenter"]) <= 1.5,
+                      f"playhead {st['phX']:.1f} · lane center {st['laneCenter']:.1f}")
+                check(f"{label} 좌우 패딩 = (스크롤창 − 트랙헤더)/2",
+                      abs(st["pad"] - (st["clientW"] - st["headW"]) / 2) <= 1
+                      and abs(st["marginLeft"] - st["pad"]) <= 1,
+                      f"pad {st['pad']} margin {st['marginLeft']} (head {st['headW']} / 창 {st['clientW']})")
+                check(f"{label} 스크롤 최대값 = 총 길이 × pps (0초·끝까지 중앙에 온다)",
+                      abs(st["scrollW"] - st["clientW"] - st["total"] * st["pps"]) <= 2,
+                      f"{st['scrollW'] - st['clientW']} vs {st['total'] * st['pps']:.0f}")
+                check(f"{label} 눈금자는 손가락 가로 스크롤(pan-x) — 스크럽 아님",
+                      st["rulerTouch"] == "pan-x", str(st["rulerTouch"]))
+                check(f"{label} 플레이헤드 ▼ 드래그 손잡이는 숨김", st["hitDisplay"] == "none",
+                      str(st["hitDisplay"]))
                 ui_items = {k: v for k, v in st["ui"].items() if v}
                 bad_ui = [k for k, v in ui_items.items() if v["u"] != "none" or v["wu"] != "none"]
                 check(f"{label} UI 글씨 선택 차단 (눈금자·눈금숫자·타임코드·툴바·트랙명)",
@@ -377,77 +404,125 @@ def main() -> int:
                       bool(st["input"]) and st["input"]["u"] == "text" and st["input"]["wu"] == "text",
                       f"input={st['input']} textarea={st['textarea']}")
 
-                def now() -> float:
-                    return page.evaluate("() => window.__shorts.player.currentTime()")
-
-                def head_x() -> float:
-                    return page.evaluate(
-                        "() => { const b = document.getElementById('playhead').getBoundingClientRect();"
-                        " return b.left + b.width / 2; }")
-
-                # ① 눈금자 드래그 → 재생 위치가 손가락을 따라온다 · 스크롤은 그대로
-                page.evaluate("() => { const s = window.getSelection(); if (s) s.removeAllRanges(); }")
-                t0, s0 = now(), scroll_left()
-                flick(st["rulerPt"]["x"], st["rulerPt"]["y"], 70)
-                t1, s1 = now(), scroll_left()
-                sel_text = page.evaluate("() => (window.getSelection() || {toString: () => ''}).toString()")
-                check(f"{label} 눈금자를 끌면 재생 위치가 움직인다",
-                      t1 > t0 + 0.4, f"{t0:.2f}s → {t1:.2f}s (플레이헤드 x {head_x():.0f})")
-                check(f"{label} 눈금자 드래그 중 타임라인은 스크롤되지 않는다",
-                      abs(s1 - s0) <= 1, f"scrollLeft {s0:.0f} → {s1:.0f}")
-                check(f"{label} 눈금자를 끌어도 UI 글씨가 선택되지 않는다",
-                      not str(sel_text).strip(), repr(str(sel_text)[:40]))
-
-                # ② 플레이헤드 ▼ 손잡이 드래그 → 재생 위치 이동 · 스크롤 분리
-                hx = head_x()
-                hb = page.evaluate("() => { const b = document.getElementById('playhead').getBoundingClientRect();"
-                                   " return {x: b.left + b.width / 2, y: b.top + 6}; }")
-                t1, s1 = now(), scroll_left()
-                flick(hb["x"], hb["y"], 60, steps=8)
-                t2, s2 = now(), scroll_left()
-                check(f"{label} 플레이헤드 ▼ 손잡이를 끌면 재생 위치가 움직인다",
-                      t2 > t1 + 0.3, f"{t1:.2f}s → {t2:.2f}s (시작 x {hx:.0f})")
-                check(f"{label} 플레이헤드 드래그 중 타임라인은 스크롤되지 않는다",
-                      abs(s2 - s1) <= 1, f"scrollLeft {s1:.0f} → {s2:.0f}")
-
-                # ③ 빈 레인 스와이프 → 종전대로 가로 스크롤 (스크럽과 분리)
-                pt = page.evaluate("""() => { for (const l of document.querySelectorAll('.tl-lane')) {
-                  if (!/lane-pip/.test(l.className)) continue;
-                  const b = l.getBoundingClientRect();
-                  const x = b.left + Math.min(140, b.width * 0.5), y = b.top + b.height / 2;
-                  const el = document.elementFromPoint(x, y);
-                  if (el && el.closest('.tl-lane')) return {x, y}; }
+                # ① 빈 레인을 왼쪽으로 밀면 시간이 앞으로 간다 (스크럽이 아니라 스크롤)
+                lane = page.evaluate("""() => {
+                  const sc = document.getElementById('tlScroll').getBoundingClientRect();
+                  const heads = document.getElementById('trackHeads').getBoundingClientRect();
+                  for (const l of document.querySelectorAll('.tl-lane')) {
+                    if (!/lane-pip/.test(l.className)) continue;
+                    const b = l.getBoundingClientRect();
+                    /* 레인은 타임라인 길이만큼 넓다 — 화면 안(랜인 영역)에 들어오게 자른다 */
+                    const x = Math.min(b.left + 150, sc.right - 60);
+                    return {x: Math.max(x, sc.left + heads.width + 40), y: b.top + b.height / 2}; }
                   return null; }""")
-                if pt:
+                if lane:
                     page.evaluate("() => { document.getElementById('tlScroll').scrollLeft = 0; }")
-                    page.wait_for_timeout(120)
-                    t_before = now()
-                    flick(pt["x"] + 100, pt["y"], -90)
-                    t_after = now()
-                    moved = scroll_left()
-                    check(f"{label} 빈 레인 손가락 스와이프는 여전히 가로 스크롤",
-                          moved > 20, f"scrollLeft 0 → {moved:.0f}")
-                    check(f"{label} 빈 레인 스와이프로는 재생 위치가 바뀌지 않는다",
-                          abs(t_after - t_before) <= 0.05, f"{t_before:.2f}s → {t_after:.2f}s")
+                    page.wait_for_timeout(200)
+                    s0 = state()
+                    t0 = s0["t"]
+                    page.evaluate("() => { const s = window.getSelection(); if (s) s.removeAllRanges(); }")
+                    # 눈금자 위를 미는 것도 스크럽이 아니라 타임라인 스크롤이다
+                    touch_swipe(st["rulerPt"]["x"], st["rulerPt"]["y"], -90)
+                    s1 = state()
+                    sel_text = page.evaluate("() => (window.getSelection() || {toString: () => ''}).toString()")
+                    check(f"{label} 트랙을 밀면 타임라인이 스크롤된다",
+                          s1["s"] > s0["s"] + 40, f"scrollLeft {s0['s']:.0f} → {s1['s']:.0f}")
+                    check(f"{label} 민 만큼 재생 시간이 따라온다 (scrollLeft ÷ pps)",
+                          abs(s1["t"] - s1["s"] / s1["pps"]) <= 0.06 and s1["t"] > t0 + 0.4,
+                          f"t {s1['t']:.2f}s / 기대 {s1['s'] / s1['pps']:.2f}s")
+                    h1 = head_probe()
+                    check(f"{label} 미는 동안에도 플레이헤드는 가운데 고정",
+                          abs(h1["phX"] - h1["laneCenter"]) <= 1.5,
+                          f"playhead {h1['phX']:.1f} · center {h1['laneCenter']:.1f}")
+                    check(f"{label} 트랙을 밀어도 UI 글씨가 선택되지 않는다",
+                          not str(sel_text).strip(), repr(str(sel_text)[:40]))
+
+                    # ② 반대로 밀면 시간이 뒤로 (빈 레인 안내 버튼 위에서 밀어도 스크롤)
+                    touch_swipe(lane["x"], lane["y"], 70)
+                    s2 = state()
+                    check(f"{label} 반대로 밀면 재생 시간이 뒤로 간다",
+                          s2["s"] < s1["s"] - 30 and s2["t"] < s1["t"] - 0.2,
+                          f"scrollLeft {s1['s']:.0f} → {s2['s']:.0f} · t {s1['t']:.2f} → {s2['t']:.2f}")
+
+                    # ③ 끝까지 밀면 총 길이, 처음으로 밀면 0초
+                    page.evaluate("() => { const sc = document.getElementById('tlScroll'); sc.scrollLeft = sc.scrollWidth; }")
+                    page.wait_for_timeout(300)
+                    e1 = state()
+                    check(f"{label} 끝까지 밀면 재생 시간이 총 길이",
+                          abs(e1["t"] - st["total"]) <= 0.06 and abs(e1["s"] - e1["max"]) <= 1
+                          and abs(e1["s"] / e1["pps"] - st["total"]) <= 0.05,
+                          f"t {e1['t']:.2f}s / 총 {st['total']:.2f}s · s {e1['s']:.0f}/{e1['max']:.0f}")
+                    he = head_probe()
+                    check(f"{label} 마지막 순간에도 플레이헤드는 가운데", abs(he["phX"] - he["laneCenter"]) <= 1.5,
+                          f"{he['phX']:.1f} vs {he['laneCenter']:.1f}")
+                    page.evaluate("() => { document.getElementById('tlScroll').scrollLeft = 0; }")
+                    page.wait_for_timeout(300)
+                    e0 = state()
+                    check(f"{label} 처음으로 밀면 0초", e0["t"] <= 0.03 and e0["s"] <= 1,
+                          f"t {e0['t']:.2f}s s {e0['s']:.0f}")
+
+                    # ④ 외부 seek(t) → scrollLeft 가 그 시간으로 (부드럽게) 따라온다
+                    page.evaluate("() => window.__shorts.player.seek(7.5)")
+                    page.wait_for_timeout(600)
+                    k = state()
+                    hk = head_probe()
+                    check(f"{label} seek(7.5) → scrollLeft 가 7.5초 지점", abs(k["s"] - 7.5 * k["pps"]) <= 2,
+                          f"s {k['s']:.0f} / 기대 {7.5 * k['pps']:.0f}")
+                    check(f"{label} seek 뒤에도 플레이헤드는 가운데", abs(hk["phX"] - hk["laneCenter"]) <= 1.5,
+                          f"{hk['phX']:.1f} vs {hk['laneCenter']:.1f}")
+
+                    # ⑤ 두 손가락 핀치 줌 — 시간은 그대로, 중심도 그대로
+                    hx = page.evaluate("""() => {
+                      const sc = document.getElementById('tlScroll').getBoundingClientRect();
+                      const heads = document.getElementById('trackHeads').getBoundingClientRect();
+                      const l = document.querySelector('.tl-lane.lane-pip') || document.querySelector('.tl-lane');
+                      const b = l.getBoundingClientRect();
+                      const x = Math.min(b.left + 150, sc.right - 70);
+                      return {x: Math.max(x, sc.left + heads.width + 70), y: b.top + b.height / 2}; }""")
+                    z0 = page.evaluate("() => window.__shorts.timeline.zoom")
+                    t_before = page.evaluate("() => window.__shorts.player.currentTime()")
+                    tid[0] += 1
+                    p1 = tid[0]
+                    tid[0] += 1
+                    p2 = tid[0]
+                    g.send("Input.dispatchTouchEvent",
+                           {"type": "touchStart", "touchPoints": [{"x": hx["x"] - 30, "y": hx["y"], "id": p1}]})
+                    time.sleep(0.02)
+                    g.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [
+                        {"x": hx["x"] - 30, "y": hx["y"], "id": p1},
+                        {"x": hx["x"] + 30, "y": hx["y"], "id": p2}]})
+                    time.sleep(0.02)
+                    for i in range(1, 8):
+                        g.send("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [
+                            {"x": hx["x"] - 30 - i * 8, "y": hx["y"], "id": p1},
+                            {"x": hx["x"] + 30 + i * 8, "y": hx["y"], "id": p2}]})
+                        time.sleep(0.02)
+                    g.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+                    page.wait_for_timeout(300)
+                    z1 = page.evaluate("() => window.__shorts.timeline.zoom")
+                    t_after = page.evaluate("() => window.__shorts.player.currentTime()")
+                    kz = state()
+                    check(f"{label} 두 손가락 핀치 줌은 그대로 동작한다", z1 > z0 + 0.3, f"zoom {z0:.2f} → {z1:.2f}")
+                    check(f"{label} 핀치 줌이 재생 시간을 바꾸지 않는다", abs(t_after - t_before) <= 0.08,
+                          f"{t_before:.2f}s → {t_after:.2f}s")
+                    check(f"{label} 줌한 뒤에도 플레이헤드가 그 시간을 가운데에 둔다",
+                          abs(kz["s"] - t_after * kz["pps"]) <= 2,
+                          f"s {kz['s']:.0f} / 기대 {t_after * kz['pps']:.0f}")
                 else:
-                    check(f"{label} 빈 레인 손가락 스와이프는 여전히 가로 스크롤", False, "빈 레인을 찾지 못함")
+                    check(f"{label} 트랙을 밀면 타임라인이 스크롤된다", False, "빈 레인을 찾지 못함")
 
-        def run_scrub_guard_checks() -> None:
-            """v16 — 스크럽 중 핀치 줌 간섭 0 · 플레이헤드 1:1 · seek rAF 스로틀
+        def run_center_sync_guards() -> None:
+            """v23 — 스크롤↔seek 되먹임 0 · 손가락으로 미는 동안 scrollLeft 를 되돌리지 않는다
 
-            사용자 피드백: 아이폰에서 눈금자를 끌면 "드래그는 되는데 느낌이 좀 이상하다".
-            원인은 (1) 스크럽 도중 두 번째 손가락이 닿으면 핀치 줌이 발동해 줌 배율·scrollLeft·
-            재생 위치가 한꺼번에 튀고 (2) pointermove 마다 seek 로 <video>.currentTime 을 바꾸던 것.
+            사용자 피드백(캡컷)으로 모바일은 중앙 고정 플레이헤드가 되었다. 이 모델에서 조심할 것:
+            (1) 스크롤 → seek → (seek 가 다시 scrollLeft 를 써서) 스크롤 … 의 되먹임 루프
+            (2) 한 프레임에 몰린 scroll 이벤트마다 무거운 <video> 탐색을 부르는 것
+            (3) 재생 중에는 scrollLeft 가 시간을 따라 자동으로 흘러가야 한다 (플레이헤드는 제자리)
             """
-            print("\n[모바일 — 스크럽 중 핀치 줌 간섭 차단 · 플레이헤드 1:1 · seek rAF 스로틀]")
-            g = ctx.new_cdp_session(page)
-            tid = [60]
+            print("\n[모바일 — 스크롤↔seek 되먹임 0 · rAF 스로틀 · 재생 중 자동 스크롤 (v23)]")
+            tid = [200]
 
-            def new_id() -> int:
-                tid[0] += 1
-                return tid[0]
-
-            def load_mobile() -> dict:
+            def load_mobile() -> None:
                 page.set_viewport_size({"width": 390, "height": 844})
                 page.goto(base, wait_until="load")
                 page.wait_for_function("window.__shorts && window.__shorts.ready === true", timeout=20000)
@@ -459,153 +534,115 @@ def main() -> int:
                   pl.seek = (t) => { window.__seeks.push(t); return orig(t); };
                 }""")
                 page.wait_for_timeout(450)
-                return page.evaluate("""() => { const b = document.getElementById('tlRuler').getBoundingClientRect();
-                  return {x: b.left + 60, y: b.top + b.height / 2}; }""")
 
-            state_js = """() => ({
-              zoom: window.__shorts.timeline.zoom,
-              pps: window.__shorts.timeline.pps,
-              scrollLeft: document.getElementById('tlScroll').scrollLeft,
-              t: window.__shorts.player.currentTime(),
-              head: parseFloat(document.getElementById('playhead').style.left || '0'),
-              scrub: !!window.__shorts.timeline._scrub,
-              pointers: window.__shorts.timeline._pointers.size,
-              pinch: !!window.__shorts.timeline._pinch,
-            })"""
-
-            def expect_t(x: float) -> float:
-                return page.evaluate(
-                    "(x) => { const c = document.getElementById('tlContent').getBoundingClientRect();"
-                    " return (x - c.left) / window.__shorts.timeline.pps; }", x)
-
-            # ① 눈금자를 한 손가락으로 끌다가 두 번째 손가락으로 핀치 -> 줌·스크롤 불변
-            pt = load_mobile()
-            s0 = page.evaluate(state_js)
-            f1 = new_id()
-            g.send("Input.dispatchTouchEvent",
-                   {"type": "touchStart", "touchPoints": [{"x": pt["x"], "y": pt["y"], "id": f1}]})
-            for i in range(1, 6):
-                g.send("Input.dispatchTouchEvent", {"type": "touchMove",
-                       "touchPoints": [{"x": pt["x"] + i * 8, "y": pt["y"], "id": f1}]})
-                time.sleep(0.03)
-            mid = page.evaluate(state_js)
-            check("스크럽이 손가락을 따라간다",
-                  mid["t"] > s0["t"] + 0.3 and mid["scrub"],
-                  f"{s0['t']:.2f}s → {mid['t']:.2f}s · 플레이헤드 {mid['head']:.0f}px")
-
-            f2 = new_id()
-            g.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [
-                {"x": pt["x"] + 40, "y": pt["y"], "id": f1},
-                {"x": pt["x"] + 150, "y": pt["y"], "id": f2}]})
-            time.sleep(0.03)
-            for i in range(1, 7):
-                g.send("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [
-                    {"x": pt["x"] + 40, "y": pt["y"], "id": f1},
-                    {"x": pt["x"] + 150 + i * 15, "y": pt["y"], "id": f2}]})
-                time.sleep(0.03)
-            pinch = page.evaluate(state_js)
-            check("스크럽 중 두 번째 손가락(핀치)이 줌 배율을 바꾸지 않는다",
-                  abs(pinch["zoom"] - s0["zoom"]) < 1e-6,
-                  f"zoom {s0['zoom']:.2f} → {pinch['zoom']:.2f}")
-            check("스크럽 중 두 번째 손가락이 타임라인을 스크롤시키지 않는다",
-                  pinch["scrollLeft"] == mid["scrollLeft"],
-                  f"scrollLeft {mid['scrollLeft']:.0f} → {pinch['scrollLeft']:.0f}")
-            check("스크럽 중에는 핀치 상태·포인터 추적이 만들어지지 않는다",
-                  pinch["pinch"] is False and pinch["pointers"] == 0,
-                  f"pinch={pinch['pinch']} pointers={pinch['pointers']}")
-            check("두 번째 손가락이 와도 플레이헤드는 첫 손가락 위치 그대로",
-                  abs(pinch["head"] - mid["head"]) <= 1,
-                  f"{mid['head']:.0f}px → {pinch['head']:.0f}px")
-
-            g.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
-            page.wait_for_timeout(150)
-            end = page.evaluate(state_js)
-            finger1_t = expect_t(pt["x"] + 40)
-            check("손을 뗀 뒤 재생 위치가 첫 손가락 위치로 확정된다",
-                  not end["scrub"] and abs(end["t"] - finger1_t) <= 0.06,
-                  f"{end['t']:.2f}s / 기대 {finger1_t:.2f}s · scrub={end['scrub']}")
-
-            # ② 한 프레임에 몰린 pointermove -> 플레이헤드는 1:1, seek 은 프레임당 1회
+            # ① 스크롤 → seek 은 프레임당 1회로 합쳐지고, scrollLeft 를 되돌리지 않는다
             load_mobile()
-            burst = page.evaluate("""() => {
+            out = page.evaluate("""() => {
+              const sc = document.getElementById('tlScroll');
               const tl = window.__shorts.timeline;
-              const ruler = document.getElementById('tlRuler');
-              const rect = document.getElementById('tlContent').getBoundingClientRect();
-              const id = 4242;
-              const mk = (type, x) => new PointerEvent(type, {
-                bubbles: true, cancelable: true, clientX: x, clientY: rect.top + 8,
-                pointerId: id, pointerType: 'touch', isPrimary: true,
-              });
-              const head = () => parseFloat(document.getElementById('playhead').style.left || '0');
-              const x0 = rect.left + 60;
-              ruler.dispatchEvent(mk('pointerdown', x0));
-              const afterDown = {seeks: window.__seeks.length, head: head(), scrub: !!tl._scrub};
-              const xs = [66, 72, 78, 84, 90].map(d => x0 + d);
-              xs.forEach(x => document.dispatchEvent(mk('pointermove', x)));
-              const inTask = {seeks: window.__seeks.length, head: head()};
-              window.__lastX = xs[xs.length - 1];
-              return {afterDown, inTask, lastX: xs[xs.length - 1], contentLeft: rect.left};
+              sc.scrollLeft = 0;
+              const before = window.__seeks.length;
+              sc.scrollLeft = 120;
+              const inTask = window.__seeks.length;
+              const s1 = sc.scrollLeft;
+              return {before, inTask, s1};
             }""")
-            page.wait_for_timeout(140)
-            settled = page.evaluate(state_js)
-            settled_seeks = page.evaluate("() => window.__seeks.length")
-            page.evaluate("""() => {
-              document.dispatchEvent(new PointerEvent('pointerup', {
-                bubbles: true, clientX: window.__lastX, clientY: 0,
-                pointerId: 4242, pointerType: 'touch' }));
-            }""")
-            page.wait_for_timeout(80)
-            committed = page.evaluate(state_js)
-            want_px = burst["lastX"] - burst["contentLeft"]
-            check("플레이헤드 DOM 은 손가락 위치에 즉시 1:1 로 따라온다",
-                  abs(burst["inTask"]["head"] - want_px) <= 0.6,
-                  f"헤드 {burst['inTask']['head']:.1f}px / 손가락 {want_px:.1f}px")
-            check("한 프레임에 몰린 이동은 seek 을 한 번으로 합친다 (rAF 스로틀)",
-                  burst["inTask"]["seeks"] == burst["afterDown"]["seeks"]
-                  and settled_seeks - burst["afterDown"]["seeks"] == 1,
-                  f"5회 이동 → 대기 {burst['inTask']['seeks'] - burst['afterDown']['seeks']}회 · "
-                  f"한 프레임 뒤 {settled_seeks - burst['afterDown']['seeks']}회")
-            check("프레임이 지나면 그 프레임의 마지막 손가락 위치로 탐색한다",
-                  abs(settled["t"] - (want_px / settled["pps"])) <= 0.03,
-                  f"{settled['t']:.3f}s / 기대 {want_px / settled['pps']:.3f}s")
-            check("손을 뗀 뒤에도 마지막 위치로 정확히 확정된다",
-                  not committed["scrub"]
-                  and abs(committed["t"] - (want_px / committed["pps"])) <= 0.03,
-                  f"{committed['t']:.3f}s · scrub={committed['scrub']}")
+            page.wait_for_timeout(200)
+            after = page.evaluate("""() => ({seeks: window.__seeks.length,
+              s: document.getElementById('tlScroll').scrollLeft,
+              t: window.__shorts.player.currentTime()})""")
+            check("한 프레임에 몰린 스크롤은 seek 을 한 번으로 합친다 (rAF 스로틀)",
+                  out["inTask"] == out["before"] and after["seeks"] - out["before"] == 1,
+                  f"5회 이동 → 대기 {out['inTask'] - out['before']}회 · 한 프레임 뒤 {after['seeks'] - out['before']}회")
+            check("스크롤한 자리에서 seek 가 scrollLeft 를 되돌리지 않는다 (되먹임 0)",
+                  abs(after["s"] - out["s1"]) <= 1,
+                  f"scrollLeft {out['s1']:.0f} → {after['s']:.0f}")
 
-            # ③ 핀치 줌은 스크럽 중이 아닐 때 그대로 동작한다 (기능 유지)
+            # ② 손가락으로 미는 동안에는 seek 가 스크롤을 건드리지 않는다 (진행이 한 방향)
             load_mobile()
-            lane = page.evaluate("""() => {
-              const l = document.querySelector('.tl-lane.lane-pip') || document.querySelector('.tl-lane');
-              const b = l.getBoundingClientRect();
-              return {x: b.left + Math.min(120, b.width * 0.4), y: b.top + b.height / 2}; }""")
-            z0 = page.evaluate("() => window.__shorts.timeline.zoom")
-            p1, p2 = new_id(), new_id()
-            g.send("Input.dispatchTouchEvent",
-                   {"type": "touchStart", "touchPoints": [{"x": lane["x"] - 30, "y": lane["y"], "id": p1}]})
-            time.sleep(0.02)
-            g.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [
-                {"x": lane["x"] - 30, "y": lane["y"], "id": p1},
-                {"x": lane["x"] + 30, "y": lane["y"], "id": p2}]})
-            time.sleep(0.02)
-            for i in range(1, 8):
+            lane = page.evaluate("""() => { const l = document.querySelector('.tl-lane.lane-pip')
+                || document.querySelector('.tl-lane'); const b = l.getBoundingClientRect();
+                return {x: b.left + 120, y: b.top + b.height / 2}; }""")
+            g = ctx.new_cdp_session(page)
+            tid[0] += 1
+            fid = tid[0]
+            g.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": lane["x"], "y": lane["y"], "id": fid}]})
+            xs = []
+            for i in range(1, 9):
                 g.send("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [
-                    {"x": lane["x"] - 30 - i * 8, "y": lane["y"], "id": p1},
-                    {"x": lane["x"] + 30 + i * 8, "y": lane["y"], "id": p2}]})
-                time.sleep(0.02)
-            z1 = page.evaluate("() => window.__shorts.timeline.zoom")
+                    {"x": lane["x"] - i * 10, "y": lane["y"], "id": fid}]})
+                time.sleep(0.03)
+                xs.append(page.evaluate("() => document.getElementById('tlScroll').scrollLeft"))
+            mid = page.evaluate("""() => ({t: window.__shorts.player.currentTime(),
+              s: document.getElementById('tlScroll').scrollLeft,
+              userScroll: window.__shorts.timeline._userScrollUntil > Date.now()})""")
             g.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+            page.wait_for_timeout(250)
+            end = page.evaluate("""() => ({t: window.__shorts.player.currentTime(),
+              s: document.getElementById('tlScroll').scrollLeft})""")
+            monotonic = all(b >= a - 1 for a, b in zip(xs, xs[1:]))
+            check("손가락으로 미는 동안 scrollLeft 가 한 방향으로만 간다 (되돌림 없음)",
+                  monotonic and xs[-1] > 40, f"진행 {[round(v) for v in xs]}")
+            check("미는 동안에도 재생 시간이 그 자리의 시간이다",
+                  abs(mid["t"] - mid["s"] / 60) <= 0.25, f"t {mid['t']:.2f}s / s {mid['s']:.0f}")
+            check("손을 뗀 뒤에도 스크롤이 튀지 않는다",
+                  abs(end["s"] - xs[-1]) <= 3, f"{xs[-1]:.0f} → {end['s']:.0f}")
+
+            # ③ 재생 중에는 scrollLeft 가 시간을 따라 자동으로 흘러간다 (플레이헤드는 제자리)
+            load_mobile()
+            page.evaluate("() => { window.__shorts.player.seek(2); window.__shorts.player.play(); }")
             page.wait_for_timeout(120)
-            check("스크럽 중이 아닐 때 두 손가락 핀치 줌은 그대로 동작한다",
-                  z1 > z0 + 0.3, f"zoom {z0:.2f} → {z1:.2f}")
+            a1 = page.evaluate("""() => ({s: document.getElementById('tlScroll').scrollLeft,
+              t: window.__shorts.player.currentTime()})""")
+            page.wait_for_timeout(700)
+            a2 = page.evaluate("""() => ({s: document.getElementById('tlScroll').scrollLeft,
+              t: window.__shorts.player.currentTime(),
+              ph: parseFloat(document.getElementById('playhead').style.left || '0')})""")
+            page.evaluate("() => window.__shorts.player.pause()")
+            check("재생 중 scrollLeft 가 시간을 따라 흐른다",
+                  a2["s"] > a1["s"] + 10, f"scrollLeft {a1['s']:.0f} → {a2['s']:.0f} (t {a1['t']:.2f} → {a2['t']:.2f})")
+            check("재생 중에도 플레이헤드는 scrollLeft 자리(가운데)에 머문다",
+                  abs(a2["ph"] - a2["s"]) <= 1.5, f"ph {a2['ph']:.0f} vs s {a2['s']:.0f}")
+
+            # ④ 데스크톱은 종전 그대로 — 플레이헤드가 시간 위치로 움직이고 드래그 스크럽된다
+            page.set_viewport_size({"width": 1280, "height": 800})
+            page.goto(base, wait_until="load")
+            page.wait_for_function("window.__shorts && window.__shorts.ready === true", timeout=20000)
+            page.evaluate("p => { window.SE.ui.applyProject(window.SE.state.fromJSON(p)); }", timeline_project())
+            page.wait_for_timeout(400)
+            d = page.evaluate("""() => { const tl = window.__shorts.timeline;
+              const ph = document.getElementById('playhead').getBoundingClientRect();
+              const c = document.getElementById('tlContent').getBoundingClientRect();
+              const hit = document.querySelector('.tl-playhead .ph-hit');
+              return {centerOn: !!tl._centerOn(), cls: document.getElementById('tlContent').className,
+                      margin: parseFloat(getComputedStyle(document.getElementById('tlContent')).marginLeft || '0'),
+                      phLeft: ph.left - c.left, hitDisplay: hit ? getComputedStyle(hit).display : null,
+                      rulerTouch: getComputedStyle(document.getElementById('tlRuler')).touchAction}; }""")
+            check("데스크톱은 중앙 고정 모드가 아니다", not d["centerOn"] and "center-head" not in d["cls"]
+                  and abs(d["margin"]) < 0.5, f"centerOn={d['centerOn']} margin={d['margin']}")
+            check("데스크톱 플레이헤드는 시간 위치에 그대로 (0초 = 왼쪽 끝)",
+                  abs(d["phLeft"]) <= 1.5, f"playhead x {d['phLeft']:.1f}")
+            check("데스크톱 눈금자는 드래그 스크럽 (touch-action:none)", d["rulerTouch"] == "none", d["rulerTouch"])
+            check("데스크톱 플레이헤드 ▼ 손잡이는 그대로", d["hitDisplay"] != "none", str(d["hitDisplay"]))
+
+        def view_x(x: float) -> float:
+            """타임라인 좌표를 화면 안(트랙 헤더 오른쪽 ~ 스크롤 창 오른쪽)으로 자른다.
+            중앙 고정 플레이헤드(v23)에서는 레인이 좌우 패딩만큼 더 넓어 레인 왼쪽 좌표가
+            화면 밖으로 나가기 쉽다 — 손가락은 화면 안에서만 움직일 수 있다."""
+            box = page.evaluate("""() => {
+              const sc = document.getElementById('tlScroll').getBoundingClientRect();
+              const hd = document.getElementById('trackHeads').getBoundingClientRect();
+              return {left: hd.right + 12, right: sc.right - 16};
+            }""")
+            return max(box["left"], min(x, box["right"]))
 
         if empty_lane:
             before = scroll_left()
-            touch_swipe(empty_lane["x"] + 120, empty_lane["y"], -110)
+            touch_swipe(view_x(empty_lane["x"] + 120), empty_lane["y"], -110)
             after = scroll_left()
             check("빈 트랙을 손가락으로 밀면 타임라인이 스크롤된다",
                   after > before + 20, f"scrollLeft {before:.0f} → {after:.0f}")
-            touch_swipe(empty_lane["x"] + 20, empty_lane["y"], 110)
+            touch_swipe(view_x(empty_lane["x"] + 20), empty_lane["y"], 110)
             back = scroll_left()
             check("반대로 밀면 되돌아온다", back < after - 20, f"scrollLeft {after:.0f} → {back:.0f}")
             page.evaluate("() => { document.getElementById('tlScroll').scrollLeft = 0; }")
@@ -615,7 +652,7 @@ def main() -> int:
 
         if clip_block:
             before = scroll_left()
-            touch_swipe(clip_block["right"] - 8, clip_block["y"], -110)
+            touch_swipe(view_x(clip_block["right"] - 8), clip_block["y"], -110)
             after = scroll_left()
             check("클립 블록 위를 밀어도 스크롤된다 (선택 전)",
                   after > before + 20, f"scrollLeft {before:.0f} → {after:.0f}")
@@ -780,8 +817,8 @@ def main() -> int:
             else:
                 check("390×844 스크롤 뒤 빈 레인 안내를 톡하면 PIP 파일 선택이 열린다", False, "PIP 안내 없음")
 
-        run_scrub_checks()
-        run_scrub_guard_checks()
+        run_center_playhead_checks()
+        run_center_sync_guards()
         run_empty_lane_checks()
 
         print("\n[데스크톱 1280×800 — 기존 레이아웃 유지]")

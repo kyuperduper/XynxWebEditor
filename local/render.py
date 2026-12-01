@@ -52,6 +52,10 @@ TRANSITION_TYPES = ("none", "fade", "dissolve", "wipeleft")
 TRANSITION_MIN = 0.1
 TRANSITION_MAX = 1.0
 DEFAULT_TRANSITION_DURATION = 0.4
+
+# 화면 맞춤 줌(크롭) 허용 범위 — 1 미만은 화면보다 작게 축소 (web/js/state.js · render-core.js 와 같은 값)
+CROP_ZOOM_MIN = 0.2
+CROP_ZOOM_MAX = 4.0
 XFADE_NAMES = {"fade": "fadeblack", "dissolve": "dissolve", "wipeleft": "wipeleft"}
 
 DEFAULT_BGM = {"volume": 0.35, "loop": True, "muted": False, "trackStart": 0.0,
@@ -645,20 +649,32 @@ def design_scale(ow: int, oh: int) -> float:
 
 def compute_crop(vw: int, vh: int, ow: int, oh: int, zoom: float,
                  pan_x: float, pan_y: float) -> dict:
-    """cover 로 채운 뒤 zoom/pan 을 적용한 그리기 사각형 (웹 render-core.js 와 동일)."""
+    """cover 로 채운 뒤 zoom/pan 을 적용한 그리기 사각형 (웹 render-core.js 와 동일).
+
+    · dw·dh: 원본을 확대/축소한 크기(출력 픽셀) — zoom<1 이면 화면보다 작아진다
+    · ox·oy: 그 그림을 놓을 위치(출력 좌상단 기준, 음수면 화면 밖)
+    · cx·cy: 확대일 때 잘라낸 기준점 · pad_x·pad_y·crop_x·crop_y: FFmpeg pad→crop 좌표
+    """
     if vw <= 0 or vh <= 0:
         raise RenderError("원본 미디어 크기를 알 수 없습니다.")
     base = max(ow / vw, oh / vh)
-    scale = base * max(1.0, min(8.0, zoom))
-    dw = max(_even(vw * scale), ow)
-    dh = max(_even(vh * scale), oh)
-    over_x = dw - ow
-    over_y = dh - oh
-    cx = _even(over_x / 2 - pan_x * over_x / 2)
-    cy = _even(over_y / 2 - pan_y * over_y / 2)
-    cx = int(max(0, min(cx, over_x)))
-    cy = int(max(0, min(cy, over_y)))
-    return {"dw": dw, "dh": dh, "cx": cx, "cy": cy}
+    scale = base * max(CROP_ZOOM_MIN, min(CROP_ZOOM_MAX, float(zoom or 1.0)))
+    dw = max(2, _even(vw * scale))
+    dh = max(2, _even(vh * scale))
+    move_x = abs(dw - ow) / 2.0
+    move_y = abs(dh - oh) / 2.0
+    px = max(-1.0, min(1.0, float(pan_x or 0.0)))
+    py = max(-1.0, min(1.0, float(pan_y or 0.0)))
+    ox = int(round((ow - dw) / 2.0 + px * move_x))
+    oy = int(round((oh - dh) / 2.0 + py * move_y))
+    # 확대: 그림이 화면 밖으로 나간 만큼 잘라낸다 / 축소: 화면 안 여백만큼 밀어 놓는다
+    crop_x = int(max(0, min(-ox, dw - ow))) if dw > ow else 0
+    crop_y = int(max(0, min(-oy, dh - oh))) if dh > oh else 0
+    pad_x = int(max(0, min(ox, ow - dw))) if dw < ow else 0
+    pad_y = int(max(0, min(oy, oh - dh))) if dh < oh else 0
+    return {"dw": dw, "dh": dh, "ox": ox, "oy": oy, "cx": crop_x, "cy": crop_y,
+            "pad_x": pad_x, "pad_y": pad_y,
+            "pad_w": max(ow, dw), "pad_h": max(oh, dh)}
 
 
 def atempo_chain(speed: float) -> str:
@@ -770,7 +786,7 @@ def _normalize_keyframes(raw, dur: float) -> list[dict]:
             "t": round(_num(k.get("t"), 0.0, 0.0, limit), 3),
             "x": round(_num(k.get("x"), 0.0, -1.0, 1.0), 3),
             "y": round(_num(k.get("y"), 0.0, -1.0, 1.0), 3),
-            "scale": round(_num(k.get("scale"), 1.0, 1.0, 4.0), 3),
+            "scale": round(_num(k.get("scale"), 1.0, CROP_ZOOM_MIN, CROP_ZOOM_MAX), 3),
             "opacity": round(_num(k.get("opacity"), 1.0, 0.0, 1.0), 3),
         })
     out.sort(key=lambda k: k["t"])
@@ -858,7 +874,7 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
                 "has_audio": bool(meta.get("has_audio")),
                 "start": start, "end": end, "speed": _num(seg.get("speed"), 1.0, 0.25, 4.0),
                 "volume": 1.0, "muted": False,
-                "zoom": _num(crop.get("zoom"), 1.0, 1.0, 4.0),
+                "zoom": _num(crop.get("zoom"), 1.0, CROP_ZOOM_MIN, CROP_ZOOM_MAX),
                 "pan_x": _num(crop.get("panX"), 0.0, -1.0, 1.0),
                 "pan_y": _num(crop.get("panY"), 0.0, -1.0, 1.0),
                 "filter": _normalize_filter(None),
@@ -886,6 +902,9 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
             if end - start < 0.05:
                 continue
             crop = raw.get("crop") or {}
+            # 키프레임 시간축 = 클립 길이. (예전엔 1.0초로 잘라 정규화해 1초 뒤 키프레임이
+            #  모두 1초 지점으로 뭉개졌다 — 974줄에서 길이로 다시 정규화해도 이미 잘린 뒤였다)
+            kf_dur = (end - start) if kind != "video" else (end - start) / max(0.001, _num(raw.get("speed"), 1.0, 0.25, 4.0))
             clips.append({
                 "index": len(clips), "kind": kind,
                 "path": clip_path,
@@ -895,7 +914,7 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
                 "start": start, "end": end, "speed": _num(raw.get("speed"), 1.0, 0.25, 4.0),
                 "volume": _num(raw.get("volume"), 1.0, 0.0, 1.0),
                 "muted": bool(raw.get("muted")),
-                "zoom": _num(crop.get("zoom"), 1.0, 1.0, 4.0),
+                "zoom": _num(crop.get("zoom"), 1.0, CROP_ZOOM_MIN, CROP_ZOOM_MAX),
                 "pan_x": _num(crop.get("panX"), 0.0, -1.0, 1.0),
                 "pan_y": _num(crop.get("panY"), 0.0, -1.0, 1.0),
                 "filter": _normalize_filter(raw.get("filter")),
@@ -911,7 +930,7 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
                 "reverse": bool(raw.get("reverse")),
                 "freeze_at": _num(raw.get("freezeAt"), start, 0.0),
                 "opacity": _num(raw.get("opacity"), 1.0, 0.0, 1.0),
-                "keyframes": _normalize_keyframes(raw.get("keyframes"), 1.0),
+                "keyframes": _normalize_keyframes(raw.get("keyframes"), kf_dur),
             })
 
     if not clips:
@@ -1212,7 +1231,7 @@ def _norm_video_item(raw: dict, meta: dict, path: str) -> dict | None:
         "start": start, "end": end, "speed": speed, "duration": duration,
         "volume": _num(raw.get("volume"), 1.0, 0.0, 1.0),
         "muted": bool(raw.get("muted")),
-        "zoom": _num(crop.get("zoom"), 1.0, 1.0, 4.0),
+        "zoom": _num(crop.get("zoom"), 1.0, CROP_ZOOM_MIN, CROP_ZOOM_MAX),
         "pan_x": _num(crop.get("panX"), 0.0, -1.0, 1.0),
         "pan_y": _num(crop.get("panY"), 0.0, -1.0, 1.0),
         "filter": _normalize_filter(raw.get("filter")),
@@ -1575,18 +1594,43 @@ def _motion_exprs(clip: dict) -> tuple[str, str, str]:
     return _piecewise_expr(zs, "t"), _piecewise_expr(xs, "t"), _piecewise_expr(ys, "t")
 
 
-def _geometry_filters(clip: dict, ow: int, oh: int) -> list[str]:
-    """cover 크롭 + 줌/팬 (키프레임이 있으면 시간에 따라 변한다)."""
+def _geometry_filters(clip: dict, ow: int, oh: int) -> tuple[list[str], dict | None]:
+    """cover 크롭 + 줌/팬 (키프레임이 있으면 시간에 따라 변한다).
+
+    반환값 = (필터 목록, overlay 정보 또는 None)
+    · 정적(키프레임 없음): scale → (필요하면) pad → (필요하면) crop  (한 체인에서 끝난다)
+      zoom<1 이면 낱개로 줄어 화면 가운데에 놓인다 (검은/배경 캔버스 위)
+    · 키프레임 + 축소(scale<1): 프레임마다 크기가 달라져 정적 pad 를 쓸 수 없다 →
+      투명 캔버스에 overlay 로 앉힌다 (좌표는 웹 render-core.js 와 같은 식)
+    """
     kfs = clip.get("keyframes") or []
     if not kfs:
         crop = compute_crop(clip["width"], clip["height"], ow, oh,
                             clip["zoom"], clip["pan_x"], clip["pan_y"])
-        return [
-            f"scale={crop['dw']}:{crop['dh']}:flags=lanczos",
-            "setsar=1",
-            f"crop={ow}:{oh}:{crop['cx']}:{crop['cy']}",
-        ]
+        parts = [f"scale={crop['dw']}:{crop['dh']}:flags=lanczos", "setsar=1"]
+        if crop["dw"] < ow or crop["dh"] < oh:
+            # 화면보다 작아진 클립 — 남는 자리는 투명(자유 트랙) 또는 검정(V1)으로 남긴다
+            parts.append(f"format=rgba")
+            parts.append(f"pad={crop['pad_w']}:{crop['pad_h']}:{crop['pad_x']}:{crop['pad_y']}:color=black@0")
+        if crop["dw"] > ow or crop["dh"] > oh:
+            parts.append(f"crop={ow}:{oh}:{crop['cx']}:{crop['cy']}")
+        return parts, None
+
     zexpr, px, py = _motion_exprs(clip)
+    shrink = any(float(k.get("scale", 1.0)) < 0.999 for k in kfs)
+    if shrink:
+        # 크기가 프레임마다 바뀌므로 overlay 로 배치한다 — x = (ow-w)/2 + panx*abs(ow-w)/2
+        parts = [
+            f"scale={ow}:{oh}:force_original_aspect_ratio=increase:flags=lanczos",
+            f"crop={ow}:{oh}",
+            f"scale=w='{ow}*({zexpr})':h='{oh}*({zexpr})':eval=frame:flags=bicubic",
+            "setsar=1",
+            "format=rgba",
+        ]
+        return parts, {
+            "x": f"({ow}-w)/2+({px})*abs({ow}-w)/2",
+            "y": f"({oh}-h)/2+({py})*abs({oh}-h)/2",
+        }
     return [
         f"scale={ow}:{oh}:force_original_aspect_ratio=increase:flags=lanczos",
         f"crop={ow}:{oh}",
@@ -1594,7 +1638,7 @@ def _geometry_filters(clip: dict, ow: int, oh: int) -> list[str]:
         "setsar=1",
         f"crop={ow}:{oh}:x='clip((in_w-{ow})/2-({px})*(in_w-{ow})/2,0,in_w-{ow})'"
         f":y='clip((in_h-{oh})/2-({py})*(in_h-{oh})/2,0,in_h-{oh})'",
-    ]
+    ], None
 
 
 def _visual_filters(clip: dict, ow: int, oh: int) -> list[str]:
@@ -1670,7 +1714,15 @@ def _clip_video_stage(clip: dict, ow: int, oh: int, fps: float, pfx: str,
         parts.append(f"setpts=(PTS-STARTPTS)/{clip['speed']:.4f}")
 
     parts.append(f"fps={fps:g}")
-    parts.extend(_geometry_filters(clip, ow, oh))
+    geo, geo_overlay = _geometry_filters(clip, ow, oh)
+    parts.extend(geo)
+    if geo_overlay:
+        # 키프레임으로 크기가 변하는 축소 클립 — 투명 캔버스 위에 원하는 위치로 앉힌다
+        flush("g0")
+        stmts.append(f"color=c=black@0.0:s={ow}x{oh}:r={fps:g}:d={dur + 0.5:.3f},format=rgba[{pfx}gbase]")
+        stmts.append(f"[{pfx}gbase][{cur}]overlay=x='{geo_overlay['x']}':y='{geo_overlay['y']}'"
+                     f":eval=frame:shortest=1:format=auto[{pfx}go]")
+        cur = f"{pfx}go"
 
     f = clip["filter"]
     if abs(f["brightness"]) > 1e-6 or abs(f["contrast"] - 1.0) > 1e-6 or abs(f["saturation"] - 1.0) > 1e-6:
@@ -1720,17 +1772,37 @@ def _clip_video_stage(clip: dict, ow: int, oh: int, fps: float, pfx: str,
                 mp.append("reverse")
             mp.append(f"setpts=(PTS-STARTPTS)/{clip['speed']:.4f}")
         mp.append(f"fps={fps:g}")
+        mover = None
         if clip.get("width") and clip.get("height"):
             mp.append(f"scale={clip['width']}:{clip['height']}:flags=bilinear")
-            mp.extend(_geometry_filters(clip, ow, oh))
+            mgeo, mover = _geometry_filters(clip, ow, oh)
+            mp.extend(mgeo)
         else:
             mp.append(f"scale={ow}:{oh}:flags=bilinear")
-        mp += ["format=gray", f"trim=duration={dur:.4f}", "setpts=PTS-STARTPTS"]
-        stmts.append(f"[{mask_label}]{','.join(mp)}[{pfx}mask]")
+        if mover:
+            # 마스크도 영상과 똑같이 축소·배치한다 (투명 자리는 가린 곳 = 검정)
+            mp += ["format=gray", f"trim=duration={dur:.4f}", "setpts=PTS-STARTPTS"]
+            stmts.append(f"[{mask_label}]{','.join(mp)}[{pfx}maskraw]")
+            stmts.append(f"color=c=black:s={ow}x{oh}:r={fps:g}:d={dur + 0.5:.3f}[{pfx}mb]")
+            stmts.append(f"[{pfx}mb][{pfx}maskraw]overlay=x='{mover['x']}':y='{mover['y']}'"
+                         f":eval=frame:shortest=1:format=auto,format=gray[{pfx}mask]")
+        else:
+            mp += ["format=gray", f"trim=duration={dur:.4f}", "setpts=PTS-STARTPTS"]
+            stmts.append(f"[{mask_label}]{','.join(mp)}[{pfx}mask]")
         stmts.append(f"[{pfx}fgs]format=rgba[{pfx}fgr]")
         stmts.append(f"[{pfx}fgr][{pfx}mask]alphamerge[{pfx}fgm]")
         stmts.append(f"[{pfx}bg][{pfx}fgm]overlay=0:0:shortest=1:format=auto,format=yuv420p[{pfx}bgc]")
         cur = f"{pfx}bgc"
+
+    # 화면 페이드 인/아웃 — 오디오 afade 와 같은 곡선. 누끼 합성 뒤에 걸어 배경까지 함께 어두워진다
+    fi = _num(clip.get("fade_in"), 0.0, 0.0, 5.0)
+    fo = _num(clip.get("fade_out"), 0.0, 0.0, 5.0)
+    if fi > 0.02:
+        parts.append(f"fade=t=in:st=0:d={min(fi, dur):.3f}:color=black")
+    if fo > 0.02:
+        parts.append(f"fade=t=out:st={max(0.0, dur - min(fo, dur)):.4f}:d={min(fo, dur):.3f}:color=black")
+    if fi > 0.02 or fo > 0.02:
+        flush("fd")
 
     chroma = clip.get("chroma") or {}
     alpha = _alpha_expr(clip)

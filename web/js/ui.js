@@ -534,7 +534,9 @@
     updateOverlay();
   }
 
-  /* 선택한 자막/PIP 의 점선 박스 + 중앙 스냅 가이드 (캔버스 위 좌표 → 화면 좌표) */
+  /* 선택한 자막/PIP/클립의 점선 박스 + 중앙 스냅 가이드 (캔버스 위 좌표 → 화면 좌표)
+     · 클립(V1)·PIP·자유 레이어는 하늘색 바운딩 박스 + 모서리 핸들로 "지금 화면에서 차지한 영역"을 보여 준다.
+     · 이 박스는 DOM 오버레이(.pv-sel)라 프리뷰에만 보이고 영상 내보내기/렌더에는 절대 들어가지 않는다. */
   function updateOverlay() {
     const pvSel = $('pvSel');
     const pvGuide = $('pvGuide');
@@ -543,7 +545,10 @@
     const wrap = $('previewWrap');
     const sub = selectedSub();
     const pip = selectedPip();
+    const clipSel = selectedClip();
+    const isLayerSel = app.selection.kind === 'layer';
     let show = false;
+    let boxKind = '';
     if (sub && String(sub.text || '').trim()) {
       const t = app.player.currentTime();
       if (t >= sub.start - 0.001 && t <= sub.end + 0.001) {
@@ -572,10 +577,51 @@
         pvSel.style.width = (r.w * sc) + 'px';
         pvSel.style.height = (r.h * sc) + 'px';
         $('pvTag').textContent = 'PIP · 드래그 이동 · 핀치 크기';
+        boxKind = 'pip';
         show = true;
+      }
+    } else if (clipSel) {
+      /* 선택된 V1 클립 / 자유 트랙 레이어 — 화면에서 실제로 그려지는 영역을 감싼다 */
+      const t = app.player.currentTime();
+      const map = S.mapOutputTime(app.project, t);
+      const active = isLayerSel
+        ? (t >= S.num(clipSel.tlStart, 0) - 0.001 && t <= S.layerEnd(clipSel) + 0.001)
+        : !!(map.clip && map.clip.id === clipSel.id);
+      const src = getSource(clipSel);
+      let rect = null;
+      if (active && src) {
+        if (isLayerSel) {
+          const lr = R.layerRect(clipSel, canvas.width, canvas.height, src);
+          rect = { x: lr.x, y: lr.y, w: lr.w, h: lr.h };
+        } else {
+          rect = R.clipRect(clipSel, canvas.width, canvas.height, map.local, src);
+        }
+      }
+      if (rect) {
+        /* 캔버스 밖으로 나간 부분은 캔버스 경계에 맞춰 핸들이 화면 안에 보이게 */
+        const x0 = Math.max(0, rect.x);
+        const y0 = Math.max(0, rect.y);
+        const x1 = Math.min(canvas.width, rect.x + rect.w);
+        const y1 = Math.min(canvas.height, rect.y + rect.h);
+        if (x1 - x0 > 2 && y1 - y0 > 2) {
+          const cr = canvas.getBoundingClientRect();
+          const wr = wrap.getBoundingClientRect();
+          const sc = cr.width / (canvas.width || 1);
+          pvSel.style.left = (cr.left - wr.left + x0 * sc) + 'px';
+          pvSel.style.top = (cr.top - wr.top + y0 * sc) + 'px';
+          pvSel.style.width = ((x1 - x0) * sc) + 'px';
+          pvSel.style.height = ((y1 - y0) * sc) + 'px';
+          const zoom = isLayerSel ? (clipSel.scale === undefined ? 1 : clipSel.scale) : (rect.zoom === undefined ? 1 : rect.zoom);
+          $('pvTag').textContent = (isLayerSel ? '레이어' : '클립')
+            + ` ${Math.round(zoom * 100)}% · 핀치로 축소 · 드래그 이동`;
+          boxKind = 'clip';
+          show = true;
+        }
       }
     }
     pvSel.hidden = !show;
+    pvSel.classList.toggle('clip', boxKind === 'clip');
+    pvSel.classList.toggle('pip', boxKind === 'pip');
 
     const guideOn = !!(app.gesture && app.gesture.snapX && show);
     pvGuide.hidden = !guideOn;
@@ -604,6 +650,7 @@
     playBtn.setAttribute('aria-label', playing ? '일시정지' : '재생');
     playBtn.setAttribute('aria-pressed', playing ? 'true' : 'false');
     if (app.timeline) app.timeline.updatePlayhead();
+    refreshKeyframeBtn();
   }
 
   function touch() {
@@ -1663,6 +1710,123 @@
     return k;
   }
 
+  /* ---------- ◆+ 키프레임 단축 버튼 (재생 바 오른쪽) ----------
+     선택한 클립(V1·레이어) 또는 PIP 의 플레이헤드 위치에 키프레임이 있으면 삭제, 없으면 추가한다. */
+  const KF_HIT = 0.12;          /* 이 시간(초) 안에 키프레임이 있으면 '있는 것'으로 본다 */
+  let kfBtnSig = '';
+
+  function keyframeNear(list, local) {
+    let best = -1, bd = 1e9;
+    (list || []).forEach((k, i) => { const d = Math.abs(k.t - local); if (d < bd) { bd = d; best = i; } });
+    return bd <= KF_HIT ? best : -1;
+  }
+
+  /* 지금 선택한 대상과 플레이헤드 로컬 시간 (클립 밖이면 local=null) */
+  function keyframeTarget() {
+    if (!app.player) return null;
+    const t = app.player.currentTime();
+    const pip = selectedPip();
+    if (pip) {
+      const inside = t >= pip.start - 0.001 && t <= pip.start + pip.duration + 0.001;
+      return { kind: 'pip', obj: pip, local: inside ? S.clamp(t - pip.start, 0, pip.duration) : null, dur: pip.duration };
+    }
+    const clip = selectedClip();
+    if (!clip) return null;
+    if (app.selection.kind === 'layer') {
+      const start = S.num(clip.tlStart, 0);
+      const inside = t >= start - 0.001 && t <= S.layerEnd(clip) + 0.001;
+      return { kind: 'layer', obj: clip, local: inside ? S.clamp(t - start, 0, S.clipDuration(clip)) : null, dur: S.clipDuration(clip) };
+    }
+    const map = S.mapOutputTime(app.project, t);
+    if (!map.clip || map.clip.id !== clip.id) return { kind: 'clip', obj: clip, local: null, dur: S.clipDuration(clip) };
+    return { kind: 'clip', obj: clip, local: S.clamp(map.local, 0, S.clipDuration(clip)), dur: S.clipDuration(clip) };
+  }
+
+  function refreshKeyframeBtn() {
+    const btn = $('btnKeyframe');
+    if (!btn) return;
+    const tgt = keyframeTarget();
+    if (!tgt) {
+      if (kfBtnSig !== 'hidden') { btn.hidden = true; btn.classList.remove('on'); }
+      kfBtnSig = 'hidden';
+      return;
+    }
+    const inside = tgt.local !== null;
+    const list = tgt.obj.keyframes || [];
+    const at = inside ? keyframeNear(list, tgt.local) : -1;
+    const sig = (inside ? 'in' : 'out') + (at >= 0 ? '+' : '-') + (tgt.local === null ? '' : tgt.local.toFixed(2));
+    if (sig === kfBtnSig) return;
+    kfBtnSig = sig;
+    btn.hidden = false;
+    btn.classList.toggle('on', at >= 0);
+    btn.setAttribute('aria-pressed', at >= 0 ? 'true' : 'false');
+    btn.dataset.state = at >= 0 ? 'on' : 'off';
+    const hint = !inside
+      ? '플레이헤드가 선택한 클립 밖에 있습니다 — 클립 안으로 옮긴 뒤 다시 누르세요'
+      : (at >= 0
+        ? `키프레임 ${list[at].t.toFixed(2)}초 — 눌러서 삭제`
+        : `현재 위치(${tgt.local.toFixed(2)}초)에 키프레임 추가 ◆+`);
+    btn.title = hint;
+    btn.setAttribute('aria-label', hint);
+  }
+
+  function toggleKeyframeAtPlayhead() {
+    const tgt = keyframeTarget();
+    if (!tgt) return null;
+    if (tgt.local === null) {
+      toast('플레이헤드가 선택한 클립 밖에 있습니다 — 클립 안으로 옮긴 뒤 다시 눌러 주세요.', '', 2600);
+      return null;
+    }
+    const local = tgt.local;
+    const obj = tgt.obj;
+    const list = (obj.keyframes || []).slice();
+    const at = keyframeNear(list, local);
+    SE.history.before(at >= 0 ? '키프레임 삭제' : '키프레임 추가');
+    if (at >= 0) {
+      list.splice(at, 1);
+      obj.keyframes = S.normalizeKeyframes(list, tgt.dur);
+      commit();
+      toast(`키프레임 삭제 — ${local.toFixed(2)}초`, '', 1800);
+    } else {
+      const fallback = tgt.kind === 'pip'
+        ? { x: 0, y: 0, scale: 1, opacity: 1 }
+        : {
+          x: obj.crop ? obj.crop.panX : 0,
+          y: obj.crop ? obj.crop.panY : 0,
+          scale: obj.crop ? obj.crop.zoom : 1,
+          opacity: obj.opacity === undefined ? 1 : obj.opacity,
+        };
+      const cur = S.keyframeAt(list, local) || fallback;
+      list.push({ t: S.round(local, 3), x: cur.x, y: cur.y, scale: cur.scale, opacity: cur.opacity });
+      obj.keyframes = S.normalizeKeyframes(list, tgt.dur);
+      commit();
+      toast(`키프레임 추가 — ${local.toFixed(2)}초`, 'ok', 1800);
+    }
+    kfBtnSig = '';
+    refreshKeyframeBtn();
+    refreshSheet();
+    return obj.keyframes;
+  }
+
+  /* 타임라인 맨 앞·맨 뒤 페이드 핸들(◐/◑) — 탭하면 0.8초 페이드 인/아웃 토글 */
+  const FADE_TAP = 0.8;
+  function toggleFade(clipId, which) {
+    const c = (app.project.clips || []).find(x => x.id === clipId);
+    if (!c) return;
+    const key = which === 'in' ? 'fadeIn' : 'fadeOut';
+    const label = which === 'in' ? '페이드 인' : '페이드 아웃';
+    const on = !(Number(c[key]) > 0);
+    SE.history.before(label);
+    c[key] = on ? S.round(Math.min(FADE_TAP, Math.max(0.2, S.clipDuration(c))), 2) : 0;
+    commit();
+    toast(on
+      ? `${label} ${c[key].toFixed(1)}초 — 화면과 소리가 함께 ${which === 'in' ? '나타납니다' : '사라집니다'}`
+      : `${label}을 껐습니다`,
+      'ok', 2200);
+    return c[key];
+  }
+
+
   /* ---------- AI 누끼 상태 문구 ---------- */
   function bgStatusText(cfg) {
     if (!cfg || !cfg.enabled || cfg.mode === 'original') {
@@ -2583,7 +2747,7 @@
           <span class="hint" style="margin:0">줌 ${(c.crop.zoom).toFixed(2)}× · 위치 ${c.crop.panX.toFixed(2)}, ${c.crop.panY.toFixed(2)}</span>
           <button class="btn ghost tiny" id="btnResetCrop" type="button">중앙 초기화</button>
         </div>
-        <p class="hint">프리뷰에서 클립을 직접 끌어 옮기고, 휠/핀치로 확대할 수 있습니다.</p>
+        <p class="hint">프리뷰에서 클립을 직접 끌어 옮기고, 휠/핀치로 확대·축소(0.2~4×)할 수 있습니다 — 화면보다 작게 줄여 여백을 만들 수도 있습니다.</p>
       </div>
 
       ${isLayer ? `<div class="section" id="sec-layer">
@@ -3475,6 +3639,8 @@
     set('left', !clip || i <= 0);
     set('right', !clip || i < 0 || i >= app.project.clips.length - 1);
     set('duplicate', !clip);
+    /* ◆+ 키프레임 버튼은 클립(V1·레이어)·PIP 가 선택됐을 때만 재생 바에 보인다 */
+    refreshKeyframeBtn();
   }
 
   /* 하단 툴바 가로 스크롤 — 끝까지 밀면 오른쪽 페이드를 감춘다(스와이프 힌트) */
@@ -3613,8 +3779,9 @@
       const item = SE.library.get(clip.mediaId);
       if (!item) return;
       const c = R.computeCrop(item.width, item.height, canvas.width, canvas.height, g.origZoom, g.origPanX, g.origPanY);
-      const overX = c.dw - canvas.width;
-      const overY = c.dh - canvas.height;
+      /* 확대(화면 밖으로 나간 양)든 축소(화면 안 여백)든 '적용할 수 있는 폭' 만큼 팬한다 */
+      const overX = Math.abs(c.dw - canvas.width);
+      const overY = Math.abs(c.dh - canvas.height);
       const nx = overX > 2 ? S.clamp(g.origPanX + (dx * 2) / overX, -1, 1) : g.origPanX;
       const ny = overY > 2 ? S.clamp(g.origPanY + (dy * 2) / overY, -1, 1) : g.origPanY;
       const slot = keyframeSlot(clip.keyframes, g.local, 0.35, { x: g.origPanX, y: g.origPanY, scale: g.origZoom, opacity: 1 });
@@ -3725,7 +3892,7 @@
         if (clip && pinch.dist > 4) {
           const local = clipLocalTime(clip);
           const slot = keyframeSlot(clip.keyframes, local, 0.35, { x: 0, y: 0, scale: pinch.zoom, opacity: 1 });
-          const next = S.clamp(pinch.zoom * (dist / pinch.dist), 1, 4);
+          const next = S.clamp(pinch.zoom * (dist / pinch.dist), S.CROP_ZOOM_MIN, S.CROP_ZOOM_MAX);
           if (slot) { slot.scale = S.round(next, 3); clip.keyframes = S.normalizeKeyframes(clip.keyframes, S.clipDuration(clip)); }
           else clip.crop.zoom = next;
           touch();
@@ -3754,8 +3921,8 @@
       const factor = Math.exp(-e.deltaY * 0.0015);
       const local = clipLocalTime(clip);
       const slot = keyframeSlot(clip.keyframes, local, 0.35, { x: 0, y: 0, scale: clip.crop.zoom, opacity: 1 });
-      if (slot) { slot.scale = S.round(S.clamp((slot.scale || 1) * factor, 1, 4), 3); clip.keyframes = S.normalizeKeyframes(clip.keyframes, S.clipDuration(clip)); }
-      else clip.crop.zoom = S.clamp((clip.crop.zoom || 1) * factor, 1, 4);
+      if (slot) { slot.scale = S.round(S.clamp((slot.scale || 1) * factor, S.CROP_ZOOM_MIN, S.CROP_ZOOM_MAX), 3); clip.keyframes = S.normalizeKeyframes(clip.keyframes, S.clipDuration(clip)); }
+      else clip.crop.zoom = S.clamp((clip.crop.zoom || 1) * factor, S.CROP_ZOOM_MIN, S.CROP_ZOOM_MAX);
       touch();
       SE.history.end();
     }, { passive: false });
@@ -4442,6 +4609,7 @@
       getTime: () => app.player.currentTime(),
       isPlaying: () => app.player.playing,
       seek: (t) => { app.player.seek(t); requestDraw(); updateTransport(); },
+      toggleFade: (id, which) => toggleFade(id, which),
       openTransition: (i) => openTransitionSheet(i),
       openClip: (id) => openClipSheet(id),
       openSub: (id) => openSubSheet(id),
@@ -4475,6 +4643,8 @@
     });
     $('btnToStart').addEventListener('click', () => { app.player.seek(0); requestDraw(); });
     $('safeZone').addEventListener('change', requestDraw);
+    /* ◆+ 키프레임 단축 버튼 — 플레이헤드 위치에 추가/삭제 토글 */
+    if ($('btnKeyframe')) $('btnKeyframe').addEventListener('click', () => toggleKeyframeAtPlayhead());
     $('btnFullscreen').addEventListener('click', () => toggleFullscreen());
     $('btnAddClip').addEventListener('click', () => openMediaImport());
     if ($('fileTrackMedia')) $('fileTrackMedia').addEventListener('change', (e) => {
@@ -4697,6 +4867,7 @@
     select, selectedClip, activeClip, updateTransport,
     addPipFiles, addPipFile, addSfx, openPipSheet, openSfxSheet, previewSfx,
     freezeFrame, setSpeedCurve, applyReverse, addKeyframe, keyframeSlot, getPipSource,
+    toggleKeyframeAtPlayhead, refreshKeyframeBtn, keyframeTarget, toggleFade,
     runAutoCaptions, bgStatusText,
     /* 프로젝트 보관함 (멀티 프로젝트) */
     openProjects, closeProjects, renderProjects, newProject, switchProjectTo,

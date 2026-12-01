@@ -66,6 +66,12 @@
       this._scrubDrag = false;      /* 스크럽(플레이헤드 드래그) 중인가 — 이 때만 핀치 줌을 막는다 */
       this._scrubTapCancel = null;  /* 톡 스크럽 대기 중에 핀치가 시작되면 톡을 취소한다 */
       this._scrubReset = null;      /* 블러·백그라운드로 pointerup 을 놓쳤을 때 스크럽 상태를 푼다 */
+      /* 중앙 고정 플레이헤드(모바일) — 스크롤 ↔ 시간 동기화 상태 */
+      this._centerRaf = 0;          /* 스크롤 → seek 을 프레임당 1회로 합치는 rAF */
+      this._centerSyncUntil = 0;    /* 프로그램이 scrollLeft 를 옮기는 동안 스크롤 이벤트를 무시 */
+      this._centerSmooth = 0;       /* seek(t) → scrollLeft 부드러운 이동 rAF */
+      this._centerRetry = 0;        /* 손가락이 미는 동안 미뤄 둔 동기화 타이머 */
+      this._userScrollUntil = 0;    /* 손가락으로 미는 동안에는 seek 가 scrollLeft 를 되돌리지 않는다 */
       this._pointers = new Map();
       this._rows = [];
       this.laneEls = new Map();
@@ -115,6 +121,8 @@
       this.content.addEventListener('pointerleave', () => this._hideRazorLine());
       this.scroll.addEventListener('scroll', () => {
         this._scrollLeftCache = this.scroll.scrollLeft;
+        /* 모바일(<=820px): 중앙 고정 플레이헤드 — 스크롤 위치가 곧 재생 시간 */
+        if (this._centerOn()) this._onCenterScroll();
         /* 빈 레인 안내 문구는 스크롤을 따라 움직이지 않고 화면 가운데에 머문다 */
         this._syncEmptyX();
       });
@@ -141,6 +149,8 @@
          빈 레인을 잠시 눌렀을 때(톡 스크럽 대기)는 핀치를 허용하고, 그 톡은 취소한다. */
       this.scroll.addEventListener('pointerdown', (e) => {
         if (this._scrubDrag || this._drag) return;
+        /* 손가락으로 타임라인을 미는 동안에는 seek 가 scrollLeft 를 되돌리지 않게 표시한다 */
+        if (e.pointerType === 'touch') this._userScrollUntil = Number.MAX_SAFE_INTEGER;
         this._pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
         if (this._pointers.size === 2) {
           const [a, b] = Array.from(this._pointers.values());
@@ -152,12 +162,17 @@
       const drop = (e) => {
         this._pointers.delete(e.pointerId);
         if (this._pointers.size < 2) this._pinch = null;
+        /* 손을 떼면 잠시(320ms) 뒤에 seek 동기화를 다시 허용한다 — 미는 도중의 되돌림 방지 */
+        if (this._userScrollUntil === Number.MAX_SAFE_INTEGER) {
+          this._userScrollUntil = Date.now() + 320;
+        }
       };
       global.addEventListener('pointerup', drop);
       global.addEventListener('pointercancel', drop);
       global.addEventListener('blur', () => {
         this._pointers.clear();
         this._pinch = null;
+        this._userScrollUntil = 0;
         /* 앱이 백그라운드로 가면 pointerup 을 못 받을 수 있다 — 스크럽 상태가 굳지 않게 푼다 */
         if (this._scrubTapCancel) { const c = this._scrubTapCancel; this._scrubTapCancel = null; c(); }
         if (this._scrubReset) { const f = this._scrubReset; this._scrubReset = null; f({ type: 'blur' }); }
@@ -247,7 +262,11 @@
       if (rerender !== false) {
         this.render();
         this.updatePlayhead();
-        if (anchor !== null && prevOffset !== null && this.scroll) {
+        /* 중앙 고정 플레이헤드: 줌을 바꿔도 지금 시간이 중앙에 그대로 머문다 */
+        if (this._centerOn()) {
+          this._setScroll(clamp((this.opts.getTime ? this.opts.getTime() : 0) * this.pps, 0, this._maxScroll()));
+          this._paintCenterHead();
+        } else if (anchor !== null && prevOffset !== null && this.scroll) {
           const maxScroll = Math.max(0, this.scroll.scrollWidth - this.scroll.clientWidth);
           this.scroll.scrollLeft = clamp(anchor * this.pps - prevOffset, 0, maxScroll);
         }
@@ -264,11 +283,17 @@
 
     fitToView(announce) {
       const vw = this.scroll ? this.scroll.clientWidth : 640;
+      /* 중앙 고정 플레이헤드에서는 트랙 헤더를 뺀 래인 폭이 타임라인을 보여 주는 폭이다 */
+      const headW = this._centerOn() && this.heads ? this.heads.getBoundingClientRect().width : 0;
+      const avail = Math.max(120, vw - headW);
       const fit = SE.shortcuts
-        ? SE.shortcuts.computeFitZoom(this.total, vw, BASE_PPS, 0.08, 8)
-        : clamp((Math.max(120, vw - 36)) / (Math.max(0.4, this.total) * BASE_PPS), 0.08, 8);
+        ? SE.shortcuts.computeFitZoom(this.total, avail, BASE_PPS, 0.08, 8)
+        : clamp((Math.max(120, avail - 36)) / (Math.max(0.4, this.total) * BASE_PPS), 0.08, 8);
       this.setZoom(fit, true);
-      if (this.scroll) this.scroll.scrollLeft = 0;
+      if (this.scroll) {
+        if (this._centerOn()) this._setScroll(clamp((this.opts.getTime ? this.opts.getTime() : 0) * this.pps, 0, this._maxScroll()));
+        else this.scroll.scrollLeft = 0;
+      }
       if (announce && this.opts.toast) {
         this.opts.toast(`전체 타임라인 맞춤 (${Math.round(this.zoom * 100)}%)`, '', 1200, { key: 'zoom' });
       }
@@ -348,6 +373,16 @@
         this.opts.openTransition(Number(trBtn.dataset.i));
         return;
       }
+      /* 페이드 핸들(◐) — 첫 클립 왼쪽 끝·마지막 클립 오른쪽 끝. 탭하면 0.8초 토글 */
+      const fadeBtn = e.target.closest('[data-fade]');
+      if (fadeBtn) {
+        const act = () => { if (this.opts.toggleFade) this.opts.toggleFade(fadeBtn.dataset.id, fadeBtn.dataset.fade); };
+        /* 손가락은 톡(=편집)만 — 그 자리에서 밀기 시작하면 타임라인 스크롤에 양보한다 */
+        if (e.pointerType === 'touch') { this._armTap(e, act); return; }
+        e.preventDefault();
+        act();
+        return;
+      }
       const tbtn = e.target.closest('.tbtn');
       if (tbtn) {
         e.preventDefault();
@@ -362,15 +397,22 @@
       }
       const addBtn = e.target.closest('[data-add]');
       if (addBtn) {
+        const act = () => {
+          if (addBtn.dataset.add === 'pip' && this.opts.addPip) this.opts.addPip();
+          if (addBtn.dataset.add === 'sfx' && this.opts.openSfx) this.opts.openSfx();
+          if (addBtn.dataset.add === 'track-media' && this.opts.addTrackMedia) this.opts.addTrackMedia(addBtn.dataset.track);
+          if (addBtn.dataset.add === 'track-audio' && this.opts.addTrackAudio) this.opts.addTrackAudio(addBtn.dataset.track);
+        };
+        /* 빈 레인 안내 버튼은 레인 가운데 넓게 놓인다 — 손가락으로 밀 때는 스크롤을 막지 않게 톡만 받는다 */
+        if (e.pointerType === 'touch') { this._armTap(e, act); return; }
         e.preventDefault();
-        if (addBtn.dataset.add === 'pip' && this.opts.addPip) this.opts.addPip();
-        if (addBtn.dataset.add === 'sfx' && this.opts.openSfx) this.opts.openSfx();
-        if (addBtn.dataset.add === 'track-media' && this.opts.addTrackMedia) this.opts.addTrackMedia(addBtn.dataset.track);
-        if (addBtn.dataset.add === 'track-audio' && this.opts.addTrackAudio) this.opts.addTrackAudio(addBtn.dataset.track);
+        act();
         return;
       }
       const block = e.target.closest('[data-block]');
       if (!block) {
+        /* 모바일 중앙 고정 플레이헤드: 빈 레인·눈금자의 스와이프는 타임라인 가로 스크롤로 넘긴다 */
+        if (this._centerOn()) return;
         /* 눈금자·플레이헤드 ▼ 손잡이에서 잡았을 때는 손가락도 바로 드래그 스크럽.
            그 밖의 빈 레인은 종전처럼 톡(tap)으로만 스크럽하고 스와이프는 가로 스크롤에 양보한다. */
         const scrubZone = e.target.closest('.tl-ruler, .tl-playhead');
@@ -526,6 +568,26 @@
         if (hit) return hit;
       }
       return null;
+    }
+
+    /* 손가락 '톡'만 실행으로 인정한다 — 그 자리에서 밀기 시작하면(스크롤) 실행하지 않는다 */
+    _armTap(e, fn) {
+      const sx = e.clientX;
+      const sy = e.clientY;
+      const cleanup = () => {
+        document.removeEventListener('pointerup', onUp);
+        document.removeEventListener('pointercancel', onCancel);
+      };
+      const onUp = (ev) => {
+        cleanup();
+        const dx = Math.abs((ev && ev.clientX != null ? ev.clientX : sx) - sx);
+        const dy = Math.abs((ev && ev.clientY != null ? ev.clientY : sy) - sy);
+        if (dx >= 8 || dy >= 8) return;
+        fn();
+      };
+      const onCancel = () => cleanup();
+      document.addEventListener('pointerup', onUp);
+      document.addEventListener('pointercancel', onCancel);
     }
 
     /* 손가락 '톡'만 선택으로 인정한다 — 스와이프(가로 스크롤)와 겹치지 않게 */
@@ -955,7 +1017,7 @@
       return `<div class="lane-empty">${SE.icons.icon('captions', '', 11)}<span>자막 추가</span></div>`;
     }
 
-    _clipBlockHtml(project, it, i, sel) {
+    _clipBlockHtml(project, it, i, sel, count) {
       const item = SE.library.get(it.clip.mediaId);
       const x = it.outStart * this.pps;
       const w = Math.max(16, it.dur * this.pps);
@@ -970,12 +1032,27 @@
       if (it.clip.reverse) badges.push(SE.icons.icon('reverse', 'mini', 8));
       if ((it.clip.keyframes || []).length) badges.push(SE.icons.icon('keyframe', 'mini', 8));
       if (it.clip.kind === 'freeze') badges.push(SE.icons.icon('freeze', 'mini', 8));
+      /* 타임라인 맨 앞·맨 뒤 입구 — 첫 클립 왼쪽 끝의 페이드 인, 마지막 클립 오른쪽 끝의 페이드 아웃 */
+      const n = count || 1;
+      const fi = Number(it.clip.fadeIn) || 0;
+      const fo = Number(it.clip.fadeOut) || 0;
+      const fadeInBtn = i === 0
+        ? `<button class="fade-btn in${fi > 0 ? ' on' : ''}" type="button" data-fade="in" data-id="${esc(it.clip.id)}"
+            title="페이드 인 ${fi > 0 ? fi.toFixed(1) + '초' : '없음'} — 탭하면 ${fi > 0 ? '끄기' : '0.8초'}"
+            aria-label="페이드 인 ${fi > 0 ? '끄기' : '0.8초'}" aria-pressed="${fi > 0 ? 'true' : 'false'}">◐</button>`
+        : '';
+      const fadeOutBtn = i === n - 1
+        ? `<button class="fade-btn out${fo > 0 ? ' on' : ''}" type="button" data-fade="out" data-id="${esc(it.clip.id)}"
+            title="페이드 아웃 ${fo > 0 ? fo.toFixed(1) + '초' : '없음'} — 탭하면 ${fo > 0 ? '끄기' : '0.8초'}"
+            aria-label="페이드 아웃 ${fo > 0 ? '끄기' : '0.8초'}" aria-pressed="${fo > 0 ? 'true' : 'false'}">◑</button>`
+        : '';
       return `<div class="clip-block${isSel ? ' sel' : ''}" data-block="clip" data-id="${esc(it.clip.id)}" data-i="${i}"
           style="left:${x.toFixed(1)}px;width:${w.toFixed(1)}px" title="${esc(name)} · ${it.dur.toFixed(2)}초${missing}">
           <div class="clip-strip" style="${strip}"></div>
           <span class="clip-kind">${SE.icons.icon(it.clip.kind === 'image' ? 'image' : 'film', '', 11)}</span>
           <div class="clip-meta"><span class="nm">${i + 1}·${esc(name)}</span><span class="badge">${it.dur.toFixed(1)}s${badges.length ? ' ' + badges.join('') : ''}</span></div>
           <div class="h l" data-h="l"></div><div class="h r" data-h="r"></div>
+          ${fadeInBtn}${fadeOutBtn}
         </div>`;
     }
 
@@ -1066,6 +1143,89 @@
         </div>`;
     }
 
+    /* ---------- 모바일 중앙 고정 플레이헤드 (캡컷식) ----------
+       <=820px 화면에서는 플레이헤드 세로선이 래인 영역의 가로 중앙에 고정되고,
+       타임라인을 좌우로 밀면(scrollLeft) 재생 시간이 따라온다.
+       · 좌우 패딩(--tl-pad)을 두어 0.00초와 총 길이 끝도 중앙에 정확히 올 수 있다
+       · seek(t) 가 들어오면 scrollLeft 를 부드럽게 그 t 로 맞춘다
+       · 손가락으로 미는 도중(_userScrollUntil)에는 seek가 scrollLeft 를 되돌리지 않는다 */
+    _centerOn() { return isMobile(); }
+
+    /* 래인 영역(스크롤 창 − 고정 트랙 헤더)의 가로 절반 — 좌우 패딩 값 */
+    _centerPad() {
+      const vw = this.scroll ? this.scroll.clientWidth : 0;
+      const headW = this.heads ? this.heads.getBoundingClientRect().width : 0;
+      return Math.max(0, Math.round((vw - headW) / 2));
+    }
+
+    _maxScroll() {
+      if (!this.scroll) return 0;
+      return Math.max(0, this.scroll.scrollWidth - this.scroll.clientWidth);
+    }
+
+    /* 스크롤 → 시간 (손가락으로 민 만큼 바로 재생 위치가 바뀐다) */
+    _onCenterScroll() {
+      if (Date.now() < this._centerSyncUntil) return;   /* 프로그램이 옮긴 스크롤 — 되먹임 금지 */
+      if (this._centerSmooth) return;
+      if (this.playhead) this.playhead.style.left = (this.scroll.scrollLeft).toFixed(1) + 'px';
+      if (this._centerRaf) return;
+      this._centerRaf = requestAnimationFrame(() => {
+        this._centerRaf = 0;
+        if (!this._centerOn() || !this.scroll) return;
+        const t = clamp(this.scroll.scrollLeft / this.pps, 0, this.total);
+        const cur = this.opts.getTime ? this.opts.getTime() : 0;
+        if (Math.abs(t - cur) < 0.004) return;
+        this._fromScroll = true;
+        try { this.opts.seek(t); } finally { this._fromScroll = false; }
+      });
+    }
+
+    /* 시간 → 스크롤 (재생·탭 이동·외부 seek). 평소에는 즉시, 큰 점프는 부드럽게 */
+    _centerScrollTo(t) {
+      if (!this.scroll) return;
+      const target = clamp((t || 0) * this.pps, 0, this._maxScroll());
+      const from = this.scroll.scrollLeft;
+      if (Math.abs(target - from) < 0.9) return;
+      /* 손가락이 타임라인을 미는 중이면 그 자리를 존중한다 — 손을 뗀 뒤(320ms) 한 번만 맞춘다 */
+      const wait = this._userScrollUntil - Date.now();
+      if (wait > 0) {
+        if (this._centerRetry) clearTimeout(this._centerRetry);
+        this._centerRetry = setTimeout(() => {
+          this._centerRetry = 0;
+          if (!this._centerOn()) return;
+          this._centerScrollTo(this.opts.getTime ? this.opts.getTime() : t);
+        }, Math.min(400, wait + 20));
+        return;
+      }
+      if (this.opts.isPlaying && this.opts.isPlaying()) { this._setScroll(target); return; }
+      this._smoothScroll(target);
+    }
+
+    _setScroll(x) {
+      if (!this.scroll) return;
+      this._centerSyncUntil = Date.now() + 90;
+      this.scroll.scrollLeft = x;
+      if (this.playhead) this.playhead.style.left = (this.scroll.scrollLeft).toFixed(1) + 'px';
+    }
+
+    _smoothScroll(target) {
+      if (this._centerSmooth) cancelAnimationFrame(this._centerSmooth);
+      const from = this.scroll.scrollLeft;
+      const dist = target - from;
+      if (Math.abs(dist) < 1) { this._setScroll(target); return; }
+      const dur = clamp(Math.abs(dist) * 0.55, 90, 240);
+      const t0 = (global.performance && global.performance.now) ? global.performance.now() : Date.now();
+      const step = () => {
+        const now = (global.performance && global.performance.now) ? global.performance.now() : Date.now();
+        const u = clamp((now - t0) / dur, 0, 1);
+        const e = u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2;
+        this._setScroll(from + dist * e);
+        if (u < 1) this._centerSmooth = requestAnimationFrame(step);
+        else { this._centerSmooth = 0; this._setScroll(target); }
+      };
+      this._centerSmooth = requestAnimationFrame(step);
+    }
+
     /* ---------- 빈 레인 안내 문구: 스크롤 창 가운데 고정 ---------- */
     /* 스크롤 창(.tl-scroll)의 폭을 --tl-view-w 로 내려 .lane-empty 가 화면 폭만큼 넓게 놓이게 한다.
        render · 리사이즈 · 폭 변화(ResizeObserver) 마다 동기화한다. */
@@ -1099,7 +1259,17 @@
       const sel = this.opts.getSelection();
       const total = S.duration(p);
       const viewW = this.scroll.clientWidth || 320;
-      const contentW = Math.max(viewW - 2, total * this.pps + 2);
+      /* 모바일: 좌우에 레인 절반 폭의 패딩을 두어 0초·마지막 초도 중앙 고정 플레이헤드가 가리킨다.
+         폭 = 총 길이*pps + 패딩 → scrollLeft 최대값이 정확하게 '총 길이' 시점이 된다. */
+      const center = this._centerOn();
+      const pad = center ? this._centerPad() : 0;
+      const contentW = center
+        ? Math.ceil(total * this.pps + pad)
+        : Math.max(viewW - 2, total * this.pps + 2);
+      this.content.classList.toggle('center-head', center);
+      this.content.style.minWidth = center ? '0' : '';
+      this.content.style.marginLeft = center ? pad + 'px' : '';
+      this.content.style.setProperty('--tl-pad', center ? pad + 'px' : '0px');
       this.content.style.width = Math.round(contentW) + 'px';
       this._syncViewW(viewW);
 
@@ -1149,7 +1319,7 @@
         heads += this._trackHead(track);
         let body = '';
         if (track.type === 'video' && track.legacy === 'clips') {
-          tl.items.forEach((it, i) => { body += this._clipBlockHtml(p, it, i, sel); });
+          tl.items.forEach((it, i) => { body += this._clipBlockHtml(p, it, i, sel, tl.items.length); });
           tl.items.forEach((it, i) => {
             if (i >= tl.items.length - 1) return;
             const tr = it.clip.transition || S.DEFAULT_TRANSITION;
@@ -1241,6 +1411,16 @@
 
     updatePlayhead() {
       const t = this.opts.getTime();
+      if (this._centerOn()) {
+        /* 중앙 고정 플레이헤드 — 선은 언제나 스크롤 창(트랙 헤더 제외)의 가로 중앙에 있고,
+           위치는 scrollLeft 로만 정해진다(내용 좌표계 x = scrollLeft).
+           재생·외부 seek 로 시간이 바뀌면 scrollLeft 를 그 시간으로 부드럽게 맞춘다. */
+        this._paintCenterHead();
+        const busy = this._fromScroll || this._centerSmooth || this._drag
+          || this._userScrollUntil > Date.now();
+        if (!busy) this._centerScrollTo(t);
+        return;
+      }
       const x = t * this.pps;
       this.playhead.style.left = x.toFixed(1) + 'px';
       if (this.opts.isPlaying && this.opts.isPlaying()) {
@@ -1250,6 +1430,11 @@
           this.scroll.scrollLeft = Math.max(0, x - view * 0.35);
         }
       }
+    }
+
+    _paintCenterHead() {
+      if (!this.playhead || !this.scroll) return;
+      this.playhead.style.left = this.scroll.scrollLeft.toFixed(1) + 'px';
     }
   }
 

@@ -270,6 +270,18 @@ select{appearance:none;padding-right:26px;
   position:absolute;border:1px solid rgba(76,141,255,.95);border-radius:5px;
   box-shadow:0 0 0 1px rgba(0,0,0,.4),0 0 0 3px rgba(76,141,255,.12);pointer-events:none;
 }
+/* 선택 바운딩 박스 — 프리뷰 전용 UI (캔버스에 그리지 않아 내보내기에는 절대 들어가지 않는다) */
+.pv-sel.clip{border-color:rgba(86,204,255,.95);box-shadow:0 0 0 1px rgba(0,0,0,.45),0 0 0 3px rgba(86,204,255,.14)}
+.pv-sel.clip .pv-tag{background:#56ccff}
+.pv-sel .pv-h{
+  position:absolute;width:9px;height:9px;border-radius:2px;background:#56ccff;
+  box-shadow:0 0 0 1px rgba(3,10,18,.75);display:none;
+}
+.pv-sel.clip .pv-h,.pv-sel.pip .pv-h{display:block}
+.pv-sel .pv-h.tl{left:-5px;top:-5px}
+.pv-sel .pv-h.tr{right:-5px;top:-5px}
+.pv-sel .pv-h.bl{left:-5px;bottom:-5px}
+.pv-sel .pv-h.br{right:-5px;bottom:-5px}
 .pv-sel .pv-tag{
   position:absolute;left:-1px;top:-19px;font-size:9.5px;font-weight:650;color:#061020;
   background:var(--accent);border-radius:4px 4px 4px 0;padding:1px 5px;white-space:nowrap;
@@ -544,6 +556,41 @@ select{appearance:none;padding-right:26px;
   position:absolute;top:1px;bottom:0;width:1.5px;background:#f5f8ff;z-index:7;pointer-events:none;
   box-shadow:0 0 5px rgba(0,0,0,.65);touch-action:none;
 }
+
+/* ── 모바일 중앙 고정 플레이헤드 (<=820px, 캡컷식) ─────────────────
+   플레이헤드는 스크롤 창의 래인 영역 가로 중앙에 붙어 있고, 좌우 스크롤이 시간을 바꾼다.
+   드래그 손잡이(▼ 히트 영역)는 쓸 일이 없으니 숨기고, 눈금자·빈 레인은 가로 팬(스크롤)에 맡긴다. */
+.tl-content.center-head .tl-playhead{pointer-events:none}
+.tl-content.center-head .tl-playhead .ph-hit{display:none}
+.tl-content.center-head .tl-ruler{touch-action:pan-x}
+/* 빈 레인 안내 문구는 중앙 플레이헤드 뒤(아래)에 깔아 선이 글자를 자르지 않게 한다 */
+.tl-content.center-head .lane-empty{z-index:8}
+.tl-content.center-head .lane-empty span{
+  background:rgba(8,11,17,.72);border-radius:6px;padding:1px 7px;
+}
+/* 타임라인 맨 앞·맨 뒤 페이드 핸들(◐/◑) */
+.fade-btn{
+  position:absolute;top:2px;z-index:6;width:18px;height:18px;padding:0;
+  display:grid;place-items:center;font:inherit;font-size:12px;line-height:1;
+  color:#cfe0ff;background:rgba(8,12,20,.72);border:1px solid rgba(255,255,255,.18);
+  border-radius:50%;cursor:pointer;touch-action:pan-x;
+  transition:color .13s,background .13s,border-color .13s;
+}
+.fade-btn.in{left:1px}
+.fade-btn.out{right:1px}
+.fade-btn:hover{color:#fff;border-color:var(--line-strong);background:#18202c}
+.fade-btn.on{color:#061020;background:#8fe0ff;border-color:rgba(255,255,255,.42)}
+/* 재생 바 오른쪽 ◆+ 키프레임 버튼 (클립·PIP 선택 시에만) */
+.kf-btn{
+  flex:none;display:inline-flex;align-items:center;gap:1px;height:26px;padding:0 7px;
+  font:inherit;font-size:11px;font-weight:750;color:var(--muted);
+  background:transparent;border:1px solid var(--line);border-radius:999px;
+  cursor:pointer;transition:.14s;white-space:nowrap;
+}
+.kf-btn[hidden]{display:none}
+.kf-btn:hover{color:var(--text);border-color:var(--line-strong);background:rgba(255,255,255,.04)}
+.kf-btn.on{color:#061020;background:#56ccff;border-color:rgba(86,204,255,.7)}
+.kf-btn b{font-size:12px;line-height:1;margin-left:-1px}
 
 /* 플레이헤드 ▼ 손잡이 — 선은 1.5px 라서 손가락이 잡기 어렵다.
    눈금자 높이만큼(트랙 블록은 가리지 않게) 투명한 36px 터치 히트 영역을 둔다. */
@@ -1128,6 +1175,11 @@ select{appearance:none;padding-right:26px;
   .switch input{width:38px;height:22px}
   .switch input::after{width:16px;height:16px}
   .switch input:checked::after{left:18px}
+  /* ◆+ 키프레임 · 페이드 핸들 — 손가락 크기 */
+  .transport .kf-btn{height:34px;padding:0 8px;font-size:12px;gap:2px}
+  .transport .kf-btn .ico{width:15px;height:15px}
+  .transport .kf-btn b{font-size:13px}
+  .fade-btn{width:22px;height:22px;font-size:13px}
 
   /* ── 타임라인 도크 ──────────────────────────────────────── */
   .dock{
@@ -1225,6 +1277,9 @@ select{appearance:none;padding-right:26px;
   .transport .icon-btn.small{width:40px;height:40px;border-radius:11px}
   .timecode{font-size:12.5px}
   .switch{gap:5px;font-size:11.5px}
+  /* 390~430px — 안전영역 토글 옆에 ◆+ 키프레임까지 한 줄에 들어가게 줄인다 */
+  .transport .kf-btn{height:30px;padding:0 6px;font-size:11px;gap:1px}
+  .transport .kf-btn .ico{width:13px;height:13px}
 }
 /* 아주 좁은 화면(≤380px): 자석·트랙 추가도 아이콘만 — 한 줄을 유지한다 */
 @media (max-width:380px){

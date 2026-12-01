@@ -143,6 +143,9 @@
   const DEFAULT_BG_REMOVE = { enabled: false, mode: 'blur', color: '#101014', feather: 0.35, maskPath: '' };
   const DEFAULT_VISUAL = { effect: 'none', intensity: 1 };
   const CLIP_FADE_MAX = 5;
+  /* 화면 맞춤 줌(크롭) 허용 범위 — 1 미만 = 화면보다 작게 축소 (render-core.js · local/render.py 동일) */
+  const CROP_ZOOM_MIN = 0.2;
+  const CROP_ZOOM_MAX = 4;
   const PIP_MIN = 0.3;
   const PIP_MAX = 60;
 
@@ -285,7 +288,8 @@
       volume: clamp(num(raw && raw.volume, 1), 0, 1),
       muted: !!(raw && raw.muted),
       crop: {
-        zoom: clamp(num(crop.zoom, 1), 1, 4),
+        /* 1 미만도 허용 — 화면보다 작게 줄여 자유롭게 배치(핀치 축소). render-core.js·render.py 와 같은 범위 */
+        zoom: clamp(num(crop.zoom, 1), CROP_ZOOM_MIN, CROP_ZOOM_MAX),
         panX: clamp(num(crop.panX, 0), -1, 1),
         panY: clamp(num(crop.panY, 0), -1, 1),
       },
@@ -350,7 +354,7 @@
         t: round(clamp(num(k.t, 0), 0, limit), 3),
         x: round(clamp(num(k.x, 0), -1, 1), 3),
         y: round(clamp(num(k.y, 0), -1, 1), 3),
-        scale: round(clamp(num(k.scale, 1), 1, 4), 3),
+        scale: round(clamp(num(k.scale, 1), CROP_ZOOM_MIN, CROP_ZOOM_MAX), 3),
         opacity: round(clamp(num(k.opacity, 1), 0, 1), 3),
       }))
       .sort((a, b) => a.t - b.t);
@@ -1309,7 +1313,7 @@
     VOICE_PRESETS, VOICE_IDS, SUB_ANIMS, SUB_ANIM_IDS,
     SPEED_CURVES, SPEED_CURVE_IDS,
     SFX_KINDS, SFX_IDS, sfxKind,
-    DEFAULT_CHROMA, CLIP_FADE_MAX, PIP_MIN, PIP_MAX,
+    DEFAULT_CHROMA, CLIP_FADE_MAX, CROP_ZOOM_MIN, CROP_ZOOM_MAX, PIP_MIN, PIP_MAX,
     BG_MODES, BG_IDS, DEFAULT_BG_REMOVE, normalizeBgRemove,
     createProject, createClip, clone,
     fromJSON, toJSON,

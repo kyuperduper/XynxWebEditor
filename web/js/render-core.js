@@ -40,23 +40,37 @@
   }
   function even(n) { const r = Math.round(n); return r % 2 === 0 ? r : r + 1; }
   function clamp(v, lo, hi) { return Math.min(hi, Math.max(lo, v)); }
+  function rnd(n) { return Math.round(n); }
 
-  /* cover 로 채운 뒤 zoom/pan 을 적용한 결과 (웹·FFmpeg 공통 규칙) */
+  /* 화면 맞춤 줌 허용 범위 — 1 미만(축소)도 허용해 화면보다 작게 줄여 자유롭게 배치한다.
+     local/render.py 의 CROP_ZOOM_MIN·CROP_ZOOM_MAX 와 같은 값이어야 한다. */
+  const CROP_ZOOM_MIN = 0.2;
+  const CROP_ZOOM_MAX = 4;
+
+  /* cover 로 채운 뒤 zoom/pan 을 적용한 결과 (웹·FFmpeg 공통 규칙)
+     · dw·dh: 원본을 확대/축소한 크기(출력 픽셀) — zoom<1 이면 화면보다 작아진다
+     · ox·oy: 그 그림을 놓을 위치(출력 좌상단 기준, 음수면 화면 밖으로 나간 부분)
+       확대(>=화면)면 남는 부분이 화면 밖으로 나가고(크롭), 축소(<화면)면 화면 가운데에 놓인다.
+     · cx·cy: 확대일 때 잘라낸 기준점(축소면 0) — 예전 필드와 호환 */
   function computeCrop(vw, vh, ow, oh, zoom, panX, panY) {
-    if (!vw || !vh) return { dw: ow, dh: oh, cx: 0, cy: 0 };
+    if (!vw || !vh) return { dw: ow, dh: oh, ox: 0, oy: 0, cx: 0, cy: 0 };
     const base = Math.max(ow / vw, oh / vh);
-    const scale = base * clamp(zoom || 1, 1, 8);
-    const dw = Math.max(ow, even(vw * scale));
-    const dh = Math.max(oh, even(vh * scale));
-    const overX = dw - ow;
-    const overY = dh - oh;
-    let cx = even(overX / 2 - (panX || 0) * overX / 2);
-    let cy = even(overY / 2 - (panY || 0) * overY / 2);
-    cx = clamp(cx, 0, overX);
-    cy = clamp(cy, 0, overY);
-    return { dw, dh, cx, cy };
+    const scale = base * clamp(zoom || 1, CROP_ZOOM_MIN, CROP_ZOOM_MAX);
+    const dw = Math.max(2, even(vw * scale));
+    const dh = Math.max(2, even(vh * scale));
+    /* 팬으로 움직일 수 있는 최대 거리 — 확대면 잘려 나가는 쪽, 축소면 화면 안 여백 */
+    const moveX = Math.abs(dw - ow) / 2;
+    const moveY = Math.abs(dh - oh) / 2;
+    const px = clamp(panX || 0, -1, 1);
+    const py = clamp(panY || 0, -1, 1);
+    const ox = rnd((ow - dw) / 2 + px * moveX);
+    const oy = rnd((oh - dh) / 2 + py * moveY);
+    const cx = dw > ow ? clamp(-ox, 0, dw - ow) : 0;
+    const cy = dh > oh ? clamp(-oy, 0, dh - oh) : 0;
+    return { dw, dh, ox, oy, cx, cy };
   }
 
+  /* 예전 이름(호환) — 잘라 그릴 원본 영역 */
   function sourceRect(vw, vh, ow, oh, crop) {
     return {
       sx: crop.cx * vw / crop.dw,
@@ -64,6 +78,31 @@
       sw: ow * vw / crop.dw,
       sh: oh * vh / crop.dh,
     };
+  }
+
+  /* 클립이 화면에 실제로 그려지는 사각형 (선택 바운딩 박스 · 히트 테스트용) */
+  function clipRect(clip, W, H, local, src) {
+    const size = frameSize(src);
+    if (!size.w || !size.h) return null;
+    const m = clipMotion(clip, local);
+    const c = computeCrop(size.w, size.h, W, H, m.zoom, m.panX, m.panY);
+    return { x: c.ox, y: c.oy, w: c.dw, h: c.dh, zoom: m.zoom };
+  }
+
+  /* 페이드 인/아웃 → 화면 알파 (0~1). local 은 클립 로컬 초, dur 은 클립 길이(초) */
+  function fadeAlpha(clip, local, dur) {
+    if (!clip) return 1;
+    const d = Math.max(0.0001, dur !== undefined
+      ? dur
+      : ((SE.state && SE.state.clipDuration) ? SE.state.clipDuration(clip) : 0.0001));
+    const t = clamp(local || 0, 0, d);
+    /* 클립보다 긴 페이드는 클립 길이로 자른다 — FFmpeg fade=d=min(fade, 길이) 와 같다 */
+    const fi = Math.min(d, Math.max(0, Number(clip.fadeIn) || 0));
+    const fo = Math.min(d, Math.max(0, Number(clip.fadeOut) || 0));
+    let a = 1;
+    if (fi > 0 && t < fi) a = Math.min(a, clamp(t / fi, 0, 1));
+    if (fo > 0 && d - t < fo) a = Math.min(a, clamp((d - t) / fo, 0, 1));
+    return clamp(a, 0, 1);
   }
 
   function frameSize(src) {
@@ -131,19 +170,21 @@
     return parts.join(' ');
   }
 
-  function drawClipFrame(ctx, project, clip, src, W, H, local, alphaMul) {
+  function drawClipFrame(ctx, project, clip, src, W, H, local, alphaMul, noFade) {
     const size = frameSize(src);
     if (!src || !size.w || !size.h) return false;
     if (src.tagName === 'VIDEO' && src.readyState < 1) return false;
     const m = clipMotion(clip, local);
     const c = computeCrop(size.w, size.h, W, H, m.zoom, m.panX, m.panY);
-    const r = sourceRect(size.w, size.h, W, H, c);
     const visual = (clip && clip.visual) || { effect: 'none' };
+    /* 화면 페이드 인/아웃 — 소리 afade 와 같은 곡선. 겹쳐 그리는 경로(크로마키·누끼·이펙트)는
+       임시 캔버스에 알파를 굽지 않고 합성 단계(drawClipLayer)에서 곱한다(noFade). */
+    const fade = noFade ? 1 : fadeAlpha(clip, local);
     try {
       ctx.save();
       const css = filterCss(clip);
       if (css && 'filter' in ctx) ctx.filter = css;
-      ctx.globalAlpha = clamp(m.opacity * (alphaMul === undefined ? 1 : alphaMul), 0, 1);
+      ctx.globalAlpha = clamp(m.opacity * (alphaMul === undefined ? 1 : alphaMul) * fade, 0, 1);
       if (visual.effect === 'shake') {
         const k = clamp(visual.intensity || 1, 0, 2);
         const t = local || 0;
@@ -151,7 +192,9 @@
       }
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(src, r.sx, r.sy, r.sw, r.sh, 0, 0, W, H);
+      /* 원본 전체를 확대/축소한 크기로 그 자리에 그린다 — 확대면 화면 밖으로 나가고,
+         축소(zoom<1)면 화면 가운데(또는 팬 위치)에 작게 놓인다 (FFmpeg pad+crop 과 동일) */
+      ctx.drawImage(src, 0, 0, size.w, size.h, c.ox, c.oy, c.dw, c.dh);
       ctx.restore();
       return true;
     } catch (e) {
@@ -296,17 +339,21 @@
     const wantBg = !!(bg && bg.enabled && bg.mode !== 'original');
     const mask = wantBg && SE.segment ? SE.segment.maskFor(clip.mediaId, src, local, { image: clip.kind === 'image' }) : null;
     const needScratch = needKey || v.effect === 'glitch' || v.effect === 'mirror' || !!mask;
+    /* 페이드 인/아웃(화면) — 소리 afade 와 같은 곡선. 겸쳐 그리는 경로(크로마키·누끼·이펙트)에서도
+       합성 알파에 똑같이 곱해진다 (내보내기 FFmpeg fade=t=in/out 과 일치). */
+    const fade = fadeAlpha(clip, local);
+    const base = (alphaMul === undefined ? 1 : alphaMul) * fade;
     if (!needScratch) {
       const ok = drawClipFrame(ctx, project, clip, src, W, H, local, alphaMul);
       if (ok) postEffects(ctx, W, H, v, local);
       return ok;
     }
     const { canvas, ctx: c2 } = scratchCtx(needKey ? 'k' : 'a', W, H);
-    const ok = drawClipFrame(c2, project, clip, src, W, H, local, 1);
+    const ok = drawClipFrame(c2, project, clip, src, W, H, local, 1, true);
     if (!ok) return false;
     if (v.effect === 'mirror') mirrorCanvas(canvas, W, H);
     if (needKey) applyChromaKey(canvas, W, H, clip.chroma);
-    const a = clamp(alphaMul === undefined ? 1 : alphaMul, 0, 1);
+    const a = clamp(base, 0, 1);
     if (mask) {
       drawRemovedBackground(ctx, project, clip, canvas, mask, W, H, local, a, bg);
     } else {
@@ -342,12 +389,11 @@
       ctx.restore();
     }
     /* 전경에 마스크를 씌운 뒤 위에 얹는다 */
-    const { ctx: mc } = scratchCtx('m', W, H, true);
+    const { ctx: mc } = scratchCtx('m', W, H);
     const size = { w: mask.w || mask.canvas.width, h: mask.h || mask.canvas.height };
     const crop = computeCrop(size.w, size.h, W, H, m.zoom, m.panX, m.panY);
-    const r = sourceRect(size.w, size.h, W, H, crop);
     mc.globalCompositeOperation = 'source-over';
-    mc.drawImage(mask.canvas, r.sx, r.sy, r.sw, r.sh, 0, 0, W, H);
+    mc.drawImage(mask.canvas, 0, 0, size.w, size.h, crop.ox, crop.oy, crop.dw, crop.dh);
     const fg = fgCanvas.getContext('2d');
     fg.save();
     fg.setTransform(1, 0, 0, 1, 0, 0);
@@ -473,6 +519,7 @@
     const ok = drawClipLayer(c2, project, item, src, W, H, local, 1);
     if (!ok) return false;
     ctx.save();
+    /* 페이드·불투명도는 drawClipLayer 가 임시 캐버스에 이미 반영했다 */
     ctx.globalAlpha = clamp(alphaMul === undefined ? 1 : alphaMul, 0, 1);
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
@@ -778,8 +825,8 @@
   }
 
   SE.render = {
-    SAFE_ZONES, safeZoneFor, designScale,
-    computeCrop, sourceRect, frameSize,
+    SAFE_ZONES, safeZoneFor, designScale, CROP_ZOOM_MIN, CROP_ZOOM_MAX,
+    computeCrop, sourceRect, clipRect, fadeAlpha, frameSize,
     drawFrame, drawClipFrame, drawClipLayer, drawTransitionFrame, drawSubtitle, drawSafeZone,
     layoutSubtitle, wrapLines, hexToRgba, fillBackground, drawPlaceholder,
     applyChromaKey, drawPips, pipRect, pipMotion, subtitleAnim, clipMotion, filterCss,
