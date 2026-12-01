@@ -1571,8 +1571,175 @@ def main() -> int:
             page.set_viewport_size({"width": 1440, "height": 900})
             page.wait_for_timeout(400)
 
+            # ---------------------------------------------------------- Suno
+            print("\n[19] Suno MCP BGM")
+            import base64 as _b64
+            import io as _io
+            import wave as _wave
+
+            page.set_viewport_size({"width": 1440, "height": 900})
+            page.evaluate("() => { const w = document.getElementById('toastWrap'); if (w) w.innerHTML = ''; }")
+            page.evaluate("SE.ui.closeSheet()")
+            page.click('[data-cmd="audio"]')
+            page.wait_for_timeout(500)
+            audio_text = page.inner_text("#sheetBody")
+            check("오디오 시트 — Suno 섹션", "AI 음악 (SUNO)" in audio_text or "Suno로 음악 만들기" in audio_text)
+            check("오디오 시트 — Suno 버튼", page.locator("#btnSunoOpen").is_visible())
+            page.click("#btnSunoOpen")
+            page.wait_for_timeout(1600)
+            check("Suno 시트 열림", page.inner_text("#sheetTitle").startswith("Suno"))
+            check("Suno 연결 상태 배지", page.locator(".suno-status").count() == 1,
+                  page.inner_text(".suno-status"))
+            check("Suno 로그인 버튼", page.locator("#sunoLoginBtn").count() == 1)
+            check("생성 전에는 생성 버튼 비활성", page.eval_on_selector("#sunoGenerateBtn", "el => el.disabled"))
+
+            # 모의 Suno 응답 — 실제 크레딧을 쓰지 않는다 (window.fetch 만 가로챈다)
+            wav = _io.BytesIO()
+            with _wave.open(wav, "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(16000)
+                w.writeframes(b"\x00\x00" * 16000)      # 1초 무음
+            wav_b64 = _b64.b64encode(wav.getvalue()).decode("ascii")
+            page.evaluate("""(wavB64) => {
+              const bin = atob(wavB64);
+              const bytes = new Uint8Array(bin.length);
+              for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+              const real = window.fetch.bind(window);
+              window.__sunoCalls = [];
+              window.fetch = async (url, init) => {
+                const u = String(url);
+                const method = ((init && init.method) || 'GET').toUpperCase();
+                if (u.indexOf('/suno/') < 0) return real(url, init);
+                window.__sunoCalls.push(method + ' ' + u);
+                const json = (obj) => new Response(JSON.stringify(obj), {
+                  status: 200, headers: { 'Content-Type': 'application/json' } });
+                if (u.indexOf('/suno/status') >= 0) {
+                  return json({ ok: true, backend: 'engine', connected: true, expiresIn: 3300,
+                    scope: 'api:v0 credits:spend offline_access', resource: 'https://api.suno.com/mcp',
+                    clientId: 'dcr-mock…1234', hasRefreshToken: true });
+                }
+                if (u.indexOf('/suno/auth/start') >= 0) return json({ ok: true, authUrl: 'about:blank' });
+                if (u.indexOf('/suno/audio') >= 0) {
+                  return new Response(bytes, { status: 200, headers: { 'Content-Type': 'audio/wav' } });
+                }
+                if (u.indexOf('/suno/generate') >= 0 && method === 'POST') {
+                  return json({ ok: true, ids: ['clip-1'], clips: [],
+                    message: 'Suno 에서 곡을 만들고 있습니다.' });
+                }
+                if (u.indexOf('/suno/generate') >= 0) {
+                  return json({ ok: true, done: true, tool: 'audio-wait', clips: [{
+                    id: 'clip-1', title: 'Suno 테스트 트랙', status: 'complete', duration: 1.0,
+                    audioUrl: 'https://cdn1.suno.ai/test.mp3', imageUrl: '' }] });
+                }
+                return json({ ok: true });
+              };
+            }""", wav_b64)
+            page.evaluate("SE.suno.refreshStatus(true).then(() => SE.suno.renderSheet())")
+            page.wait_for_timeout(900)
+            check("로그인 상태 표시", "연결됨" in page.inner_text(".suno-status"), page.inner_text(".suno-status"))
+            check("연결 후 생성 버튼 활성", not page.eval_on_selector("#sunoGenerateBtn", "el => el.disabled"))
+
+            # A1(BGM) 자동 삽입
+            page.fill("#sunoPrompt", "새벽 도시를 걷는 듯한 몽환적인 신스팝")
+            page.click('[data-genre="신스팝"]')
+            page.click("#sunoGenerateBtn")
+            page.wait_for_function("() => { const p = window.__shorts.project; return !!(p.bgm && p.bgm.mediaId); }",
+                                   timeout=25000)
+            page.wait_for_timeout(700)
+            bgm = page.evaluate("""() => {
+              const p = window.__shorts.project, b = p.bgm;
+              const item = SE.library.get(b.mediaId);
+              return { name: b.name, mediaId: b.mediaId, dur: b.duration, trackStart: b.trackStart,
+                       inLib: !!item, peaks: item && item.peaks ? item.peaks.length : 0,
+                       kind: item && item.kind };
+            }""")
+            check("Suno 곡 → A1 BGM 삽입", bgm["name"].startswith("Suno 테스트") and bgm["mediaId"], str(bgm)[:140])
+            check("보관함(IndexedDB)에 오디오 등록", bgm["inLib"] and bgm["kind"] == "audio")
+            check("파형(peaks) 생성", bgm["peaks"] > 0, str(bgm["peaks"]))
+            media_ids = page.evaluate("async () => (await SE.storage.listMedia()).map(m => m.id)")
+            check("IndexedDB media 저장", bgm["mediaId"] in media_ids, f'{len(media_ids)}개')
+            calls = page.evaluate("window.__sunoCalls.slice()")
+            check("Suno API 호출 순서(generate → poll → audio)",
+                  any(c.startswith("POST") and "/suno/generate" in c for c in calls)
+                  and any("/suno/generate?ids=" in c for c in calls)
+                  and any("/suno/audio?url=" in c for c in calls), str(calls[:6]))
+            check("진행 표시 — 완료 문구", "A1" in page.inner_text("#sunoPhase"), page.inner_text("#sunoPhase"))
+
+            # A2(자유 오디오 트랙) 자동 삽입
+            page.click('[data-target="A2"]')
+            page.click("#sunoGenerateBtn")
+            page.wait_for_function("""() => {
+              const p = window.__shorts.project;
+              return !SE.suno.state.busy
+                && p.tracks.some(t => t.type === 'audio' && !t.legacy && (t.items || []).length > 0);
+            }""", timeout=30000)
+            page.wait_for_timeout(900)
+            check("생성 완료 문구", "완성" in page.inner_text("#sunoPhase"), page.inner_text("#sunoPhase"))
+            a2 = page.evaluate("""() => {
+              const p = window.__shorts.project;
+              const tr = p.tracks.find(t => t.type === 'audio' && !t.legacy && (t.items || []).length);
+              const it = tr && tr.items[0];
+              return { name: tr && tr.name, items: tr ? tr.items.length : 0,
+                       mediaId: it && it.mediaId, inLib: !!(it && SE.library.get(it.mediaId)),
+                       dur: it && it.duration };
+            }""")
+            check("Suno 곡 → A2 오디오 트랙 삽입", a2["name"] == "A2" and a2["items"] >= 1 and a2["inLib"], str(a2))
+            check("A1 BGM 은 그대로", page.evaluate("() => !!window.__shorts.project.bgm.mediaId"))
+
+            # 스크린샷 — Suno 패널 + 타임라인 A2 블록
+            page.evaluate("() => { const w = document.getElementById('toastWrap'); if (w) w.innerHTML = ''; }")
+            page.wait_for_timeout(300)
+            os.makedirs(os.path.join(ROOT, "screenshots"), exist_ok=True)
+            suno_shot = os.path.join(ROOT, "screenshots", "29-suno-bgm.png")
+            page.screenshot(path=suno_shot)
+            check("Suno BGM 스크린샷", os.path.isfile(suno_shot) and os.path.getsize(suno_shot) > 20000,
+                  f"{os.path.getsize(suno_shot) // 1024}KB")
+            print("  ·", "screenshots/29-suno-bgm.png")
+
+            # 트랙 추가 메뉴에도 Suno 진입점
+            page.evaluate("SE.ui.closeSheet()")
+            page.click("#btnAddTrack")
+            page.wait_for_timeout(250)
+            check("트랙 메뉴 — Suno로 음악 만들기", page.locator('#addTrackMenu [data-suno-open]').is_visible())
+            page.click('#addTrackMenu [data-suno-open]')
+            page.wait_for_timeout(600)
+            check("트랙 메뉴 → Suno 시트", page.inner_text("#sheetTitle").startswith("Suno"))
+            page.evaluate("SE.ui.closeSheet()")
+
+            # 모바일 390 — Suno 시트 가로 넘침 0
+            page.set_viewport_size({"width": 390, "height": 844})
+            page.wait_for_timeout(500)
+            page.evaluate("SE.ui.openSunoSheet('A1')")
+            page.wait_for_timeout(900)
+            ov = no_overflow(page)
+            check("모바일 Suno 시트 넘침 없음", ov["sw"] <= ov["iw"] + 1, str(ov))
+            page.screenshot(path=os.path.join(ROOT, "screenshots", "30-suno-mobile.png"))
+            page.evaluate("SE.ui.closeSheet()")
+            page.set_viewport_size({"width": 1440, "height": 900})
+            page.wait_for_timeout(400)
+
+            # 엔진 미연결(정적 GitHub Pages) — 안내 문구
+            #  · 새 컨텍스트(깨끗한 localStorage) + 닿지 않는 엔진 주소 → 백엔드 없음 상태
+            sctx = browser.new_context(viewport={"width": 1440, "height": 900})
+            static_page = sctx.new_page()
+            #  · 127.0.0.1 은 '로컬 엔진'으로 해석되므로, 닿지 않는 공인 주소(TEST-NET)로 외부 모드를 만든다
+            static_page.goto(base.rstrip("/") + "/?engine=" + urllib.parse.quote("http://192.0.2.9:4789"),
+                             wait_until="load")
+            static_page.wait_for_timeout(2200)
+            static_page.evaluate("SE.ui.openSunoSheet('A1')")
+            static_page.wait_for_timeout(1600)
+            note = static_page.inner_text("#sheetBody")
+            check("엔진 미연결 — Suno 안내 문구",
+                  ("엔진 연결 시 Suno MCP 사용 가능" in note) or ("Cloudflare Pages" in note), note[:90])
+            check("엔진 미연결 — 생성 버튼 없음", static_page.locator("#sunoGenerateBtn").count() == 0)
+            check("엔진 미연결 — 엔진 설정 버튼", static_page.locator("#sunoEngineBtn").count() == 1)
+            print("  ·", "backend =", static_page.evaluate("JSON.stringify(SE.suno.state.backend)"))
+            static_page.close()
+            sctx.close()
+
             # ---------------------------------------------------------- errors
-            print("\n[19] 콘솔 오류")
+            print("\n[20] 콘솔 오류")
             real = [e for e in errors if "ERR_CONNECTION_REFUSED" not in e and "favicon" not in e.lower()]
             check("콘솔 오류 0", not real, "; ".join(real[:3]))
 

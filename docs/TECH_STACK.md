@@ -19,6 +19,9 @@
 | AI 누끼 (프리뷰) | **MediaPipe Selfie Segmentation** (CDN, 선택) | 브라우저에서 사람 마스크를 실시간으로. CDN 불가 시 자동 폴백 |
 | AI 누끼 (엔진) | **rembg + onnxruntime** (선택 설치) | 영상 프레임 → 마스크 MP4 캐시 → `alphamerge` |
 | AI 자막 (엔진) | **faster-whisper** (대안 openai-whisper) | CPU int8 로 로컬 받아쓰기, 타임코드 세그먼트 |
+| 음악 생성 | **공식 Suno MCP** (`https://api.suno.com/mcp`, Streamable HTTP + OAuth 2.0 PKCE) | Suno 계정 OAuth 만 지원(API 키 없음). 곡 생성은 Suno 크레딧 사용 |
+| Suno 클라이언트 (엔진) | **Python 표준 라이브러리** (`urllib` · `hashlib` · `secrets`) | OAuth PKCE·SSE 파싱·`Mcp-Session-Id` 유지. 토큰은 `~/.xynx/suno-auth.json`(0600) |
+| Suno 백엔드 (정적 배포) | **Cloudflare Pages Functions** (`functions/suno/[[path]].js`) | Web Crypto AES-GCM + `HttpOnly; Secure; SameSite=Lax` 쿠키. 서버 저장소(KV/D1) 없음 |
 
 ## 브라우저 API 사용 목록
 

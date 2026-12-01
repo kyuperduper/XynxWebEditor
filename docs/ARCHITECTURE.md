@@ -67,6 +67,7 @@
 | `export.js` | 엔진 클라이언트(청크 업로드/캐시), 브라우저 녹화, JSON | state, audio, library |
 | `notify.js` | PWA 완료 알림 — `notifyReady()`·`requestNotifyPermission()`·`notifyExportResult()`. 권한·설정·iOS 홈 화면 여부를 판단하고 SW 알림(폴백: 페이지 Notification)을 띄운다 | — (Notification·Service Worker) |
 | `ui.js` | 조립·이벤트·시트·복원·진행 모달 | 전부 |
+| `suno.js` | Suno MCP 음악 만들기 패널 — 백엔드 해석(엔진/Pages), OAuth 팝업, 생성 폴링, `SE.library.add` → A1/A2 삽입 | state, media, ui, exporters, icons |
 
 `SE.library` 는 `media.js` 가 만드는 단일 인스턴스입니다. 타임라인·플레이어·렌더러가 모두 여기서
 `clip.mediaId` 로 요소를 찾습니다.
@@ -263,6 +264,10 @@ cy    = even((dh−H)/2 − panY·(dh−H)/2)
 | `POST /auto-captions` | AI 자동 자막 (`mediaId\|path`/multipart + `language`) → `segments`·`srt` |
 | `POST /remove-bg` | AI 누끼 — 이미지 PNG / 영상 마스크 MP4(`maskPath`) |
 | `POST /mcp` | MCP JSON-RPC (툴 16종) |
+| `GET /suno/status` · `POST /suno/auth/start` | Suno MCP 연결 상태 · OAuth PKCE 로그인 URL(동적 등록 포함) |
+| `GET /suno/auth/callback` · `POST /suno/auth/logout` | 코드→토큰 교환(팝업 postMessage) · 연결 해제 |
+| `GET /suno/tools` · `POST /suno/generate` · `GET /suno/generate?ids=` | tools/list · 곡 생성 · 완료 폴링(audio_url) |
+| `POST /suno/fetch` · `GET /suno/audio/<id>` (`?url=`) | 완성 오디오 로컬 캐시 · 스트리밍 |
 | `GET /js/engine-config.js` (`/app/js/…` 도 같음) | `window.XYNX_EMBEDDED_ENGINE = true` — 편집기가 같은 오리진 `/health` 를 확인해도 된다는 표시(정적 파일은 `false` 라 정적 호스팅에서 404 콘솔 오류가 없다) |
 
 - `ThreadingHTTPServer` + 렌더 세마포어(2). 작업은 1시간 뒤 파일까지 정리.
@@ -321,6 +326,42 @@ cy    = even((dh−H)/2 − panY·(dh−H)/2)
 누끼 마스크가 실제로 전경만 남기는지는 `tests/render_check.py` 가 모서리/가운데 픽셀과
 `#223344` 단색 대체로 확인합니다.
 
+## 14-2. Suno MCP 레이어 (AI 음악 만들기)
+
+공식 Suno MCP(`https://api.suno.com/mcp`)는 **Streamable HTTP + OAuth 2.0 PKCE** 만 지원한다.
+편집기는 정적 페이지이므로, 같은 두 가지를 **두 백엔드에 같은 계약으로** 구현했다.
+
+```
+web/js/suno.js
+  ├─ resolveBackend(): ① SE.exporters.checkEngine() 성공 → 엔진 base '/suno/*'
+  │                    ② 엔진 없음 + 호스트가 pages.dev/workers.dev/커스텀(≠github.io) → same-origin '/suno/*'
+  │                    ③ 그 외(GitHub Pages) → none (안내만, 404 요청 없음)
+  ├─ 로그인: POST /suno/auth/start → 팝업(authUrl) → 콜백 페이지가 postMessage → /suno/status 재확인
+  ├─ 생성: POST /suno/generate(ids) → 4초마다 GET /suno/generate?ids= → audioUrl 준비
+  └─ 삽입: GET /suno/audio?url= → Blob → SE.library.add(IndexedDB·파형) → insertSunoAudio(A1|A2)
+```
+
+| | 로컬/TX2 엔진 (`local/suno_mcp.py`) | Cloudflare Pages (`functions/suno/[[path]].js`) |
+|---|---|---|
+| OAuth PKCE | `hashlib.sha256` + `secrets` | `crypto.subtle.digest` + `crypto.getRandomValues` |
+| 클라이언트 | RFC 7591 동적 등록 또는 `SUNO_CLIENT_ID` | 동일 (DCR 결과를 암호화 쿠키에 보관) |
+| 토큰 보관 | `~/.xynx/suno-auth.json` (0600, 임시파일→replace) | AES-GCM 암호화 쿠키 `HttpOnly; Secure; SameSite=Lax; Path=/suno`(4KB 넘으면 청크) |
+| MCP | `urllib` POST + `application/json`/`text/event-stream` 파서, `Mcp-Session-Id` 유지, 401→refresh 재시도 | `fetch` + 같은 SSE 파서, 세션은 아이솔레이트 메모리(404면 재초기화) |
+| 오디오 | CDN → `~/.xynx/suno-cache/<sha1>.mp3` 캐시 후 `/suno/audio/<id>` | 저장 없이 `?url=` 프록시(허용 호스트만) |
+| 만료 | `access_token()` 이 60초 전 선제 갱신 | 요청마다 `exp` 확인 후 갱신, 401 이면 1회 재시도 |
+
+**툴 이름 비공개 대응**: Suno 는 `tools/list` 를 공개하지 않으므로 `audio-create`·`audio-wait`·
+`audio-retrieve`·`audio-download` 후보를 **정규화(소문자·하이픈/밑줄 제거) 매칭**으로 고르고,
+`inputSchema.properties` 의 실제 속성 이름에 맞춰 인자를 옮긴다(`prompt`→`prompt|idea`,
+`style`→`tags|genre`, `instrumental`→`make_instrumental` …). 스키마가 비어 있으면 최소 인자만 보낸다.
+
+**안전 경계**
+- 토큰은 브라우저로 나가지 않는다(엔진 파일 0600 / Pages 암호화 쿠키). 비밀번호는 어느 쪽도 보지 않는다.
+- 오디오 프록시는 **Suno CDN 호스트만** 허용(SSRF 차단), https 만.
+- 생성은 사용자가 버튼을 누를 때만 호출하고 **크레딧 사용**을 화면에 고지한다.
+- Pages Function 은 쿠키 `SameSite=Lax` 라 교차 사이트 POST 에 토큰이 실리지 않는다.
+- `server.js` 는 `/suno`, `/suno/*` 를 렌더 가드(같은 오리진·허용 Host)로 프록시한다.
+
 ## 15. 검증
 
 `tests/e2e_web.py` 가 실제 Chromium 으로 웹 + 엔진을 함께 검증합니다(173 체크).
@@ -331,6 +372,9 @@ cy    = even((dh−H)/2 − panY·(dh−H)/2)
 렌더 결과는 ffmpeg 로 해상도·길이·오디오를 확인합니다.
 2차 AI 확장은 누끼 토글/모드/색 저장, MediaPipe 마스크 생성과 프리뷰 픽셀, AI 자동 자막(언어 선택 → 팝 자막),
 엔진 미연결 안내, 누끼 마스크 자동 생성 후 FFmpeg 렌더의 배경 단색 대체까지 확인합니다.
+**Suno** 는 오디오 시트 진입·연결 상태·생성(모의 응답)→A1/A2 자동 삽입·IndexedDB 저장·파형,
+엔진 미연결 안내, 390px 넘침 0 을 확인하고, `tests/test_suno_mcp.py`(모의 Suno 로 OAuth PKCE·SSE·라우트 62 체크),
+`tests/test_cloudflare_functions.py`(Mock Request/Env + V8 로 Pages Function 40 체크)가 따로 검증합니다.
 
 ## 16. 확장 지점
 

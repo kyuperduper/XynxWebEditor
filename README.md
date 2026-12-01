@@ -13,6 +13,11 @@
 클립·PIP 시트에 붙었습니다. 프리뷰는 브라우저 AI(MediaPipe Selfie Segmentation)가 실시간으로 인물을 오리고,
 내보내기는 로컬 엔진의 `rembg` · `faster-whisper` 가 처리합니다(선택 설치, 없으면 설치 안내).
 
+5차 AI 확장(2026-12)으로 오디오 시트에 **`Suno로 음악 만들기`** 가 붙었습니다 — 분위기·장르·BPM·가사를 적으면
+공식 **Suno MCP**(`https://api.suno.com/mcp`, Streamable HTTP + OAuth 2.0 PKCE)가 곡을 만들고,
+완성된 오디오를 **IndexedDB 보관함 + A1(BGM)/A2 오디오 트랙**에 자동으로 넣습니다.
+로컬/TX2 엔진이 없어도 **Cloudflare Pages Functions**(`functions/suno/[[path]].js`)로 같은 기능이 동작합니다.
+
 4차 AI 확장(2026-12)으로 상단바 **`[AI]`** 버튼에 **내장 AI 편집 채팅**이 붙었습니다 —
 "맨 앞뒤 0.8초 페이드", "무음 구간 자동 컷", "3초 지점 분할", "4:5로 바꿔줘" 처럼 말하면
 LLM 이 돌려준 JSON 액션이 **지금 타임라인에 바로 적용**되고 **Undo 1회**로 통째로 되돌아갑니다.
@@ -31,6 +36,9 @@ LLM 이 돌려준 JSON 액션이 **지금 타임라인에 바로 적용**되고 
   해시로 확인해 **다시 보내지 않습니다**(Cyberduck 식 캐시).
 - **MCP 서버**(`local/mcp_server.py`) — Claude Desktop · Claude Code · Cursor 가 영상 편집 툴 20종을
   직접 호출합니다(로컬 stdio · 원격 `POST /mcp`). [→ §8](#8-mcp-서버-claude-desktop--claude-code--cursor)
+- **Suno MCP BGM**(2026-12) — 오디오 시트 · 트랙 메뉴의 **`Suno로 음악 만들기`**. 공식 Suno MCP 로 곡을 만들어
+  **A1·A2 트랙에 자동 삽입**(생성은 Suno 크레딧 사용). 엔진 `/suno/*` 또는 Cloudflare Pages `/suno/*` 사용.
+  [→ §11](#11-suno-mcp-연동--ai-음악-만들기)
 - **내장 AI 편집 채팅**(2026-12) — 상단바 `[AI]` 에 말로 편집을 부탁하면(**OpenAI · Anthropic · 로컬 LLM**)
   돌아온 JSON 액션이 타임라인에 바로 적용되고 **Undo 1회**로 되돌아갑니다. 키는 이 기기에만,
   키가 없으면 **모의 응답**으로 그대로 시험합니다. (엔진 `POST /ai/chat` 프록시가 CORS 를 대신 푼다)
@@ -197,6 +205,19 @@ tailscale serve --bg --https=9443 http://127.0.0.1:19443
 ```
 
 휴대폰에서 같은 Tailscale 계정으로 연결하고, Serve가 표시한 HTTPS 주소를 편집기의 **OpenCodex 주소**에 입력합니다. Node 릴레이는 실행 상태를 유지해야 합니다. 릴레이는 Tailscale Serve가 붙인 사용자 정보를 사용하므로 루프백에만 바인딩하고 Serve 뒤에서 사용합니다.
+
+### 5차 AI 확장 — Suno MCP 로 BGM 만들기
+| 단계 | 내용 |
+|---|---|
+| **여는 곳** | 하단 **오디오** 시트의 **AI 음악 (Suno)** 섹션, 트랙 추가 메뉴의 **Suno로 음악 만들기** |
+| **연결** | 공식 Suno MCP(`https://api.suno.com/mcp`) · **OAuth 2.0 PKCE(S256)** · 동적 클라이언트 등록(RFC 7591) · `refresh_token` 자동 갱신 |
+| **입력** | 분위기·레퍼런스, 장르 칩 + 직접 입력, BPM, 길이(30초/1분/2분/자동), **인스트루멘탈** 토글, 가사, 곡 제목 |
+| **생성** | `audio-create` 계열 툴 호출 → `audio-wait`/`audio-retrieve` 로 완료 확인(보통 1~3분) → 오디오 내려받기 |
+| **삽입** | 완성된 오디오를 **IndexedDB 보관함**(파형 포함)에 저장하고 **A1(BGM)** 또는 **A2(자유 오디오 트랙)** 에 자동 배치 |
+| **백엔드** | ① 로컬/TX2 엔진의 `/suno/*` ② Cloudflare Pages Functions(`functions/suno/[[path]].js`) — 엔진이 없으면 같은 오리진 |
+| **정적 호스팅** | GitHub Pages 처럼 백엔드가 없는 곳에서는 **"로컬/TX2 엔진 연결 시 Suno MCP 사용 가능"** 안내만 보여 준다(콘솔 오류 없음) |
+| **안전** | 생성은 사용자가 누를 때만 · **Suno 크레딧 사용** 고지 · 토큰은 엔진 `~/.xynx/suno-auth.json`(0600) 또는 Pages 암호화 쿠키에만 · 비밀번호는 편집기가 보지 않음 |
+| **코드** | `web/js/suno.js` · `local/suno_mcp.py` · `local/server.py` `/suno/*` · `server.js` 프록시 · `functions/suno/[[path]].js` |
 
 ### 내보내기
 | 경로 | 방식 | 결과 |
@@ -378,15 +399,18 @@ shorts-editor/
 │   ├── js/ui.js              화면 조립 · 직접 조작 · 시트 · 내보내기 흐름
 │   ├── js/export.js          FFmpeg 클라이언트(청크 업로드·캐시) / MediaRecorder
 │   ├── js/notify.js          PWA 완료 알림 (권한·토글·SW 알림) — 아이폰은 홈 화면 PWA 전용
+│   ├── js/suno.js            Suno MCP 음악 만들기 (연결 상태·생성 폴링·보관함 저장·A1/A2 삽입)
 │   ├── sw.js · pwa.js        서비스 워커(Network-First) · 등록
 │   └── icons/ · manifest.webmanifest
 ├── local/                    로컬·원격 FFmpeg 렌더러 (+ /app/ 로 편집기 동봉 서빙)
 │   ├── server.py             /health /upload/check /upload/chunk /render /extract-audio
 │   │                          /auto-captions /remove-bg /mcp /app/
 │   ├── mcp_server.py         MCP 서버 — stdio + HTTP /mcp 공용 JSON-RPC 핸들러 (툴 16종)
+│   ├── suno_mcp.py           공식 Suno MCP 클라이언트 — OAuth PKCE · Streamable HTTP · 곡 생성/오디오 캐시
 │   ├── ai.py                 선택 AI — rembg 누끼(PNG·마스크 MP4) · faster-whisper 자동 자막
 │   ├── render.py             멀티 클립·전환·자유 자막(\pos)·색감·BGM·누끼 → MP4
-│   └── setup-tx2.sh          Jetson TX2 + Tailscale 원클릭 세팅
+│   └── setup-tx2.sh          Jetson TX2 + Tailscale 원클릭 세팅 (suno_mcp.py 포함)
+├── functions/suno/[[path]].js  Cloudflare Pages Function — 엔진 없이 /suno/* (OAuth PKCE · 암호화 쿠키)
 ├── docs/                     PRD · ARCHITECTURE · TECH_STACK
 ├── tests/                    e2e_web.py (Playwright) · test_mcp.py (stdio·/mcp) · 미디어 생성
 └── screenshots/              실제 동작 화면
@@ -402,6 +426,8 @@ python3 tests/e2e_web.py            # Chromium + FFmpeg 엔진 전체 검증 (17
 python3 tests/ios_pwa_check.py --shot   # 아이폰 PWA 전체화면(안전 영역 인셋) 빠른 검증 (13 체크)
 python3 tests/mobile_ui_check.py --shot # 모바일 캡컷 UI + 타임라인 손가락 스와이프·드래그 스크럽·빈 레인 고정 (130 체크)
 python3 tests/test_mcp.py           # MCP stdio + /mcp + AI 엔드포인트 (107 체크, 실제 MP4/M4A)
+python3 tests/test_suno_mcp.py      # Suno MCP — OAuth PKCE · SSE · /suno/* 라우트 (62 체크, 모의 Suno)
+python3 tests/test_cloudflare_functions.py  # Pages Function — Mock Request/Env + V8 실행 (40 체크)
 python3 tests/render_check.py       # CLI 렌더 규격 + 1차 확장 + AI 누끼 픽셀 (40 체크)
 python3 tests/test_setup_pipe.py    # curl … | bash 설치 → 모듈 4개 + /health (파이프 실행)
 python3 tests/review_check.py       # 리뷰 수정 회귀 — 숨긴 V1·자막 트랙·V1 이후 트랙·libass·V1 없는 PIP (43 체크)
@@ -648,3 +674,99 @@ stateless 라서 세션 id 가 필요 없고, 알림은 `202`, 파싱 오류는 
   경고를 남기고 건너뛰거나 잘라 넣으므로, 잘못 적용해도 `Ctrl+Z` 한 번이면 편집 전으로 돌아갑니다.
   자유 서술은 모델 품질에 달려 있고, Anthropic 처럼 CORS 를 막는 제공자는 **엔진 `/ai/chat` 프록시**가 필요합니다.
 - API 키는 브라우저 `localStorage` 에 저장됩니다 — 공용 컴퓨터에서는 `설정 지우기` 로 지우세요.
+
+---
+
+## 11. Suno MCP 연동 — AI 음악 만들기
+
+오디오 시트의 **AI 음악 (Suno)** 또는 트랙 추가 메뉴의 **Suno로 음악 만들기**를 누르면,
+분위기·장르·BPM·가사를 적어 **공식 Suno MCP**(`https://api.suno.com/mcp`)로 곡을 만들고
+완성된 오디오를 **IndexedDB 보관함 + 타임라인 `A1`(BGM)/`A2`(오디오 트랙)** 에 자동으로 넣습니다.
+Suno 계정으로 로그인(OAuth 2.0 PKCE)만 하면 되고 API 키는 필요 없습니다.
+**생성할 때마다 연결된 Suno 계정의 크레딧이 사용됩니다.**
+
+### 구조
+
+```
+web/js/suno.js ── 같은 오리진? ─┬─ 예: functions/suno/[[path]].js   (Cloudflare Pages · 엔진 불필요)
+   (패널·폴링·삽입)               └─ 아니오: 연결된 엔진 /suno/*      (local/server.py · TX2 · 서버는 server.js 프록시)
+                                        │
+                                        ├─ OAuth 2.0 PKCE(S256) : discover → 동적 등록 → authorize → token → refresh
+                                        └─ Streamable HTTP MCP   : initialize → tools/list → tools/call(audio-create → audio-wait)
+```
+
+| 파일 | 역할 |
+|---|---|
+| `web/js/suno.js` | 연결 상태, OAuth 팝업, 생성 폼, 4초 폴링, 오디오 다운로드 → `SE.library.add` → `insertSunoAudio(A1/A2)` |
+| `local/suno_mcp.py` | Python 표준 라이브러리만으로 OAuth PKCE + Streamable HTTP(JSON·SSE) 클라이언트, 토큰 저장, 오디오 캐시 |
+| `local/server.py` | `/suno/*` 라우트 (로그인·상태·도구·생성·폴링·오디오) |
+| `server.js` | `/suno`, `/suno/*` 를 엔진으로 프록시(렌더 가드 적용) |
+| `functions/suno/[[path]].js` | Cloudflare Pages Function — 같은 라우트를 Web Crypto + 암호화 쿠키로 구현 |
+| `local/setup-tx2.sh` | TX2 설치 시 `suno_mcp.py` 도 함께 내려받음 |
+
+### 로컬/TX2 엔진에서 쓰기
+
+```bash
+cd shorts-editor
+python3 local/server.py            # 127.0.0.1:4789 — /suno/* 포함
+# 편집기: http://127.0.0.1:4789/app/  (또는 GitHub Pages 에서 ?engine=http://127.0.0.1:4789)
+```
+
+- 로그인 토큰은 **`~/.xynx/suno-auth.json`**(0600)에만 저장합니다(브라우저로 내보내지 않음).
+  다른 곳에 두려면 `XYNX_SUNO_HOME=/path` 를 지정합니다.
+- GitHub Pages 의 편집기에서 127.0.0.1 엔진을 부르려면 엔진을
+  `XYNX_ALLOWED_ORIGINS=https://<아이디>.github.io python3 local/server.py` 처럼 켭니다.
+- 콜백 주소는 **요청이 도착한 엔진 오리진**(`http://127.0.0.1:4789/suno/auth/callback`,
+  TX2 는 `https://<호스트>/suno/auth/callback`)으로 자동 등록되고, 콜백 페이지가
+  편집기 오리진으로 결과를 `postMessage` 한 뒤 스스로 닫힙니다.
+- 툴 이름은 Suno 가 공개하지 않으므로 `tools/list` 결과에서 **`audio-create` / `audio-wait`
+  / `audio-retrieve` / `audio-download`** 후보(하이픈·밑줄 무관)를 골라 쓰고, 입력 스키마의
+  속성 이름(`prompt`·`tags`·`lyrics`·`title`·`make_instrumental` 등)에 맞춰 인자를 만듭니다.
+
+### Cloudflare Pages 로 배포 (엔진 없이)
+
+Cloudflare Pages 는 **출력 디렉터리 `web`** + 저장소 루트의 **`functions/`** 를 그대로 배포합니다.
+빌드 명령은 필요 없습니다(정적 파일).
+
+1. Cloudflare Dashboard → **Workers & Pages → Create → Pages → Connect to Git** → 이 저장소 선택
+2. **Build command**: (비움) · **Build output directory**: `web`
+3. **Settings → Environment variables** 에 `SUNO_COOKIE_SECRET` 추가
+   — 32자 이상 임의 문자열(쿠키 AES-GCM 키). 없으면 `/suno/status` 가 안내만 돌려줍니다.
+   (선택) `SUNO_CLIENT_ID` — 이미 등록한 OAuth 클라이언트가 있으면 고정. 없으면 RFC 7591 동적 등록을 씁니다.
+4. 배포 후 `https://<프로젝트>.pages.dev/` 에서 **오디오 → Suno** 로 로그인·생성
+
+- 게시되는 편집기 URL 은 `https://<프로젝트>.pages.dev/` 이고, `/suno/*` 는 같은 오리진의 Pages Function 이 처리합니다.
+  `web/js/suno.js` 는 **엔진이 없고 호스트가 `*.pages.dev`/`*.workers.dev`/커스텀 도메인**이면
+  same-origin `/suno/*` 를 쓰고, **GitHub Pages**(`*.github.io`) 에서는 404 를 만들지 않도록 시도하지 않고 안내만 보여 줍니다.
+  커스텀 도메인에서 Pages Functions 를 끄고 싶으면 `?suno=off`, 정적 호스트에서 프록시를 강제하려면 `?suno=proxy`.
+- 토큰·PKCE verifier·클라이언트 ID 는 **AES-GCM 암호화 + `HttpOnly; Secure; SameSite=Lax` 쿠키**
+  (`Path=/suno`)에만 있고 서버 저장소(KV/D1)는 쓰지 않습니다. 4KB 를 넘으면 `_1`, `_2` 로 나눠 저장합니다.
+- 오디오는 저장하지 않고 `GET /suno/audio?url=…` 로 **Suno CDN 에서 그대로 스트리밍**합니다(허용 호스트 제한).
+- **`/index.html → /` 308 리다이렉트**: Pages 는 `/index.html` 을 `/` 로 308 합니다.
+  `web/sw.js` 는 프리캐시·폴백에서 `res.redirected` 응답을 본문 복사본으로 저장하고
+  `./`·`./index.html` 키를 함께 확인하며, `manifest.webmanifest` 의 `start_url` 은 `./` 입니다.
+- **주의**: Suno MCP 는 **계정 OAuth 만** 지원합니다(서비스 계정·API 키 없음). 상시 무인 파이프라인이 아니라
+  사람이 한 번 로그인해 두는 방식이고, 만료되면 `refresh_token` 으로 자동 갱신합니다.
+  곡의 상업적 이용 범위는 Suno 요금제 약관을 따릅니다.
+
+### 엔드포인트 (`/suno/*` — 엔진과 Pages Function 동일)
+
+| 메서드 · 경로 | 설명 |
+|---|---|
+| `GET /suno/status?deep=1` | 연결 상태(connected·만료·스코프·clientId 마스킹). `deep=1` 이면 `tools/list` 까지 확인 |
+| `POST /suno/auth/start` | `{origin}`(편집기) → `{authUrl, state, redirectUri, clientId}` + PKCE 쿠키 |
+| `GET /suno/auth/callback` | `code`·`state` → 토큰 교환 → 결과를 `postMessage` 하는 HTML |
+| `POST /suno/auth/logout` | 토큰 폐기(가능하면) + 로컬/쿠키 삭제 |
+| `GET /suno/tools` | `tools/list` 결과와 생성/대기 툴 이름 |
+| `POST /suno/generate` | `{prompt, style, lyrics, title, instrumental, bpm, duration}` → `{ids, clips}` |
+| `GET /suno/generate?ids=a,b` | 클립 상태·`audioUrl`·`done` |
+| `POST /suno/fetch` | (엔진) 완성 오디오를 로컬 캐시로 내려받기 → `/suno/audio/<id>` |
+| `GET /suno/audio/<id>` · `?url=` | 오디오 스트리밍(엔진 캐시 / CDN 프록시) |
+
+### 검증
+
+```bash
+python3 tests/test_suno_mcp.py             # 모의 Suno 로 OAuth PKCE · SSE · /suno/* 전 구간 (62 체크)
+python3 tests/test_cloudflare_functions.py # Pages Function — Mock Request/Env + 실제 V8 실행 (40 체크)
+python3 tests/e2e_web.py                   # Suno 패널 · A1/A2 자동 삽입 · 엔진 미연결 안내 · 390px
+```

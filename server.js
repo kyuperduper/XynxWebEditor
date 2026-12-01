@@ -253,6 +253,13 @@ function createApp({ startEngine = true } = {}) {
   for (const route of ['/ai/chat', '/api/ai/chat']) {
     app.all(route, renderGuard, mcpGuard, proxyToEngine);
   }
+  /* Suno MCP — 로그인(OAuth PKCE)·곡 생성·오디오 캐시는 엔진이 처리하고, 여기서는
+     같은 오리진 경로(/suno/*)만 그대로 넘긴다. 곡 생성은 Suno 크레딧을 쓰므로
+     렌더 가드(같은 오리진·허용 Host)를 적용하고, MCP 토큰 가드는 걸지 않는다
+     (원격 편집기에서도 자기 계정으로 Suno 를 쓸 수 있어야 한다). */
+  for (const route of ['/suno', '/suno/*']) {
+    app.all(route, renderGuard, proxyToEngine);
+  }
 
   /* 같은 오리진 동봉 엔진 표시 — 정적 호스팅은 web/js/engine-config.js(false)를 그대로 쓴다.
      서버가 편집기를 직접 서빙할 때는 같은 경로를 true 로 내려 /health 자동 탐색을 켠다. */

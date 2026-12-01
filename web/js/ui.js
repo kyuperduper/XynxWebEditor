@@ -2222,6 +2222,7 @@
     else if (s.kind === 'sfx') renderSfxSheet(s.id);
     else if (s.kind === 'aitem') renderAudioItemSheet(s.id);
     else if (s.kind === 'autocut') renderAutoCutSheet();
+    else if (s.kind === 'suno') { if (SE.suno) SE.suno.renderSheet(); }
   }
 
   function openClipSheet(id, focus) {
@@ -2245,6 +2246,34 @@
     openSheet('sub', sub.id, focus);
   }
   function openAudioSheet() { openSheet('audio'); }
+  /* Suno 로 만든 곡을 BGM(A1) 또는 자유 오디오 트랙(A2)에 넣는다 */
+  function openSunoSheet(target) {
+    if (!SE.suno) return;
+    if (target) SE.suno.setTarget(target);
+    if (SE.suno.resetBackend) SE.suno.resetBackend();   /* 엔진을 그사이 켰을 수 있다 */
+    openSheet('suno');
+    SE.suno.renderSheet();
+  }
+  function insertSunoAudio(item, target) {
+    if (!item || !item.id) return false;
+    if ((target || 'A1') === 'A2') {
+      SE.history.before('Suno 오디오 추가');
+      let track = S.tracksOf(app.project, 'audio').find(t => !t.legacy);
+      if (!track) track = S.addTrack(app.project, 'audio');
+      if (!track) { toast('오디오 트랙을 추가하지 못했습니다.', 'err'); return false; }
+      const dur = Math.max(0.2, item.duration || 3);
+      const audio = S.normalizeAudioItem({
+        mediaId: item.id, name: item.name, start: 0, duration: dur,
+        trimStart: 0, trimEnd: dur, sourceDuration: dur,
+        loop: false, volume: 0.8, muted: false, trackId: track.id,
+      });
+      track.items.push(audio);
+      app.selection = { kind: 'aitem', id: audio.id };
+      commit();
+      return true;
+    }
+    return applyBgmItem(item, {});
+  }
   function openPipSheet(id, focus) {
     const pip = (app.project.pips || []).find(p => p.id === id) || selectedPip();
     if (!pip) { toast('PIP 를 먼저 선택하세요.', 'err'); return; }
@@ -3135,6 +3164,15 @@
       </div>
 
       <div class="section">
+        <p class="section-title">AI 음악 (Suno)</p>
+        <div class="suno-inline">
+          <div class="suno-inline-text"><b>Suno로 음악 만들기</b>
+            <em>분위기만 적으면 BGM 을 만들어 A1·A2 트랙에 바로 넣습니다. 생성은 Suno 크레딧을 씁니다.</em></div>
+          <button class="btn small" id="btnSunoOpen" type="button">${SE.icons.icon('suno', '', 14)}<span>Suno</span></button>
+        </div>
+      </div>
+
+      <div class="section">
         <p class="section-title">효과음 (SFX)</p>
         <div class="sheet-note" style="margin-bottom:8px">내장 효과음 ${(p.sfx || []).length}개 배치됨 — 12종을 외부 파일 없이 씁니다.</div>
         <button class="btn small" id="btnSfxOpen" type="button">${SE.icons.icon('sparkle', '', 14)}<span>효과음 넣기</span></button>
@@ -3175,6 +3213,7 @@
     $('btnExtractWeb').addEventListener('click', () => runExtractAudio('web'));
     $('btnExtractLocal').addEventListener('click', () => runExtractAudio('local'));
     if ($('btnSfxOpen')) $('btnSfxOpen').addEventListener('click', () => openSfxSheet(null));
+    if ($('btnSunoOpen')) $('btnSunoOpen').addEventListener('click', () => openSunoSheet('A1'));
   }
 
   /* ---------- 자유 오디오 클립 시트 ---------- */
@@ -4682,6 +4721,13 @@
     }
     if ($('addTrackMenu')) {
       $('addTrackMenu').addEventListener('click', (e) => {
+        const sunoBtn = e.target.closest('[data-suno-open]');
+        if (sunoBtn) {
+          $('addTrackMenu').hidden = true;
+          $('btnAddTrack').setAttribute('aria-expanded', 'false');
+          openSunoSheet(sunoBtn.dataset.sunoOpen || 'A1');
+          return;
+        }
         const b = e.target.closest('[data-track-add]');
         if (!b) return;
         addTrack(b.dataset.trackAdd);
@@ -4891,7 +4937,7 @@
     openAutoCutSheet, runAutoCut, autoCutState: () => ({ ...autoCut, targets: acTargets(autoCut.scope).map(c => c.id) }),
     /* v3 트랙 */
     toggleTrack, addTrack, removeTrack, moveItemToTrack, splitItemAtTime,
-    openAudioItemSheet, findLayer, layerTrackOf, selectedAudioItem,
+    openAudioItemSheet, openSunoSheet, insertSunoAudio, findLayer, layerTrackOf, selectedAudioItem,
     beginAddToTrack, addTrackMediaFiles,
   };
 })(window);

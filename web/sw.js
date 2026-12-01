@@ -9,7 +9,11 @@
    ============================================================ */
 'use strict';
 
-/* v28 (2026-12-02): OpenCodex 직접 연결과 AI 상단 모의 응답 토글.
+/* v29 (2026-12-02): Suno MCP — 오디오 시트의 「Suno로 음악 만들기」와 /suno/* API.
+     · js/suno.js 추가(프리캐시), /suno/* 는 API 로 제외해 캐시가 끼어들지 않는다
+     · Cloudflare Pages 의 /index.html → / 308 리다이렉트 호환: 프리캐시·폴백에서
+       res.redirected 응답을 본문 복사본으로 저장하고 './' 키도 함께 확인한다
+   v28 (2026-12-02): OpenCodex 직접 연결과 AI 상단 모의 응답 토글.
    v27 (2026-12-02): AI 편집에서 OpenCodex 주소 입력, 모델 목록 조회 및 채팅 지원.
    v26 (2026-12-02): 빈 레인 안내 문구 떨림 수정 — 글자를 스크롤 컨테이너(.tl-scroll) 밖
      .dock-body 오버레이(.tl-empty-layer)로 옮겨 X 를 순수 CSS(좌우 0)로 고정. 스크롤 이벤트마다
@@ -75,7 +79,7 @@
    v10 (2026-12-01): 모바일 390px 가로 넘침 수정 · 정적 호스팅 /health 404 제거
    (js/engine-config.js 추가) — 설치된 사용자도 바로 받도록 캐시 이름을 올린다.
    v9 (2026-11-30): iOS 홈 화면 PWA 전체화면 — 상단바 safe-area·100dvh 셸. */
-const CACHE_NAME = 'xynx-studio-shell-v28';
+const CACHE_NAME = 'xynx-studio-shell-v29';
 const SHELL = [
   './',
   './index.html',
@@ -95,6 +99,7 @@ const SHELL = [
   './js/ai.js',
   './js/autocut.js',
   './js/ai-editor.js',
+  './js/suno.js',
   './js/render-core.js',
   './js/player.js',
   './js/export.js',
@@ -115,7 +120,31 @@ const SHELL = [
 /* 이 경로들은 API 이므로 절대 캐시하지 않는다 */
 const API_PATHS = [/\/health(\/|$|\?)/, /\/render(\/|$|\?)/, /\/extract-audio(\/|$|\?)/, /\/jobs?(\/|$|\?)/,
   /\/auto-captions(\/|$|\?)/, /\/auto-cut(\/|$|\?)/, /\/detect-silence(\/|$|\?)/,
-  /\/remove-bg(\/|$|\?)/, /\/preview\/heic(\/|$|\?)/, /\/ai\/chat(\/|$|\?)/];
+  /\/remove-bg(\/|$|\?)/, /\/preview\/heic(\/|$|\?)/, /\/ai\/chat(\/|$|\?)/,
+  /\/suno(\/|$|\?)/];
+
+/* 리다이렉트된 응답(follow 된 308 등)은 redirected 플래그가 남아 Cache.put 이 거부될 수 있다.
+   본문을 한 번 복사해 플래그 없는 응답으로 저장한다 (Cloudflare Pages /index.html → /). */
+async function cachePut(cache, key, res) {
+  if (!res || !(res.ok || res.type === 'opaque')) return;
+  try {
+    if (res.redirected) {
+      let body = null;
+      try { body = await res.clone().blob(); } catch (e) { body = null; }
+      if (body !== null) {
+        await cache.put(key, new Response(body, {
+          status: res.status === 0 ? 200 : res.status,
+          statusText: res.statusText || 'OK',
+          headers: res.headers,
+        }));
+        return;
+      }
+    }
+    await cache.put(key, res.clone());
+  } catch (e) {
+    /* 캐시 저장 실패는 설치를 막지 않는다 */
+  }
+}
 
 self.addEventListener('install', (event) => {
   event.waitUntil((async () => {
@@ -123,8 +152,14 @@ self.addEventListener('install', (event) => {
     /* 하나가 실패해도 설치 자체는 진행한다(404 아이콘 등으로 전체가 막히지 않게) */
     await Promise.all(SHELL.map(async (url) => {
       try {
-        const res = await fetch(new Request(url, { cache: 'reload' }));
-        if (res && (res.ok || res.type === 'opaque')) await cache.put(url, res.clone());
+        const res = await fetch(new Request(url, { cache: 'reload', redirect: 'follow' }));
+        if (res && res.status >= 300 && res.status < 400) {
+          /* follow 되지 않은 리다이렉트: 대상('./')으로 한 번 더 받아 둔다 */
+          const alt = await fetch(new Request('./', { cache: 'reload' }));
+          await cachePut(cache, url, alt);
+          return;
+        }
+        await cachePut(cache, url, res);
       } catch (e) {
         /* 오프라인 설치 등: 다음 요청 때 채워진다 */
       }
@@ -204,16 +239,15 @@ async function networkFirst(request, cacheKey) {
     /* 같은 오리진 셸은 HTTP 캐시를 쓰지 않고 조건부 재검증(no-cache)한다:
        GitHub Pages 가 에셋을 10분간 캐시해도 새 배포가 바로 반영되게(변경 없으면 304). */
     const res = await fetch(request, { cache: 'no-cache' });
-    if (res && (res.ok || res.type === 'opaque')) {
-      /* 성공한 정적 응답만 캐시에 갱신한다 */
-      try { await cache.put(cacheKey || request, res.clone()); } catch (e) { /* ignore */ }
-    }
+    /* 성공한 정적 응답만 캐시에 갱신한다 (리다이렉트 응답은 본문 복사본으로) */
+    await cachePut(cache, cacheKey || request, res);
     return res;
   } catch (err) {
     const cached = (await cache.match(cacheKey || request, { ignoreSearch: true }))
       || (await cache.match(request, { ignoreSearch: true }))
       || (await cache.match('./index.html'))
-      || (await cache.match('./'));
+      || (await cache.match('./'))
+      || (await cache.match(new URL('./', self.registration.scope).href));
     if (cached) return cached;
     if (request.mode === 'navigate') {
       return new Response(

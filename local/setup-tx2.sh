@@ -140,10 +140,10 @@ else
 fi
 
 # 엔진이 필요로 하는 모든 파이썬 모듈 — 하나라도 빠지면 ImportError 로 서비스가 죽는다.
-ENGINE_FILES="${ENGINE_FILES:-server.py render.py mcp_server.py sfx.py ai.py README.md}"
+ENGINE_FILES="${ENGINE_FILES:-server.py render.py mcp_server.py suno_mcp.py sfx.py ai.py README.md}"
 
 if [ -z "$LOCAL_DIR" ] || [ ! -f "$LOCAL_DIR/server.py" ]; then
-  step "렌더 엔진 파일 내려받기 (server.py · render.py · mcp_server.py · sfx.py · ai.py)"
+  step "렌더 엔진 파일 내려받기 (server.py · render.py · mcp_server.py · suno_mcp.py · sfx.py · ai.py)"
   DATA_DIR="${XDG_DATA_HOME:-$RUN_HOME/.local/share}/xynx-render"
   mkdir -p "$DATA_DIR"
   command -v curl >/dev/null 2>&1 || die "curl 이 필요합니다: sudo apt-get install -y curl"

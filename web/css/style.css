@@ -1587,3 +1587,75 @@ select{appearance:none;padding-right:26px;
   .ai-head{padding-top:14px}
   .ai-chat{min-height:0}
 }
+
+/* ============================================================
+   Suno — AI 음악 만들기 (오디오 시트 · Suno 시트)
+   ============================================================ */
+.suno-head{border:1px solid var(--line);border-radius:12px;padding:12px 12px 10px;background:linear-gradient(180deg,rgba(120,98,255,.10),rgba(120,98,255,0) 70%)}
+.suno-head-row{display:flex;align-items:center;gap:10px;justify-content:space-between;flex-wrap:wrap}
+.suno-brand{display:flex;align-items:center;gap:9px;min-width:0}
+.suno-brand>div{display:flex;flex-direction:column;min-width:0}
+.suno-brand b{font-size:13px;letter-spacing:-.01em}
+.suno-brand em{font-style:normal;font-size:10.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.suno-ico{color:#b9a8ff;flex:none}
+.suno-head-actions{display:flex;align-items:center;gap:6px;flex:none}
+.suno-status{display:inline-flex;align-items:center;gap:6px;font-size:10.5px;font-weight:650;letter-spacing:.01em;
+  padding:4px 9px;border-radius:999px;border:1px solid var(--line);color:var(--muted);background:rgba(255,255,255,.02);white-space:nowrap}
+.suno-status i{width:6px;height:6px;border-radius:50%;background:#8b94a7;flex:none}
+.suno-status.on{color:#9ff0c4;border-color:rgba(99,230,168,.36);background:rgba(99,230,168,.10)}
+.suno-status.on i{background:#63e6a8;box-shadow:0 0 0 3px rgba(99,230,168,.16)}
+.suno-status.wait{color:#ffd79a;border-color:rgba(255,196,75,.3);background:rgba(255,196,75,.08)}
+.suno-status.wait i{background:#ffc44b}
+.suno-status.off{color:#ffb3c0;border-color:rgba(255,143,163,.3);background:rgba(255,143,163,.08)}
+.suno-status.off i{background:#ff8fa3}
+.suno-login-row{margin-top:10px}
+.btn.suno-login{background:linear-gradient(180deg,#7d6bff,#5c48e0);border-color:#8a79ff;color:#fff}
+.btn.suno-login:hover{filter:brightness(1.06)}
+.suno-generate{background:linear-gradient(180deg,#7d6bff,#5a46df);border-color:#8a79ff;color:#fff}
+.suno-generate:disabled{opacity:.42;filter:saturate(.4)}
+.suno-dim{opacity:.55;pointer-events:none}
+.suno-chips{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 4px}
+.suno-switch{margin:8px 0}
+.suno-lyrics[hidden]{display:none}
+.suno-target{display:flex;align-items:center;gap:10px;margin:12px 0 4px;font-size:11px;color:var(--muted)}
+.suno-seg{display:inline-flex;border:1px solid var(--line);border-radius:9px;overflow:hidden;background:#12151d}
+.suno-seg button{border:0;background:transparent;color:var(--muted);font:inherit;font-size:11px;font-weight:600;
+  padding:6px 11px;cursor:pointer}
+.suno-seg button.sel{background:rgba(125,107,255,.22);color:#ddd6ff}
+.suno-actions{margin-top:12px;align-items:center}
+.suno-credit{font-size:10.5px}
+.suno-progress-wrap{margin-top:2px}
+.suno-progress{height:5px;border-radius:999px;background:#171b26;overflow:hidden;border:1px solid var(--line)}
+.suno-bar{height:100%;border-radius:999px;background:linear-gradient(90deg,#6a5bff,#a78bfa);
+  transition:width .4s ease}
+.suno-phase{font-size:11.5px;font-weight:650;color:#dbe2f2;margin-top:8px}
+.suno-msg{font-size:10.5px;color:var(--muted);margin-top:2px;line-height:1.45}
+.suno-clip{display:flex;align-items:center;gap:10px;justify-content:space-between;margin-top:10px;
+  padding:9px 10px;border:1px solid var(--line);border-radius:10px;background:rgba(255,255,255,.02)}
+.suno-clip-main{display:flex;flex-direction:column;min-width:0}
+.suno-clip-main b{font-size:12px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.suno-clip-main em{font-style:normal;font-size:10.5px;color:var(--muted)}
+.suno-inline{display:flex;align-items:center;gap:10px;justify-content:space-between;
+  border:1px solid var(--line);border-radius:11px;padding:10px 11px;background:linear-gradient(180deg,rgba(120,98,255,.09),rgba(120,98,255,.02))}
+.suno-inline-text{display:flex;flex-direction:column;min-width:0}
+.suno-inline-text b{font-size:12px;font-weight:650;color:#e6e2ff;display:flex;align-items:center;gap:6px}
+.suno-inline-text em{font-style:normal;font-size:10.5px;color:var(--muted);line-height:1.4}
+.suno-advanced{margin-top:6px;border-top:1px solid var(--line);padding-top:8px}
+.suno-advanced summary{font-size:10.5px;color:var(--muted);cursor:pointer;list-style:none}
+.suno-advanced summary::-webkit-details-marker{display:none}
+.suno-advanced summary::before{content:"›";display:inline-block;margin-right:5px;transition:transform .15s}
+.suno-advanced[open] summary::before{transform:rotate(90deg)}
+.suno-meta{display:grid;grid-template-columns:76px 1fr;gap:4px 10px;margin:8px 0 0;font-size:10.5px}
+.suno-meta dt{color:var(--muted)}
+.suno-meta dd{margin:0;color:#c7cfdf;word-break:break-all}
+.track-add-sep{height:1px;background:var(--line);margin:4px 6px}
+.sheet-body code,.suno-meta code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.94em;
+  background:rgba(255,255,255,.06);padding:1px 4px;border-radius:4px;word-break:break-all}
+@media (max-width:520px){
+  .suno-head{padding:11px}
+  .suno-status{font-size:10px;padding:3px 8px}
+  .suno-credit{display:none}
+  .suno-chips .chip-btn{font-size:10.5px;padding:5px 8px}
+  .suno-inline{flex-direction:column;align-items:flex-start;gap:8px}
+  .suno-inline .btn{width:100%;justify-content:center}
+}

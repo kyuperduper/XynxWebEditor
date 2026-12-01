@@ -167,6 +167,15 @@ python3 render.py --clip clip.mp4 --extract-audio --audio-format mp3 --start 2.5
 | `POST` | `/mcp` | MCP(JSON-RPC 2.0) — 원격 AI 클라이언트. `initialize`·`tools/list`·`tools/call` |
 | `GET` | `/upload/stats` | 업로드 횟수·바이트·캐시 히트 |
 | `GET` | `/app/` | 웹 편집기 정적 파일 (엔진과 같은 오리진) |
+| `GET` | `/suno/status?deep=1` | **Suno MCP 연결 상태** — `{connected, expiresAt, scope, clientId, resource}` (`deep=1` 이면 `tools/list` 까지) |
+| `POST` | `/suno/auth/start` | `{origin, redirect}` → `{authUrl, state, redirectUri, clientId}` — OAuth 2.0 PKCE(S256) 로그인 URL |
+| `GET` | `/suno/auth/callback` | `code`·`state` → 토큰 교환 후 **팝업을 닫는 HTML**(결과를 편집기 오리진으로 `postMessage`) |
+| `POST` | `/suno/auth/logout` | 토큰 폐기(가능하면) + `~/.xynx/suno-auth.json` 삭제 |
+| `GET` | `/suno/tools` | `tools/list` — 생성/대기/조회/다운로드 툴 이름과 스키마 |
+| `POST` | `/suno/generate` | `{prompt, style, lyrics, title, instrumental, bpm, duration}` → `{ids, clips}` (완료 대기 없음) |
+| `GET` | `/suno/generate?ids=a,b&timeout=20` | `{clips:[{id,status,audioUrl,duration}], done}` — 4초 간격 폴링용 |
+| `POST` | `/suno/fetch` | `{url}` → 완성 오디오를 `~/.xynx/suno-cache` 로 내려받고 `{id, url:'/suno/audio/<id>', size}` |
+| `GET` | `/suno/audio/<id>` · `/suno/audio?url=` | 캐시된 오디오 스트리밍(`audio/mpeg`) · CDN URL 프록시(허용 호스트만) |
 
 `Access-Control-Allow-Origin` 을 요청한 페이지로 돌려주고, `X-Upload-*` 헤더와
 Private Network Access 프리플라이트를 허용합니다.
@@ -282,6 +291,52 @@ OpenCodex 모델 조회와 채팅은 편집기가 OpenCodex 주소 또는 해당
 - **주소 제한**: `http`/`https` 만, URL 안의 사용자·비밀번호 금지, `169.254.x`·클라우드 메타데이터 주소 거부, 리다이렉트 미추적.
 - 요청은 `messages` 최대 24개·본문 512KB, 응답 대기 60초. 업스트림 오류는 `502 {ok:false, error}` 로 그대로 전달합니다.
 임시 파일은 요청마다 지우고, 업로드 상한은 64MB 입니다.
+
+### Suno MCP — AI 음악 만들기 (`/suno/*`)
+
+편집기 **오디오 → AI 음악 (Suno)** 은 공식 Suno MCP(`https://api.suno.com/mcp`)를 이 엔진이 대신 호출합니다.
+Python 표준 라이브러리만 쓰며(`local/suno_mcp.py`), **API 키가 아니라 Suno 계정 OAuth** 입니다.
+
+```bash
+python3 server.py                       # 127.0.0.1:4789 — /suno/* 포함
+curl -s localhost:4789/suno/status      # {"connected": false, ...} — 아직 로그인 전
+
+# 편집기에서 [Suno 로그인] 을 누르거나, 직접 URL 을 받아 브라우저에서 연다
+curl -s -X POST localhost:4789/suno/auth/start \
+  -H 'Content-Type: application/json' \
+  -d '{"origin":"http://127.0.0.1:4789","redirect":"http://127.0.0.1:4789"}'
+# → {"authUrl":"https://studio-api-prod.suno.com/api/v2/external/oauth/authorize/?..."}
+```
+
+| 항목 | 내용 |
+|---|---|
+| 인증 | OAuth 2.0 **PKCE(S256)** · `/.well-known/oauth-protected-resource/mcp` → 인가 서버 → 동적 클라이언트 등록(RFC 7591) · `refresh_token` 자동 갱신(만료 60초 전) |
+| 전송 | **Streamable HTTP** — `initialize` → `notifications/initialized` → `tools/list` → `tools/call`, `Mcp-Session-Id` 유지, `application/json` 과 `text/event-stream`(SSE) 모두 파싱 |
+| 툴 | 이름이 공개되어 있지 않아 `audio-create`·`audio-wait`·`audio-retrieve`·`audio-download` 후보를 정규화 매칭하고, 입력 스키마 속성에 맞춰 인자를 만듭니다 |
+| 토큰 | `~/.xynx/suno-auth.json` (0600, 임시파일→`os.replace`) · 다른 곳은 `XYNX_SUNO_HOME` |
+| 오디오 | `~/.xynx/suno-cache/<sha1>.mp3` — 같은 URL 은 다시 받지 않습니다 |
+| 크레딧 | 생성은 **연결된 Suno 계정 크레딧**을 씁니다. 엔진은 사용자가 요청할 때만 호출합니다 |
+
+환경 변수
+
+| 변수 | 설명 |
+|---|---|
+| `XYNX_SUNO_HOME` | 토큰·오디오 캐시 폴더 (기본 `~/.xynx`) |
+| `SUNO_CLIENT_ID` | 고정 OAuth 클라이언트 ID (없으면 시작할 때 동적 등록) |
+| `XYNX_SUNO_RESOURCE` | MCP 주소 (기본 `https://api.suno.com/mcp`, 테스트용) |
+| `XYNX_SUNO_AUDIO_HOSTS` | 추가로 내려받을 오디오 호스트 (테스트·사내 미러) |
+| `XYNX_ALLOWED_ORIGINS` | GitHub Pages 편집기에서 부를 때 그 오리진 (`https://<아이디>.github.io`) |
+
+- 콜백 주소(`/suno/auth/callback`)는 **요청이 도착한 오리진**으로 자동 등록됩니다.
+  프록시(`server.js`) 뒤에 있어도 `redirect` 필드로 실제 엔진 오리진을 지정할 수 있습니다.
+- `GET /suno/audio?url=` 은 **Suno CDN 호스트만** 허용하고 https 만 받습니다.
+
+### Cloudflare Pages Functions (엔진 없이 같은 기능)
+
+엔진이 없어도 저장소 루트의 `functions/suno/[[path]].js` 가 같은 `/suno/*` 를 제공합니다.
+Cloudflare Dashboard 에서 **Build output directory `web`**, 환경 변수 **`SUNO_COOKIE_SECRET`**(32자 이상)만 넣으면 됩니다.
+Workers 런타임에는 파일시스템이 없으므로 토큰은 **AES-GCM 암호화 + `HttpOnly; Secure; SameSite=Lax` 쿠키**에만 두고,
+오디오는 저장하지 않고 CDN 에서 그대로 스트리밍합니다. 자세한 배포 절차는 상위 `README.md` §11 을 보세요.
 
 ## 5. 렌더 규격
 

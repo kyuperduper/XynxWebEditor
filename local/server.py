@@ -22,6 +22,15 @@ fetch 로 호출할 수 있도록 CORS 를 허용한다.
        - { provider, baseUrl, apiKey, model, messages, system }
        - apiKey 는 로그·디스크에 남기지 않는다
   POST /mcp                         MCP(JSON-RPC 2.0) — 원격 AI 클라이언트 연결
+  GET  /suno/status                 Suno MCP 연결 상태(로그인·만료·스코프)
+  POST /suno/auth/start             Suno OAuth PKCE 로그인 URL 발급
+  GET  /suno/auth/callback          Suno OAuth 콜백 → 토큰 교환 후 팝업 종료
+  POST /suno/auth/logout            Suno 연결 해제(토큰 폐기 + 로컬 삭제)
+  GET  /suno/tools                  Suno MCP 도구 목록(tools/list)
+  POST /suno/generate               곡 생성 요청 → 클립 id 반환 (웹앱이 폴링)
+  GET  /suno/generate?ids=a,b       생성 상태/오디오 URL 확인
+  POST /suno/fetch                  완성된 Suno 오디오를 로컬 캐시로 내려받기
+  GET  /suno/audio/<id>             캐시된 Suno 오디오 스트리밍
   GET  /render?job=<id>             진행률/결과 상태
   GET  /render?job=<id>&download=1  완성된 MP4 다운로드
   GET  /                            사용 안내
@@ -58,6 +67,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from mcp_server import handle_payload as mcp_handle_payload  # noqa: E402
 from mcp_server import SERVICE as MCP_SERVICE  # noqa: E402
+import suno_mcp  # noqa: E402  — Suno MCP(OAuth PKCE + Streamable HTTP) 클라이언트
 from mcp_server import TOOLS as MCP_TOOLS, VERSION as MCP_VERSION  # noqa: E402
 import ai as AI  # noqa: E402  (배경 제거 · 자동 자막)
 from render import (  # noqa: E402
@@ -832,6 +842,55 @@ def _run_job(job_id: str, media_paths: list[str], project: dict, out_path: str,
 
 
 # ---------------------------------------------------------------------------
+# Suno OAuth 콜백 페이지
+# ---------------------------------------------------------------------------
+
+def _suno_callback_html(ok: bool, message: str, app_origin: str) -> bytes:
+    """Suno 로그인 팝업이 되는 페이지 — 결과를 opener(편집기)에 postMessage 하고 닫힌다."""
+    target = app_origin if re.match(r"^https?://[^/\s]+", app_origin or "") else "*"
+    payload = json.dumps({"type": "xynx-suno-auth", "ok": bool(ok), "message": message,
+                          "targetOrigin": target}, ensure_ascii=False)
+    title = "Suno 연결 완료" if ok else "Suno 연결 실패"
+    color = "#63e6a8" if ok else "#ff8fa3"
+    html = """<!doctype html><html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title}</title>
+<style>
+:root{{color-scheme:dark}}
+body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0d12;
+color:#e8ebf2;font:15px/1.6 system-ui,-apple-system,'Apple SD Gothic Neo','Malgun Gothic',sans-serif}}
+.card{{width:min(420px,88vw);padding:28px 26px;border-radius:18px;background:#141823;
+border:1px solid #232a3a;box-shadow:0 18px 50px rgba(0,0,0,.45);text-align:center}}
+.mark{{width:46px;height:46px;border-radius:14px;margin:0 auto 14px;display:grid;place-items:center;
+background:{color}1f;color:{color};font-size:26px;font-weight:700}}
+h1{{font-size:17px;margin:0 0 8px;letter-spacing:-.01em}}
+p{{margin:0;color:#9aa4b8;font-size:13px;word-break:break-word}}
+button{{margin-top:18px;padding:9px 18px;border-radius:10px;border:1px solid #2d3750;background:#1b2233;
+color:#dfe6f5;font-size:13px;cursor:pointer}}
+</style></head><body>
+<div class="card"><div class="mark">{mark}</div><h1>{title}</h1><p>{message}</p>
+<button id="close" type="button">창 닫기</button></div>
+<script>
+(function(){{
+  var payload = {payload};
+  try {{
+    if (window.opener && !window.opener.closed) window.opener.postMessage(payload, payload.targetOrigin);
+    else if (window.parent && window.parent !== window) window.parent.postMessage(payload, payload.targetOrigin);
+  }} catch (e) {{}}
+  document.getElementById('close').addEventListener('click', function () {{ window.close(); }});
+  if (payload.ok) setTimeout(function () {{ try {{ window.close(); }} catch (e) {{}} }}, 1100);
+}})();
+</script></body></html>"""
+    return html.format(title=title, color=color, mark="✓" if ok else "!",
+                       message=_html_escape(message), payload=payload).encode("utf-8")
+
+
+def _html_escape(text: str) -> str:
+    return (str(text or "").replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;"))
+
+
+# ---------------------------------------------------------------------------
 # HTTP 핸들러
 # ---------------------------------------------------------------------------
 
@@ -930,6 +989,18 @@ class Handler(BaseHTTPRequestHandler):
                 {"ok": False, "error": "MCP 는 POST 로만 받습니다 (Streamable HTTP, SSE 스트림 없음).",
                  "hint": "POST /mcp  Content-Type: application/json"},
                 status=405)
+        if parsed.path in ("/suno", "/suno/"):
+            return self._suno_help()
+        if parsed.path == "/suno/status":
+            return self._suno_status(query)
+        if parsed.path == "/suno/tools":
+            return self._suno_tools()
+        if parsed.path == "/suno/generate":
+            return self._suno_poll(query)
+        if parsed.path == "/suno/auth/callback":
+            return self._suno_callback(query)
+        if parsed.path.startswith("/suno/audio"):
+            return self._suno_audio(parsed.path, query)
         if parsed.path == "/render":
             job_id = (query.get("job") or [""])[0]
             if not job_id:
@@ -961,6 +1032,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self._preview_heic(query)
             if route == "/ai/chat":
                 return self._ai_chat()
+            if route == "/suno/auth/start":
+                return self._suno_auth_start()
+            if route == "/suno/auth/logout":
+                return self._suno_logout()
+            if route == "/suno/generate":
+                return self._suno_generate()
+            if route == "/suno/fetch":
+                return self._suno_fetch()
+            if route == "/suno/tools":
+                return self._suno_tools(refresh=True)
             if route not in ("/render", "/extract-audio"):
                 return self._send_json({"ok": False, "error": "not found"}, status=404)
             ctype = (self.headers.get("Content-Type") or "").lower()
@@ -1067,6 +1148,10 @@ class Handler(BaseHTTPRequestHandler):
                 "aiEditor": {"installed": True, "proxy": True, "endpoint": "/ai/chat",
                              "providers": sorted(AI_CHAT_PROVIDERS.keys()),
                              "note": "내장 AI 편집 채팅용 LLM 프록시 — 키는 저장하지 않습니다."},
+                "suno": {"enabled": True, "endpoint": "/suno", "connected": suno_mcp.connection()["connected"],
+                         "transport": "streamable-http", "auth": "oauth2-pkce",
+                         "resource": suno_mcp.DEFAULT_RESOURCE,
+                         "note": "공식 Suno MCP — 곡 생성은 Suno 크레딧을 씁니다."},
             },
             "upload": self._upload_stats(),
             "output": {"width": ASPECTS[DEFAULT_ASPECT][0], "height": ASPECTS[DEFAULT_ASPECT][1],
@@ -1077,6 +1162,203 @@ class Handler(BaseHTTPRequestHandler):
             "uptimeSeconds": round(time.time() - STATE["started_at"], 1),
         }
         self._send_json(payload)
+
+    # --- Suno MCP (OAuth 2.0 PKCE + Streamable HTTP) ----------------------
+    #  공식 Suno MCP(https://api.suno.com/mcp)를 로컬/TX2 엔진에서 대신 호출한다.
+    #  · 토큰은 ~/.xynx/suno-auth.json (0600) 에만 쓰고 브라우저로 내보내지 않는다
+    #  · 곡 생성은 Suno 크레딧을 쓰므로, 웹앱이 명시적으로 누를 때만 호출한다
+    #  · 콜백(/suno/auth/callback)은 팝업으로 열려 결과를 postMessage 하고 스스로 닫힌다
+    def _suno_json(self, fn) -> None:
+        try:
+            payload = fn()
+        except suno_mcp.SunoAuthRequired as exc:
+            body = exc.as_dict()
+            body["loginRequired"] = True
+            return self._send_json(body, status=401)
+        except suno_mcp.SunoError as exc:
+            status = exc.status if exc.status in (400, 403, 404, 405, 409, 413, 429) else 502
+            return self._send_json(exc.as_dict(), status=status)
+        except Exception as exc:  # noqa: BLE001
+            traceback.print_exc()
+            return self._send_json({"ok": False, "error": f"Suno 연동 오류: {exc}",
+                                    "code": "internal"}, status=500)
+        self._send_json(payload)
+
+    def _suno_body(self) -> dict | None:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0:
+            self._send_json({"ok": False, "error": "본문이 비었습니다."}, status=400)
+            return None
+        if length > 64 * 1024:
+            self._send_json({"ok": False, "error": "요청이 너무 큽니다."}, status=413)
+            return None
+        raw = self.rfile.read(length)
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            self._send_json({"ok": False, "error": f"JSON 본문을 해석하지 못했습니다: {exc}"}, status=400)
+            return None
+        if not isinstance(body, dict):
+            self._send_json({"ok": False, "error": "JSON 객체가 필요합니다."}, status=400)
+            return None
+        return body
+
+    def _suno_redirect_origin(self, explicit: str = "") -> str:
+        """콜백을 받을 백엔드 오리진 — 살아있는 요청 Host 또는 웹앱이 알려준 엔진 주소."""
+        if explicit:
+            return suno_mcp.normalize_origin(explicit)
+        host = (self.headers.get("Host") or "").strip()
+        if not host_is_allowed(host):
+            raise suno_mcp.SunoError("허용되지 않은 Host 입니다 — XYNX_ALLOWED_HOSTS 로 지정하세요.",
+                                     code="bad_host", status=403)
+        proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        if proto not in ("http", "https"):
+            proto = "https" if (self.headers.get("X-Forwarded-Ssl") == "on") else "http"
+        return suno_mcp.normalize_origin(f"{proto}://{host}")
+
+    def _suno_help(self) -> None:
+        self._send_json({
+            "ok": True, "service": suno_mcp.SERVICE, "version": suno_mcp.VERSION,
+            "resource": suno_mcp.DEFAULT_RESOURCE, "transport": "streamable-http",
+            "auth": "oauth2-pkce (S256) — 동적 클라이언트 등록 또는 SUNO_CLIENT_ID",
+            "endpoints": ["GET /suno/status", "POST /suno/auth/start", "GET /suno/auth/callback",
+                          "POST /suno/auth/logout", "GET /suno/tools", "POST /suno/generate",
+                          "GET /suno/generate?ids=", "POST /suno/fetch", "GET /suno/audio/<id>"],
+            "note": "곡 생성은 연결된 Suno 계정의 크레딧을 씁니다.",
+        })
+
+    def _suno_status(self, query: dict) -> None:
+        origin = unquote((query.get("origin") or [""])[0])
+        deep = (query.get("deep") or ["0"])[0] in ("1", "true", "yes")
+
+        def run():
+            info = suno_mcp.status(origin=origin, deep=deep)
+            info["backend"] = "engine"
+            try:
+                info["callbackOrigin"] = self._suno_redirect_origin(origin)
+            except suno_mcp.SunoError:
+                info["callbackOrigin"] = ""
+            return info
+
+        self._suno_json(run)
+
+    def _suno_tools(self, refresh: bool = True) -> None:
+        self._suno_json(lambda: dict(suno_mcp.discover_tools(refresh=refresh), ok=True))
+
+    def _suno_auth_start(self) -> None:
+        body = self._suno_body()
+        if body is None:
+            return
+        app_origin = str(body.get("origin") or "").strip()
+        redirect = str(body.get("redirect") or "").strip()
+
+        def run():
+            redirect_origin = self._suno_redirect_origin(redirect)
+            return suno_mcp.begin_auth(redirect_origin, app_origin=app_origin)
+
+        self._suno_json(run)
+
+    def _suno_logout(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length > 0:
+            try:
+                self.rfile.read(min(length, 64 * 1024))
+            except Exception:  # noqa: BLE001
+                pass
+        self._suno_json(lambda: dict(suno_mcp.logout(), status=suno_mcp.status()))
+
+    def _suno_generate(self) -> None:
+        body = self._suno_body()
+        if body is None:
+            return
+        opts = {k: body.get(k) for k in ("prompt", "style", "lyrics", "title", "model")}
+        opts["instrumental"] = bool(body.get("instrumental"))
+        opts["bpm"] = body.get("bpm")
+        opts["duration"] = body.get("duration")
+        self._suno_json(lambda: suno_mcp.generate(opts))
+
+    def _suno_poll(self, query: dict) -> None:
+        raw = unquote((query.get("ids") or query.get("id") or [""])[0])
+        ids = [x.strip() for x in re.split(r"[,\s]+", raw) if x.strip()]
+        try:
+            timeout = int((query.get("timeout") or ["20"])[0])
+        except ValueError:
+            timeout = 20
+        self._suno_json(lambda: suno_mcp.poll(ids, timeout=timeout))
+
+    def _suno_fetch(self) -> None:
+        body = self._suno_body()
+        if body is None:
+            return
+        url = str(body.get("url") or "").strip()
+        name = str(body.get("name") or "").strip()
+
+        def run():
+            info = suno_mcp.download_audio(url, name=name)
+            return {"ok": True, "id": info["id"], "size": info["size"],
+                    "contentType": info["contentType"], "name": info["name"],
+                    "url": f"/suno/audio/{info['id']}"}
+
+        self._suno_json(run)
+
+    def _suno_audio(self, path: str, query: dict) -> None:
+        rest = path[len("/suno/audio"):].lstrip("/")
+        try:
+            if rest:
+                audio_id = rest.split(".")[0]
+                target = suno_mcp.cached_audio(audio_id)
+                if not target:
+                    return self._send_json({"ok": False, "error": "캐시된 오디오가 없습니다.",
+                                            "id": audio_id}, status=404)
+            else:
+                url = unquote((query.get("url") or [""])[0])
+                if not url:
+                    return self._send_json({"ok": False, "error": "url 또는 id 가 필요합니다."}, status=400)
+                target = suno_mcp.download_audio(url)["path"]
+        except suno_mcp.SunoError as exc:
+            return self._send_json(exc.as_dict(), status=400 if exc.code == "bad_audio_url" else 502)
+        size = os.path.getsize(target)
+        self.send_response(200)
+        self.send_header("Content-Type", "audio/mpeg")
+        self.send_header("Content-Length", str(size))
+        self.send_header("Cache-Control", "private, max-age=86400")
+        self.send_header("Accept-Ranges", "none")
+        self.send_header("X-Suno-Audio-Id", os.path.splitext(os.path.basename(target))[0])
+        self._cors()
+        self.end_headers()
+        with open(target, "rb") as fh:
+            shutil.copyfileobj(fh, self.wfile, length=256 * 1024)
+
+    def _suno_callback(self, query: dict) -> None:
+        """GET /suno/auth/callback — 코드를 토큰으로 바꾸고 팝업을 닫는 HTML 을 돌려준다."""
+        code = unquote((query.get("code") or [""])[0])
+        state = unquote((query.get("state") or [""])[0])
+        err = unquote((query.get("error") or [""])[0])
+        desc = unquote((query.get("error_description") or [""])[0])
+        app_origin = ""
+        ok = False
+        message = ""
+        if err:
+            message = desc or err
+        else:
+            try:
+                result = suno_mcp.complete_auth(code, state)
+                ok = True
+                app_origin = str(result.get("appOrigin") or "")
+                message = "Suno 계정을 연결했습니다."
+            except suno_mcp.SunoError as exc:
+                message = str(exc)
+            except Exception as exc:  # noqa: BLE001
+                traceback.print_exc()
+                message = f"연결 중 오류가 발생했습니다: {exc}"
+        self._send_bytes(_suno_callback_html(ok, message, app_origin),
+                         "text/html; charset=utf-8", extra={"Cache-Control": "no-store"})
 
     # --- MCP (Streamable HTTP) --------------------------------------------
     def _mcp_http(self) -> None:
@@ -1818,6 +2100,7 @@ border-radius:6px}a{color:#7cd8ff}h1{font-size:22px}li{margin:4px 0}</style>
 <li><code>POST /auto-cut</code> — 무음 구간 자동 컷</li>
 <li><code>POST /ai/chat</code> — 내장 AI 편집 채팅용 LLM 프록시</li>
 <li><code>POST /mcp</code> — MCP 서버 (Claude·Cursor 원격 연결, 툴 20종)</li>
+<li><code>/suno/*</code> — 공식 Suno MCP 연동 (OAuth PKCE 로그인 · 곡 생성 · 오디오 캐시)</li>
 <li><code>GET /render?job=ID</code> — 진행률, <code>&amp;download=1</code> — 결과 다운로드</li>
 </ul>
 <p>웹 편집기를 열고 상단 배지가 <b>FFmpeg 연결됨</b>으로 바뀌는지 확인하세요.</p>
