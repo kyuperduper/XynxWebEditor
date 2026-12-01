@@ -93,6 +93,17 @@ body{
   body{height:-webkit-fill-available;max-height:none}
 }
 
+/* ── UI 글씨 선택(긁힘) 차단 ─────────────────────────────────
+   드래그로 타임라인을 스크럽하거나 블록을 옮길 때 눈금자 숫자(00:02)·타임코드·
+   버튼 라벨이 iOS Safari/PWA 에서 파랗게 선택되는 것을 막는다.
+   (길게 눌러도 콜아웃 메뉴가 뜨지 않게 -webkit-touch-callout 도 끈다)
+   ※ 실제로 글자를 입력·편집하는 요소는 아래에서 text 로 되돌린다. */
+html,body,body *{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+input,textarea,select,
+[contenteditable]:not([contenteditable="false"]){
+  -webkit-user-select:text;user-select:text;-webkit-touch-callout:default;
+}
+
 .ico{display:block;flex:none;overflow:visible}
 :where(button,input,textarea,select,[tabindex]):focus-visible{
   outline:2px solid rgba(76,141,255,.7);outline-offset:2px;
@@ -364,7 +375,8 @@ select{appearance:none;padding-right:26px;
 .tl-content{position:relative;height:calc(var(--ruler-h) + var(--video-gap) + var(--lane-video-h) + var(--lane-pip-h)
   + var(--lane-subs-h) + var(--lane-audio-h) + var(--lane-sfx-h) + var(--lane-gap) * 4);min-width:100%;touch-action:pan-x;cursor:pointer}
 
-.tl-ruler{position:absolute;left:0;right:0;top:0;height:var(--ruler-h);overflow:hidden}
+/* 눈금자는 손가락 드래그 = 스크럽 — 브라우저 가로 스크롤(pan-x)에 뺏기지 않게 none */
+.tl-ruler{position:absolute;left:0;right:0;top:0;height:var(--ruler-h);overflow:hidden;touch-action:none}
 .tl-tick{
   position:absolute;top:0;height:100%;padding-left:4px;border-left:1px solid rgba(255,255,255,.07);
   font-size:8.5px;color:#5c6675;font-variant-numeric:tabular-nums;font-feature-settings:"tnum" 1;
@@ -519,7 +531,16 @@ select{appearance:none;padding-right:26px;
 .tl-content.tool-razor .clip-block{cursor:crosshair}
 .tl-playhead{
   position:absolute;top:1px;bottom:0;width:1.5px;background:#f5f8ff;z-index:7;pointer-events:none;
-  box-shadow:0 0 5px rgba(0,0,0,.65);
+  box-shadow:0 0 5px rgba(0,0,0,.65);touch-action:none;
+}
+
+/* 플레이헤드 ▼ 손잡이 — 선은 1.5px 라서 손가락이 잡기 어렵다.
+   눈금자 높이만큼(트랙 블록은 가리지 않게) 투명한 36px 터치 히트 영역을 둔다. */
+.tl-playhead .ph-hit{
+  position:absolute;top:0;left:50%;transform:translateX(-50%);
+  width:36px;height:calc(var(--ruler-h) + 1px);
+  display:block;pointer-events:auto;touch-action:none;cursor:ew-resize;
+  background:transparent;
 }
 .tl-playhead span{
   position:absolute;top:0;left:50%;transform:translateX(-50%);

@@ -11,6 +11,9 @@
   · 프리뷰가 카드 테두리·여백 없이 화면 폭을 꽉 채운다
   · 재생 44px · 트랙 토글 22px 등 터치 타깃이 커졌다
   · 가로 넘침(docScrollWidth > innerWidth)이 없다
+  · 눈금자·플레이헤드 ▼ 손잡이를 손가락으로 끌면 재생 위치가 따라오고,
+    타임라인 가로 스크롤과 섞이지 않는다 (v15 — 드래그 스크럽)
+  · UI 글씨(눈금자·타임코드·툴바)는 드래그해도 선택되지 않고, 입력창은 그대로 선택·입력된다
   · 데스크톱(1280×800) 레이아웃은 그대로 — 툴바 11개가 한 줄에 모두 보인다
 
 사용:
@@ -296,6 +299,136 @@ def main() -> int:
             cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
             page.wait_for_timeout(120)
 
+        def run_scrub_checks() -> None:
+            """v15 — 눈금자·플레이헤드 손가락 드래그 스크럽 · UI 글씨 선택 차단"""
+            print("\n[모바일 — 눈금자·플레이헤드 드래그 스크럽 · UI 글씨 선택 차단]")
+            cdp_s = ctx.new_cdp_session(page)
+            touch_id = [10]
+
+            def flick(x: float, y: float, dx: float, steps: int = 10, hold: float = 0.02) -> None:
+                touch_id[0] += 1
+                tid = touch_id[0]
+                cdp_s.send("Input.dispatchTouchEvent",
+                           {"type": "touchStart", "touchPoints": [{"x": x, "y": y, "id": tid}]})
+                for i in range(1, steps + 1):
+                    cdp_s.send("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [
+                        {"x": x + dx * i / steps, "y": y, "id": tid}]})
+                    time.sleep(hold)
+                cdp_s.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+                page.wait_for_timeout(150)
+
+            style_probe = """() => {
+              const info = (sel) => { const e = document.querySelector(sel); if (!e) return null;
+                const cs = getComputedStyle(e);
+                return {u: cs.userSelect, wu: cs.webkitUserSelect}; };
+              const ruler = document.getElementById('tlRuler');
+              const ph = document.getElementById('playhead');
+              const hit = document.querySelector('.tl-playhead .ph-hit');
+              const lane = document.querySelector('.tl-lane');
+              const rb = ruler.getBoundingClientRect();
+              const pb = ph.getBoundingClientRect();
+              const hb = hit ? hit.getBoundingClientRect() : null;
+              const lb = lane ? lane.getBoundingClientRect() : null;
+              const hcs = hit ? getComputedStyle(hit) : null;
+              return {
+                rulerTouch: getComputedStyle(ruler).touchAction,
+                phTouch: getComputedStyle(ph).touchAction,
+                hitW: hb ? +hb.width.toFixed(1) : 0,
+                hitPe: hcs ? hcs.pointerEvents : null,
+                hitTouch: hcs ? hcs.touchAction : null,
+                hitBottom: hb ? +hb.bottom.toFixed(1) : null,
+                laneTop: lb ? +lb.top.toFixed(1) : null,
+                rulerPt: {x: rb.left + Math.min(150, rb.width * 0.6), y: rb.top + rb.height / 2},
+                ui: {ruler: info('#tlRuler'), tick: info('.tl-tick'), timecode: info('.timecode'),
+                     cur: info('#timeCur'), ctx: info('.ctx-btn'), trackName: info('.track-name'),
+                     head: info('.head')},
+                input: info('#engineUrl'),
+                textarea: info('textarea'),
+              };
+            }"""
+
+            for label, vp, top in (("390×844", (390, 844), 47), ("375×812", (375, 812), 50)):
+                page.set_viewport_size({"width": vp[0], "height": vp[1]})
+                page.goto(base, wait_until="load")
+                page.wait_for_function("window.__shorts && window.__shorts.ready === true", timeout=20000)
+                page.add_style_tag(content=f":root{{--sat:{top}px;--sab:34px;--sal:0px;--sar:0px}}")
+                page.evaluate("p => { window.SE.ui.applyProject(window.SE.state.fromJSON(p)); }", timeline_project())
+                page.wait_for_timeout(450)
+                st = page.evaluate(style_probe)
+
+                check(f"{label} 눈금자 touch-action:none — 가로 스크롤에 안 빼앗긴다",
+                      st["rulerTouch"] == "none", str(st["rulerTouch"]))
+                check(f"{label} 플레이헤드 ▼ 손잡이 36px 투명 히트 영역",
+                      st["hitPe"] == "auto" and st["hitTouch"] == "none" and st["hitW"] >= 32,
+                      f"w={st['hitW']} pe={st['hitPe']} touch={st['hitTouch']}")
+                check(f"{label} 히트 영역이 트랙 블록을 가리지 않는다 (눈금자 높이까지)",
+                      st["hitBottom"] is not None and st["laneTop"] is not None
+                      and st["hitBottom"] <= st["laneTop"] + 0.5,
+                      f"hitBottom={st['hitBottom']} laneTop={st['laneTop']}")
+
+                ui_items = {k: v for k, v in st["ui"].items() if v}
+                bad_ui = [k for k, v in ui_items.items() if v["u"] != "none" or v["wu"] != "none"]
+                check(f"{label} UI 글씨 선택 차단 (눈금자·눈금숫자·타임코드·툴바·트랙명)",
+                      bool(ui_items) and not bad_ui, ", ".join(bad_ui) or f"{len(ui_items)}곳 확인")
+                check(f"{label} 입력창(input·textarea)은 글자 선택 유지",
+                      bool(st["input"]) and st["input"]["u"] == "text" and st["input"]["wu"] == "text",
+                      f"input={st['input']} textarea={st['textarea']}")
+
+                def now() -> float:
+                    return page.evaluate("() => window.__shorts.player.currentTime()")
+
+                def head_x() -> float:
+                    return page.evaluate(
+                        "() => { const b = document.getElementById('playhead').getBoundingClientRect();"
+                        " return b.left + b.width / 2; }")
+
+                # ① 눈금자 드래그 → 재생 위치가 손가락을 따라온다 · 스크롤은 그대로
+                page.evaluate("() => { const s = window.getSelection(); if (s) s.removeAllRanges(); }")
+                t0, s0 = now(), scroll_left()
+                flick(st["rulerPt"]["x"], st["rulerPt"]["y"], 70)
+                t1, s1 = now(), scroll_left()
+                sel_text = page.evaluate("() => (window.getSelection() || {toString: () => ''}).toString()")
+                check(f"{label} 눈금자를 끌면 재생 위치가 움직인다",
+                      t1 > t0 + 0.4, f"{t0:.2f}s → {t1:.2f}s (플레이헤드 x {head_x():.0f})")
+                check(f"{label} 눈금자 드래그 중 타임라인은 스크롤되지 않는다",
+                      abs(s1 - s0) <= 1, f"scrollLeft {s0:.0f} → {s1:.0f}")
+                check(f"{label} 눈금자를 끌어도 UI 글씨가 선택되지 않는다",
+                      not str(sel_text).strip(), repr(str(sel_text)[:40]))
+
+                # ② 플레이헤드 ▼ 손잡이 드래그 → 재생 위치 이동 · 스크롤 분리
+                hx = head_x()
+                hb = page.evaluate("() => { const b = document.getElementById('playhead').getBoundingClientRect();"
+                                   " return {x: b.left + b.width / 2, y: b.top + 6}; }")
+                t1, s1 = now(), scroll_left()
+                flick(hb["x"], hb["y"], 60, steps=8)
+                t2, s2 = now(), scroll_left()
+                check(f"{label} 플레이헤드 ▼ 손잡이를 끌면 재생 위치가 움직인다",
+                      t2 > t1 + 0.3, f"{t1:.2f}s → {t2:.2f}s (시작 x {hx:.0f})")
+                check(f"{label} 플레이헤드 드래그 중 타임라인은 스크롤되지 않는다",
+                      abs(s2 - s1) <= 1, f"scrollLeft {s1:.0f} → {s2:.0f}")
+
+                # ③ 빈 레인 스와이프 → 종전대로 가로 스크롤 (스크럽과 분리)
+                pt = page.evaluate("""() => { for (const l of document.querySelectorAll('.tl-lane')) {
+                  if (!/lane-pip/.test(l.className)) continue;
+                  const b = l.getBoundingClientRect();
+                  const x = b.left + Math.min(140, b.width * 0.5), y = b.top + b.height / 2;
+                  const el = document.elementFromPoint(x, y);
+                  if (el && el.closest('.tl-lane')) return {x, y}; }
+                  return null; }""")
+                if pt:
+                    page.evaluate("() => { document.getElementById('tlScroll').scrollLeft = 0; }")
+                    page.wait_for_timeout(120)
+                    t_before = now()
+                    flick(pt["x"] + 100, pt["y"], -90)
+                    t_after = now()
+                    moved = scroll_left()
+                    check(f"{label} 빈 레인 손가락 스와이프는 여전히 가로 스크롤",
+                          moved > 20, f"scrollLeft 0 → {moved:.0f}")
+                    check(f"{label} 빈 레인 스와이프로는 재생 위치가 바뀌지 않는다",
+                          abs(t_after - t_before) <= 0.05, f"{t_before:.2f}s → {t_after:.2f}s")
+                else:
+                    check(f"{label} 빈 레인 손가락 스와이프는 여전히 가로 스크롤", False, "빈 레인을 찾지 못함")
+
         if empty_lane:
             before = scroll_left()
             touch_swipe(empty_lane["x"] + 120, empty_lane["y"], -110)
@@ -364,6 +497,8 @@ def main() -> int:
                   before_ts is not None and after_ts is not None and after_ts > before_ts + 0.05,
                   f"tlStart {before_ts} → {after_ts}")
 
+        run_scrub_checks()
+
         print("\n[데스크톱 1280×800 — 기존 레이아웃 유지]")
         page.set_viewport_size({"width": 1280, "height": 800})
         page.goto(base, wait_until="load")
@@ -404,6 +539,20 @@ def main() -> int:
                   f"tlStart {before_ts} → {after_ts}")
         else:
             check("마우스 드래그로 레이어가 움직인다", False, "레이어 블록 없음")
+
+        # 눈금자 마우스 드래그 스크럽도 그대로 (터치 분기 회귀 방지)
+        rr = page.evaluate("""() => { const b = document.getElementById('tlRuler').getBoundingClientRect();
+          return {x: b.left + 40, y: b.top + b.height / 2}; }""")
+        page.evaluate("() => window.__shorts.player.seek(0)")
+        page.mouse.move(rr["x"], rr["y"])
+        page.mouse.down()
+        for step in range(1, 9):
+            page.mouse.move(rr["x"] + step * 15, rr["y"])
+            page.wait_for_timeout(12)
+        page.mouse.up()
+        page.wait_for_timeout(200)
+        t_mouse = page.evaluate("() => window.__shorts.player.currentTime()")
+        check("눈금자 마우스 드래그로도 스크럽된다", t_mouse > 0.4, f"{t_mouse:.2f}s")
 
         real = [e for e in errors if "ERR_CONNECTION_REFUSED" not in e and "favicon" not in e.lower()]
         check("콘솔 오류 0", not real, "; ".join(real[:3]))

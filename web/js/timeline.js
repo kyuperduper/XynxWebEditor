@@ -337,7 +337,13 @@
         return;
       }
       const block = e.target.closest('[data-block]');
-      if (!block) { this._startScrub(e); return; }
+      if (!block) {
+        /* 눈금자·플레이헤드 ▼ 손잡이에서 잡았을 때는 손가락도 바로 드래그 스크럽.
+           그 밖의 빈 레인은 종전처럼 톡(tap)으로만 스크럽하고 스와이프는 가로 스크롤에 양보한다. */
+        const scrubZone = e.target.closest('.tl-ruler, .tl-playhead');
+        this._startScrub(e, { drag: !!scrubZone });
+        return;
+      }
 
       const kind = block.dataset.block;
       const id = block.dataset.id;
@@ -745,26 +751,31 @@
     }
 
     /* ------------------------------------------------------------ 스크럽 */
-    _startScrub(e) {
-      if (!(this.opts.getProject().clips || []).length) return;
+    _startScrub(e, opts) {
+      const o = opts || {};
       const touch = e.pointerType === 'touch';
-      /* 손가락은 톡(정지)으로만 스크럽 — 스와이프는 타임라인 가로 스크롤에 양보한다 */
-      if (!touch) e.preventDefault();
+      /* drag: 눈금자·플레이헤드 손잡이에서 시작한 드래그 — 손가락도 플레이헤드가 따라온다.
+         (그 밖의 빈 레인은 톡으로만 스크럽하고, 스와이프는 타임라인 가로 스크롤에 양보한다) */
+      const drag = !touch || !!o.drag;
+      if (!drag) { /* 톡 스크(빈 레인)는 클립이 있어야 의미가 있다 */
+        if (!(this.opts.getProject().clips || []).length) return;
+      }
+      if (drag) e.preventDefault();
       const startX = e.clientX;
       const startY = e.clientY;
       let moved = false;
       const apply = (x) => this.opts.seek(this.snapTime(this.timeAt(x), null));
-      if (!touch) apply(e.clientX);
+      if (drag) apply(e.clientX);
       this._scrub = true;
       const move = (ev) => {
         if (Math.abs(ev.clientX - startX) > 2 || Math.abs(ev.clientY - startY) > 2) moved = true;
-        /* 손가락은 스와이프 중에 플레이헤드를 옮기지 않는다 — 그리지 않고 기다렸다가 탭으로만 스크럽 */
-        if (!touch) apply(ev.clientX);
+        /* 눈금자·플레이헤드를 잡은 손가락은 움직이는 대로 재생 위치를 따라간다 */
+        if (drag) apply(ev.clientX);
       };
       const up = (ev) => {
         this._scrub = false;
         this._hideSnapLine();
-        if (touch && !moved && ev && typeof ev.clientX === 'number') apply(ev.clientX);
+        if (touch && !drag && !moved && ev && typeof ev.clientX === 'number') apply(ev.clientX);
         document.removeEventListener('pointermove', move);
         document.removeEventListener('pointerup', up);
         document.removeEventListener('pointercancel', up);
