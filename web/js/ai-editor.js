@@ -962,8 +962,7 @@
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         provider: settings.provider,
-        baseUrl: settings.provider === 'opencodex' ? openCodexBase(settings.baseUrl)
-          : (settings.provider === 'custom' ? trimBase(settings.baseUrl || PROVIDERS.custom.baseUrl) : ''),
+        baseUrl: settings.provider === 'custom' ? trimBase(settings.baseUrl || PROVIDERS.custom.baseUrl) : '',
         apiKey: settings.apiKey || '',
         model: settings.model || (PROVIDERS[settings.provider] || {}).model || '',
         system,
@@ -982,7 +981,7 @@
   /* 엔진 상태(헬스) — /ai/chat 프록시 지원 여부까지 */
   async function engineStatus() {
     const base = engineBase();
-    const out = { connected: false, url: base, proxy: false, modelsProxy: false, autoCut: false, autoCaptions: false };
+    const out = { connected: false, url: base, proxy: false, autoCut: false, autoCaptions: false };
     if (!base || !SE.ai || !SE.ai.features) return out;
     try {
       const feats = await SE.ai.features();
@@ -990,7 +989,6 @@
       out.url = feats.url || base;
       const f = (feats && feats.info && feats.info.features) || {};
       out.proxy = !!(f.aiEditor && f.aiEditor.proxy);
-      out.modelsProxy = !!(f.aiEditor && f.aiEditor.modelsEndpoint);
       out.autoCut = !!(feats.autoCut && feats.autoCut.installed);
       out.autoCaptions = !!(feats.autoCaptions && feats.autoCaptions.installed);
     } catch (e) { /* 엔진 없음 */ }
@@ -1000,33 +998,21 @@
   async function fetchOpenCodexModels(settings) {
     const baseUrl = openCodexBase(settings.baseUrl);
     if (!baseUrl) throw new Error('OpenCodex의 HTTP 또는 HTTPS 주소를 입력하세요.');
-    let proxyError;
-    const engine = await engineStatus();
-    if (engine.modelsProxy && engine.url) {
-      try {
-        const { res, body } = await fetchJson(`${trimBase(engine.url)}/ai/models`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ baseUrl, apiKey: settings.apiKey }),
-        }, 20000);
-        if (!res.ok || !body || !Array.isArray(body.data)) {
-          throw new Error(str(body && body.error, 200) || `엔진 응답 ${res.status}`);
-        }
-        return modelIds(body.data);
-      } catch (e) { proxyError = e; }
-    }
     const headers = settings.apiKey ? { Authorization: `Bearer ${settings.apiKey}` } : {};
     let response;
     try {
       response = await fetchJson(baseUrl + '/models', { headers, redirect: 'error' }, 15000);
     } catch (e) {
-      if (proxyError) throw proxyError;
-      throw new Error('OpenCodex에 브라우저가 연결하지 못했습니다. 주소를 확인하거나 이 앱을 로컬 렌더 엔진의 /app/에서 여세요.');
+      throw openCodexConnectionError(e);
     }
     const { res, body } = response;
     if (!res.ok) throw new Error(`OpenCodex 응답 ${res.status}`);
     if (!body || !Array.isArray(body.data)) throw new Error('OpenCodex 모델 목록 형식을 확인할 수 없습니다.');
     return modelIds(body.data);
+  }
+
+  function openCodexConnectionError(cause) {
+    return new Error('OpenCodex에 연결하지 못했습니다. OpenCodex 주소와 터널의 브라우저 접근 허용(CORS)을 확인하세요.', { cause });
   }
 
   function modelIds(models) {
@@ -1035,6 +1021,14 @@
 
   /* 설정에 맞춰 가장 잘 되는 길로 호출한다: 엔진 프록시 → 직접 */
   async function ask(settings, messages, system, engine) {
+    if (settings.provider === 'opencodex') {
+      try {
+        return await callDirect(settings, messages, system);
+      } catch (e) {
+        if (e instanceof TypeError || e.name === 'AbortError') throw openCodexConnectionError(e);
+        throw e;
+      }
+    }
     const eng = engine || await engineStatus();
     const provider = PROVIDERS[settings.provider] || PROVIDERS.openai;
     const notes = [];
@@ -1141,6 +1135,7 @@
     if ($('aiBaseLabel')) $('aiBaseLabel').textContent = isOpenCodex ? 'OpenCodex 주소' : 'Base URL';
     if ($('aiModelRow')) $('aiModelRow').hidden = isOpenCodex;
     if ($('aiOpenCodexModels')) $('aiOpenCodexModels').hidden = !isOpenCodex;
+    if ($('aiEngine')) $('aiEngine').hidden = isOpenCodex;
     const summary = $('aiSetupSummary');
     if (summary) {
       const keyLabel = s.mock ? '모의 모드' : (s.apiKey ? '키 저장됨' : '키 없음');
@@ -1223,6 +1218,7 @@
         clearOpenCodexCatalog();
         saveSettings(patch);
         fillSettings();
+        refreshEngineLine();
       });
     }
     const bindInput = (id, key) => {
@@ -1312,7 +1308,6 @@
     parts.push(`총 ${ctx.duration.toFixed(1)}초`);
     if (ctx.subtitleCount) parts.push(`자막 ${ctx.subtitleCount}개`);
     if (ctx.bgm.hasBgm) parts.push('BGM');
-    parts.push(ctx.engine.connected ? '엔진 연결됨' : '엔진 미연결');
     return `지금 ${parts.join(' · ')}. 무엇을 바꿀까요?`;
   }
 
@@ -1533,7 +1528,7 @@
         via = '모의 응답';
       } else {
         const project = getProject();
-        const engine = await engineStatus();
+        const engine = settings.provider === 'opencodex' ? {} : await engineStatus();
         ui.engine = engine;
         const ctx = projectContext(project, {
           playhead: getPlayhead(),
@@ -1638,7 +1633,7 @@
 
   async function refreshEngineLine() {
     const el = $('aiEngine');
-    if (!el) return;
+    if (!el || getSettings().provider === 'opencodex') return;
     el.textContent = '엔진 확인 중…';
     el.dataset.state = 'checking';
     const engine = await engineStatus();

@@ -1501,7 +1501,8 @@ select{appearance:none;padding-right:26px;
   border:1px solid var(--line);border-radius:8px;padding:8px 9px;outline:none;
 }
 .ai-key-row input:focus{border-color:rgba(120,172,255,.7)}
-.ai-mock-row{margin:2px 0 4px}
+.ai-mock-toggle{margin-left:auto;white-space:nowrap}
+.ai-mock-toggle + #aiClose{margin-left:0}
 .ai-engine{font-size:10.5px;color:var(--muted-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:52%}
 .ai-engine[data-state="ok"]{color:#9ef0c0}
 .ai-engine[data-state="off"]{color:#ffc9b0}

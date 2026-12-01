@@ -9,7 +9,8 @@
    ============================================================ */
 'use strict';
 
-/* v27 (2026-12-02): AI 편집에서 OpenCodex 주소 입력, 모델 목록 조회 및 채팅 지원.
+/* v28 (2026-12-02): OpenCodex 직접 연결과 AI 상단 모의 응답 토글.
+   v27 (2026-12-02): AI 편집에서 OpenCodex 주소 입력, 모델 목록 조회 및 채팅 지원.
    v26 (2026-12-02): 빈 레인 안내 문구 떨림 수정 — 글자를 스크롤 컨테이너(.tl-scroll) 밖
      .dock-body 오버레이(.tl-empty-layer)로 옮겨 X 를 순수 CSS(좌우 0)로 고정. 스크롤 이벤트마다
      --tl-empty-x 를 다시 쓰던 _syncEmptyX() 를 없애 iOS 관성 스크롤에서도 0.00px 떨림
@@ -74,7 +75,7 @@
    v10 (2026-12-01): 모바일 390px 가로 넘침 수정 · 정적 호스팅 /health 404 제거
    (js/engine-config.js 추가) — 설치된 사용자도 바로 받도록 캐시 이름을 올린다.
    v9 (2026-11-30): iOS 홈 화면 PWA 전체화면 — 상단바 safe-area·100dvh 셸. */
-const CACHE_NAME = 'xynx-studio-shell-v27';
+const CACHE_NAME = 'xynx-studio-shell-v28';
 const SHELL = [
   './',
   './index.html',
@@ -114,7 +115,7 @@ const SHELL = [
 /* 이 경로들은 API 이므로 절대 캐시하지 않는다 */
 const API_PATHS = [/\/health(\/|$|\?)/, /\/render(\/|$|\?)/, /\/extract-audio(\/|$|\?)/, /\/jobs?(\/|$|\?)/,
   /\/auto-captions(\/|$|\?)/, /\/auto-cut(\/|$|\?)/, /\/detect-silence(\/|$|\?)/,
-  /\/remove-bg(\/|$|\?)/, /\/preview\/heic(\/|$|\?)/, /\/ai\/chat(\/|$|\?)/, /\/ai\/models(\/|$|\?)/];
+  /\/remove-bg(\/|$|\?)/, /\/preview\/heic(\/|$|\?)/, /\/ai\/chat(\/|$|\?)/];
 
 self.addEventListener('install', (event) => {
   event.waitUntil((async () => {

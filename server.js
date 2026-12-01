@@ -250,7 +250,7 @@ function createApp({ startEngine = true } = {}) {
   for (const route of ['/mcp', '/api/mcp']) {
     app.all(route, mcpGuard, proxyToEngine);
   }
-  for (const route of ['/ai/chat', '/api/ai/chat', '/ai/models', '/api/ai/models']) {
+  for (const route of ['/ai/chat', '/api/ai/chat']) {
     app.all(route, renderGuard, mcpGuard, proxyToEngine);
   }
 

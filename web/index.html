@@ -380,6 +380,7 @@
       </span>
       <h2 id="aiTitle">AI 편집</h2>
       <span class="ai-state" id="aiState" data-state="setup">설정 필요</span>
+      <label class="switch ai-mock-toggle"><input type="checkbox" id="aiMock"><span>모의 응답</span></label>
       <button id="aiClose" class="icon-btn small" type="button" aria-label="닫기">
         <svg class="ico" width="14" height="14" aria-hidden="true" focusable="false"><use href="#i-close"/></svg>
       </button>
@@ -422,7 +423,6 @@
             <span class="hint ai-model-status" id="aiOpenCodexStatus" role="status"></span>
           </div>
         </div>
-        <label class="switch ai-mock-row"><input type="checkbox" id="aiMock"><span>모의 응답 — 키 없이 액션 실행만 시험</span></label>
         <p class="hint" id="aiSetupHint">키는 이 기기 브라우저(localStorage)에만 저장하고, 프로젝트 JSON·엔진 로그에는 남기지 않습니다.</p>
         <div class="row">
           <button class="btn primary small" id="aiSaveSettings" type="button">저장</button>

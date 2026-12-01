@@ -520,7 +520,9 @@ test('OpenCodex 모델 조회와 채팅이 같은 터널 주소와 모델 ID를 
   assert.equal(editor.openCodexBase('https://secret@tunnel.example.com'), '');
   const settings = { provider: 'opencodex', baseUrl: 'https://tunnel.example.com/ocx/v1/', model: 'routed-model', apiKey: '' };
   assert.deepEqual(Array.from(await editor.fetchOpenCodexModels(settings)), ['routed-model']);
-  await editor.ask(settings, [{ role: 'user', content: '편집해줘' }], 'system', {});
+  await editor.ask(settings, [{ role: 'user', content: '편집해줘' }], 'system', {
+    connected: true, proxy: true, url: 'https://render.example.com',
+  });
   assert.equal(requests[0].url, 'https://tunnel.example.com/ocx/v1/models');
   assert.equal(requests[1].url, 'https://tunnel.example.com/ocx/v1/chat/completions');
   assert.equal(JSON.parse(requests[1].options.body).model, 'routed-model');
@@ -565,10 +567,9 @@ test('local/server.py — POST /ai/chat 라우트 · 가드 · 키 비노출', (
   assert.ok(src.includes('"aiEditor": {"installed": True, "proxy": True'), '/health features.aiEditor 가 없다');
 });
 
-test('sw.js — v27 셸에 ai-editor.js와 AI API 예외', () => {
+test('sw.js — v28 셸에 ai-editor.js와 AI API 예외', () => {
   const sw = fs.readFileSync(path.join(WEB, 'sw.js'), 'utf8');
   assert.match(sw, /xynx-studio-shell-v27/);
   assert.ok(sw.includes("./js/ai-editor.js"), '셸 목록에 ai-editor.js 가 없다');
   assert.ok(sw.includes('/ai\\/chat'), '/ai/chat 이 API 예외에 없다');
-  assert.ok(sw.includes('/ai\\/models'), '/ai/models 가 API 예외에 없다');
 });
