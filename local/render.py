@@ -1567,6 +1567,8 @@ def _layer_stage(layer: dict, meta: dict, ow: int, oh: int, fps: float, pfx: str
     chroma = clip.get("chroma") or {}
     clip["chroma"] = {"enabled": False, "color": "#00FF00", "similarity": 0.32, "blend": 0.12}
     clip["opacity"] = 1.0
+    # 레이어는 검정과 섞지 않고 알파(RGBA)로 얹는다 — 키프레임 불투명도는 아래에서 상수로만 적용
+    clip["keyframes"] = [dict(k, opacity=1.0) for k in (clip.get("keyframes") or [])]
     opacity = _num(layer.get("opacity"), 1.0, 0.0, 1.0)
     stmts, cur = _clip_video_stage(clip, ow, oh, fps, pfx + "c", add_black, in_label,
                                    mask_label=mask_label, add_solid=add_solid)

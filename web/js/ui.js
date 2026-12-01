@@ -2873,6 +2873,7 @@
     }
 
     if (kind === 'local') {
+      if (!files.length) { toast('V1 트랙에 클립을 먼저 올려 주세요. (FFmpeg 렌더는 V1 위에 V2·V3 레이어를 얹습니다)', 'err', 5200); return; }
       if (files.some(f => !f.file)) { toast('원본 파일이 없는 클립이 있습니다. 미디어를 다시 추가해 주세요.', 'err', 4800); return; }
       if (pipFiles.some(f => !f.file)) { toast('원본 파일이 없는 PIP 가 있습니다. 다시 추가해 주세요.', 'err', 4800); return; }
       if (trackFiles.some(f => !f.file)) { toast('원본 파일이 없는 트랙 클립이 있습니다. 미디어를 다시 추가해 주세요.', 'err', 4800); return; }
