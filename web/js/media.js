@@ -12,13 +12,106 @@
 
   const FILM_FRAMES = 6;
   const FILM_H = 72;
+  const HEIC_NAME = /\.(heic|heif)$/i;
+  const HEIC_TYPE = /^image\/hei[cf](-sequence)?$/i;
+  const HEIC_NOTICE = '이 브라우저는 HEIC 미리보기를 직접 열지 못해 렌더 엔진 연결이 필요합니다';
 
   function kindOf(file) {
     const name = String(file && file.name || '').toLowerCase();
     const type = String(file && file.type || '').toLowerCase();
-    if (type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp|avif|heic)$/.test(name)) return 'image';
+    if (type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp|avif|heic|heif)$/.test(name)) return 'image';
     if (type.startsWith('audio/') || /\.(mp3|wav|m4a|aac|ogg|flac|opus|weba)$/.test(name)) return 'audio';
     return 'video';
+  }
+
+  /* HEIC/HEIF 사진인가 — 이름과 MIME 둘 다 본다 (아이폰은 이름을 대문자로도 준다) */
+  function isHeic(file) {
+    if (!file) return false;
+    return HEIC_NAME.test(String(file.name || '')) || HEIC_TYPE.test(String(file.type || '').trim());
+  }
+
+  /* 연결된 렌더 엔진 주소 — 없으면 '' (오프라인 브라우저) */
+  function engineBase() {
+    try {
+      if (SE.exporters && typeof SE.exporters.engineBase === 'function') return String(SE.exporters.engineBase() || '');
+    } catch (e) { /* 아래 기본값 */ }
+    return '';
+  }
+
+  /* HEIC 한 장을 렌더 엔진(POST /preview/heic)으로 보내 고화질 JPEG Blob 을 받는다.
+     opus 1) pillow-heif → 2) macOS sips → 3) ffmpeg 순서로 서버가 변환한다. */
+  async function heicToJpeg(file, opts) {
+    opts = opts || {};
+    if (!file) throw new Error('HEIC 파일이 없습니다.');
+    const base = String(opts.base != null ? opts.base : engineBase()).replace(/\/+$/, '');
+    if (!base) throw new Error('렌더 엔진 주소가 없습니다.');
+    const fetchImpl = opts.fetch || (typeof global.fetch === 'function' ? global.fetch.bind(global) : null);
+    if (!fetchImpl) throw new Error('이 브라우저에서는 파일을 보낼 수 없습니다.');
+    const form = new global.FormData();
+    form.append('file', file, String(file.name || 'image.heic'));
+    const init = { method: 'POST', body: form };
+    const timeout = Number(opts.timeout) > 0 ? Number(opts.timeout) : 45000;
+    let timer = 0;
+    if (global.AbortController) {
+      const ctrl = new global.AbortController();
+      init.signal = ctrl.signal;
+      timer = global.setTimeout(() => { try { ctrl.abort(); } catch (e) { /* ignore */ } }, timeout);
+    }
+    try {
+      const res = await fetchImpl(base + '/preview/heic', init);
+      if (!res || !res.ok) {
+        let detail = '';
+        try { detail = String((await res.json()).error || ''); } catch (e) { /* 본문 없음 */ }
+        throw new Error(detail || ('HEIC 변환 실패 (HTTP ' + ((res && res.status) || 0) + ')'));
+      }
+      const type = String((res.headers && res.headers.get && res.headers.get('content-type')) || '');
+      const blob = await res.blob();
+      if (!blob || !blob.size) throw new Error('HEIC 변환 결과가 비었습니다.');
+      if (type && !/^image\//i.test(type)) throw new Error('HEIC 변환 결과가 이미지가 아닙니다: ' + type);
+      return blob;
+    } finally {
+      if (timer) global.clearTimeout(timer);
+    }
+  }
+
+  /* 이미지 한 장을 <img> 로 연다 (HEIC 네이티브 디코딩 시도 · 실패는 예외로) */
+  function loadImage(url, timeout) {
+    const img = new global.Image();
+    img.decoding = 'async';
+    img.src = url;
+    return waitEvent(img, 'load', timeout || 15000).then(() => img);
+  }
+
+  /* 엔진도 없고 브라우저도 HEIC 을 못 여는 경우 — 빈 화면 대신 파일명 카드 */
+  function placeholderThumb(name) {
+    const d = global.document;
+    if (!d) return '';
+    const canvas = d.createElement('canvas');
+    canvas.width = 320; canvas.height = 180;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return '';
+    ctx.fillStyle = '#0e1420';
+    ctx.fillRect(0, 0, 320, 180);
+    ctx.strokeStyle = 'rgba(120,160,230,.35)';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(10, 10, 300, 160);
+    ctx.fillStyle = '#8fb6ff';
+    ctx.font = 'bold 30px system-ui,-apple-system,sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('HEIC', 160, 78);
+    ctx.fillStyle = '#93a3bd';
+    ctx.font = '15px system-ui,-apple-system,sans-serif';
+    const label = String(name || 'image.heic');
+    ctx.fillText(label.length > 24 ? label.slice(0, 23) + '…' : label, 160, 112);
+    try { return canvas.toDataURL('image/jpeg', 0.7); } catch (e) { return ''; }
+  }
+
+  function noticeHeic(name) {
+    try {
+      if (SE.ui && typeof SE.ui.toast === 'function') {
+        SE.ui.toast(HEIC_NOTICE + (name ? ': ' + name : ''), 'err', 6500);
+      }
+    } catch (e) { /* 안내 실패는 가져오기를 막지 않는다 */ }
   }
 
   function waitEvent(el, ok, timeout, setup) {
@@ -165,11 +258,19 @@
 
     async _prepareImage(item, emit) {
       const say = emit || function () {};
-      const img = new global.Image();
-      img.decoding = 'async';
-      img.src = item.url;
+      let img = null;
       say('read', 4);
-      await waitEvent(img, 'load', 15000);
+      try {
+        /* 아이폰 Safari(17+) 는 HEIC 을 <img> 로 바로 그린다 */
+        img = await loadImage(item.url, 15000);
+      } catch (err) {
+        if (!isHeic(item.file)) throw err;
+        /* 크롬·윈도우·안드로이드는 HEIC 을 못 그린다 → 렌더 엔진이 JPEG 으로 바꿔 준다 */
+        say('read', 10);
+        const converted = await this._convertHeic(item, say);
+        if (!converted) { this._imagePlaceholder(item); say('thumb', 84); return; }
+        img = await loadImage(item.url, 15000);
+      }
       item.image = img;
       item.width = img.naturalWidth || 0;
       item.height = img.naturalHeight || 0;
@@ -181,6 +282,37 @@
       item.strip = item.thumb;
       item.ready = item.width > 0;
       say('thumb', 84);
+    }
+
+    /* HEIC → 고화질 JPEG (미리보기·썸네일·캔버스 공용). 원본 파일은 item.file 에 그대로 둔다 */
+    async _convertHeic(item, emit) {
+      const say = emit || function () {};
+      try {
+        const blob = await heicToJpeg(item.file);
+        item.sourceUrl = item.sourceUrl || item.url;   /* 원본 Blob URL 은 업로드·복원용으로 남긴다 */
+        try { item.url = URL.createObjectURL(blob); } catch (e) { throw new Error('변환된 이미지를 열지 못했습니다.'); }
+        item.previewBlob = blob;
+        item.previewConverted = true;
+        say('read', 24);
+        return blob;
+      } catch (err) {
+        item.previewError = (err && err.message) || String(err);
+        return null;
+      }
+    }
+
+    /* 엔진 없이 HEIC 을 못 열 때 — 깨진 빈 화면 대신 파일명 플레이스홀더 + 안내 */
+    _imagePlaceholder(item) {
+      item.placeholder = true;
+      item.ready = false;
+      item.error = '';
+      item.width = item.width || 0;
+      item.height = item.height || 0;
+      item.duration = 0;
+      item.hasAudio = false;
+      item.thumb = placeholderThumb(item.name);
+      item.strip = item.thumb;
+      noticeHeic(item.name);
     }
 
     async _prepareAudio(item, emit) {
@@ -283,6 +415,7 @@
       if (!item) return;
       this.items.delete(id);
       try { if (item.url) URL.revokeObjectURL(item.url); } catch (e) { /* ignore */ }
+      try { if (item.sourceUrl && item.sourceUrl !== item.url) URL.revokeObjectURL(item.sourceUrl); } catch (e) { /* ignore */ }
       if (item.video) {
         try { item.video.pause(); } catch (e) { /* ignore */ }
         item.video.removeAttribute('src');
@@ -344,7 +477,7 @@
     return SE.library.elementFor(clip.mediaId, slot);
   }
 
-  SE.media = { MediaLibrary, kindOf, seekTo, sourceFor };
+  SE.media = { MediaLibrary, kindOf, isHeic, heicToJpeg, seekTo, sourceFor };
 
   /* 미디어 라이브러리 단일 인스턴스 */
   SE.library = new MediaLibrary();

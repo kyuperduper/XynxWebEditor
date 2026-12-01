@@ -77,7 +77,7 @@
           </div>
           <strong>영상·사진을 끌어다 놓으세요</strong>
           <span>또는 <b>미디어</b> 버튼 · 클릭해서 파일 선택</span>
-          <small>MP4 · MOV · WebM · 이미지(PNG/JPG) · 브라우저에서 재생 가능한 형식</small>
+          <small>MP4 · MOV · WebM · 사진(PNG/JPG/HEIC) · 브라우저에서 재생 가능한 형식</small>
         </div>
       </div>
     </div>
@@ -275,7 +275,7 @@
       </label>
       <label class="mi-card" for="fileMediaFile" id="miFiles">
         <span class="mi-ico"><svg class="ico" width="19" height="19" aria-hidden="true" focusable="false"><use href="#i-folder"/></svg></span>
-        <span class="mi-text"><b>파일 앱 · 로컬 폴더에서 찾기</b><em>영상 · 사진 · BGM 오디오 파일</em></span>
+        <span class="mi-text"><b>파일 앱 · 로컬 폴더에서 찾기</b><em>영상 · 사진 · HEIC · BGM 오디오 파일</em></span>
         <svg class="ico mi-go" width="14" height="14" aria-hidden="true" focusable="false"><use href="#i-chevron-right"/></svg>
       </label>
       <label class="mi-card" for="fileProject" id="miProject">
@@ -284,6 +284,30 @@
         <svg class="ico mi-go" width="14" height="14" aria-hidden="true" focusable="false"><use href="#i-chevron-right"/></svg>
       </label>
     </div>
+
+    <!-- 캡컷식 순서 지정 대기열 — 고른 파일을 바로 넣지 않고 순서를 정한 뒤 넣는다 -->
+    <section class="mi-stage" id="miStage" hidden aria-label="불러온 미디어 순서">
+      <div class="mi-stage-head">
+        <b>불러온 미디어</b>
+        <span class="mi-stage-count" id="miStageCount">0개</span>
+        <span class="spacer"></span>
+        <button class="mi-tool" type="button" id="miSelectAll">전체 해제</button>
+        <button class="mi-tool" type="button" id="miResetOrder" title="불러온 순서로 되돌립니다">순서 초기화</button>
+      </div>
+      <p class="mi-stage-hint">탭한 순서대로 <b>1 → 2 → 3</b> 번호가 매겨집니다. 다시 탭하면 빠지고 뒤 번호가 당겨집니다.</p>
+      <div class="mi-grid" id="miGrid" role="group" aria-label="불러온 미디어 목록"></div>
+      <div class="mi-stage-add">
+        <label class="mi-add" for="fileMedia">
+          <svg class="ico" width="13" height="13" aria-hidden="true" focusable="false"><use href="#i-plus"/></svg><span>사진첩에서 더 추가</span>
+        </label>
+        <label class="mi-add" for="fileMediaFile">
+          <svg class="ico" width="13" height="13" aria-hidden="true" focusable="false"><use href="#i-plus"/></svg><span>파일에서 더 추가</span>
+        </label>
+      </div>
+    </section>
+
+    <button class="mi-insert" id="miInsert" type="button" hidden>0개 순서대로 넣기</button>
+
     <p class="mi-drag" id="miDragHint">
       <svg class="ico" width="13" height="13" aria-hidden="true" focusable="false"><use href="#i-plus"/></svg>
       데스크톱에서는 영상·사진을 화면으로 <b>끌어다 놓아도</b> 됩니다.
@@ -339,8 +363,8 @@
 
 <div class="toast-wrap" id="toastWrap"></div>
 
-<input type="file" id="fileMedia" accept="video/*,image/*,.mp4,.mov,.webm,.mkv,.m4v,.png,.jpg,.jpeg,.webp" multiple hidden>
-<input type="file" id="fileMediaFile" accept=".mp4,.mov,.m4v,.webm,.mkv,.png,.jpg,.jpeg,.webp,.mp3,.wav,.m4a,.aac,video/*,image/*,audio/*" multiple hidden>
+<input type="file" id="fileMedia" accept="video/*,image/*,.mp4,.mov,.webm,.mkv,.m4v,.png,.jpg,.jpeg,.webp,.heic,.heif,image/heic,image/heif" multiple hidden>
+<input type="file" id="fileMediaFile" accept=".mp4,.mov,.m4v,.webm,.mkv,.png,.jpg,.jpeg,.webp,.heic,.heif,image/heic,image/heif,.mp3,.wav,.m4a,.aac,video/*,image/*,audio/*" multiple hidden>
 <input type="file" id="filePip" accept="image/*,video/*,.png,.jpg,.jpeg,.webp,.mp4,.mov,.webm" hidden>
 <input type="file" id="fileBgm" accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg,.flac" hidden>
 <input type="file" id="fileTrackMedia" accept="video/*,image/*,.mp4,.mov,.webm,.mkv,.m4v,.png,.jpg,.jpeg,.webp" multiple hidden>
@@ -351,6 +375,7 @@
 <script src="js/icons.js"></script>
 <script src="js/progress.js"></script>
 <script src="js/state.js"></script>
+<script src="js/import-order.js"></script>
 <script src="js/sfx.js"></script>
 <script src="js/storage.js"></script>
 <script src="js/history.js"></script>

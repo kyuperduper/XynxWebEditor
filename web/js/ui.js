@@ -390,20 +390,221 @@
   /* ---------------------------------------------------------------- 미디어 가져오기 */
   /* 미디어 불러오기 모달 — OS 파일 시트를 바로 띄우지 않고 보관함/파일 앱/프로젝트 중에서 고른다.
      카드는 <label for=...> 라서 탭 한 번에 사용자 제스처가 그대로 파일 선택으로 이어진다(iOS Safari). */
-  function openMediaImport() {
+  function openMediaImport(opts) {
     const layer = $('mediaImport');
     if (!layer) { $('fileMedia').click(); return; }
+    /* relink: 프로젝트를 열었는데 미디어가 없어서 '골라서 연결' 하려고 열린 경우 —
+       순서를 정할 게 아니라 빈 클립에 바로 연결해야 하므로 고르는 즉시 넣는다. */
+    staging.relink = !!(opts && opts.relink);
     layer.hidden = false;
+    renderStaging();
     const go = layer.querySelector('.mi-card');
-    if (go && !isTouchUi()) { try { go.focus({ preventScroll: true }); } catch (e) { /* ignore */ } }
+    if (go && !isTouchUi() && !staging.entries.length) { try { go.focus({ preventScroll: true }); } catch (e) { /* ignore */ } }
   }
-  function closeMediaImport() {
+  /* 닫을 때는 대기열에만 있던(타임라인에 안 들어간) 미디어를 정리한다 —
+     라이브러리·IndexedDB 에 유령 미디어가 남지 않게. keep 에 든 key 는 방금 넣은 것이라 남긴다. */
+  function closeMediaImport(opts) {
     const layer = $('mediaImport');
     if (layer) layer.hidden = true;
+    if (!(opts && opts.keepStaging)) clearStaging({ keep: (opts && opts.keep) || [] });
+  }
+  function mediaImportOpen() {
+    const layer = $('mediaImport');
+    return !!(layer && !layer.hidden);
   }
   function isTouchUi() {
     try { return !!(global.matchMedia && global.matchMedia('(hover: none)').matches); } catch (e) { return false; }
   }
+
+  /* ---------------------------------------------------------------- 캡컷식 순서 지정 대기열 */
+  /* 고른 파일을 곧바로 타임라인에 넣지 않고 모달 안 대기열에 쌓아 둔다.
+     썸네일을 탭한 순서대로 1 → 2 → 3 번호가 매겨지고, [N개 순서대로 넣기] 를 누르면 그 순서대로 들어간다.
+     순서 계산은 import-order.js(SE.importOrder) 의 순수 함수가 맡고 여기서는 그리기만 한다. */
+  const staging = { entries: [], order: [], seq: 0, loading: 0, relink: false };
+
+  function stagingKeys() { return staging.entries.map(e => e.key); }
+  function stagingEntry(key) { return staging.entries.find(e => e.key === key) || null; }
+  function stagingPicked() {
+    const keys = SE.importOrder
+      ? SE.importOrder.orderedKeys(staging.order, stagingKeys())
+      : staging.order.filter(k => stagingEntry(k));
+    return keys.map(stagingEntry).filter(Boolean);
+  }
+
+  function stagingDur(sec) {
+    const d = Number(sec) || 0;
+    if (d <= 0) return '';
+    const m = Math.floor(d / 60);
+    const s = Math.round(d - m * 60);
+    if (s === 60) return (m + 1) + ':00';
+    return m + ':' + String(s).padStart(2, '0');
+  }
+
+  function stagingCardHtml(e, n) {
+    const item = e.item;
+    const sel = n > 0;
+    const total = staging.entries.length;
+    let thumb;
+    if (e.state === 'loading') {
+      thumb = '<span class="mi-thumb loading"></span>';
+    } else if (e.state === 'failed') {
+      thumb = '<span class="mi-thumb audio"><svg class="ico" width="22" height="22" aria-hidden="true" focusable="false"><use href="#i-image"/></svg></span>';
+    } else if (e.kind === 'audio') {
+      thumb = '<span class="mi-thumb audio"><svg class="ico" width="22" height="22" aria-hidden="true" focusable="false"><use href="#i-music"/></svg></span>';
+    } else if (item && item.thumb) {
+      thumb = '<span class="mi-thumb"><img src="' + esc(item.thumb) + '" alt=""></span>';
+    } else {
+      thumb = '<span class="mi-thumb audio"><svg class="ico" width="22" height="22" aria-hidden="true" focusable="false"><use href="#i-image"/></svg></span>';
+    }
+    const dur = (item && e.kind !== 'image') ? stagingDur(item.duration) : '';
+    const flag = e.state === 'failed' ? '<span class="mi-flag">!</span>' : '';
+    const badge = sel
+      ? '<span class="mi-num">' + n + '</span>'
+      : '<span class="mi-num off"></span>';
+    const move = sel
+      ? '<span class="mi-move">'
+        + '<button class="mi-mv" type="button" data-move="-1" data-key="' + esc(e.key) + '" aria-label="' + esc(e.name) + ' 앞으로"'
+        + (n <= 1 ? ' disabled' : '') + '>◀</button>'
+        + '<button class="mi-mv" type="button" data-move="1" data-key="' + esc(e.key) + '" aria-label="' + esc(e.name) + ' 뒤로"'
+        + (n >= total ? ' disabled' : '') + '>▶</button>'
+        + '</span>'
+      : '';
+    const label = esc(e.name) + ' — ' + (sel ? '선택 ' + n + '번째' : '선택 안 됨');
+    return '<div class="mi-item' + (sel ? ' sel' : '') + '" data-key="' + esc(e.key) + '">'
+      + '<button class="mi-pick" type="button" data-pick="' + esc(e.key) + '" aria-pressed="' + (sel ? 'true' : 'false') + '" aria-label="' + label + '">'
+      + thumb + badge + (dur ? '<span class="mi-dur">' + dur + '</span>' : '') + flag
+      + '</button>'
+      + '<span class="mi-name" title="' + esc(e.name) + '">' + esc(e.name) + '</span>'
+      + move
+      + '</div>';
+  }
+
+  function renderStaging() {
+    const stage = $('miStage');
+    const grid = $('miGrid');
+    if (!stage || !grid) return;
+    const card = stage.closest('.media-card');
+    const has = staging.entries.length > 0;
+    if (card) card.classList.toggle('has-stage', has);
+    stage.hidden = !has;
+    const picked = stagingPicked();
+    const btn = $('miInsert');
+    if (btn) {
+      btn.hidden = !has;
+      btn.disabled = picked.length === 0 || staging.loading > 0;
+      /* 빈 클립에 연결하는 경우(프로젝트를 열었는데 미디어가 없을 때)는 문구를 바꿔 준다 */
+      const relink = picked.length === 1 && picked[0].item && picked[0].item.kind !== 'audio'
+        && unboundClips().length > 0;
+      btn.textContent = staging.loading > 0
+        ? '미디어 불러오는 중…'
+        : (relink ? '빈 클립에 연결하기' : SE.importOrder.insertLabel(picked.length));
+    }
+    const count = $('miStageCount');
+    if (count) count.textContent = picked.length + '/' + staging.entries.length + '개';
+    const all = $('miSelectAll');
+    if (all) {
+      const every = has && picked.length === staging.entries.length;
+      all.textContent = every ? '전체 해제' : '전체 선택';
+    }
+    const reset = $('miResetOrder');
+    if (reset) reset.disabled = !has;
+    if (!has) { grid.innerHTML = ''; return; }
+    const nums = SE.importOrder.numbers(staging.order);
+    grid.innerHTML = staging.entries.map(e => stagingCardHtml(e, nums.get(e.key) || 0)).join('');
+  }
+
+  /* 파일 피커·드래그앤드롭 → 대기열에 쌓기 (모달은 닫히지 않는다) */
+  function stageFiles(files) {
+    const list = Array.from(files || []).filter(Boolean);
+    if (!list.length) return Promise.resolve(0);
+    openMediaImport();
+    const fresh = list.map((file) => {
+      const key = 'q' + (++staging.seq);
+      return {
+        key, file, kind: SE.media.kindOf(file), name: file.name || 'media',
+        item: null, state: 'loading', error: '',
+      };
+    });
+    staging.entries.push(...fresh);
+    /* 방금 고른 파일은 고른 순서 그대로 선택된 상태로 들어온다 */
+    staging.order = SE.importOrder.selectAll(staging.order, stagingKeys());
+    renderStaging();
+    return loadStaged(fresh);
+  }
+
+  async function loadStaged(entries) {
+    if (!entries.length) return 0;
+    staging.loading += entries.length;
+    renderStaging();
+    const job = SE.importProgress.begin({ total: entries.length, label: '미디어 가져오는 중' });
+    try {
+      for (const e of entries) {
+        try {
+          const item = await openMedia(e.file, job, { kind: e.kind });
+          if (!item) { e.state = 'failed'; e.error = '열지 못했습니다.'; }
+          else if (item.error) { e.item = item; e.state = 'failed'; e.error = item.error; }
+          else { e.item = item; e.state = 'ready'; }
+        } catch (err) {
+          e.state = 'failed';
+          e.error = (err && err.message) || String(err);
+        } finally {
+          staging.loading = Math.max(0, staging.loading - 1);
+          renderStaging();
+        }
+      }
+    } finally {
+      job.finish();
+      renderStaging();
+    }
+    const ok = entries.filter(e => e.state === 'ready').length;
+    const bad = entries.filter(e => e.state === 'failed');
+    for (const e of bad) toast(`'${e.name}' 을(를) 열지 못했습니다: ${e.error}`, 'err', 4500);
+    return ok;
+  }
+
+  /* 대기열 비우기 — 타임라인에 들어가지 않은 미디어는 라이브러리·IndexedDB 에서도 지운다.
+     opts.keep 에 든 key 는 방금 넣은 것이라 미디어를 남긴다. */
+  function clearStaging(opts) {
+    const keep = new Set((opts && opts.keep) || []);
+    for (const e of staging.entries) {
+      if (keep.has(e.key) || !e.item || !e.item.id) continue;
+      const id = e.item.id;
+      try { SE.library.dispose(id); } catch (err) { /* ignore */ }
+      try {
+        const p = SE.storage && SE.storage.deleteMedia ? SE.storage.deleteMedia(id) : null;
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      } catch (err) { /* ignore */ }
+    }
+    staging.entries = [];
+    staging.order = [];
+    renderStaging();
+  }
+
+  /* [N개 순서대로 넣기] — 선택한 번호 순서 그대로 타임라인에 넣고 모달을 닫는다 */
+  async function insertStaged() {
+    const picked = stagingPicked();
+    if (!picked.length) { toast('넣을 미디어를 먼저 탭해 선택하세요.', 'err'); return 0; }
+    if (picked.some(e => e.state === 'loading')) {
+      toast('아직 미디어를 불러오는 중입니다. 잠시만 기다려 주세요.', '');
+      return 0;
+    }
+    const good = picked.filter(e => e.state === 'ready' && e.item);
+    if (!good.length) { toast('선택한 미디어를 열지 못했습니다.', 'err', 4500); return 0; }
+
+    const keep = good.map(e => e.key);
+    const audio = good.filter(e => e.item.kind === 'audio');
+    const visual = good.filter(e => e.item.kind !== 'audio');
+
+    for (const e of audio) applyBgmItem(e.item, {});
+    if (visual.length) {
+      /* 프로젝트의 빈 클립에 이어 붙이는 경우(영상 하나만 고를 때)는 기존 동작 그대로 */
+      if (visual.length === 1 && unboundClips().length) bindToUnbound(visual[0].item);
+      else insertMediaItems(visual.map(e => e.item));
+    }
+    closeMediaImport({ keep });
+    return good.length;
+  }
+
   /* 파일 하나를 열면서 진행 바에 단계·%를 흘려보낸다.
      job 을 넘기지 않으면 이 파일만의 작업을 만들어 finally 에서 반드시 정리한다. */
   async function openMedia(file, job, opts) {
@@ -457,11 +658,7 @@
         try {
           const item = await openMedia(videoFiles[0], job);
           if (item.error) { toast('미디어를 열지 못했습니다: ' + item.error, 'err', 4500); return; }
-          SE.history.before('영상 연결');
-          const n = bindMediaToUnbound(item);
-          S.prepareSubtitles(app.project);
-          commit();
-          toast(`프로젝트의 빈 클립 ${n}개에 영상을 연결했습니다.`, 'ok');
+          bindToUnbound(item);
           return;
         } catch (err) {
           toast('미디어를 열지 못했습니다: ' + err.message, 'err', 4500);
@@ -469,34 +666,60 @@
         }
       }
 
-      SE.history.before('클립 추가');
-      let added = 0;
-      let autoAspect = '';
+      const opened = [];
       for (const file of videoFiles) {
         try {
           const item = await openMedia(file, job);
-          if (item.error) { toast(`'${file.name}' 을(를) 열지 못했습니다: ${item.error}`, 'err', 4500); continue; }
-          if (!autoAspect) autoAspect = autoAspectForItem(item);
-          const clip = makeClip(item);
-          app.project.clips.push(clip);
-          app.selection = { kind: 'clip', id: clip.id };
-          added += 1;
+          if (item.error) {
+            toast(`'${file.name}' 을(를) 열지 못했습니다: ${item.error}`, 'err', 4500);
+            continue;
+          }
+          opened.push(item);
         } catch (err) {
           toast(`'${file.name}' 을(를) 열지 못했습니다: ${err.message}`, 'err', 4500);
         }
       }
-      if (added) {
-        app.player.seek(S.clipStart(app.project, app.selection.id) + 0.01);
-        commit();
-        toast(added === 1 ? '클립을 추가했습니다.' : `클립 ${added}개를 추가했습니다.`, 'ok');
-        if (autoAspect) {
-          toast(`첫 미디어가 ${autoAspect === '16:9' ? '가로' : (autoAspect === '1:1' ? '정사각' : '세로')}형이라 `
-            + `화면 비율을 ${autoAspect} 로 맞췄습니다 (${app.project.output.width}×${app.project.output.height}).`, '', 4200);
-        }
-      }
+      if (opened.length) insertMediaItems(opened);
     } finally {
       job.finish();
     }
+  }
+
+  /* 프로젝트에 있던 빈 클립(mediaId 없는 클립)에 방금 고른 미디어를 연결한다 */
+  function bindToUnbound(item) {
+    SE.history.before('영상 연결');
+    const n = bindMediaToUnbound(item);
+    S.prepareSubtitles(app.project);
+    commit();
+    toast(`프로젝트의 빈 클립 ${n}개에 영상을 연결했습니다.`, 'ok');
+    return n;
+  }
+
+  /* 이미 열린 미디어 아이템들을 받은 순서 그대로 V1 타임라인 끝에 붙인다.
+     대기열 삽입과 임의 경로(드래그·파일 선택) 삽입이 같은 규칙을 쓰도록 한 곳에 둔다.
+     첫 미디어일 때는 그 해상도로 프로젝트 비율을 자동 선택한다. */
+  function insertMediaItems(items) {
+    const list = (items || []).filter(Boolean);
+    if (!list.length) return { added: 0, autoAspect: '' };
+    SE.history.before('클립 추가');
+    let added = 0;
+    let autoAspect = '';
+    for (const item of list) {
+      if (!autoAspect) autoAspect = autoAspectForItem(item);
+      const clip = makeClip(item);
+      app.project.clips.push(clip);
+      app.selection = { kind: 'clip', id: clip.id };
+      added += 1;
+    }
+    if (!added) return { added: 0, autoAspect: '' };
+    app.player.seek(S.clipStart(app.project, app.selection.id) + 0.01);
+    commit();
+    toast(added === 1 ? '클립을 추가했습니다.' : `클립 ${added}개를 추가했습니다.`, 'ok');
+    if (autoAspect) {
+      toast(`첫 미디어가 ${autoAspect === '16:9' ? '가로' : (autoAspect === '1:1' ? '정사각' : '세로')}형이라 `
+        + `화면 비율을 ${autoAspect} 로 맞췄습니다 (${app.project.output.width}×${app.project.output.height}).`, '', 4200);
+    }
+    return { added, autoAspect };
   }
 
   /* 첫 미디어의 실제 해상도에 맞춰 프로젝트 비율을 고른다.
@@ -1257,27 +1480,35 @@
     try {
       const item = await openMedia(file, opts.job, { label: opts.silent ? 'BGM 복원' : 'BGM 추가' });
       if (item.error) { toast('오디오를 열지 못했습니다: ' + item.error, 'err'); return; }
-      SE.history.before(opts.silent ? 'BGM 복원' : 'BGM 추가');
-      const dur = item.duration || 0;
-      const prev = app.project.bgm || {};
-      app.project.bgm = S.normalizeBgm({
-        volume: prev.volume === undefined ? 0.35 : prev.volume,
-        loop: true,
-        muted: false,
-        name: item.name,
-        mediaId: item.id,
-        duration: dur,
-        trackStart: 0,
-        trimStart: 0,
-        trimEnd: dur,
-      });
-      app.bgm.loadUrl(item.url, item.name, item.id);
-      app.bgm.apply(app.project);
-      commit();
-      if (!opts.silent) toast('BGM 을 추가했습니다: ' + item.name, 'ok');
+      applyBgmItem(item, opts);
     } catch (err) {
       toast('오디오를 열지 못했습니다: ' + err.message, 'err', 4500);
     }
+  }
+
+  /* 이미 열린 오디오 아이템을 BGM 으로 붙인다 (대기열에서 넣을 때도 같은 규칙) */
+  function applyBgmItem(item, opts) {
+    opts = opts || {};
+    if (!item) return false;
+    SE.history.before('BGM 추가');
+    const dur = item.duration || 0;
+    const prev = app.project.bgm || {};
+    app.project.bgm = S.normalizeBgm({
+      volume: prev.volume === undefined ? 0.35 : prev.volume,
+      loop: true,
+      muted: false,
+      name: item.name,
+      mediaId: item.id,
+      duration: dur,
+      trackStart: 0,
+      trimStart: 0,
+      trimEnd: dur,
+    });
+    app.bgm.loadUrl(item.url, item.name, item.id);
+    app.bgm.apply(app.project);
+    commit();
+    toast('BGM 을 추가했습니다: ' + item.name, 'ok');
+    return true;
   }
 
   function clearBgm() {
@@ -3020,12 +3251,41 @@
     wrap.addEventListener('drop', (e) => {
       e.preventDefault();
       $('dropHint').classList.remove('drag');
-      if (e.dataTransfer && e.dataTransfer.files) addFiles(e.dataTransfer.files);
+      /* 끌어다 놓은 파일도 순서를 정할 수 있게 대기열로 (모달이 열린다) */
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) stageFiles(e.dataTransfer.files);
     });    $('dropHint').addEventListener('click', () => openMediaImport());
-    if ($('btnMediaClose')) $('btnMediaClose').addEventListener('click', closeMediaImport);
+    if ($('btnMediaClose')) $('btnMediaClose').addEventListener('click', () => closeMediaImport());
     if ($('mediaImport')) {
       $('mediaImport').addEventListener('click', (e) => { if (e.target === $('mediaImport')) closeMediaImport(); });
     }
+    /* 순서 지정 대기열 — 탭으로 선택/해제, ◀/▶ 이동, 전체 선택/해제, 순서 초기화 */
+    if ($('miGrid')) $('miGrid').addEventListener('click', (e) => {
+      if (!SE.importOrder) return;
+      const mv = e.target.closest('[data-move]');
+      if (mv) {
+        staging.order = SE.importOrder.move(staging.order, mv.dataset.key, Number(mv.dataset.move));
+        renderStaging();
+        return;
+      }
+      const pick = e.target.closest('[data-pick]');
+      if (!pick) return;
+      staging.order = SE.importOrder.toggle(staging.order, pick.dataset.pick);
+      renderStaging();
+    });
+    if ($('miSelectAll')) $('miSelectAll').addEventListener('click', () => {
+      if (!SE.importOrder) return;
+      const all = staging.entries.length > 0 && stagingPicked().length === staging.entries.length;
+      staging.order = all
+        ? SE.importOrder.deselectAll()
+        : SE.importOrder.selectAll(staging.order, stagingKeys());
+      renderStaging();
+    });
+    if ($('miResetOrder')) $('miResetOrder').addEventListener('click', () => {
+      if (!SE.importOrder) return;
+      staging.order = SE.importOrder.reset(stagingKeys());
+      renderStaging();
+    });
+    if ($('miInsert')) $('miInsert').addEventListener('click', () => { insertStaged(); });
   }
 
   /* ---------------------------------------------------------------- 내보내기 실행 */
@@ -3476,7 +3736,7 @@
       toast(missing
         ? `프로젝트를 열었습니다. 미디어가 없는 클립 ${missing}개는 영상을 선택하면 연결됩니다.`
         : '프로젝트를 열었습니다.', missing ? '' : 'ok', 4800);
-      if (missing) openMediaImport();
+      if (missing) openMediaImport({ relink: true });
     } catch (err) {
       toast(err.message, 'err', 5000);
     }
@@ -3737,14 +3997,19 @@
     $('fileMedia').addEventListener('change', (e) => {
       const files = Array.from(e.target.files || []);
       e.target.value = '';
+      if (!files.length) return;
+      /* 모달에서 골랐으면 순서 지정 대기열로 — 파일 입력을 직접 건드리는 경로(호환)는 그대로 바로 넣는다 */
+      if (mediaImportOpen() && !staging.relink) { stageFiles(files); return; }
       closeMediaImport();
-      if (files.length) addFiles(files);
+      addFiles(files);
     });
     if ($('fileMediaFile')) $('fileMediaFile').addEventListener('change', (e) => {
       const files = Array.from(e.target.files || []);
       e.target.value = '';
+      if (!files.length) return;
+      if (mediaImportOpen() && !staging.relink) { stageFiles(files); return; }
       closeMediaImport();
-      if (files.length) addFiles(files);
+      addFiles(files);
     });
     if ($('filePip')) $('filePip').addEventListener('change', (e) => {
       const files = Array.from(e.target.files || []);
@@ -3865,6 +4130,8 @@
     refreshEngine, openEngineSettings, closeEngineSettings, probeEngineInput, saveEngineInput,
     resetEngineInput, setEngineModeUi, saveEngineRemote, toggleEngineFallback, syncEngineControls,
     openMediaImport, closeMediaImport, restoreSession, clearSavedState, applyProject, markDirty, flushSave,
+    /* 캡컷식 순서 지정 대기열 */
+    stageFiles, insertStaged, renderStaging, stagingState: () => ({ entries: staging.entries, order: staging.order }),
     select, selectedClip, activeClip, updateTransport,
     addPipFiles, addPipFile, addSfx, openPipSheet, openSfxSheet, previewSfx,
     freezeFrame, setSpeedCurve, applyReverse, addKeyframe, keyframeSlot, getPipSource,

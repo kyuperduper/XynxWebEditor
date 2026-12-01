@@ -15,6 +15,9 @@ fetch 로 호출할 수 있도록 CORS 를 허용한다.
        - multipart/form-data: project + clip_0..clip_N [+ bgm] (업로드 API 없는 클라이언트)
        - ?async=1 : 즉시 {"job": "..."} 반환 후 진행률 조회
   POST /extract-audio               오디오만 추출 (multipart: video + start + end + format)
+  POST /preview/heic                HEIC/HEIF 사진 → 고화질 JPEG (브라우저 미리보기용)
+       - multipart(file) 또는 application/json {mediaId|path}
+       - pillow-heif → macOS sips → ffmpeg 순서로 변환해 image/jpeg 로 돌려준다
   POST /mcp                         MCP(JSON-RPC 2.0) — 원격 AI 클라이언트 연결
   GET  /render?job=<id>             진행률/결과 상태
   GET  /render?job=<id>&download=1  완성된 MP4 다운로드
@@ -35,6 +38,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -55,6 +59,8 @@ from render import (  # noqa: E402
     ASPECTS,
     AUDIO_FORMATS,
     DEFAULT_ASPECT,
+    HEIC_EXTENSIONS,
+    HEIC_MIME,
     RenderError,
     detect_font,
     extract_audio,
@@ -62,6 +68,9 @@ from render import (  # noqa: E402
     find_ffmpeg,
     find_ffprobe,
     find_font_file,
+    heic_engines,
+    heic_to_jpeg,
+    is_heic_path,
     probe_media as R_probe,
     render,
     subtitle_filter_support,
@@ -90,6 +99,7 @@ MAX_UPLOAD_BYTES = 8 * 1024 * 1024 * 1024   # 8GB
 MAX_JSON_BYTES = 16 * 1024 * 1024
 MAX_MCP_BYTES = 8 * 1024 * 1024
 MAX_AI_BYTES = 512 * 1024 * 1024            # /auto-captions · /remove-bg 업로드 상한
+MAX_PREVIEW_BYTES = 64 * 1024 * 1024        # /preview/heic 업로드 상한
 JOB_TTL_SECONDS = 60 * 60
 CHUNK_MAX_BYTES = 64 * 1024 * 1024          # 청크 한 개 상한
 
@@ -264,6 +274,29 @@ def _media_id(key: str) -> str:
 def _safe_name(name: str) -> str:
     base = os.path.basename(name or "media.bin")
     return re.sub(r"[^\w.\-가-힣]+", "_", base)[:80] or "media.bin"
+
+
+# ---------------------------------------------------------------------------
+# HEIC/HEIF 미리보기 요청 검사
+#   변환기(pillow-heif → macos sips → ffmpeg)는 render.py 가 갖고 있다 —
+#   편집기 미리보기와 렌더 입력 준비가 같은 변환을 쓰도록 한 곳에 두었다.
+# ---------------------------------------------------------------------------
+
+HEIC_JPEG_QUALITY = 90
+
+
+def heic_looks_like(src: str) -> bool:
+    """확장자 또는 파일 앞부분(ftyp 박스)으로 HEIC/HEIF 인지 확인한다.
+    업로드된 임시 파일은 이름이 _body.bin 처럼 바뀔 수 있어 내용도 본다."""
+    try:
+        with open(src, "rb") as fh:
+            head = fh.read(64)
+    except OSError:
+        return False
+    if b"ftyp" not in head[:32]:
+        return is_heic_path(src)
+    return any(brand in head for brand in (b"heic", b"heix", b"hevc", b"heim", b"heis",
+                                           b"hevm", b"hevs", b"mif1", b"msf1", b"mif2"))
 
 
 # ---------------------------------------------------------------------------
@@ -763,6 +796,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._remove_bg(query)
             if route == "/auto-captions":
                 return self._auto_captions(query)
+            if route == "/preview/heic":
+                return self._preview_heic(query)
             if route not in ("/render", "/extract-audio"):
                 return self._send_json({"ok": False, "error": "not found"}, status=404)
             ctype = (self.headers.get("Content-Type") or "").lower()
@@ -814,6 +849,8 @@ class Handler(BaseHTTPRequestHandler):
             "warnings": [sub_support["warning"]] if sub_support.get("warning") else [],
             "features": {
                 "multiClip": True,
+                "imagePreview": ["png", "jpg", "jpeg", "webp", "gif", "bmp", "avif", "heic", "heif"],
+                "heicPreview": heic_engines(),
                 "clips": "영상 + 사진",
                 "transitions": ["none", "fade", "dissolve", "wipeleft"],
                 "filters": ["eq"],
@@ -1284,7 +1321,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _media_kind(self, path: str) -> str:
         ext = os.path.splitext(path)[1].lower()
-        if ext in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif", ".heic", ".tif", ".tiff"):
+        if ext in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif", ".heic", ".heif", ".tif", ".tiff"):
             return "image"
         try:
             meta = R_probe(path)
@@ -1346,6 +1383,55 @@ class Handler(BaseHTTPRequestHandler):
             result["name"] = name
             return self._send_json({"ok": True, **result})
         finally:
+            cleanup()
+
+    def _preview_heic(self, query: dict) -> None:
+        """POST /preview/heic — HEIC/HEIF 사진 → 고화질 JPEG (편집기 미리보기·썸네일용).
+
+        multipart(file) 또는 JSON(mediaId|path) 로 받아 pillow-heif → sips → ffmpeg 순으로
+        고화질 JPEG 을 만들고 image/jpeg 로 돌려준다. ?format=json 이면 변환 정보만 준다.
+        변환은 요청마다 임시 폴더에서 하고 반드시 지운다."""
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
+            return self._send_json({"ok": False, "error": "본문이 비었습니다."}, status=400)
+        if length > MAX_PREVIEW_BYTES:
+            return self._send_json(
+                {"ok": False, "error": "HEIC 파일이 너무 큽니다 (미리보기 상한 64MB)."}, status=413)
+        try:
+            src, name, fields, cleanup = self._ai_media(query)
+        except RenderError as exc:
+            return self._send_json({"ok": False, "error": str(exc)}, status=400)
+        workdir = tempfile.mkdtemp(prefix="xynx_heic_")
+        try:
+            if not heic_looks_like(src):
+                return self._send_json(
+                    {"ok": False, "error": "HEIC/HEIF 파일이 아닙니다."}, status=415)
+            out = os.path.join(workdir, "preview.jpg")
+            engine = heic_to_jpeg(src, out, STATE.get("ffmpeg"))
+            size = os.path.getsize(out)
+            as_json = str(fields.get("format") or (query.get("format") or ["jpeg"])[0]).lower() in ("json", "info")
+            dims: dict = {}
+            try:
+                from PIL import Image  # noqa: WPS433
+                with Image.open(out) as im:
+                    dims = {"width": im.width, "height": im.height}
+            except Exception:  # noqa: BLE001 — 크기 정보는 없어도 변환 결과를 준다
+                dims = {}
+            if as_json:
+                return self._send_json({"ok": True, "engine": engine, "bytes": size,
+                                        "name": os.path.basename(name or "image.heic"),
+                                        "contentType": HEIC_MIME, **dims})
+            with open(out, "rb") as fh:
+                data = fh.read()
+            stem = os.path.splitext(os.path.basename(name or "image"))[0] or "image"
+            return self._send_bytes(data, HEIC_MIME, filename=stem + ".jpg", extra={
+                "X-Preview-Engine": engine, "X-Preview-Bytes": str(size),
+                "X-Preview-Source": os.path.basename(name or ""),
+            })
+        except RenderError as exc:
+            return self._send_json({"ok": False, "error": str(exc)}, status=422)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
             cleanup()
 
     def _start_render(self, query: dict, media_paths: list[str], project: dict,

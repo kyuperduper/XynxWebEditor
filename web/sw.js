@@ -9,7 +9,12 @@
    ============================================================ */
 'use strict';
 
-/* v19 (2026-12-01): 렌더 엔진 — 로컬 우선 + 외부 서버 원클릭 전환·자동 폴백.
+/* v20 (2026-12-01): 캡컷식 순서 지정 불러오기 — 파일을 고르면 대기열에 썸네일로 쌓이고
+     탭한 순서대로 1·2·3 번호를 매긴 뒤 [N개 순서대로 넣기] 로 그 순서대로 타임라인에 넣는다
+     (js/import-order.js 추가 · 전체 선택/해제 · 순서 초기화 · ◀/▶ 이동 · +더 추가).
+     HEIC/HEIF 지원 — accept 확장자·종류 판별, 네이티브 디코딩 실패 시 엔진 POST /preview/heic 로
+     고화질 JPEG 변환(pillow-heif → sips → ffmpeg), 엔진 없이 못 열면 파일명 플레이스홀더 + 안내.
+   v19 (2026-12-01): 렌더 엔진 — 로컬 우선 + 외부 서버 원클릭 전환·자동 폴백.
      엔진 설정을 네 키(xynx_engine_url · xynx_remote_engine_url · xynx_engine_mode · xynx_engine_fallback)로
      나누고, 설정 창에 모드 칩(자동/로컬만/외부 서버)·외부 서버 주소·자동 폴백 토글·현재 엔진 상태를 넣었다.
    v18 (2026-12-01): PWA 앱 푸시 — push·notificationclick 핸들러 추가(내보내기 완료/실패 알림).
@@ -34,7 +39,7 @@
    v10 (2026-12-01): 모바일 390px 가로 넘침 수정 · 정적 호스팅 /health 404 제거
    (js/engine-config.js 추가) — 설치된 사용자도 바로 받도록 캐시 이름을 올린다.
    v9 (2026-11-30): iOS 홈 화면 PWA 전체화면 — 상단바 safe-area·100dvh 셸. */
-const CACHE_NAME = 'xynx-studio-shell-v19';
+const CACHE_NAME = 'xynx-studio-shell-v20';
 const SHELL = [
   './',
   './index.html',
@@ -44,6 +49,7 @@ const SHELL = [
   './js/icons.js',
   './js/progress.js',
   './js/state.js',
+  './js/import-order.js',
   './js/sfx.js',
   './js/storage.js',
   './js/history.js',
@@ -70,7 +76,7 @@ const SHELL = [
 
 /* 이 경로들은 API 이므로 절대 캐시하지 않는다 */
 const API_PATHS = [/\/health(\/|$|\?)/, /\/render(\/|$|\?)/, /\/extract-audio(\/|$|\?)/, /\/jobs?(\/|$|\?)/,
-  /\/auto-captions(\/|$|\?)/, /\/remove-bg(\/|$|\?)/];
+  /\/auto-captions(\/|$|\?)/, /\/remove-bg(\/|$|\?)/, /\/preview\/heic(\/|$|\?)/];
 
 self.addEventListener('install', (event) => {
   event.waitUntil((async () => {

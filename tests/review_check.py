@@ -21,8 +21,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from heic_sample import ensure_heic, heic_size  # noqa: E402 — tests/heic_sample.py
+
 MEDIA = os.path.join(ROOT, "tests", "media")
 OUT_DIR = os.path.join(ROOT, "tests", "out")
 CLIP_L = os.path.join(MEDIA, "clip_landscape.mp4")
@@ -457,6 +461,140 @@ def main() -> int:
             check("HTTP /render — V1 없이 PIP 만", False, f"{type(exc).__name__}: {exc}"[:200])
         finally:
             httpd_engine.shutdown()
+
+        # ---------------------------------------------------------------- 2-e) POST /preview/heic
+        print("\n· [P2] POST /preview/heic — HEIC/HEIF → 고화질 JPEG (편집기 미리보기)")
+        sys.path.insert(0, os.path.join(ROOT, "local"))
+        import glob
+        import threading
+        import urllib.error
+        import urllib.request
+        import server as SRV  # noqa: WPS433 — local/server.py
+        heic_src = os.path.join(MEDIA, "photo_test.heic")
+        if not ensure_heic(heic_src):
+            check("HEIC 샘플 준비", False, heic_src)
+        else:
+            httpd_h = SRV.build_server("127.0.0.1", 0, ffmpeg=ffmpeg_bin(),
+                                       cache_dir=os.path.join(tmp, "cache-heic"))
+            threading.Thread(target=httpd_h.serve_forever, daemon=True).start()
+            base_h = f"http://127.0.0.1:{httpd_h.server_address[1]}"
+
+            def multipart(path: str, filename: str = "photo.heic", ctype: str = "image/heic"):
+                boundary = "----xynxheic" + os.urandom(8).hex()
+                with open(path, "rb") as fh:
+                    data = fh.read()
+                body = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
+                        f'filename="{filename}"\r\nContent-Type: {ctype}\r\n\r\n').encode() + data \
+                    + f"\r\n--{boundary}--\r\n".encode()
+                return body, {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+
+            def post(path: str, body: bytes, headers: dict, timeout: int = 180):
+                req = urllib.request.Request(base_h + path, data=body, method="POST", headers=headers)
+                return urllib.request.urlopen(req, timeout=timeout)
+
+            left_over = glob.glob(os.path.join(tempfile.gettempdir(), "xynx_heic_*"))
+            try:
+                body, headers = multipart(heic_src)
+                with post("/preview/heic", body, headers) as res:
+                    blob = res.read()
+                    ctype = res.headers.get("Content-Type") or ""
+                    engine = res.headers.get("X-Preview-Engine") or ""
+                    status = res.status
+                check("HEIC → 200 image/jpeg", status == 200 and ctype.startswith("image/jpeg"), f"{status} {ctype}")
+                check("JPEG 시그니처(FF D8 FF)", blob[:3] == b"\xff\xd8\xff", blob[:3].hex())
+                check("변환 결과가 유효한 크기", len(blob) > 1000, f"{len(blob)}B")
+                check("변환 엔진을 헤더로 보고", engine in ("pillow-heif", "sips", "ffmpeg"), engine)
+
+                with post("/preview/heic?format=json", body, headers) as res2:
+                    info = json.loads(res2.read().decode("utf-8"))
+                check("?format=json — 변환 정보", info.get("ok") is True and info.get("bytes", 0) > 1000,
+                      json.dumps(info, ensure_ascii=False)[:160])
+                want = heic_size(heic_src)
+                check("?format=json — 원본 해상도 유지",
+                      (info.get("width"), info.get("height")) == want if want != (0, 0) else info.get("width", 0) > 0,
+                      f"{info.get('width')}x{info.get('height')} · 샘플 {want[0]}x{want[1]}")
+
+                # 첫 변환기가 없으면 다음 변환기로 넘어간다 (pillow-heif → sips → ffmpeg)
+                import render as RHEIC  # noqa: WPS433 — 변환기는 render.py 에 있다
+                orig = RHEIC._heic_with_pillow
+
+                def _no_pillow(src, out, ffmpeg=None):
+                    raise RuntimeError("pillow-heif 없음 (테스트)")
+
+                RHEIC._heic_with_pillow = _no_pillow
+                try:
+                    with post("/preview/heic?format=json", body, headers) as res3:
+                        info3 = json.loads(res3.read().decode("utf-8"))
+                    check("pillow-heif 불가 → 다음 변환기로 폴백",
+                          info3.get("ok") is True and info3.get("engine") in ("sips", "ffmpeg"),
+                          json.dumps(info3, ensure_ascii=False)[:160])
+                finally:
+                    RHEIC._heic_with_pillow = orig
+
+                # HEIC 이 아닌 파일은 거부
+                body_png, headers_png = multipart(PHOTO, filename="photo.png", ctype="image/png")
+                try:
+                    post("/preview/heic", body_png, headers_png)
+                    check("HEIC 아닌 파일 거부", False, "통과해 버렸다")
+                except urllib.error.HTTPError as exc:
+                    check("HEIC 아닌 파일 거부 — 415", exc.code == 415, str(exc.code))
+
+                # 확장자가 .jpg 여도 내용이 HEIC 이면 변환 (아이폰이 이름을 바꿔 보내는 경우)
+                body_m, headers_m = multipart(heic_src, filename="photo.jpg", ctype="image/jpeg")
+                with post("/preview/heic", body_m, headers_m) as res4:
+                    check("확장자가 .jpg 여도 내용이 HEIC 이면 변환",
+                          (res4.headers.get("Content-Type") or "").startswith("image/jpeg"))
+
+                # 업로드 캐시의 mediaId 로도 변환 (JSON 본문)
+                with open(heic_src, "rb") as fh:
+                    raw = fh.read()
+                up_req = urllib.request.Request(
+                    base_h + "/upload/chunk", data=raw, method="POST",
+                    headers={"X-Upload-Key": "t:heic-preview", "X-Upload-Name": "photo_test.heic",
+                             "X-Upload-Index": "0", "X-Upload-Total": "1",
+                             "X-Upload-Size": str(len(raw)),
+                             "Content-Type": "application/octet-stream"})
+                upload = json.loads(urllib.request.urlopen(up_req, timeout=120).read().decode("utf-8"))
+                media_id = str(upload.get("mediaId") or "")
+                with post("/preview/heic?format=json", json.dumps({"mediaId": media_id}).encode(),
+                          {"Content-Type": "application/json"}) as res5:
+                    info5 = json.loads(res5.read().decode("utf-8"))
+                check("mediaId 로도 변환 (업로드 캐시 경로)",
+                      info5.get("ok") is True and info5.get("width", 0) > 0,
+                      json.dumps(info5, ensure_ascii=False)[:160])
+
+                # 렌더 — HEIC 사진 클립도 MP4 로 만들어진다 (-loop 1 이 안 먹는 형식이라 입력 직전에 변환)
+                proj_heic = base_project([clip("m1", 2.0)], core_tracks(), crf=30)
+                proj_heic["clips"][0]["kind"] = "image"
+                proj_heic["clips"][0]["name"] = "photo_test.heic"
+                out_heic = os.path.join(tmp, "heic-image.mp4")
+                code_h, res_h, err_h = run_render(proj_heic, [heic_src], {}, out_heic)
+                check("HEIC 사진 클립 렌더 성공", code_h == 0 and os.path.isfile(out_heic),
+                      (err_h or "").strip()[-160:])
+                if code_h == 0:
+                    frame = os.path.join(tmp, "heic-frame.png")
+                    if frame_at(out_heic, 1.0, frame):
+                        mid = px_ratio(frame, 0.5, 0.5)
+                        check("HEIC 사진이 검정이 아니라 실제 색으로 그려진다", max(mid) > 60, str(mid))
+                    else:
+                        check("HEIC 사진 프레임 추출", False, frame)
+
+                # 임시 파일 정리 (응답 본문을 다 받은 뒤 서버 스레드의 finally 가 끝날 때까지 조금 기다린다)
+                def leftovers():
+                    return [p for p in glob.glob(os.path.join(tempfile.gettempdir(), "xynx_heic_*"))
+                            if p not in left_over]
+
+                now_left = leftovers()
+                for _ in range(40):
+                    if not now_left:
+                        break
+                    time.sleep(0.05)
+                    now_left = leftovers()
+                check("변환 임시 폴더를 남기지 않는다", not now_left, str(now_left[:3]))
+            except Exception as exc:  # noqa: BLE001
+                check("POST /preview/heic", False, f"{type(exc).__name__}: {exc}"[:240])
+            finally:
+                httpd_h.shutdown()
 
         # ---------------------------------------------------------------- 8) ass/subtitles 필터
         print("\n· [P2] ffmpeg libass 필터 지원 보고 · 미지원 시 명확한 오류")

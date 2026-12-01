@@ -57,7 +57,98 @@ XFADE_NAMES = {"fade": "fadeblack", "dissolve": "dissolve", "wipeleft": "wipelef
 DEFAULT_BGM = {"volume": 0.35, "loop": True, "muted": False, "trackStart": 0.0,
                "trimStart": 0.0, "trimEnd": 0.0}
 
-IMAGE_EXT = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif", ".heic", ".tif", ".tiff")
+IMAGE_EXT = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif", ".heic", ".heif", ".tif", ".tiff")
+
+# ---------------------------------------------------------------------------
+# HEIC / HEIF
+#   아이폰 기본 사진 형식. ffmpeg 은 HEIC 을 '한 프레임' 으로는 디코딩하지만
+#   HEIF 디머서가 image2 옵션(-loop 1)을 모르므로 사진 입력으로는 바로 못 쓴다.
+#   → 미리보기(POST /preview/heic)와 렌더 입력 준비가 같은 변환기를 쓴다.
+#   변환기는 pillow-heif → macOS sips → ffmpeg 순서로 시도하고, 되는 것을 쓴다.
+# ---------------------------------------------------------------------------
+
+HEIC_EXTENSIONS = (".heic", ".heif")
+HEIC_MIME = "image/jpeg"
+HEIC_JPEG_QUALITY = 90
+_HEIC_BRANDS = (b"heic", b"heix", b"hevc", b"heim", b"heis", b"hevm", b"hevs", b"mif1", b"msf1", b"mif2")
+
+
+def is_heic_path(path: str) -> bool:
+    return os.path.splitext(str(path or ""))[1].lower() in HEIC_EXTENSIONS
+
+
+def heic_engines() -> list[str]:
+    """지금 이 컴퓨터에서 쓸 수 있는 HEIC 변환기 목록"""
+    out: list[str] = []
+    try:
+        import pillow_heif  # noqa: F401,WPS433
+        out.append("pillow-heif")
+    except Exception:  # noqa: BLE001
+        pass
+    if shutil.which("sips"):
+        out.append("sips")
+    try:
+        if find_ffmpeg():
+            out.append("ffmpeg")
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def _heic_with_pillow(src: str, out: str, ffmpeg: str | None = None) -> str:
+    import pillow_heif  # noqa: WPS433
+    from PIL import Image  # noqa: WPS433
+    pillow_heif.register_heif_opener()
+    with Image.open(src) as img:
+        frame = img.convert("RGB") if img.mode not in ("RGB", "L") else img
+        frame.save(out, "JPEG", quality=HEIC_JPEG_QUALITY, optimize=True)
+    return "pillow-heif"
+
+
+def _heic_with_sips(src: str, out: str, ffmpeg: str | None = None) -> str:
+    exe = shutil.which("sips")
+    if not exe:
+        raise FileNotFoundError("sips 없음")
+    proc = subprocess.run(
+        [exe, "-s", "format", "jpeg", "-s", "formatOptions", str(HEIC_JPEG_QUALITY), src, "--out", out],
+        capture_output=True, text=True, timeout=90)
+    if proc.returncode != 0 or not os.path.isfile(out):
+        raise RuntimeError((proc.stderr or proc.stdout or "sips 변환 실패").strip()[:200])
+    return "sips"
+
+
+def _heic_with_ffmpeg(src: str, out: str, ffmpeg: str | None = None) -> str:
+    exe = ffmpeg or find_ffmpeg()
+    proc = subprocess.run(
+        [exe, "-hide_banner", "-loglevel", "error", "-y", "-i", src,
+         "-frames:v", "1", "-q:v", "2", out],
+        capture_output=True, text=True, timeout=120)
+    if proc.returncode != 0 or not os.path.isfile(out):
+        raise RuntimeError((proc.stderr or "ffmpeg 변환 실패").strip()[:200])
+    return "ffmpeg"
+
+
+def heic_to_jpeg(src: str, out: str, ffmpeg: str | None = None) -> str:
+    """HEIC/HEIF 한 장을 고화질 JPEG 로 변환하고 실제로 쓴 변환기 이름을 돌려준다.
+    앞의 변환기가 없거나 실패하면 다음 것으로 넘어간다(실패한 출력은 지운다)."""
+    errors: list[str] = []
+    for fn in (_heic_with_pillow, _heic_with_sips, _heic_with_ffmpeg):
+        try:
+            name = fn(src, out, ffmpeg)
+            if os.path.isfile(out) and os.path.getsize(out) > 0:
+                return name
+            errors.append(f"{fn.__name__}: 결과 없음")
+        except Exception as exc:  # noqa: BLE001 — 다음 변환기로 넘어간다
+            errors.append(f"{fn.__name__}: {exc}")
+            try:
+                if os.path.isfile(out):
+                    os.remove(out)
+            except OSError:
+                pass
+    raise RenderError(
+        "HEIC 미리보기를 만들지 못했습니다 — pillow-heif · sips · ffmpeg 모두 실패했습니다. ("
+        + "; ".join(errors)[:300] + ")"
+    )
 
 # libass Fontsize -> Canvas px 보정 (같은 문자열 78px: Canvas 583 / ASS 398)
 FONT_SCALE = 1.4645
@@ -2136,6 +2227,31 @@ def render(media_paths: list[str], project: dict, out_path: str | None = None,
     if bgm:
         bgm = os.path.abspath(bgm)
 
+    # HEIC/HEIF 사진은 ffmpeg 사진 입력(-loop 1)으로 못 얼린다 —
+    # HEIF 디머서가 image2 옵션을 모르기 때문. JPEG 로 바꿔서 넣는다.
+    heic_src_dir = ""
+    heic_map: dict[str, str] = {}
+
+    def _as_render_input(path: str) -> str:
+        nonlocal heic_src_dir
+        if not path or not is_heic_path(path):
+            return path
+        if path in heic_map:
+            return heic_map[path]
+        if not heic_src_dir:
+            heic_src_dir = tempfile.mkdtemp(prefix="xynx_heic_src_")
+        out = os.path.join(heic_src_dir, f"img{len(heic_map)}.jpg")
+        heic_to_jpeg(path, out, ffmpeg)
+        heic_map[path] = out
+        return out
+
+    if any(is_heic_path(p) for p in paths):
+        paths = [_as_render_input(p) for p in paths]
+    if pip_paths and any(is_heic_path(v) for v in pip_paths.values()):
+        pip_paths = {k: _as_render_input(v) for k, v in pip_paths.items()}
+    if track_paths and any(is_heic_path(v) for v in track_paths.values()):
+        track_paths = {k: _as_render_input(v) for k, v in track_paths.items()}
+
     raw_clips = project.get("clips") or []
     metas: list[dict] = []
     for i, p in enumerate(paths):
@@ -2230,6 +2346,8 @@ def render(media_paths: list[str], project: dict, out_path: str | None = None,
             print(f"[render] 작업 폴더 유지: {workdir}", file=sys.stderr)
         else:
             shutil.rmtree(workdir, ignore_errors=True)
+        if heic_src_dir and not keep_workdir:
+            shutil.rmtree(heic_src_dir, ignore_errors=True)
 
 
 def load_project(path_or_obj) -> dict:

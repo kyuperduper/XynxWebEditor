@@ -15,6 +15,10 @@ v1.6(2차 AI 확장)은 **AI 누끼(`POST /remove-bg`) · AI 자동 자막(`POST
 두 기능은 `local/ai.py` 가 담당하고, 무거운 패키지(`rembg`·`faster-whisper`)는 **선택 설치**입니다.
 없으면 서버는 200 + `ok:false, installed:false, hint, installCommand` 로 안내만 하고 나머지는 그대로 동작합니다.
 
+v1.7(2026-12)은 **HEIC/HEIF 미리보기(`POST /preview/heic`)** 를 추가했습니다.
+크롬·윈도우·안드로이드는 HEIC 사진을 `<img>` 로 못 그리므로, 편집기가 한 장을 이 엔드포인트로 보내
+고화질 JPEG 을 받아 썸네일·캔버스에 썹니다(변환기: pillow-heif → macOS sips → ffmpeg, 모두 선택).
+
 `mcp_server.py` 는 같은 엔진을 **MCP(Model Context Protocol) 서버**로 노출합니다 —
 Claude Desktop·Claude Code·Cursor 가 영상 편집 툴 16종을 직접 호출할 수 있습니다(로컬 stdio / 원격 `/mcp`).
 → [§8 MCP 서버](#8-mcp-서버-claude--cursor)
@@ -151,6 +155,7 @@ python3 render.py --clip clip.mp4 --extract-audio --audio-format mp3 --start 2.5
 | `POST` | `/extract-audio` | multipart `video` + `start`/`end`(선택) + `format` |
 | `POST` | `/auto-captions` | **AI 자동 자막** — JSON `{mediaId\|path, language:"auto\|ko\|en", model}` 또는 multipart `file` → `{segments[{start,end,text}], srt}` |
 | `POST` | `/remove-bg` | **AI 누끼** — 이미지는 누끼 PNG(`Content-Type: image/png`), 영상은 마스크 MP4 경로(`maskPath`) |
+| `POST` | `/preview/heic` | **HEIC/HEIF → 고화질 JPEG** — JSON `{mediaId\|path}` 또는 multipart `file` → `Content-Type: image/jpeg` (`?format=json` 이면 `{engine,bytes,width,height}`) |
 | `POST` | `/mcp` | MCP(JSON-RPC 2.0) — 원격 AI 클라이언트. `initialize`·`tools/list`·`tools/call` |
 | `GET` | `/upload/stats` | 업로드 횟수·바이트·캐시 히트 |
 | `GET` | `/app/` | 웹 편집기 정적 파일 (엔진과 같은 오리진) |
@@ -200,6 +205,24 @@ AI 패키지가 없으면 두 엔드포인트 모두 `200 {ok:false, installed:f
 
 multipart 로 한 번에 보내는 예전 방식도 그대로 지원합니다(클라이언트 폴백용).
 
+### HEIC / HEIF 미리보기 (`POST /preview/heic`)
+
+아이폰 Safari(17+)는 HEIC 사진을 `<img>` 로 바로 그리지만 **크롬·엣지·윈도우·안드로이드**는
+못 그립니다. 그때 편집기가 이 엔드포인트로 한 장을 보내 **JPEG 미리보기**를 받아
+썸네일·캔버스·필름스트립에 씁니다. 원본 HEIC 파일은 그대로 프로젝트에 남습니다.
+
+```bash
+curl -X POST --data-binary @IMG_0001.heic \
+  -H 'Content-Type: image/heic' \
+  "http://127.0.0.1:4789/preview/heic?format=json"
+# { "ok": true, "engine": "pillow-heif", "bytes": 184320, "width": 4032, "height": 3024 }
+```
+
+변환기는 **① `pillow-heif`(선택 설치) → ② macOS `sips` → ③ `ffmpeg`** 순서로 시도하고,
+실제로 쓴 것을 `X-Preview-Engine` 헤더로 알려줍니다. 셋 다 없으면 `422` + 설치 안내입니다.
+가장 화질이 좋은 것은 pillow-heif 이므로, 가능하면 `pip install pillow-heif` 를 권합니다.
+임시 파일은 요청마다 지우고, 업로드 상한은 64MB 입니다.
+
 ## 5. 렌더 규격
 
 | 항목 | 값 |
@@ -211,7 +234,7 @@ multipart 로 한 번에 보내는 예전 방식도 그대로 지원합니다(�
 | 전환 | `none`(concat) · `fade`(`fadeblack`) · `dissolve` · `wipeleft`, 0.1~1.0초(클립 절반 자동 제한) |
 | BGM | `atrim(trimStart~trimEnd)` → `volume` → `adelay(trackStart)` → `apad` → `amix(normalize=0)` → `alimiter` |
 | 자막 | ASS `\an5\pos(x·W, y·H)` (자유 좌표), 박스/외곽선, 짧은 변 1080 기준 크기 |
-| 사진 | `-loop 1` 입력 + `trim=duration` |
+| 사진 | `-loop 1` 입력 + `trim=duration` (HEIC/HEIF 는 입력 직전에 JPEG 로 변환해 `-loop 1` 으로 끄는 문제를 피함) |
 | 누끼 | 마스크 MP4(또는 PNG) `trim/setpts→fps→scale/crop→format=gray` → `alphamerge` → 배경(단색/`gblur`) `overlay` |
 | 자동 자막 | faster-whisper 세그먼트 → 클립 원본 구간을 결과 타임라인 시각으로 환산 (`(t − clip.start)/speed + clipStart`) |
 
