@@ -23,11 +23,11 @@ const ROOT = path.join(__dirname, '..');
 const WEB = path.join(ROOT, 'web');
 const FILES = ['state.js', 'history.js', 'autocut.js', 'ai-editor.js'];
 
-function load() {
-  const win = {};
+function load({ localStorage, fetch } = {}) {
+  const win = { localStorage };
   const sandbox = {
     window: win, console, setTimeout, clearTimeout, Date, Math, JSON, Number, String,
-    Array, Object, Set, Map, Boolean, Promise, Error, isFinite, parseFloat, parseInt,
+    Array, Object, Set, Map, Boolean, Promise, Error, isFinite, parseFloat, parseInt, URL, fetch,
   };
   vm.createContext(sandbox);
   for (const name of FILES) {
@@ -488,11 +488,50 @@ test('customEndpoint — 커스텀/로컬 주소를 채팅 완성 엔드포인�
   assert.equal(AI.customEndpoint(''), '');
 });
 
+test('OpenCodex 설정이 다른 제공자의 API 키와 모델을 가져오지 않는다', () => {
+  const values = new Map();
+  const { AI: editor } = load({
+    localStorage: { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) },
+  });
+  editor.saveSettings({ provider: 'openai', model: 'openai-model', apiKey: 'openai-key' });
+  editor.saveSettings({ provider: 'opencodex' });
+  assert.equal(editor.getSettings().apiKey, '');
+  assert.equal(editor.settingsState().ready, false);
+  editor.saveSettings({ model: 'routed-model', apiKey: 'tunnel-token', baseUrl: 'https://tunnel.example.com/ocx' });
+  editor.saveSettings({ provider: 'openai' });
+  assert.equal(editor.getSettings().apiKey, 'openai-key');
+  assert.equal(editor.getSettings().model, 'openai-model');
+  editor.saveSettings({ provider: 'opencodex' });
+  assert.equal(editor.getSettings().model, 'routed-model');
+  assert.equal(editor.getSettings().apiKey, 'tunnel-token');
+});
+
+test('OpenCodex 모델 조회와 채팅이 같은 터널 주소와 모델 ID를 사용한다', async () => {
+  const requests = [];
+  const { AI: editor } = load({ fetch: async (url, options) => {
+    requests.push({ url, options });
+    const body = url.endsWith('/models')
+      ? { data: [{ id: 'routed-model' }, { id: 'routed-model' }] }
+      : { choices: [{ message: { content: '완료' } }] };
+    return { ok: true, text: async () => JSON.stringify(body) };
+  } });
+  assert.equal(editor.openCodexBase('https://machine.tailnet.ts.net'), 'https://machine.tailnet.ts.net/v1');
+  assert.equal(editor.openCodexBase('http://100.64.1.2:10100'), 'http://100.64.1.2:10100/v1');
+  assert.equal(editor.openCodexBase('https://secret@tunnel.example.com'), '');
+  const settings = { provider: 'opencodex', baseUrl: 'https://tunnel.example.com/ocx/v1/', model: 'routed-model', apiKey: '' };
+  assert.deepEqual(Array.from(await editor.fetchOpenCodexModels(settings)), ['routed-model']);
+  await editor.ask(settings, [{ role: 'user', content: '편집해줘' }], 'system', {});
+  assert.equal(requests[0].url, 'https://tunnel.example.com/ocx/v1/models');
+  assert.equal(requests[1].url, 'https://tunnel.example.com/ocx/v1/chat/completions');
+  assert.equal(JSON.parse(requests[1].options.body).model, 'routed-model');
+});
+
 /* ================================================================ G. 조립 */
 test('index.html — AI 버튼·패널·설정 요소와 스크립트 순서', () => {
   const html = fs.readFileSync(path.join(WEB, 'index.html'), 'utf8');
   for (const id of ['btnAi', 'aiLayer', 'aiCard', 'aiChat', 'aiInput', 'aiCompose', 'aiSend',
-    'aiProvider', 'aiModel', 'aiKey', 'aiBaseUrl', 'aiMock', 'aiChips', 'aiSetup', 'aiEngine']) {
+    'aiProvider', 'aiModel', 'aiKey', 'aiBaseUrl', 'aiMock', 'aiChips', 'aiSetup', 'aiEngine',
+    'aiOpenCodexModel', 'aiLoadOpenCodexModels']) {
     assert.ok(html.includes(`id="${id}"`), `index.html 에 #${id} 가 없다`);
   }
   const aiAt = html.indexOf('js/ai-editor.js');
@@ -517,7 +556,7 @@ test('local/server.py — POST /ai/chat 라우트 · 가드 · 키 비노출', (
   const src = fs.readFileSync(path.join(ROOT, 'local', 'server.py'), 'utf8');
   assert.ok(src.includes('"/ai/chat"'), '/ai/chat 라우트가 없다');
   assert.match(src, /def _ai_chat\(self\)/, '_ai_chat 핸들러가 없다');
-  const body = src.slice(src.indexOf('def _ai_chat(self)'));
+  const body = src.slice(src.indexOf('def _ai_request(self)'));
   assert.ok(body.includes('mcp_auth_error('), '/ai/chat 에 Host/Origin/토큰 가드가 없다');
   assert.ok(body.includes('ai_chat_target_error(url)'), 'AI 서버 주소 검사가 없다');
   assert.ok(body.includes('MAX_AI_CHAT_BYTES'), '요청 크기 상한이 없다');
@@ -526,9 +565,10 @@ test('local/server.py — POST /ai/chat 라우트 · 가드 · 키 비노출', (
   assert.ok(src.includes('"aiEditor": {"installed": True, "proxy": True'), '/health features.aiEditor 가 없다');
 });
 
-test('sw.js — v26 셸에 ai-editor.js · /ai/chat API 예외', () => {
+test('sw.js — v27 셸에 ai-editor.js와 AI API 예외', () => {
   const sw = fs.readFileSync(path.join(WEB, 'sw.js'), 'utf8');
-  assert.match(sw, /xynx-studio-shell-v26/);
+  assert.match(sw, /xynx-studio-shell-v27/);
   assert.ok(sw.includes("./js/ai-editor.js"), '셸 목록에 ai-editor.js 가 없다');
   assert.ok(sw.includes('/ai\\/chat'), '/ai/chat 이 API 예외에 없다');
+  assert.ok(sw.includes('/ai\\/models'), '/ai/models 가 API 예외에 없다');
 });

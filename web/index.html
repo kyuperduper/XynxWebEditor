@@ -395,21 +395,33 @@
           <select id="aiProvider">
             <option value="openai">OpenAI</option>
             <option value="anthropic">Anthropic Claude (엔진 프록시)</option>
+            <option value="opencodex">OpenCodex</option>
             <option value="custom">커스텀 / 로컬 (OpenAI 호환)</option>
           </select>
         </label>
-        <label class="field"><span>모델</span>
+        <label class="field" id="aiModelRow"><span>모델</span>
           <input type="text" id="aiModel" placeholder="gpt-4o-mini" spellcheck="false" autocomplete="off" autocapitalize="off">
         </label>
-        <div class="field ai-key-field"><span>API 키</span>
+        <div class="field ai-key-field"><label for="aiKey">API 키</label>
           <div class="ai-key-row">
             <input type="password" id="aiKey" placeholder="sk-…" spellcheck="false" autocomplete="off" autocapitalize="off" aria-describedby="aiSetupHint">
             <button class="btn ghost tiny" id="aiKeyToggle" type="button" aria-pressed="false">보기</button>
           </div>
         </div>
-        <label class="field" id="aiBaseRow" hidden><span>Base URL</span>
+        <label class="field" id="aiBaseRow" hidden><span id="aiBaseLabel">Base URL</span>
           <input type="text" id="aiBaseUrl" placeholder="http://127.0.0.1:11434/v1" spellcheck="false" autocomplete="off" autocapitalize="off" inputmode="url">
         </label>
+        <div id="aiOpenCodexModels" hidden>
+          <label class="field"><span>모델</span>
+            <select id="aiOpenCodexModel" aria-describedby="aiOpenCodexStatus">
+              <option value="">모델 선택</option>
+            </select>
+          </label>
+          <div class="row wrap">
+            <button class="btn small" id="aiLoadOpenCodexModels" type="button">모델 불러오기</button>
+            <span class="hint ai-model-status" id="aiOpenCodexStatus" role="status"></span>
+          </div>
+        </div>
         <label class="switch ai-mock-row"><input type="checkbox" id="aiMock"><span>모의 응답 — 키 없이 액션 실행만 시험</span></label>
         <p class="hint" id="aiSetupHint">키는 이 기기 브라우저(localStorage)에만 저장하고, 프로젝트 JSON·엔진 로그에는 남기지 않습니다.</p>
         <div class="row">

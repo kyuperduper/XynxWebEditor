@@ -18,7 +18,7 @@ fetch 로 호출할 수 있도록 CORS 를 허용한다.
   POST /preview/heic                HEIC/HEIF 사진 → 고화질 JPEG (브라우저 미리보기용)
        - multipart(file) 또는 application/json {mediaId|path}
        - pillow-heif → macOS sips → ffmpeg 순서로 변환해 image/jpeg 로 돌려준다
-  POST /ai/chat                     내장 AI 편집 채팅용 LLM 프록시 (브라우저 CORS 우회)
+  POST /ai/chat, /ai/models         내장 AI 편집 채팅과 OpenCodex 모델 목록 프록시
        - { provider, baseUrl, apiKey, model, messages, system }
        - apiKey 는 로그·디스크에 남기지 않는다
   POST /mcp                         MCP(JSON-RPC 2.0) — 원격 AI 클라이언트 연결
@@ -206,6 +206,7 @@ def mcp_auth_error(headers, remote_addr: str) -> tuple[int, str] | None:
 AI_CHAT_PROVIDERS = {
     "openai": {"endpoint": "https://api.openai.com/v1/chat/completions"},
     "anthropic": {"endpoint": "https://api.anthropic.com/v1/messages", "version": "2023-06-01"},
+    "opencodex": {},
     "custom": {},
 }
 AI_CHAT_BLOCKED_HOSTS = {
@@ -214,12 +215,23 @@ AI_CHAT_BLOCKED_HOSTS = {
 }
 
 
+def opencodex_endpoint(base_url: str, resource: str) -> str:
+    base = base_url.strip().rstrip("/")
+    if not base or "?" in base or "#" in base:
+        return ""
+    if not base.endswith("/v1"):
+        base += "/v1"
+    return f"{base}/{resource}"
+
+
 def ai_chat_endpoint(provider: str, base_url: str = "") -> str:
     """제공자 · 커스텀 주소 → 실제로 부를 채팅 완성 엔드포인트. 없으면 ""."""
     provider = str(provider or "openai").strip().lower()
     preset = AI_CHAT_PROVIDERS.get(provider)
     if preset is None:
         return ""
+    if provider == "opencodex":
+        return opencodex_endpoint(base_url, "chat/completions")
     if provider != "custom":
         return preset["endpoint"]
     base = str(base_url or "").strip().rstrip("/")
@@ -236,12 +248,18 @@ def ai_chat_target_error(url: str) -> str:
     """AI 서버 주소 검사 — 문제가 있으면 이유, 괜찮으면 ""."""
     if not url:
         return "AI 서버 주소가 비었습니다."
-    parsed = urlparse(url)
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except ValueError:
+        return "AI 서버 주소의 호스트와 포트를 확인하세요."
+    if port == 0:
+        return "AI 서버 주소의 포트를 확인하세요."
     if parsed.scheme not in ("http", "https"):
         return "AI 서버 주소는 http 또는 https 여야 합니다."
     if parsed.username or parsed.password:
         return "AI 서버 주소에 사용자·비밀번호를 넣을 수 없습니다."
-    host = (parsed.hostname or "").strip().lower()
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host:
         return "AI 서버 주소에 호스트가 없습니다."
     if host in AI_CHAT_BLOCKED_HOSTS:
@@ -250,7 +268,8 @@ def ai_chat_target_error(url: str) -> str:
         ip = ipaddress.ip_address(host)
     except ValueError:
         return ""          # 이름은 urllib 이 DNS 로 푼다
-    if ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    if str(ip) in AI_CHAT_BLOCKED_HOSTS or ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
         return f"{host} 는 링크로컬·예약 주소라 부를 수 없습니다."
     return ""
 
@@ -262,27 +281,30 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def ai_http_post(url: str, headers: dict, payload: dict,
+def ai_http_json(url: str, headers: dict, payload: dict | None = None,
                  timeout: float = AI_CHAT_TIMEOUT) -> tuple[int, dict]:
-    """JSON POST 한 번. (status, body) 를 돌려주고, 연결 실패는 RenderError."""
-    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    """AI 제공자에 JSON GET 또는 POST를 보내고 상태와 본문을 반환한다."""
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(url, data=data, headers=headers)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    limit = 4 * 1024 * 1024
     status = 0
     raw = b""
     try:
         with opener.open(req, timeout=timeout) as res:
             status = int(getattr(res, "status", 200) or 200)
-            raw = res.read()
+            raw = res.read(limit + 1)
     except urllib.error.HTTPError as exc:
         status = int(exc.code or 0)
         try:
-            raw = exc.read()
+            raw = exc.read(1500)
         except Exception:  # noqa: BLE001
             raw = b""
     except (urllib.error.URLError, OSError, ValueError) as exc:
         reason = getattr(exc, "reason", exc)
         raise RenderError(f"AI 서버에 연결하지 못했습니다: {reason}") from exc
+    if len(raw) > limit:
+        raise RenderError("AI 서버 응답이 너무 큽니다.")
     try:
         body = json.loads(raw.decode("utf-8")) if raw else {}
     except (ValueError, UnicodeDecodeError):
@@ -325,7 +347,7 @@ def ai_upstream_error(provider: str, status: int, body: dict) -> str:
         detail = err
     if not detail:
         detail = str(body.get("message") or body.get("raw") or "")[:300]
-    name = {"openai": "OpenAI", "anthropic": "Anthropic", "custom": "AI 서버"}.get(provider, "AI 서버")
+    name = {"openai": "OpenAI", "anthropic": "Anthropic", "opencodex": "OpenCodex"}.get(provider, "AI 서버")
     return f"{name} 응답 {status}" + (f" — {detail}" if detail else "")
 
 
@@ -951,6 +973,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._preview_heic(query)
             if route == "/ai/chat":
                 return self._ai_chat()
+            if route == "/ai/models":
+                return self._ai_models()
             if route not in ("/render", "/extract-audio"):
                 return self._send_json({"ok": False, "error": "not found"}, status=404)
             ctype = (self.headers.get("Content-Type") or "").lower()
@@ -1055,6 +1079,7 @@ class Handler(BaseHTTPRequestHandler):
                                        "installCommand")},
                 "autoCut": self._auto_cut_feature(),
                 "aiEditor": {"installed": True, "proxy": True, "endpoint": "/ai/chat",
+                             "modelsEndpoint": "/ai/models",
                              "providers": sorted(AI_CHAT_PROVIDERS.keys()),
                              "note": "내장 AI 편집 채팅용 LLM 프록시 — 키는 저장하지 않습니다."},
             },
@@ -1596,13 +1621,8 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             cleanup()
 
-    def _ai_chat(self) -> None:
-        """POST /ai/chat — 내장 AI 편집 채팅용 LLM 프록시.
-
-        브라우저가 CORS 로 막히는 제공자(Anthropic 등)와 커스텀/로컬 서버를 대신 불러
-        { ok, provider, model, reply, usage } 를 돌려준다. apiKey 는 이 요청 안에서만
-        쓰고 로그·디스크·응답에 남기지 않는다(가드·주소 제한은 모듈 함수가 담당).
-        """
+    def _ai_request(self) -> dict | None:
+        """AI 프록시 요청의 접근 권한과 JSON 본문을 확인한다."""
         denied = mcp_auth_error(self.headers, self.client_address[0] if self.client_address else "")
         if denied:
             status, message = denied
@@ -1628,6 +1648,38 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json({"ok": False, "error": f"JSON 본문을 해석하지 못했습니다: {exc}"}, status=400)
         if not isinstance(body, dict):
             return self._send_json({"ok": False, "error": "JSON 본문은 객체여야 합니다."}, status=400)
+        return body
+
+    def _ai_models(self) -> None:
+        body = self._ai_request()
+        if body is None:
+            return
+        url = opencodex_endpoint(str(body.get("baseUrl") or ""), "models")
+        target_error = ai_chat_target_error(url)
+        if target_error:
+            return self._send_json({"ok": False, "error": target_error}, status=400)
+        headers = {"Accept": "application/json"}
+        if body.get("apiKey"):
+            headers["Authorization"] = f"Bearer {body['apiKey']}"
+        try:
+            status, upstream = ai_http_json(url, headers, timeout=15)
+        except RenderError as exc:
+            return self._send_json({"ok": False, "error": str(exc)}, status=502)
+        if not 200 <= status < 300:
+            return self._send_json({"ok": False, "error": f"OpenCodex 응답 {status}"}, status=502)
+        data = upstream.get("data")
+        if not isinstance(data, list):
+            return self._send_json({"ok": False, "error": "OpenCodex 모델 목록 형식을 확인할 수 없습니다."}, status=502)
+        return self._send_json({"ok": True, "data": [
+            {"id": model["id"]} for model in data
+            if isinstance(model, dict) and isinstance(model.get("id"), str)
+        ]})
+
+    def _ai_chat(self) -> None:
+        """POST /ai/chat — 내장 AI 편집 채팅용 LLM 프록시."""
+        body = self._ai_request()
+        if body is None:
+            return
 
         provider = str(body.get("provider") or "openai").strip().lower()
         if provider not in AI_CHAT_PROVIDERS:
@@ -1661,7 +1713,7 @@ class Handler(BaseHTTPRequestHandler):
         target_error = ai_chat_target_error(url)
         if target_error:
             return self._send_json({"ok": False, "error": target_error}, status=400)
-        if provider != "custom" and not api_key:
+        if provider in ("openai", "anthropic") and not api_key:
             return self._send_json({"ok": False, "error": f"{provider} API 키가 필요합니다."}, status=400)
 
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
@@ -1673,12 +1725,14 @@ class Handler(BaseHTTPRequestHandler):
             headers["anthropic-version"] = AI_CHAT_PROVIDERS["anthropic"]["version"]
         else:
             msgs = ([{"role": "system", "content": system}] if system else []) + clean
-            payload = {"model": model, "messages": msgs, "temperature": 0.2}
+            payload = {"model": model, "messages": msgs}
+            if provider != "opencodex":
+                payload["temperature"] = 0.2
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
 
         try:
-            status, upstream = ai_http_post(url, headers, payload)
+            status, upstream = ai_http_json(url, headers, payload)
         except RenderError as exc:
             return self._send_json({"ok": False, "error": str(exc), "provider": provider}, status=502)
 
@@ -1805,6 +1859,7 @@ border-radius:6px}a{color:#7cd8ff}h1{font-size:22px}li{margin:4px 0}</style>
 <li><code>POST /extract-audio</code> — 오디오만 추출</li>
 <li><code>POST /auto-cut</code> — 무음 구간 자동 컷</li>
 <li><code>POST /ai/chat</code> — 내장 AI 편집 채팅용 LLM 프록시</li>
+<li><code>POST /ai/models</code> — OpenCodex 모델 목록 프록시</li>
 <li><code>POST /mcp</code> — MCP 서버 (Claude·Cursor 원격 연결, 툴 20종)</li>
 <li><code>GET /render?job=ID</code> — 진행률, <code>&amp;download=1</code> — 결과 다운로드</li>
 </ul>

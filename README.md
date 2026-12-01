@@ -167,8 +167,8 @@ GitHub Pages 라이브(14·15) · 엔진 동봉 앱(16) · **비주얼 이펙트
 | 단계 | 내용 |
 |---|---|
 | **여는 곳** | 상단바 **`AI`** 버튼(내보내기 왼쪽) → 대화 패널. 휴대폰은 아래에서 올라오는 시트(82dvh), 데스크톱은 오른쪽 408px · `Esc` 로 닫기 |
-| **LLM 연결** | 접이식 **LLM 연결** — `OpenAI` · `Anthropic Claude` · `커스텀/로컬(OpenAI 호환: Ollama·vLLM)`. 모델명·API 키·Base URL 을 넣고 저장 |
-| **키 보관** | API 키는 **이 기기 localStorage 에만** (`xynx_ai_settings`). project.json·엔진 로그·엔진 디스크 어디에도 남기지 않는다 (`POST /ai/chat` 본문으로만 전달) |
+| **LLM 연결** | **LLM 연결**에서 `OpenAI`, `Anthropic Claude`, `OpenCodex`, `커스텀/로컬` 선택 |
+| **키 보관** | API 키는 이 브라우저의 localStorage에 저장하며, OpenCodex 키는 다른 제공자의 키와 별도로 관리 |
 | **모의 응답** | 키가 없어도 `모의 응답` 토글 하나로 액션 파싱·실행을 그대로 시험 (같은 문장 → 같은 액션) |
 | **컨텍스트** | 보낼 때마다 현재 프로젝트 요약(비율·총 길이·플레이헤드·선택 클립·V1 클립 목록·자막·BGM·엔진 상태)을 시스템 프롬프트로 함께 보낸다 |
 | **액션** | `set_ratio` `seek` `split_clip` `delete_clip` `set_clip_speed` `set_clip_fade` `set_clip_volume` `set_clip_transform` `set_transition` `add_subtitle` `add_keyframe` `auto_cut_silence` `auto_captions` |
@@ -177,6 +177,10 @@ GitHub Pages 라이브(14·15) · 엔진 동봉 앱(16) · **비주얼 이펙트
 | **연결 경로** | 엔진이 켜져 있으면 **`POST /ai/chat` 프록시**(Anthropic 등 CORS 우회·커스텀 주소 중계), 없으면 제공자 **직접 호출**(OpenAI·Anthropic 브라우저 모드) |
 | **안전** | 엔진 미연결·키 없음이면 실행 전에 친절한 안내 · 클립 인덱스는 배치 시작 시점 기준(분할로 밀리지 않음) · 범위 밖 값은 잘라 넣고 경고 |
 | **코드** | `js/ai-editor.js` — 파서·실행기(`parseReply`·`applyActions`)는 DOM 없이 단위 테스트, 화면은 `init(ctx)` |
+
+**OpenCodex 연결**은 **AI → LLM 연결 → OpenCodex**에서 설정합니다. 같은 Mac에서는 기본 주소 `http://127.0.0.1:10100/v1`을 사용합니다. 원격으로 연결할 때는 `https://machine.tailnet.ts.net`이나 `https://tunnel.example.com/ocx`처럼 OpenCodex나 ocx-bridge 릴레이로 연결되는 주소를 입력합니다. 주소 끝의 `/v1`은 생략할 수 있습니다.
+
+**모델 불러오기**를 누른 뒤 편집 채팅에 사용할 모델을 선택합니다. 브라우저가 OpenCodex에 직접 연결하지 못하면 최신 로컬 엔진의 `/app/`으로 열어 엔진 프록시를 사용하세요. 이 경우 렌더 엔진을 실행하는 기기에서 입력한 OpenCodex 주소에 접근할 수 있어야 합니다.
 
 ### 내보내기
 | 경로 | 방식 | 결과 |

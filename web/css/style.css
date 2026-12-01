@@ -1476,7 +1476,7 @@ select{appearance:none;padding-right:26px;
 .ai-head #aiClose{margin-left:auto}
 
 /* 접이식 LLM 설정 */
-.ai-setup{flex:none;border-bottom:1px solid var(--line-soft)}
+.ai-setup{flex:0 1 auto;min-height:0;overflow-y:auto;border-bottom:1px solid var(--line-soft)}
 .ai-setup > summary{
   display:flex;align-items:center;gap:8px;padding:9px 13px;cursor:pointer;
   font-size:11.5px;font-weight:650;color:#c9d3e4;list-style:none;
@@ -1488,6 +1488,8 @@ select{appearance:none;padding-right:26px;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:64%}
 .ai-setup-body{padding:2px 13px 12px;border-top:1px dashed var(--line-soft)}
 .ai-setup-body .field{margin-bottom:10px}
+.ai-model-status{flex:1 1 160px;min-width:0;overflow-wrap:anywhere}
+.ai-model-status[data-error="true"]{color:#ffc9b0}
 .ai-setup-body .field > input,.ai-setup-body .field > select,.ai-setup-body .field > textarea{
   font:inherit;font-size:12.5px;color:#eaf1ff;background:#0b0f16;
   border:1px solid var(--line);border-radius:8px;padding:8px 9px;outline:none;width:100%;

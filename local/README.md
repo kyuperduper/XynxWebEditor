@@ -272,6 +272,9 @@ curl -X POST -H 'Content-Type: application/json' \
 | `openai` | `https://api.openai.com/v1/chat/completions` | `apiKey`, `model` |
 | `anthropic` | `https://api.anthropic.com/v1/messages` (`x-api-key`·`anthropic-version` 자동) | `apiKey`, `model` |
 | `custom` | `baseUrl` (예: `http://127.0.0.1:11434/v1` → `/chat/completions` 자동) | `baseUrl`, `model` (키는 선택) |
+| `opencodex` | `baseUrl` (로컬, Tailscale 또는 터널 주소) | `baseUrl`, `model` (키는 선택) |
+
+OpenCodex의 **모델 불러오기**는 `POST /ai/models`에 `{baseUrl, apiKey}`를 보냅니다. 엔진은 OpenCodex의 `GET /v1/models`를 호출해 `{ok, data: [{id}]}`를 반환합니다. 목록 조회와 채팅은 같은 OpenCodex 주소를 사용합니다.
 
 - **키는 요청 본문에서만** 쓰고 로그·디스크·응답에 남기지 않습니다(`/health`·캐시·stderr 어디에도 없음).
 - **보호**는 `/mcp` 와 같은 가드입니다 — `Host`·`Origin` 이 허용 목록 밖이면 `403`, 원격(비루프백)은 `XYNX_MCP_TOKEN` 필요.

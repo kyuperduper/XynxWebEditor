@@ -256,7 +256,7 @@ test('index.html — 순서 지정 대기열 요소와 모듈이 배선되어 �
 });
 
 test('sw.js — 캐시 v26 + import-order.js · autocut.js · ai-editor.js 셸 등록', () => {
-  assert.match(SW_JS, /xynx-studio-shell-v26/);
+  assert.match(SW_JS, /xynx-studio-shell-v27/);
   assert.ok(SW_JS.includes("./js/import-order.js"), '셸 목록에 import-order.js 가 없다');
   assert.ok(SW_JS.includes("./js/ai-editor.js"), '셸 목록에 ai-editor.js 가 없다');
   assert.ok(SW_JS.includes('/preview\\/heic'), 'API 경로에 /preview/heic 이 없다');

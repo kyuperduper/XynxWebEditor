@@ -3,7 +3,7 @@
 
    타임라인을 보고 말로 편집한다.
      · 상단바 [AI] → 채팅 패널
-     · LLM 연결(OpenAI · Anthropic Claude · 커스텀/로컬 OpenAI 호환)은
+     · LLM 연결(OpenAI · Anthropic Claude · OpenCodex · 커스텀/로컬)은
        접이식 설정에서 고르고, API 키는 이 기기 localStorage 에만 저장한다.
      · 보낼 때 현재 프로젝트 요약(비율·길이·플레이헤드·선택 클립·V1 클립·자막·BGM·엔진 상태)을
        시스템 프롬프트로 함께 보내고, 모델이 돌려준 JSON 액션을 지금 타임라인에 바로 적용한다.
@@ -40,6 +40,12 @@
       endpoint: 'https://api.anthropic.com/v1/messages',
       model: 'claude-sonnet-4-5', needsKey: true, proxyOnly: true,
       note: '브라우저 CORS 를 피하려고 엔진의 /ai/chat 프록시를 먼저 씁니다.',
+    },
+    opencodex: {
+      id: 'opencodex', label: 'OpenCodex', keyHint: '터널에서 요구할 때만 입력',
+      baseUrl: 'http://127.0.0.1:10100/v1',
+      model: '', needsKey: false, proxyOnly: false,
+      note: '로컬, Tailscale 또는 터널의 OpenCodex 주소를 사용할 수 있습니다.',
     },
     custom: {
       id: 'custom', label: '커스텀 / 로컬 (OpenAI 호환)', keyHint: '(없어도 됨)',
@@ -120,34 +126,47 @@
     provider: 'openai', model: PROVIDERS.openai.model, apiKey: '', baseUrl: '', mock: false,
   };
 
-  function getSettings() {
-    const out = { ...DEFAULTS };
+  function readSettings() {
     try {
       const raw = global.localStorage ? global.localStorage.getItem(SETTINGS_KEY) : '';
       const saved = raw ? JSON.parse(raw) : null;
-      if (saved && typeof saved === 'object') {
-        if (PROVIDER_IDS.includes(saved.provider)) out.provider = saved.provider;
-        if (typeof saved.model === 'string') out.model = saved.model;
-        if (typeof saved.apiKey === 'string') out.apiKey = saved.apiKey;
-        if (typeof saved.baseUrl === 'string') out.baseUrl = saved.baseUrl;
-        out.mock = !!saved.mock;
-      }
+      if (saved && typeof saved === 'object' && !Array.isArray(saved)) return saved;
     } catch (e) { /* 저장값이 깨졌으면 기본값 */ }
-    if (!out.model) out.model = PROVIDERS[out.provider].model;
-    return out;
+    return {};
   }
 
-  function saveSettings(patch) {
-    const next = { ...getSettings(), ...(patch || {}) };
-    if (!PROVIDER_IDS.includes(next.provider)) next.provider = DEFAULTS.provider;
-    next.model = str(next.model, 120);
-    next.apiKey = str(next.apiKey, 400);
-    next.baseUrl = str(next.baseUrl, 400);
-    next.mock = !!next.mock;
+  /* OpenCodex의 주소와 키는 다른 제공자의 저장값과 공유하지 않는다. */
+  function providerSettings(saved, provider) {
+    const config = provider === 'opencodex' ? (saved.openCodex || {}) : saved;
+    return {
+      model: str(config.model, 120) || PROVIDERS[provider].model,
+      apiKey: str(config.apiKey, 400),
+      baseUrl: str(config.baseUrl, 400),
+    };
+  }
+
+  function getSettings() {
+    const saved = readSettings();
+    const provider = PROVIDER_IDS.includes(saved.provider) ? saved.provider : DEFAULTS.provider;
+    return { provider, ...providerSettings(saved, provider), mock: !!saved.mock };
+  }
+
+  function saveSettings(patch = {}) {
+    const saved = readSettings();
+    const requested = patch.provider ?? saved.provider;
+    const provider = PROVIDER_IDS.includes(requested) ? requested : DEFAULTS.provider;
+    const previous = providerSettings(saved, provider);
+    const config = {
+      model: str(patch.model ?? previous.model, 120),
+      apiKey: str(patch.apiKey ?? previous.apiKey, 400),
+      baseUrl: str(patch.baseUrl ?? previous.baseUrl, 400),
+    };
+    const mock = !!(patch.mock ?? saved.mock);
+    const next = provider === 'opencodex' ? { ...saved, openCodex: config } : { ...saved, ...config };
     try {
-      if (global.localStorage) global.localStorage.setItem(SETTINGS_KEY, JSON.stringify(next));
+      if (global.localStorage) global.localStorage.setItem(SETTINGS_KEY, JSON.stringify({ ...next, provider, mock }));
     } catch (e) { /* 용량·차단 — 이번 세션만 쓴다 */ }
-    return next;
+    return { provider, ...config, mock };
   }
 
   function clearSettings() {
@@ -167,6 +186,12 @@
     }
     if (set.provider === 'custom' && !set.baseUrl) {
       return { ready: false, mock: false, label: '주소 필요', reason: '커스텀 제공자는 서버 주소(Base URL)가 필요합니다.' };
+    }
+    if (set.provider === 'opencodex') {
+      if (!openCodexBase(set.baseUrl)) {
+        return { ready: false, mock: false, label: '주소 확인', reason: 'OpenCodex의 HTTP 또는 HTTPS 주소를 입력하세요.' };
+      }
+      if (!set.model) return { ready: false, mock: false, label: '모델 선택', reason: 'OpenCodex 모델 목록을 불러와 모델을 선택하세요.' };
     }
     return { ready: true, mock: false, label: '준비됨', reason: provider.note };
   }
@@ -832,6 +857,17 @@
     return base + '/v1/chat/completions';
   }
 
+  function openCodexBase(value) {
+    const base = trimBase(value) || PROVIDERS.opencodex.baseUrl;
+    try {
+      const url = new URL(base);
+      if (!['http:', 'https:'].includes(url.protocol) || !url.hostname ||
+          url.username || url.password || /[?#]/.test(base)) return '';
+      const path = url.pathname.replace(/\/+$/, '');
+      return url.origin + (path.endsWith('/v1') ? path : path + '/v1');
+    } catch (e) { return ''; }
+  }
+
   function fetchJson(url, init, timeoutMs) {
     const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
     const timer = ctrl ? global.setTimeout(() => { try { ctrl.abort(); } catch (e) { /* ignore */ } }, timeoutMs || REQUEST_TIMEOUT) : 0;
@@ -892,19 +928,23 @@
       if (!res.ok) throw providerError('Anthropic', res.status, body);
       return { reply: anthropicReply(body), provider: 'anthropic', model, usage: body && body.usage };
     }
-    const url = customEndpoint(settings.baseUrl || provider.baseUrl);
+    const isOpenCodex = settings.provider === 'opencodex';
+    const base = isOpenCodex ? openCodexBase(settings.baseUrl) : '';
+    const url = isOpenCodex ? (base && base + '/chat/completions') : customEndpoint(settings.baseUrl || provider.baseUrl);
     if (!url) throw new Error('커스텀 서버 주소(Base URL)를 넣어 주세요.');
     const headers = { 'Content-Type': 'application/json' };
     if (settings.apiKey) headers.Authorization = `Bearer ${settings.apiKey}`;
     const { res, body } = await fetchJson(url, {
       method: 'POST',
       headers,
+      ...(isOpenCodex ? { redirect: 'error' } : {}),
       body: JSON.stringify({
-        model, messages: [{ role: 'system', content: system }, ...messages], temperature: 0.2,
+        model, messages: [{ role: 'system', content: system }, ...messages],
+        ...(isOpenCodex ? {} : { temperature: 0.2 }),
       }),
     });
-    if (!res.ok) throw providerError('커스텀 서버', res.status, body);
-    return { reply: openAiReply(body) || anthropicReply(body), provider: 'custom', model, usage: body && body.usage };
+    if (!res.ok) throw providerError(provider.label, res.status, body);
+    return { reply: openAiReply(body) || anthropicReply(body), provider: settings.provider, model, usage: body && body.usage };
   }
 
   function providerError(name, status, body) {
@@ -922,7 +962,8 @@
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         provider: settings.provider,
-        baseUrl: settings.provider === 'custom' ? trimBase(settings.baseUrl || PROVIDERS.custom.baseUrl) : '',
+        baseUrl: settings.provider === 'opencodex' ? openCodexBase(settings.baseUrl)
+          : (settings.provider === 'custom' ? trimBase(settings.baseUrl || PROVIDERS.custom.baseUrl) : ''),
         apiKey: settings.apiKey || '',
         model: settings.model || (PROVIDERS[settings.provider] || {}).model || '',
         system,
@@ -941,17 +982,55 @@
   /* 엔진 상태(헬스) — /ai/chat 프록시 지원 여부까지 */
   async function engineStatus() {
     const base = engineBase();
-    const out = { connected: false, url: base, proxy: false, autoCut: false, autoCaptions: false };
+    const out = { connected: false, url: base, proxy: false, modelsProxy: false, autoCut: false, autoCaptions: false };
     if (!base || !SE.ai || !SE.ai.features) return out;
     try {
       const feats = await SE.ai.features();
       out.connected = true;
+      out.url = feats.url || base;
       const f = (feats && feats.info && feats.info.features) || {};
       out.proxy = !!(f.aiEditor && f.aiEditor.proxy);
+      out.modelsProxy = !!(f.aiEditor && f.aiEditor.modelsEndpoint);
       out.autoCut = !!(feats.autoCut && feats.autoCut.installed);
       out.autoCaptions = !!(feats.autoCaptions && feats.autoCaptions.installed);
     } catch (e) { /* 엔진 없음 */ }
     return out;
+  }
+
+  async function fetchOpenCodexModels(settings) {
+    const baseUrl = openCodexBase(settings.baseUrl);
+    if (!baseUrl) throw new Error('OpenCodex의 HTTP 또는 HTTPS 주소를 입력하세요.');
+    let proxyError;
+    const engine = await engineStatus();
+    if (engine.modelsProxy && engine.url) {
+      try {
+        const { res, body } = await fetchJson(`${trimBase(engine.url)}/ai/models`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ baseUrl, apiKey: settings.apiKey }),
+        }, 20000);
+        if (!res.ok || !body || !Array.isArray(body.data)) {
+          throw new Error(str(body && body.error, 200) || `엔진 응답 ${res.status}`);
+        }
+        return modelIds(body.data);
+      } catch (e) { proxyError = e; }
+    }
+    const headers = settings.apiKey ? { Authorization: `Bearer ${settings.apiKey}` } : {};
+    let response;
+    try {
+      response = await fetchJson(baseUrl + '/models', { headers, redirect: 'error' }, 15000);
+    } catch (e) {
+      if (proxyError) throw proxyError;
+      throw new Error('OpenCodex에 브라우저가 연결하지 못했습니다. 주소를 확인하거나 이 앱을 로컬 렌더 엔진의 /app/에서 여세요.');
+    }
+    const { res, body } = response;
+    if (!res.ok) throw new Error(`OpenCodex 응답 ${res.status}`);
+    if (!body || !Array.isArray(body.data)) throw new Error('OpenCodex 모델 목록 형식을 확인할 수 없습니다.');
+    return modelIds(body.data);
+  }
+
+  function modelIds(models) {
+    return [...new Set(models.map(m => m && m.id).filter(id => typeof id === 'string' && id.trim() && id.length <= 120))];
   }
 
   /* 설정에 맞춰 가장 잘 되는 길로 호출한다: 엔진 프록시 → 직접 */
@@ -961,7 +1040,7 @@
     const notes = [];
     if (eng.connected && eng.proxy) {
       try {
-        return await callProxy(engineBase(), settings, messages, system);
+        return await callProxy(eng.url || engineBase(), settings, messages, system);
       } catch (e) {
         notes.push(`엔진 프록시 실패: ${e.message}`);
         if (provider.proxyOnly && !eng.proxy) throw e;
@@ -994,6 +1073,7 @@
     messages: [],
     seq: 0,
     engine: null,       /* 마지막으로 확인한 엔진 상태 */
+    catalog: { items: [], request: 0, loading: false, status: '', error: false },
     ready: false,
   };
 
@@ -1047,8 +1127,8 @@
       $('aiBaseUrl').value = s.baseUrl;
       $('aiBaseUrl').placeholder = provider.baseUrl || '';
     }
-    if ($('aiBaseRow')) $('aiBaseRow').hidden = s.provider !== 'custom';
     if ($('aiMock')) $('aiMock').checked = !!s.mock;
+    renderOpenCodexCatalog(s);
     refreshSettingsStatus();
   }
 
@@ -1056,11 +1136,17 @@
     const s = getSettings();
     const provider = providerOf(s.provider);
     const state = settingsState(s);
-    if ($('aiBaseRow')) $('aiBaseRow').hidden = s.provider !== 'custom';
+    const isOpenCodex = s.provider === 'opencodex';
+    if ($('aiBaseRow')) $('aiBaseRow').hidden = s.provider !== 'custom' && !isOpenCodex;
+    if ($('aiBaseLabel')) $('aiBaseLabel').textContent = isOpenCodex ? 'OpenCodex 주소' : 'Base URL';
+    if ($('aiModelRow')) $('aiModelRow').hidden = isOpenCodex;
+    if ($('aiOpenCodexModels')) $('aiOpenCodexModels').hidden = !isOpenCodex;
     const summary = $('aiSetupSummary');
     if (summary) {
       const keyLabel = s.mock ? '모의 모드' : (s.apiKey ? '키 저장됨' : '키 없음');
-      summary.textContent = `${provider.label} · ${s.provider === 'custom' ? (trimBase(s.baseUrl) || provider.baseUrl) : keyLabel}`;
+      const detail = isOpenCodex ? (s.model || '모델 선택')
+        : (s.provider === 'custom' ? (trimBase(s.baseUrl) || provider.baseUrl) : keyLabel);
+      summary.textContent = `${provider.label} · ${detail}`;
     }
     if ($('aiSetupHint')) $('aiSetupHint').textContent = state.reason || provider.note;
     const badge = $('aiState');
@@ -1075,6 +1161,53 @@
 
   function providerOf(id) { return PROVIDERS[id] || PROVIDERS.openai; }
 
+  function clearOpenCodexCatalog() {
+    const request = ui.catalog.request + 1;
+    ui.catalog = { items: [], request, loading: false, status: '', error: false };
+  }
+
+  function renderOpenCodexCatalog(settings) {
+    const catalog = ui.catalog;
+    const select = $('aiOpenCodexModel');
+    if (!select) return;
+    const selected = settings.provider === 'opencodex' ? settings.model : '';
+    const items = selected && !catalog.items.includes(selected) ? [selected, ...catalog.items] : catalog.items;
+    select.replaceChildren(new Option('모델 선택', ''), ...items.map(id => new Option(id, id)));
+    select.value = selected;
+    select.disabled = catalog.loading || !items.length;
+    $('aiLoadOpenCodexModels').disabled = catalog.loading;
+    const status = $('aiOpenCodexStatus');
+    status.textContent = catalog.status;
+    status.dataset.error = String(catalog.error);
+  }
+
+  async function loadOpenCodexCatalog() {
+    const settings = getSettings();
+    if (settings.provider !== 'opencodex') return;
+    const catalog = ui.catalog;
+    const request = ++catalog.request;
+    Object.assign(catalog, { loading: true, status: '모델 목록을 불러오는 중…', error: false });
+    renderOpenCodexCatalog(settings);
+    try {
+      const items = await fetchOpenCodexModels(settings);
+      if (request !== ui.catalog.request) return;
+      catalog.items = items;
+      catalog.status = items.length ? `모델 ${items.length}개` : '이 서버에서 제공하는 모델이 없습니다.';
+      if (settings.model && !items.includes(settings.model)) saveSettings({ model: '' });
+    } catch (e) {
+      if (request !== ui.catalog.request) return;
+      catalog.status = str(e.message, 260);
+      catalog.error = true;
+    } finally {
+      if (request === ui.catalog.request) {
+        catalog.loading = false;
+        const latest = getSettings();
+        renderOpenCodexCatalog(latest);
+        refreshSettingsStatus();
+      }
+    }
+  }
+
   function bindSettings() {
     const sel = $('aiProvider');
     if (sel) {
@@ -1083,8 +1216,11 @@
         const patch = { provider: next.id };
         /* 모델을 손대지 않았으면 제공자 기본 모델로 바꿔 준다 */
         const cur = getSettings();
-        if (!cur.model || Object.values(PROVIDERS).some(p => p.model === cur.model)) patch.model = next.model;
-        if (next.id === 'custom' && !cur.baseUrl) patch.baseUrl = next.baseUrl;
+        if (next.id !== 'opencodex' && cur.provider !== 'opencodex') {
+          if (!cur.model || Object.values(PROVIDERS).some(p => p.model === cur.model)) patch.model = next.model;
+          if (next.id === 'custom' && !cur.baseUrl) patch.baseUrl = next.baseUrl;
+        }
+        clearOpenCodexCatalog();
         saveSettings(patch);
         fillSettings();
       });
@@ -1092,24 +1228,34 @@
     const bindInput = (id, key) => {
       const el = $(id);
       if (!el) return;
-      /* 값은 저장만 하고 입력칸은 다시 채우지 않는다 — 옆 칸에 적던 내용이 날아가지 않게.
-         타이핑 중에도 조금씩 저장해 두어, 화면이 다시 그려져도 방금 적은 값이 남는다. */
-      let timer = 0;
+      /* 입력을 즉시 저장해 제공자 전환 뒤 이전 입력의 저장 타이머가 실행되는 것을 피한다. */
       const flush = () => {
-        if (timer) { global.clearTimeout(timer); timer = 0; }
-        saveSettings({ [key]: el.value });
+        const current = getSettings();
+        const patch = { [key]: el.value };
+        const openCodexChanged = current.provider === 'opencodex' &&
+          (key === 'baseUrl' || key === 'apiKey') && current[key] !== el.value;
+        if (openCodexChanged) {
+          clearOpenCodexCatalog();
+          if (key === 'baseUrl' && openCodexBase(current.baseUrl) !== openCodexBase(el.value)) patch.model = '';
+        }
+        const next = saveSettings(patch);
+        if (openCodexChanged) renderOpenCodexCatalog(next);
         refreshSettingsStatus();
       };
-      el.addEventListener('input', () => {
-        if (timer) global.clearTimeout(timer);
-        timer = global.setTimeout(flush, 220);
-      });
+      el.addEventListener('input', flush);
       el.addEventListener('change', flush);
       el.addEventListener('blur', flush);
     };
     bindInput('aiModel', 'model');
     bindInput('aiKey', 'apiKey');
     bindInput('aiBaseUrl', 'baseUrl');
+    if ($('aiLoadOpenCodexModels')) $('aiLoadOpenCodexModels').addEventListener('click', loadOpenCodexCatalog);
+    if ($('aiOpenCodexModel')) {
+      $('aiOpenCodexModel').addEventListener('change', (event) => {
+        saveSettings({ model: event.target.value });
+        refreshSettingsStatus();
+      });
+    }
     if ($('aiKeyToggle')) {
       $('aiKeyToggle').addEventListener('click', () => {
         const input = $('aiKey');
@@ -1125,9 +1271,10 @@
     }
     if ($('aiSaveSettings')) {
       $('aiSaveSettings').addEventListener('click', () => {
+        const provider = $('aiProvider').value;
         saveSettings({
-          provider: $('aiProvider') ? $('aiProvider').value : undefined,
-          model: $('aiModel') ? $('aiModel').value : undefined,
+          provider,
+          model: (provider === 'opencodex' ? $('aiOpenCodexModel') : $('aiModel'))?.value,
           apiKey: $('aiKey') ? $('aiKey').value : undefined,
           baseUrl: $('aiBaseUrl') ? $('aiBaseUrl').value : undefined,
           mock: $('aiMock') ? !!$('aiMock').checked : undefined,
@@ -1140,6 +1287,7 @@
     }
     if ($('aiResetSettings')) {
       $('aiResetSettings').addEventListener('click', () => {
+        clearOpenCodexCatalog();
         clearSettings();
         renderSettings();
         toast('AI 설정을 지웠습니다 (이 기기에 저장된 키도 함께 지움).', '', 2600);
@@ -1464,7 +1612,7 @@
       addMessage({ role: 'assistant', text: contextLine(ctx), greeting: true });
       const st = settingsState();
       if (!st.ready) {
-        addMessage({ role: 'assistant', text: `${st.reason}\nLLM 연결을 펼쳐 키를 넣거나 모의 응답을 켜 주세요.` });
+        addMessage({ role: 'assistant', text: `${st.reason}\nLLM 연결에서 설정을 확인하거나 모의 응답을 켜 주세요.` });
         if ($('aiSetup')) $('aiSetup').open = true;
       }
     } else {
@@ -1573,7 +1721,7 @@
     getSettings, saveSettings, clearSettings, settingsState,
     normalizeAction, parseReply, tryParseJson, projectContext, buildSystemPrompt,
     applyActions, splitClipAt, mockReply,
-    customEndpoint, engineStatus, ask,
+    customEndpoint, openCodexBase, fetchOpenCodexModels, engineStatus, ask,
     /* 화면 층 */
     init, open, close, toggle, isOpen, send, applyReplyText, reset, renderChat,
     renderSettings, refreshEngineLine, undoMessage,

@@ -250,6 +250,9 @@ function createApp({ startEngine = true } = {}) {
   for (const route of ['/mcp', '/api/mcp']) {
     app.all(route, mcpGuard, proxyToEngine);
   }
+  for (const route of ['/ai/chat', '/api/ai/chat', '/ai/models', '/api/ai/models']) {
+    app.all(route, renderGuard, mcpGuard, proxyToEngine);
+  }
 
   /* 같은 오리진 동봉 엔진 표시 — 정적 호스팅은 web/js/engine-config.js(false)를 그대로 쓴다.
      서버가 편집기를 직접 서빙할 때는 같은 경로를 true 로 내려 /health 자동 탐색을 켠다. */
