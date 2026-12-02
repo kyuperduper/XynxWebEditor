@@ -7,7 +7,9 @@ e2e_web.py 가 다루지 않는 '이번 릴리스'의 사용자 흐름만 따로
   · 자막 목록 교정(한 줄 수정·이전/다음·SRT 내보내기)
   · 기기 저장 실패 → 미저장 파일명 + 즉시 project.json 백업
   · 두 탭 동시 편집 → 충돌 감지·사본 보존·저장 상태 배지
+  · 두 탭이 같은 순간에 저장 → 어느 쪽 편집도 사라지지 않고 각각 다시 열린다
   · V1·V2·A2·PIP·BGM 전 트랙 누락 감지 → 다시 연결
+  · 재연결 — 다른 종류 파일 거부(누락 유지) · 짧은 원본 경고 · 같은 종류 정상 연결
   · 무음 후보 미리 듣기 → 고른 구간만 자르기 (모의 엔진)
 
 사용: python3 tests/phase2_browser.py
@@ -19,6 +21,7 @@ import functools
 import http.server
 import os
 import threading
+import time
 
 from playwright.sync_api import sync_playwright
 
@@ -27,6 +30,8 @@ WEB_DIR = os.path.join(ROOT, "web")
 MEDIA = os.path.join(ROOT, "tests", "media")
 CLIP = os.path.join(MEDIA, "clip_landscape.mp4")
 CLIP2 = os.path.join(MEDIA, "clip_portrait.mp4")
+SHORT_CLIP = os.path.join(MEDIA, "clip_ramp.mp4")     # 2.0초 — 짧은 원본 경고용
+AUDIO = os.path.join(MEDIA, "bgm_loop.m4a")          # 6.0초 — 오디오 슬롯 정상 연결용
 PHOTO = os.path.join(MEDIA, "photo_portrait.png")
 PORT = 8137
 
@@ -42,6 +47,12 @@ def check(name, cond, detail=""):
 class Quiet(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *args):
         pass
+
+
+def last_toast(page):
+    """가장 최근 토스트 문구 — 지난 안내가 아직 화면에 남아 있을 수 있다."""
+    loc = page.locator("#toastWrap .toast")
+    return loc.last.inner_text() if loc.count() else ""
 
 
 def serve():
@@ -195,6 +206,80 @@ def main():
         p1.close()
         p2.close()
 
+        # ---------------------------------------------------------- 5b) 진짜 동시 저장
+        print("\n[5b] 두 탭이 같은 순간에 저장 — 어느 쪽 편집도 잃지 않는다")
+        p1 = ctx.new_page()
+        p1.on("pageerror", lambda e: errors.append("p1 pageerror: " + str(e)))
+        p1.goto(base + "?new=1")
+        p1.wait_for_function("!!(window.SE && __shorts.ready)", timeout=20000)
+        p1.set_input_files("#fileMedia", CLIP)
+        p1.wait_for_function("__shorts.project.clips.length > 0", timeout=30000)
+        p1.evaluate("__shorts.project.clips[0].name = 'A 기준'; SE.ui.markDirty();")
+        p1.wait_for_function("SE.storage.saveStatus().status === 'saved'", timeout=15000)
+        pid = p1.evaluate("SE.storage.getActiveProjectId()")
+
+        p2 = ctx.new_page()
+        p2.on("pageerror", lambda e: errors.append("p2 pageerror: " + str(e)))
+        p2.goto(base)
+        p2.wait_for_function("!!(window.SE && __shorts.ready)", timeout=20000)
+        p2.wait_for_timeout(1200)
+        p2.wait_for_function("SE.storage.saveStatus().status === 'saved'", timeout=15000)
+
+        # 두 탭이 같은 세대를 연 채로 각자 편집한다
+        p1.evaluate("SE.storage.loadProject()")
+        p2.evaluate("SE.storage.loadProject()")
+        base_rev = min(int(p1.evaluate("SE.storage.revOf(SE.storage.getActiveProjectId())") or 0),
+                       int(p2.evaluate("SE.storage.revOf(SE.storage.getActiveProjectId())") or 0))
+        p1.evaluate("__shorts.project.clips[0].name = 'A 동시 저장';")
+        p2.evaluate("__shorts.project.clips[0].name = 'B 동시 저장';")
+        at = int(time.time() * 1000) + 700          # 두 탭이 같은 시각에 저장을 시작한다
+        js = ("(at) => { window.__saveRes = null;"
+              " setTimeout(() => { SE.storage.saveProjectNow(__shorts.project, { baseRev: " + str(base_rev) + " })"
+              "   .then(x => { window.__saveRes = x; }); }, Math.max(0, at - Date.now())); }")
+        p1.evaluate(js, at)
+        p2.evaluate(js, at)
+        p1.wait_for_function("window.__saveRes", timeout=20000)
+        p2.wait_for_function("window.__saveRes", timeout=20000)
+        r1 = p1.evaluate("window.__saveRes")
+        r2 = p2.evaluate("window.__saveRes")
+        direct = [r for r in (r1, r2) if r is True or (isinstance(r, dict) and r.get("ok") is True)]
+        conflicts = [r for r in (r1, r2) if isinstance(r, dict) and r.get("conflict") is True]
+        check("동시 저장 — 한쪽은 원본, 다른 쪽은 사본", len(direct) == 1 and len(conflicts) == 1,
+              f"p1={r1} p2={r2}")
+
+        recs = p2.evaluate("SE.storage.listProjects().then(x => x.map(p => ({ id: p.id, name: p.name })))")
+        check("저장소에 프로젝트 2개 (덮어쓰기 없음)", len(recs) == 2, str(recs))
+        copy_id = conflicts[0].get("copyId") if conflicts else None
+        copy_rec = p2.evaluate("""(id) => new Promise((res, rej) => {
+          const req = indexedDB.open('xynx_studio_db');
+          req.onerror = () => rej(req.error);
+          req.onsuccess = () => {
+            const g = req.result.transaction(['projects'], 'readonly').objectStore('projects').get(id);
+            g.onsuccess = () => res(g.result ? { conflictOf: g.result.conflictOf, rev: g.result.rev } : null);
+            g.onerror = () => rej(g.error);
+          };
+        })""", copy_id)
+        check("사본은 원본을 가리키고 rev 1 로 시작한다",
+              bool(copy_rec) and copy_rec.get("conflictOf") == pid and copy_rec.get("rev") == 1,
+              str(copy_rec))
+
+        # 새 페이지(새 인스턴스)에서 원본·사본을 각각 열어 본다
+        p3 = ctx.new_page()
+        p3.on("pageerror", lambda e: errors.append("p3 pageerror: " + str(e)))
+        p3.goto(base)
+        p3.wait_for_function("!!(window.SE && __shorts.ready)", timeout=20000)
+        reopened = {}
+        for rec in recs:
+            reopened[rec["id"]] = p3.evaluate(
+                "(id) => SE.storage.switchProject(id).then(() => SE.storage.loadProject())"
+                ".then(x => x.project.clips[0].name)", rec["id"])
+        check("A·B 편집이 각각 다시 열린다", sorted(reopened.values()) == ["A 동시 저장", "B 동시 저장"],
+              str(reopened))
+        check("원본 id 는 그대로다", pid in reopened and copy_id in reopened, f"pid={pid} copy={copy_id}")
+        p3.close()
+        p1.close()
+        p2.close()
+
         # ---------------------------------------------------------- 6) 전 트랙 누락 복구
         print("\n[6] V1·V2·A2·PIP·BGM 누락 감지 → 다시 연결")
         page = ctx.new_page()
@@ -232,6 +317,56 @@ def main():
         left = page.evaluate("SE.storage.missingMediaRefs(SE.state.toJSON(__shorts.project), id => SE.library.has(id)).map(r => r.id)")
         check("파일을 고르면 그 원본 참조가 연결된다", "m_v2_x" not in left, str(left))
         check("V2 레이어가 같은 원본을 쓴다", page.evaluate("SE.library.has('m_v2_x')"))
+
+        # ---------------------------------------------------------- 6b) 재연결 검증
+        print("\n[6b] 재연결 — 종류 불일치 거부 · 짧은 원본 경고 · 같은 종류 정상 연결")
+        page.click("[data-relink='m_pip_x']")
+        accept = page.get_attribute("#fileRelink", "accept")
+        check("사진 자리 — 파일 선택창이 사진만 보여 준다", accept == "image/*", str(accept))
+        page.set_input_files("#fileRelink", CLIP)          # 영상 → 사진 자리 (불일치)
+        page.wait_for_timeout(1000)
+        toast_txt = last_toast(page)
+        check("종류가 다르면 사유를 안내한다", "같은 종류의 파일" in toast_txt, toast_txt.strip()[:140])
+        left_ids = page.evaluate("SE.storage.missingMediaRefs(SE.state.toJSON(__shorts.project), id => SE.library.has(id)).map(r => r.id)")
+        check("불일치 파일은 누락 목록에 그대로 남는다", "m_pip_x" in left_ids, str(left_ids))
+        check("불일치 파일은 라이브러리에 올리지 않는다", page.evaluate("SE.library.has('m_pip_x')") is False)
+        check("시트 줄도 줄지 않는다", page.locator(".relink-row").count() == 3,
+              str(page.locator(".relink-row").count()))
+
+        # 같은 종류지만 짧은 원본 — 5초까지 쓰는 클립에 2초 파일을 고른다
+        page.evaluate("""() => {
+          const S = SE.state, p = __shorts.project;
+          const v2 = (p.tracks || []).find(t => t.type === 'video');
+          v2.items.push(S.normalizeLayerItem({ mediaId: 'm_long_x', kind: 'video', name: 'long.mp4',
+            start: 0, end: 5, sourceDuration: 5.2, tlStart: 0, trackId: v2.id }));
+          SE.ui.markDirty();
+        }""")
+        page.wait_for_function("SE.storage.saveStatus().status === 'saved'", timeout=15000)
+        page.evaluate("SE.ui.openRelink()")
+        page.wait_for_timeout(300)
+        check("짧은 원본 자리가 누락 목록에 있다", page.locator("[data-relink='m_long_x']").count() == 1)
+        page.click("[data-relink='m_long_x']")
+        page.set_input_files("#fileRelink", SHORT_CLIP)     # 2초 < 5초
+        page.wait_for_timeout(2500)
+        toast_txt = last_toast(page)
+        check("짧은 원본은 영향 구간을 경고한다", "짧습니다" in toast_txt and "5" in toast_txt, toast_txt.strip()[:200])
+        left_ids = page.evaluate("SE.storage.missingMediaRefs(SE.state.toJSON(__shorts.project), id => SE.library.has(id)).map(r => r.id)")
+        check("짧아도 연결은 된다", "m_long_x" not in left_ids and page.evaluate("SE.library.has('m_long_x')"),
+              str(left_ids))
+        long_end = page.evaluate("__shorts.project.tracks.filter(t => t.type === 'video').flatMap(t => t.items)"
+                                 ".filter(i => i.mediaId === 'm_long_x').map(i => i.end)")
+        check("편집 구간은 그대로 남는다", long_end and abs(float(long_end[0]) - 5.0) < 0.01, str(long_end))
+
+        page.click("[data-relink='m_a2_x']")
+        accept = page.get_attribute("#fileRelink", "accept")
+        check("오디오 자리 — 파일 선택창이 오디오만", accept == "audio/*", str(accept))
+        page.set_input_files("#fileRelink", AUDIO)          # 같은 종류 · 충분히 길다
+        page.wait_for_timeout(2500)
+        toast_txt = last_toast(page)
+        check("같은 종류는 정상 연결된다", "원본을 연결했습니다" in toast_txt, toast_txt.strip()[:140])
+        check("충분히 긴 원본에는 경고하지 않는다", "짧습니다" not in toast_txt, toast_txt.strip()[:140])
+        left_ids = page.evaluate("SE.storage.missingMediaRefs(SE.state.toJSON(__shorts.project), id => SE.library.has(id)).map(r => r.id)")
+        check("연결된 원본은 누락 목록에서 빠진다", "m_a2_x" not in left_ids, str(left_ids))
 
         # ---------------------------------------------------------- 7) 콘솔 오류
         print("\n[7] 콘솔 오류")

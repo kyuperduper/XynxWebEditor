@@ -460,9 +460,9 @@ shorts-editor/
 ```bash
 cd shorts-editor
 
-# 한 번에 — Node 단위·회귀 테스트(258 체크) / Python 스위트(브라우저·엔진 포함)
+# 한 번에 — Node 단위·회귀 테스트(261 체크) / Python 스위트(브라우저·엔진 포함)
 npm test                            # node --test (모든 *.test.js · 서버 기동·Undo·SW 캐시 포함)
-npm run test:py                     # Cloudflare Function → SW 리다이렉트 → Suno MCP → 렌더 → MCP → iOS PWA → E2E → v32 브라우저
+npm run test:py                     # Cloudflare Function → SW 리다이렉트 → Suno MCP → 렌더 → MCP → iOS PWA → E2E → 2차 브라우저
 
 python3 tests/e2e_web.py            # Chromium + FFmpeg 엔진 전체 검증 (224 체크, ~4분)
 python3 tests/ios_pwa_check.py --shot   # 아이폰 PWA 전체화면(안전 영역 인셋) 빠른 검증 (13 체크)
@@ -472,13 +472,13 @@ python3 tests/test_suno_mcp.py      # Suno MCP — OAuth PKCE · SSE · /suno/* 
 python3 tests/test_cloudflare_functions.py  # Pages Function — Mock Request/Env + V8 실행 (40 체크)
 python3 tests/sw_redirect_check.py  # /index.html → / 308 리다이렉트 · SW 프리캐시·오프라인 폴백 (14 체크)
 python3 tests/render_check.py       # CLI 렌더 + 종료 시각·프레임 일치·전환·한글 자막·키프레임·V2·음소거/솔로 (64 체크)
-python3 tests/phase2_browser.py     # v32 — 샘플 시작·자막 교정/SRT·미저장 백업·두 탭 충돌·전 트랙 재연결·무음 미리듣기 (30 체크)
+python3 tests/phase2_browser.py     # 샘플 시작·자막 교정/SRT·미저장 백업·두 탭 충돌·같은 순간 동시 저장·전 트랙 재연결·종류 불일치/짧은 원본·무음 미리듣기 (48 체크)
 python3 tests/test_setup_pipe.py    # curl … | bash 설치 → 모듈 4개 + /health (파이프 실행)
-python3 tests/review_check.py       # 리뷰 수정 회귀 — 숨긴 V1·자막 트랙·V1 이후 트랙·libass·V1 없는 PIP (43 체크)
+python3 tests/review_check.py       # 리뷰 수정 회귀 — 숨긴 V1·자막 트랙·V1 이후 트랙·libass·V1 없는 PIP·HEIC 변환 (56 체크)
 python3 tests/review_browser.py     # 리뷰 수정 회귀(Chromium) — 줌 토스트·V1 빈 저장본·삭제한 <video>·libass 경고 (26 체크)
-python3 tests/engine_ui_check.py    # 엔진 설정 — 로컬 우선·모드 칩·자동 폴백·팝오버 레이아웃 (44 체크)
+python3 tests/engine_ui_check.py    # 엔진 설정 — 로컬 우선·모드 칩·자동 폴백·팝오버 레이아웃 (45 체크)
 python3 tests/ui_flow_check.py      # 상단바 선명도·빈 화면 안전영역·첫 미디어 비율 자동·미디어 모달 (66 체크)
-python3 tests/autocut_projects_browser.py --shot  # 프로젝트 보관함(멀티 프로젝트) + 무음 자동 컷 브라우저 검증 (46 체크 · 1280×800 · 390×844 스크린샷)
+python3 tests/autocut_projects_browser.py --shot  # 프로젝트 보관함(멀티 프로젝트) + 무음 자동 컷 브라우저 검증 (50 체크 · 1280×800 · 390×844 스크린샷)
 python3 tests/ai_editor_browser.py --shot  # 내장 AI 편집 채팅 — 상단바·패널·설정·모의 응답·Undo·/ai/chat 프록시 (52 체크)
 node --test tests/projects.test.js  # 멀티 프로젝트 저장·전환·이름·복제·삭제·마이그레이션·미디어 보존 (12 체크)
 node --test tests/ai-editor.test.js # AI 편집 — 응답 파싱·액션 실행·Undo 1회·컨텍스트·프롬프트·배선 (41 체크)

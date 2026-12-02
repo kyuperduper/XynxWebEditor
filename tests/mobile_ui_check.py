@@ -704,7 +704,8 @@ def main() -> int:
             # 톡 = 선택
             box = page.evaluate("""() => { const b = document.querySelector('[data-block=\"clip\"]');
               const r = b.getBoundingClientRect();
-              return {x: r.left + Math.min(30, r.width / 2), y: r.top + r.height / 2}; }""")
+              /* 왼쪽 끝 30px 은 페이드 핸들(◐)이다 — 그 자리는 페이드가 토글되므로 가운데를 톡 한다 */
+              return {x: r.left + r.width / 2, y: r.top + r.height / 2}; }""")
             page.touchscreen.tap(box["x"], box["y"])
             page.wait_for_timeout(250)
             sel = page.evaluate("() => window.__shorts.selection")

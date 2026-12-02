@@ -502,14 +502,19 @@ def main() -> int:
                     status = res.status
                 check("HEIC → 200 image/jpeg", status == 200 and ctype.startswith("image/jpeg"), f"{status} {ctype}")
                 check("JPEG 시그니처(FF D8 FF)", blob[:3] == b"\xff\xd8\xff", blob[:3].hex())
-                check("변환 결과가 유효한 크기", len(blob) > 1000, f"{len(blob)}B")
+                want = heic_size(heic_src)
+                # 샘플 크기에 맞춘 최소값 — pillow-heif 가 없으면 64×36 샘플(≈1.1KB)을 쓰므로
+                # 그 JPEG 이 1KB 미만인 것은 정상이다 (깨진 변환 출력과 구분하려면 EOI 까지 본다).
+                min_bytes = 1000 if (want[0] or 0) >= 200 else 300
+                check("변환 결과가 유효한 크기", len(blob) > min_bytes and blob[-2:] == b"\xff\xd9",
+                      f"{len(blob)}B · 최소 {min_bytes}B · 샘플 {want[0]}x{want[1]}")
                 check("변환 엔진을 헤더로 보고", engine in ("pillow-heif", "sips", "ffmpeg"), engine)
 
                 with post("/preview/heic?format=json", body, headers) as res2:
                     info = json.loads(res2.read().decode("utf-8"))
-                check("?format=json — 변환 정보", info.get("ok") is True and info.get("bytes", 0) > 1000,
+                check("?format=json — 변환 정보",
+                      info.get("ok") is True and info.get("bytes", 0) == len(blob) and info.get("bytes", 0) > min_bytes,
                       json.dumps(info, ensure_ascii=False)[:160])
-                want = heic_size(heic_src)
                 check("?format=json — 원본 해상도 유지",
                       (info.get("width"), info.get("height")) == want if want != (0, 0) else info.get("width", 0) > 0,
                       f"{info.get('width')}x{info.get('height')} · 샘플 {want[0]}x{want[1]}")
