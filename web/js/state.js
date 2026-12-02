@@ -720,10 +720,19 @@
     return { items, total };
   }
 
+  /* 프로젝트 종료 시각 — 화면에 보이는 모든 것이 끝나는 마지막 시각.
+     local/render.py 의 project 총 길이(total)와 같은 규칙이다:
+       V1 클립(전환 겹침 반영) · V2·V3 레이어 · A2·A3 오디오 · PIP · 효과음 · BGM · 자막(S1·S2…)
+     자막이 영상보다 길면 결과도 자막 끝까지다 — 프리뷰와 FFmpeg 결과 길이가 같아진다. */
   function duration(project) {
     let total = timeline(project).total;
     for (const track of (project && project.tracks) || []) {
-      if (track.type === 'subtitle') continue;
+      if (track.type === 'subtitle') {
+        for (const item of trackItems(project, track)) {
+          total = Math.max(total, num(item.end, 0), num(item.start, 0));
+        }
+        continue;
+      }
       if (track.type === 'video' && track.legacy === 'clips') continue;
       if (track.type === 'audio' && track.legacy === 'bgm') {
         const b = project.bgm || {};
@@ -743,6 +752,8 @@
     }
     for (const p of project.pips || []) total = Math.max(total, pipEnd(p));
     for (const s of project.sfx || []) total = Math.max(total, num(s.start, 0) + num(s.duration, 0));
+    /* S1 자막은 legacy 트랙 항목과 같은 객체라 위 루프에서 이미 셌을 수 있다 — max 라 중복 없음 */
+    for (const s of project.subtitles || []) total = Math.max(total, num(s.end, 0), num(s.start, 0));
     return total;
   }
 

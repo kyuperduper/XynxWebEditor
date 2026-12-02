@@ -146,6 +146,8 @@
     get(id) { return (id && this.items.get(id)) || null; }
     has(id) { return !!(id && this.items.has(id)); }
     list() { return Array.from(this.items.values()); }
+    /* 기기에 저장하지 못한 파일들 — 화면에서 이름을 보여 주고 JSON 백업을 권한다 */
+    unsaved() { return this.list().filter(it => it.saved === false); }
 
     /* 같은 원본(mediaId)을 여러 클립·레이어가 동시에 다른 시점으로 쓸 수 있도록
        슬롯(클립/레이어/ PIP 아이디)마다 독립된 <video> 를 돌려준다.
@@ -223,9 +225,21 @@
 
       if (opts.persist !== false) {
         emit('save', 88);
-        try { await SE.storage.saveMedia(id, file); } catch (e) { /* 저장 실패는 편집을 막지 않는다 */ }
+        /* 저장 실패(용량 초과 등)를 숨기지 않는다 — UI 가 미저장 파일명과 JSON 백업을 안내한다 */
+        let saved = false;
+        try { saved = await SE.storage.saveMedia(id, file); } catch (e) { saved = false; }
+        item.saved = saved === true;
+        item.saveError = item.saved ? '' : String((SE.storage && SE.storage.lastError && SE.storage.lastError()) || '저장 공간 부족');
         emit('save', 100);
+        if (!item.saved) {
+          try {
+            if (SE.ui && typeof SE.ui.mediaSaveFailed === 'function') SE.ui.mediaSaveFailed(item);
+          } catch (e) { /* 안내 실패는 가져오기를 막지 않는다 */ }
+        }
       } else {
+        /* restore 처럼 이미 저장소에 있는 파일은 저장된 것으로 본다 */
+        item.saved = !!(opts.persist === false && opts.restored !== false);
+        item.saveError = '';
         emit('done', 100);
       }
       this._emit();

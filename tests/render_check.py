@@ -29,6 +29,7 @@ PHOTO = os.path.join(MEDIA, "photo_portrait.png")
 GREEN = os.path.join(MEDIA, "clip_green.mp4")
 BGM = os.path.join(MEDIA, "bgm_loop.m4a")
 RAMP = os.path.join(MEDIA, "clip_ramp.mp4")
+BLACK = os.path.join(MEDIA, "clip_black.mp4")
 
 PASS, FAIL = [], []
 
@@ -61,6 +62,33 @@ def probe(path):
     size = re.search(r"(\d{2,5})x(\d{2,5})", vid.group(1)) if vid else None
     return {"duration": round(seconds, 2), "width": int(size.group(1)) if size else 0,
             "height": int(size.group(2)) if size else 0, "audio": bool(aud)}
+
+
+def count_frames(path):
+    """디코딩한 영상 프레임 수 — 컨테이너 메타데이터 대신 실제 프레임을 센다."""
+    out = subprocess.run([ffmpeg_bin(), "-hide_banner", "-i", path, "-map", "0:v:0",
+                          "-f", "null", "-"], capture_output=True, text=True).stderr
+    found = re.findall(r"frame=\s*(\d+)", out)
+    return int(found[-1]) if found else 0
+
+
+def check_exact_frames(name, path, seconds, fps=30, tol=1):
+    """길이를 프레임 단위로 검증한다. 예: 6.00초 = 180프레임 (±1).
+    이전처럼 0.4초를 느슨하게 허용하지 않는다 — 프리뷰와 결과가 1프레임 안에서 같아야 한다."""
+    pr = probe(path)
+    frames = count_frames(path)
+    want = round(seconds * fps)
+    ok = abs(frames - want) <= tol and abs(pr["duration"] - seconds) <= (tol + 0.5) / fps
+    check(name, ok, f"{frames}프레임 {pr['duration']}s vs {want}프레임 {seconds:.3f}s")
+    return pr, frames
+
+
+def audio_peak_db(path):
+    """volumedetect 로 최대 음량(dB). 오디오 스트림이 없으면 -999."""
+    out = subprocess.run([ffmpeg_bin(), "-hide_banner", "-i", path, "-af", "volumedetect",
+                          "-f", "null", "-"], capture_output=True, text=True).stderr
+    m = re.search(r"max_volume:\s*(-?\d+(?:\.\d+)?) dB", out)
+    return float(m.group(1)) if m else -999.0
 
 
 def make_media():
@@ -99,6 +127,11 @@ def make_media():
                         "-i", "color=c=black:s=320x240:r=30:d=2",
                         "-vf", "geq=lum='255*T/2':cb=128:cr=128,format=yuv420p",
                         "-c:v", "libx264", RAMP], check=True, capture_output=True)
+    if not os.path.isfile(BLACK):
+        subprocess.run([ff, "-hide_banner", "-y", "-f", "lavfi",
+                        "-i", "color=c=black:s=540x960:r=30:d=6",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", BLACK],
+                       check=True, capture_output=True)
 
 
 def frame_at(path, t, dest):
@@ -205,7 +238,7 @@ def main() -> int:
     pr = probe(out)
     expected = 2.5 + (2 / 1.5) + 3 - 0.4 - 0.3
     check("해상도 1080×1920", pr["width"] == 1080 and pr["height"] == 1920, f"{pr['width']}x{pr['height']}")
-    check("길이 일치", abs(pr["duration"] - expected) < 0.5, f"{pr['duration']}s vs {expected:.2f}s")
+    check_exact_frames("길이 정확 일치 (클립 합 6.133초 = 184프레임)", out, expected)
     check("오디오 트랙", pr["audio"])
     check("파일 크기 > 0", os.path.getsize(out) > 10000, f"{os.path.getsize(out) / 1048576:.2f}MB")
 
@@ -288,7 +321,9 @@ def main() -> int:
     pr2 = probe(out2)
     total2 = 1.8 + 1.6 + 1.2 + 1.2
     check("확장 렌더 해상도", pr2["width"] == 1080 and pr2["height"] == 1920, f"{pr2['width']}x{pr2['height']}")
-    check("확장 렌더 길이", abs(pr2["duration"] - total2) < 0.4, f"{pr2['duration']}s vs {total2}s")
+    # 영상 클립 합은 5.80초지만 마지막 자막이 6.00초까지다 — 프로젝트 종료 시각은 6.00초여야 한다.
+    # (v31 이전에는 5.80초를 기대하면서 0.40초 오차를 허용해 6.00초 출력도 통과했다)
+    check_exact_frames("확장 렌더 길이 6.00초 (자막 끝 = 180프레임)", out2, max(total2, 6.0))
     check("확장 렌더 오디오", pr2["audio"])
 
     # --- 픽셀 검증 -------------------------------------------------------
@@ -637,7 +672,7 @@ def main() -> int:
         check("A2 오디오 1개 믹싱", r5.get("audioItems") == 1, str(r5.get("audioItems")))
         check("트랙 6개 인식", r5.get("tracks") == 6, str(r5.get("tracks")))
         pr5 = probe(out5)
-        check("v3 길이 3초", abs(pr5["duration"] - 3.0) < 0.4, f"{pr5['duration']}s")
+        check_exact_frames("v3 길이 3.00초 (90프레임)", out5, 3.0)
         check("v3 오디오 트랙", pr5["audio"])
 
         # 숨김 트랙은 렌더에서 빠진다 — 같은 시각의 픽셀이 달라야 한다
@@ -664,6 +699,225 @@ def main() -> int:
             check("레이어 밖은 V1 그대로", abs(sum(ca2) - sum(cb2)) <= 30, f"{ca2} vs {cb2}")
         else:
             check("V2 레이어 픽셀 검증", False, "frame capture 실패")
+
+
+    # ------------------------------------------------------------------ 5) 프리뷰 ↔ FFmpeg 종료 시각·프레임 일치
+    print("\n· 프리뷰 ↔ FFmpeg 일치 (기준 프로젝트 6.00초 · 전환 경계 · 한글 자막 안전영역 · 키프레임 · V2 단독 구간 · 음소거/솔로)")
+    fixture = os.path.join(ROOT, "tests", "fixtures", "duration-parity.json")
+    out_par = os.path.join(OUT_DIR, "render-parity.mp4")
+    proc = subprocess.run([sys.executable, os.path.join(ROOT, "local", "render.py"),
+                           "--clip", CLIP_L, "--clip", CLIP_P,
+                           "--project", fixture, "--out", out_par, "--json"],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        check("기준 프로젝트 렌더 성공", False, (proc.stdout[-900:] + proc.stderr[-900:]).strip())
+    else:
+        rp = json.loads(proc.stdout[proc.stdout.index("{"):])
+        check("기준 프로젝트 렌더 성공", rp.get("ok") is True)
+        # web/js/state.js duration() 도 6.00 이다 (tests/duration-parity.test.js)
+        check_exact_frames("기준 프로젝트 종료 6.00초 (영상 5.8 + 자막 끝, 180프레임)", out_par, 6.0)
+        # 자막이 영상보다 긴 마지막 0.2초에도 프레임이 있다 (검은 프레임으로 끊기지 않는다)
+        last = frame_at(out_par, 5.93, os.path.join(OUT_DIR, "parity-last.png"))
+        gb = gray_bytes(last) if last else b""
+        check("마지막 0.2초(영상 끝 뒤 자막 구간) 프레임 존재", bool(gb) and len(gb) > 1000, f"{len(gb)} bytes")
+
+        # 전환 경계: fade 0.2초의 중간 프레임은 앞·뒤 클립 어느 쪽과도 다르다
+        fa = frame_at(out_par, 1.0, os.path.join(OUT_DIR, "par-a.png"))
+        fm = frame_at(out_par, 2.9, os.path.join(OUT_DIR, "par-mid.png"))
+        fb = frame_at(out_par, 3.5, os.path.join(OUT_DIR, "par-b.png"))
+        if fa and fm and fb:
+            ga, gm, gbb = (gray_bytes(x, size=(64, 64)) for x in (fa, fm, fb))
+            da = sum(abs(x - y) for x, y in zip(gm, ga)) / max(1, len(ga))
+            db = sum(abs(x - y) for x, y in zip(gm, gbb)) / max(1, len(gbb))
+            check("전환 경계 프레임이 앞·뒤 클립과 다르다 (섞임)", da > 8 and db > 8,
+                  f"앞 {da:.1f} · 뒤 {db:.1f}")
+        else:
+            check("전환 경계 프레임 추출", False)
+
+    # 한글 자막 안전영역 — 검은 화면 위 흰 글자가 3% 안전영역 안에 있다
+    safe = {
+        "app": "shorts-editor", "version": 3, "aspect": "9:16",
+        "output": {"width": 540, "height": 960, "fps": 30, "crf": 26, "preset": "veryfast"},
+        "audio": {"volume": 0, "muted": True},
+        "bgm": {"volume": 0, "loop": False, "muted": True, "mediaId": "",
+                "duration": 0, "trackStart": 0, "trimStart": 0, "trimEnd": 0},
+        "clips": [{"id": "b1", "kind": "video", "mediaId": "m1", "name": "clip_black.mp4",
+                   "start": 0, "end": 3, "speed": 1,
+                   "crop": {"zoom": 1, "panX": 0, "panY": 0},
+                   "filter": {"preset": "none", "brightness": 0, "contrast": 1, "saturation": 1},
+                   "transition": {"type": "none", "duration": 0}}],
+        "subtitles": [{"id": "k1", "start": 0.2, "end": 2.8, "text": "한글 자막 안전영역",
+                       "x": 0.5, "y": 0.82, "position": "bottom", "fontSize": 64,
+                       "color": "#FFFFFF", "bold": True, "background": "box",
+                       "bgColor": "#000000", "bgOpacity": 0.6, "anim": "none"}],
+        "pips": [], "sfx": [], "tracks": [],
+    }
+    pj_safe = os.path.join(OUT_DIR, "render-safe-area.json")
+    with open(pj_safe, "w", encoding="utf-8") as fh:
+        json.dump(safe, fh, ensure_ascii=False)
+    out_safe = os.path.join(OUT_DIR, "render-safe-area.mp4")
+    proc = subprocess.run([sys.executable, os.path.join(ROOT, "local", "render.py"),
+                           "--clip", BLACK, "--project", pj_safe, "--out", out_safe, "--json"],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        check("한글 자막 렌더 성공", False, proc.stderr[-600:])
+    else:
+        fr = frame_at(out_safe, 1.4, os.path.join(OUT_DIR, "safe-frame.png"))
+        if not fr:
+            check("한글 자막 프레임 추출", False)
+        else:
+            from PIL import Image
+            im = Image.open(fr).convert("RGB")
+            w, h = im.size
+            pts = [(x, y) for y in range(h) for x in range(0, w, 2) if min(im.getpixel((x, y))) > 200]
+            ok_text = len(pts) > 80
+            check("한글 자막이 실제로 그려졌다", ok_text, f"흰 픽셀 {len(pts)}개")
+            if ok_text:
+                xs = [p[0] for p in pts]; ys = [p[1] for p in pts]
+                x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+                safe_ok = x0 >= w * 0.03 and x1 <= w * 0.97 and y0 >= h * 0.03 and y1 <= h * 0.97
+                check("한글 자막이 안전영역(3%) 안에 있다", safe_ok,
+                      f"x {x0}..{x1}/{w} · y {y0}..{y1}/{h}")
+                check("한글 자막이 아래쪽 자막 영역에 있다", y0 > h * 0.55,
+                      f"y0 {y0}/{h}")
+
+    # 키프레임 확대 — 같은 클립의 시작과 끝 프레임 내용이 달라진다
+    kf_proj = {
+        "app": "shorts-editor", "version": 3, "aspect": "9:16",
+        "output": {"width": 540, "height": 960, "fps": 30, "crf": 28, "preset": "veryfast"},
+        "audio": {"volume": 0, "muted": True},
+        "bgm": {"volume": 0, "loop": False, "muted": True, "mediaId": "",
+                "duration": 0, "trackStart": 0, "trimStart": 0, "trimEnd": 0},
+        "clips": [{"id": "k1", "kind": "video", "mediaId": "m1", "name": "clip_landscape.mp4",
+                   "start": 0, "end": 2, "speed": 1,
+                   "crop": {"zoom": 1, "panX": 0, "panY": 0},
+                   "filter": {"preset": "none", "brightness": 0, "contrast": 1, "saturation": 1},
+                   "keyframes": [{"t": 0, "x": 0, "y": 0, "scale": 1.0, "opacity": 1},
+                                 {"t": 2, "x": 0, "y": 0, "scale": 1.8, "opacity": 1}],
+                   "transition": {"type": "none", "duration": 0}}],
+        "subtitles": [], "pips": [], "sfx": [], "tracks": [],
+    }
+    pj_kf = os.path.join(OUT_DIR, "render-kf-parity.json")
+    with open(pj_kf, "w", encoding="utf-8") as fh:
+        json.dump(kf_proj, fh)
+    out_kf = os.path.join(OUT_DIR, "render-kf-parity.mp4")
+    proc = subprocess.run([sys.executable, os.path.join(ROOT, "local", "render.py"),
+                           "--clip", CLIP_L, "--project", pj_kf, "--out", out_kf, "--json"],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        check("키프레임 기준 렌더 성공", False, proc.stderr[-500:])
+    else:
+        check_exact_frames("키프레임 프로젝트 2.00초 (60프레임)", out_kf, 2.0)
+        fa = frame_at(out_kf, 0.1, os.path.join(OUT_DIR, "kf-a.png"))
+        fb = frame_at(out_kf, 1.9, os.path.join(OUT_DIR, "kf-b.png"))
+        if fa and fb:
+            ba = gray_bytes(fa, size=(64, 64)); bb = gray_bytes(fb, size=(64, 64))
+            diff = sum(abs(x - y) for x, y in zip(ba, bb)) / max(1, len(ba))
+            check("키프레임 확대가 프레임에 반영된다", diff > 6, f"mean diff {diff:.1f}")
+        else:
+            check("키프레임 프레임 추출", False)
+
+    # V2 단독 구간 — V1(1초)이 끝난 뒤 V2 레이어(1.5~2.5초)까지 결과가 이어진다
+    v2only = {
+        "app": "shorts-editor", "version": 3, "aspect": "9:16",
+        "output": {"width": 540, "height": 960, "fps": 30, "crf": 28, "preset": "veryfast"},
+        "audio": {"volume": 0, "muted": True},
+        "bgm": {"volume": 0, "loop": False, "muted": True, "mediaId": "",
+                "duration": 0, "trackStart": 0, "trimStart": 0, "trimEnd": 0},
+        "clips": [{"id": "v1c", "kind": "video", "mediaId": "m1", "name": "clip_black.mp4",
+                   "start": 0, "end": 1, "speed": 1,
+                   "crop": {"zoom": 1, "panX": 0, "panY": 0},
+                   "filter": {"preset": "none", "brightness": 0, "contrast": 1, "saturation": 1},
+                   "transition": {"type": "none", "duration": 0}}],
+        "subtitles": [], "pips": [], "sfx": [],
+        "tracks": [
+            {"id": "v1", "type": "video", "name": "V1", "order": 1, "legacy": "clips", "items": []},
+            {"id": "v2", "type": "video", "name": "V2", "order": 2, "legacy": None,
+             "items": [{"id": "L1", "kind": "image", "mediaId": "m3", "name": "photo_portrait.png",
+                        "start": 0, "end": 1, "speed": 1,
+                        "crop": {"zoom": 1, "panX": 0, "panY": 0},
+                        "filter": {"preset": "none", "brightness": 0, "contrast": 1, "saturation": 1},
+                        "transition": {"type": "none", "duration": 0},
+                        "tlStart": 1.5, "trackId": "v2", "x": 0.5, "y": 0.5, "scale": 1.0,
+                        "opacity": 1, "keyframes": []}]},
+            {"id": "s1", "type": "subtitle", "name": "S1", "order": 1, "legacy": "subtitles", "items": []},
+            {"id": "a1", "type": "audio", "name": "A1", "order": 1, "legacy": "bgm", "items": []},
+            {"id": "sfx", "type": "audio", "name": "SFX", "order": 3, "legacy": "sfx", "items": []},
+        ],
+    }
+    pj_v2 = os.path.join(OUT_DIR, "render-v2-only.json")
+    with open(pj_v2, "w", encoding="utf-8") as fh:
+        json.dump(v2only, fh, ensure_ascii=False)
+    out_v2 = os.path.join(OUT_DIR, "render-v2-only.mp4")
+    proc = subprocess.run([sys.executable, os.path.join(ROOT, "local", "render.py"),
+                           "--clip", BLACK, "--project", pj_v2,
+                           "--track", "m3=" + PHOTO, "--out", out_v2, "--json"],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        check("V2 단독 구간 렌더 성공", False, proc.stderr[-600:])
+    else:
+        check_exact_frames("V2 단독 구간까지 2.50초 (75프레임)", out_v2, 2.5)
+        f0 = frame_at(out_v2, 0.5, os.path.join(OUT_DIR, "v2only-0.png"))
+        f1 = frame_at(out_v2, 2.0, os.path.join(OUT_DIR, "v2only-1.png"))
+        if f0 and f1:
+            b0 = gray_bytes(f0); b1 = gray_bytes(f1)
+            m0 = sum(b0) / max(1, len(b0)); m1 = sum(b1) / max(1, len(b1))
+            check("V1 구간은 검정, V2 단독 구간은 내용이 있다", m0 < 30 and m1 > 40,
+                  f"V1 {m0:.0f} → V2 {m1:.0f}")
+        else:
+            check("V2 단독 구간 프레임 추출", False)
+
+    # 음소거 · 솔로 — 트랙 상태가 실제 오디오에 반영된다
+    def audio_case(name, v1_muted, a2_muted, a2_solo, a2_volume):
+        proj = {
+            "app": "shorts-editor", "version": 3, "aspect": "9:16",
+            "output": {"width": 320, "height": 240, "fps": 30, "crf": 30, "preset": "veryfast"},
+            "audio": {"volume": 1, "muted": False},
+            "bgm": {"volume": 0, "loop": False, "muted": True, "mediaId": "",
+                    "duration": 0, "trackStart": 0, "trimStart": 0, "trimEnd": 0},
+            "clips": [{"id": "s1", "kind": "video", "mediaId": "m1", "name": "clip_landscape.mp4",
+                       "start": 0, "end": 2, "speed": 1,
+                       "crop": {"zoom": 1, "panX": 0, "panY": 0},
+                       "filter": {"preset": "none", "brightness": 0, "contrast": 1, "saturation": 1},
+                       "transition": {"type": "none", "duration": 0}}],
+            "subtitles": [], "pips": [], "sfx": [],
+            "tracks": [
+                {"id": "v1", "type": "video", "name": "V1", "order": 1, "legacy": "clips",
+                 "items": [], "muted": v1_muted},
+                {"id": "s1", "type": "subtitle", "name": "S1", "order": 1, "legacy": "subtitles", "items": []},
+                {"id": "a1", "type": "audio", "name": "A1", "order": 1, "legacy": "bgm", "items": []},
+                {"id": "a2", "type": "audio", "name": "A2", "order": 2, "legacy": None,
+                 "solo": a2_solo,
+                 "items": [{"id": "A2i", "kind": "audio", "mediaId": "m4", "name": "bgm_loop.m4a",
+                            "start": 0, "duration": 2, "trimStart": 0, "trimEnd": 2,
+                            "sourceDuration": 6, "loop": False, "volume": a2_volume,
+                            "muted": a2_muted, "fadeIn": 0, "fadeOut": 0, "trackId": "a2"}]},
+                {"id": "sfx", "type": "audio", "name": "SFX", "order": 3, "legacy": "sfx", "items": []},
+            ],
+        }
+        path_json = os.path.join(OUT_DIR, f"render-audio-{name}.json")
+        with open(path_json, "w", encoding="utf-8") as fh:
+            json.dump(proj, fh, ensure_ascii=False)
+        path_out = os.path.join(OUT_DIR, f"render-audio-{name}.mp4")
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "local", "render.py"),
+                            "--clip", CLIP_L, "--project", path_json,
+                            "--track", "m4=" + BGM, "--out", path_out, "--json"],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            check(f"오디오 케이스({name}) 렌더", False, r.stderr[-400:])
+            return None
+        return audio_peak_db(path_out)
+
+    peak_mute = audio_case("v1-muted", True, False, False, 1.0)
+    peak_allmute = audio_case("all-muted", True, True, False, 1.0)
+    peak_nosolo = audio_case("nosolo", False, False, False, 0.05)
+    peak_solo = audio_case("solo", False, False, True, 0.05)
+    if peak_mute is not None and peak_allmute is not None:
+        check("V1 음소거 + A2 소리 → 오디오가 살아 있다", peak_mute > -20, f"{peak_mute} dB")
+        check("모두 음소거 → 무음", peak_allmute < -40 or peak_allmute == -999, f"{peak_allmute} dB")
+    if peak_nosolo is not None and peak_solo is not None:
+        check("A2 솔로 → V1 소리가 빠지고 A2(작은 소리)만 들린다", peak_solo < -18 < peak_nosolo,
+              f"일반 {peak_nosolo} dB · 솔로 {peak_solo} dB")
 
     print(f"\n결과: {len(PASS)} 통과 · {len(FAIL)} 실패 → {out2}")
     if FAIL:

@@ -517,9 +517,13 @@ def main() -> int:
             })""")
             check("BGM 로딩 바 파일명·용량·아이콘", ib_bgm["name"] == "bgm_loop.m4a"
                   and ib_bgm["glyph"] == "#i-music", str(ib_bgm))
+            # 단계 문구는 빠르게 지나갈 수 있다 — 완료를 기다린 뒤 진행 기록(log)에서 'wave' 단계를 확인한다
             page.wait_for_function(
-                "document.getElementById('importBarStage').textContent.includes('파형')", timeout=20000)
-            check("BGM 파형 분석 단계 표시", True, page.evaluate("importBarStage.textContent"))
+                "(() => { const b = window.__shorts.project.bgm; const it = b.mediaId && SE.library.get(b.mediaId); return !!(it && it.peaks && it.peaks.length > 0); })()",
+                timeout=45000)
+            ib_log = page.evaluate("SE.importProgress.log()")
+            check("BGM 파형 분석 단계 표시", any(e.get("stage") == "wave" for e in ib_log),
+                  str([e.get("stage") for e in ib_log][-6:]))
             page.wait_for_function("!!window.__shorts.project.bgm.mediaId", timeout=20000)
             page.wait_for_function("document.getElementById('importBar').hidden", timeout=20000)
             check("BGM 임포트 후 로딩 바 사라짐", page.locator("#importBar").is_hidden())

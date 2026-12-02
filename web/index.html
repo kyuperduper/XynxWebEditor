@@ -32,6 +32,7 @@
       </span>
       <strong class="brand-name">XynxWebEditor</strong>
       <span class="brand-caret" aria-hidden="true">▾</span>
+      <span id="brandSaveDot" class="brand-save-dot" data-state="idle" aria-hidden="true"></span>
     </button>
   </div>
 
@@ -54,6 +55,9 @@
     </button>
     <button id="btnShortcuts" class="icon-btn" type="button" title="키보드 단축키 (?)" aria-label="키보드 단축키">
       <svg class="ico" width="17" height="17" aria-hidden="true" focusable="false"><use href="#i-keyboard"/></svg>
+    </button>
+    <button id="saveChip" class="save-chip" type="button" data-state="idle" title="저장 상태 — 눌러서 저장·백업 확인">
+      <span class="dot" aria-hidden="true"></span><span id="saveChipText">저장됨</span>
     </button>
     <button id="engineBadge" class="engine-badge" type="button" title="FFmpeg 렌더 엔진 상태 — 눌러서 주소 설정">
       <span class="dot"></span><span id="engineText" class="engine-text">엔진</span>
@@ -348,6 +352,11 @@
       </div>
     </section>
 
+    <button class="mi-sample" id="miSample" type="button">
+      <b>샘플 3클립으로 바로 시작</b>
+      <em>편집 흐름을 바로 익혀 보세요 — 예시 영상 3개가 타임라인에 들어갑니다</em>
+    </button>
+
     <button class="mi-insert" id="miInsert" type="button" hidden>0개 순서대로 넣기</button>
 
     <p class="mi-drag" id="miDragHint">
@@ -486,11 +495,14 @@
 <input type="file" id="fileTrackMedia" accept="video/*,image/*,.mp4,.mov,.webm,.mkv,.m4v,.png,.jpg,.jpeg,.webp" multiple hidden>
 <input type="file" id="fileAudioTrack" accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg,.flac" multiple hidden>
 <input type="file" id="fileProject" accept="application/json,.json" hidden>
+<input type="file" id="fileRelink" accept="video/*,image/*,audio/*,.mp4,.mov,.webm,.m4v,.png,.jpg,.jpeg,.webp,.heic,.heif,.mp3,.wav,.m4a,.aac" hidden>
 
 <script src="js/engine-config.js"></script>
 <script src="js/icons.js"></script>
 <script src="js/progress.js"></script>
+<script src="js/hash.js"></script>
 <script src="js/state.js"></script>
+<script src="js/captions.js"></script>
 <script src="js/import-order.js"></script>
 <script src="js/sfx.js"></script>
 <script src="js/storage.js"></script>
@@ -508,6 +520,9 @@
 <script src="js/shortcuts.js"></script>
 <script src="js/timeline.js"></script>
 <script src="js/suno.js"></script>
+<script src="js/ui-import.js"></script>
+<script src="js/ui-export.js"></script>
+<script src="js/ui-captions.js"></script>
 <script src="js/ui.js"></script>
 <script src="js/main.js"></script>
 <script src="js/pwa.js"></script>

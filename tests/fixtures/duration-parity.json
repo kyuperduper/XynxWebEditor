@@ -1,0 +1,40 @@
+{
+  "app": "shorts-editor",
+  "version": 3,
+  "aspect": "9:16",
+  "output": { "width": 540, "height": 960, "fps": 30, "crf": 26, "preset": "veryfast" },
+  "audio": { "volume": 1, "muted": false },
+  "bgm": { "volume": 0.3, "loop": false, "muted": true, "name": "", "mediaId": "", "duration": 0, "trackStart": 0, "trimStart": 0, "trimEnd": 0 },
+  "clips": [
+    {
+      "id": "c1", "kind": "video", "mediaId": "m1", "name": "clip_landscape.mp4",
+      "start": 0.2, "end": 3.2, "speed": 1,
+      "crop": { "zoom": 1, "panX": 0, "panY": 0 },
+      "filter": { "preset": "none", "brightness": 0, "contrast": 1, "saturation": 1 },
+      "transition": { "type": "fade", "duration": 0.2 }
+    },
+    {
+      "id": "c2", "kind": "video", "mediaId": "m2", "name": "clip_portrait.mp4",
+      "start": 0, "end": 3, "speed": 1,
+      "crop": { "zoom": 1, "panX": 0, "panY": 0 },
+      "filter": { "preset": "none", "brightness": 0, "contrast": 1, "saturation": 1 },
+      "transition": { "type": "none", "duration": 0 }
+    }
+  ],
+  "subtitles": [
+    {
+      "id": "s1", "start": 0.4, "end": 6.0, "text": "마지막 자막이 영상보다 길다",
+      "x": 0.5, "y": 0.8, "position": "bottom", "fontSize": 56, "color": "#FFFFFF",
+      "bold": true, "background": "box", "bgColor": "#000000", "bgOpacity": 0.5, "anim": "none"
+    }
+  ],
+  "pips": [],
+  "sfx": [],
+  "tracks": [
+    { "id": "v1", "type": "video", "name": "V1", "order": 1, "legacy": "clips", "items": [] },
+    { "id": "s1", "type": "subtitle", "name": "S1", "order": 1, "legacy": "subtitles", "items": [] },
+    { "id": "a1", "type": "audio", "name": "A1", "order": 1, "legacy": "bgm", "items": [] },
+    { "id": "sfx", "type": "audio", "name": "SFX", "order": 3, "legacy": "sfx", "items": [] }
+  ]
+}
+

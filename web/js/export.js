@@ -343,10 +343,24 @@
     return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
   }
 
-  async function fileKey(file) {
+  /* 업로드 캐시 키 — 파일 '내용'의 SHA-256.
+     이름·크기·수정 시각이 같아도 내용이 다르면 다른 키가 된다 (큰 파일 포함).
+     hash.js 가 없거나 해시가 실패하면 예전처럼 메타 키로 물러난다. */
+  async function fileKey(file, opts) {
+    opts = opts || {};
     const meta = `meta:${file.name || 'clip'}:${file.size || 0}:${file.lastModified || 0}`;
+    if (!file.size) return meta;
+    if (SE.hash && typeof SE.hash.sha256File === 'function') {
+      try {
+        const hex = await SE.hash.sha256File(file, { signal: opts.signal, onProgress: opts.onProgress });
+        return 'sha256:' + hex;
+      } catch (e) {
+        if (e && e.name === 'AbortError') throw e;   /* 취소는 키 계산 단계에서도 그대로 알린다 */
+        /* 해시 계산 실패 → 메타 키 */
+      }
+    }
     const subtle = global.crypto && global.crypto.subtle;
-    if (!subtle || !file.size || file.size > uploadConfig.hashLimit) return meta;
+    if (!subtle || file.size > uploadConfig.hashLimit) return meta;
     try {
       const buf = await file.arrayBuffer();
       const digest = await subtle.digest('SHA-256', buf);
@@ -357,18 +371,33 @@
   }
 
   /* ---------- 병렬 청크 업로드 ---------- */
-  /* 파일 하나를 서버 캐시에 올린다(이미 있으면 건너뛰고 mediaId 만 받는다). */
-  async function uploadFile(base, file, ctx) {
-    const key = await fileKey(file);
+  function abortError() {
+    try { return new DOMException('canceled', 'AbortError'); }
+    catch (e) { const err = new Error('canceled'); err.name = 'AbortError'; return err; }
+  }
+
+  /* 파일 하나를 서버 캐시에 올린다(이미 있으면 건너뛰고 mediaId 만 받는다).
+     · signal: 취소되면 진행 중인 요청을 끊고, 이후 새 청크는 한 개도 보내지 않는다.
+     · /upload/check 의 haveParts 로 이미 받아 둔 조각은 다시 보내지 않는다(이어올리기). */
+  async function uploadFile(base, file, ctx, signal) {
+    if (signal && signal.aborted) throw abortError();
+    const chunkSize = Math.max(64 * 1024, uploadConfig.chunkSize);
+    const key = await fileKey(file, {
+      signal,
+      onProgress: (p) => { if (ctx && ctx.onHash) ctx.onHash(p, file); },
+    });
     const name = file.name || 'clip.bin';
-    const checkUrl = `${base}/upload/check?key=${encodeURIComponent(key)}&name=${encodeURIComponent(name)}&size=${file.size || 0}`;
+    const total = Math.max(1, Math.ceil((file.size || 1) / chunkSize));
+    const checkUrl = `${base}/upload/check?key=${encodeURIComponent(key)}&name=${encodeURIComponent(name)}`
+      + `&size=${file.size || 0}&chunk=${chunkSize}`;
     let info = null;
     try {
-      const res = await fetch(checkUrl, { cache: 'no-store', mode: 'cors' });
+      const res = await fetch(checkUrl, { cache: 'no-store', mode: 'cors', signal });
       if (res.status === 404) throw Object.assign(new Error('no-upload-api'), { code: 404 });
       if (res.ok) info = await res.json();
     } catch (e) {
       if (e && e.code === 404) throw e;
+      if (e && e.name === 'AbortError') throw e;
       /* 네트워크 오류는 업로드로 진행 */
     }
     if (info && info.cached && info.mediaId) {
@@ -377,21 +406,29 @@
       return info.mediaId;
     }
 
-    const chunkSize = Math.max(64 * 1024, uploadConfig.chunkSize);
-    const total = Math.max(1, Math.ceil((file.size || 1) / chunkSize));
     const concurrency = Math.max(1, Math.min(uploadConfig.concurrency, total));
+    const have = new Set((info && Array.isArray(info.haveParts)) ? info.haveParts : []);
     let next = 0;
     let mediaId = '';
+    if (info && info.mediaId) mediaId = info.mediaId;
     ctx.parts += total;
+    ctx.reused = (ctx.reused || 0) + have.size;
+    if (have.size) {
+      /* 이미 올라간 조각의 바이트는 '전송한 양'에 넣지 않고 재사용으로 센다 */
+      if (ctx.onReuse) ctx.onReuse(have.size, total, file.size || 0);
+    }
 
     const send = async (index) => {
+      if (signal && signal.aborted) throw abortError();
       const from = index * chunkSize;
       const to = Math.min(file.size || 0, from + chunkSize);
+      if (to <= from) return null;
       const blob = file.slice(from, to);
       const res = await fetch(`${base}/upload/chunk`, {
         method: 'POST',
         cache: 'no-store',
         mode: 'cors',
+        signal,
         headers: {
           'Content-Type': 'application/octet-stream',
           'X-Upload-Key': key,
@@ -416,12 +453,27 @@
 
     const worker = async () => {
       for (;;) {
-        const i = next++;
+        /* 취소된 뒤에는 다음 조각을 집지 않는다 — 새 요청 0건 */
+        if (signal && signal.aborted) return;
+        let i = next++;
+        while (have.has(i)) { i = next++; }
         if (i >= total) return;
-        await send(i);
+        try {
+          const data = await send(i);
+          if (data && data.done && data.mediaId) mediaId = data.mediaId;
+        } catch (e) {
+          if (e && e.name === 'AbortError') return;
+          throw e;
+        }
       }
     };
     await Promise.all(Array.from({ length: concurrency }, worker));
+    if (signal && signal.aborted) throw abortError();
+    if (!mediaId) {
+      /* 서버에 조각이 이미 다 있는데 조립 응답을 받지 못한 경우 — 마지막 조각을 다시 보내 조립을 깨운다 */
+      const data = await send(total - 1);
+      if (data && data.mediaId) mediaId = data.mediaId;
+    }
     if (!mediaId) throw new Error('업로드를 마치지 못했습니다. 엔진 상태를 확인해 주세요.');
     return mediaId;
   }
@@ -450,7 +502,12 @@
       + pips.reduce((n, p) => n + (p.file.size || 0), 0)
       + (bgmFile ? bgmFile.size || 0 : 0);
     const ctx = {
-      bytes: 0, cached: 0, cachedBytes: 0, parts: 0, totalBytes,
+      bytes: 0, cached: 0, cachedBytes: 0, parts: 0, reused: 0, totalBytes,
+      onHash(pct, file) {
+        onProgress && onProgress(Math.min(0.05, (pct || 0) * 0.05), {
+          phase: 'hash', name: (file && file.name) || '', pct: pct || 0,
+        });
+      },
       onBytes(c) {
         const pct = totalBytes ? c.bytes / totalBytes : 0;
         const secs = Math.max(0.001, ((global.performance ? performance.now() : Date.now()) - started) / 1000);
@@ -466,18 +523,18 @@
     let bgmId = '';
     try {
       for (const f of list) {
-        const id = await uploadFile(base, f.file, ctx);
+        const id = await uploadFile(base, f.file, ctx, signal);
         if (f.mediaId) media[f.mediaId] = id;
       }
       for (const p of pips) {
-        const id = await uploadFile(base, p.file, ctx);
+        const id = await uploadFile(base, p.file, ctx, signal);
         if (p.mediaId) media[p.mediaId] = id;
       }
       for (const tr of tracks) {
-        const id = await uploadFile(base, tr.file, ctx);
+        const id = await uploadFile(base, tr.file, ctx, signal);
         if (tr.mediaId) media[tr.mediaId] = id;
       }
-      if (bgmFile) bgmId = await uploadFile(base, bgmFile, ctx);
+      if (bgmFile) bgmId = await uploadFile(base, bgmFile, ctx, signal);
     } catch (err) {
       if (err && (err.code === 404 || err.message === 'no-upload-api')) {
         return renderLocalMultipart({ files, project, onProgress, signal, bgmFile, base, pipFiles: pips, trackFiles: tracks });
@@ -490,6 +547,7 @@
       cached: ctx.cached,
       bytes: ctx.bytes,
       parts: ctx.parts,
+      reusedChunks: ctx.reused || 0,
       ms: Math.round(((global.performance ? performance.now() : Date.now()) - started)),
     };
     onProgress && onProgress(0.6, { phase: 'render', cached: ctx.cached, bytes: ctx.bytes });
@@ -775,13 +833,60 @@
     return { blob, filename: `${baseName(project)}_${aspectTag(project)}.${ext}`, mime };
   }
 
+  /* ---------- 처리 위치 안내 ---------- */
+  /* 내보내기 화면이 '어디서 처리되고 어디로 보내지는지'를 실제 동작과 같게 보여 주려고 쓴다.
+     opts.engineOk / opts.source 를 주면 화면이 확인한 연결 상태를 그대로 반영한다. */
+  function processingPlan(opts) {
+    opts = opts || {};
+    const source = String(opts.source || activeSource || 'none');
+    const base = String(opts.base || engineBase() || '');
+    const ok = opts.engineOk !== undefined ? !!opts.engineOk : (source !== 'none' && source !== '');
+    const localish = source === 'local' || (!source || source === 'none' ? isLocalUrl(base) : false);
+    const browserMime = pickMime();
+    const browser = {
+      id: 'browser', label: '브라우저에서 내보내기',
+      available: !!browserMime, mime: browserMime,
+      where: '이 기기 브라우저', processor: 'Canvas + MediaRecorder (실시간 녹화)',
+      destination: '기기 밖으로 보내지 않음',
+      transfer: '원본 영상·BGM 은 이 기기 안에서만 쓰고, 완성 파일만 다운로드합니다.',
+    };
+    let engine;
+    if (source === 'local' || (ok && localish)) {
+      engine = {
+        id: 'engine', label: 'FFmpeg 고화질 MP4', available: ok,
+        where: '로컬 엔진 (이 컴퓨터)', processor: '이 컴퓨터의 FFmpeg',
+        destination: base || LOCAL_BASE,
+        transfer: '이 컴퓨터 안에서만 처리합니다 — 원본을 인터넷으로 보내지 않습니다.',
+      };
+    } else if (source === 'remote' || source === 'embedded' || (ok && base && !localish)) {
+      engine = {
+        id: 'engine', label: 'FFmpeg 고화질 MP4', available: ok,
+        where: source === 'embedded' ? '같은 사이트에 동봉된 엔진' : '원격 FFmpeg 서버',
+        processor: '원격 서버의 FFmpeg', destination: base,
+        transfer: '원본 영상·BGM 을 이 주소로 업로드합니다 (내용 해시로 이미 올린 파일은 건너뜀).',
+      };
+    } else {
+      const plan = resolveEngineBase();
+      const next = (plan.candidates[0] || {});
+      engine = {
+        id: 'engine', label: 'FFmpeg 고화질 MP4', available: false,
+        where: '렌더 엔진 연결 안 됨', processor: '연결되면 원격 FFmpeg',
+        destination: next.url || base || '',
+        transfer: next.url
+          ? '엔진을 연결하면 원본이 이 주소로 업로드됩니다 (처리 위치: ' + (next.source === 'local' ? '이 컴퓨터' : '원격 서버') + ').'
+          : '렌더 엔진 주소를 설정하면 원본을 그 서버로 보내 처리합니다.',
+      };
+    }
+    return { browser, engine, active: (ok ? 'engine' : 'browser'), source: source || 'none', base };
+  }
+
   SE.exporters = {
     ENGINE_KEY, REMOTE_KEY, MODE_KEY, FALLBACK_KEY, LOCAL_BASE, LOCAL_PROBE_MS, REMOTE_PROBE_MS,
     baseName, aspectTag, downloadBlob, saveProject, readProjectFile,
     normalizeEngineUrl, normalizeRemoteUrl, isLocalUrl, isMobileDevice,
     engineBase, setEngineBase, resetEngineBase, applyEngineQueryParam,
     remoteEngineUrl, setRemoteEngineUrl, engineMode, setEngineMode, fallbackRemote, setFallbackRemote,
-    engineConfig, resolveEngineBase, checkEngine, checkBestEngine,
+    engineConfig, resolveEngineBase, checkEngine, checkBestEngine, processingPlan,
     activeEngine: () => ({ url: engineBase(), source: activeSource || 'none' }),
     renderLocal, renderLocalMultipart, extractAudioLocal, exportBrowser, pickMime,
     uploadConfig, uploadFile, fileKey,

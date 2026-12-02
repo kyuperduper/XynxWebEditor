@@ -1100,9 +1100,12 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
                 audio_raw.append({"raw": it, "start": start, "duration": dur,
                                   "audible": bool(fl.get("audible", True))})
 
-    # V1 트랙 음소거 → 클립 소리 끄기
+    # V1 트랙 음소거 · 다른 오디오 트랙 솔로 → 클립 소리 끄기
+    # (web/js/state.js trackAudible·videoTrackGain 과 같은 규칙: 오디오 트랙 중 하나라도 솔로면
+    #  솔로가 아닌 트랙과 V1 클립 소리는 들리지 않는다)
+    audio_solo = any(fl.get("type") == "audio" and fl.get("solo") for fl in flags.values())
     for tid, fl in flags.items():
-        if fl.get("legacy") == "clips" and fl.get("muted"):
+        if fl.get("legacy") == "clips" and (fl.get("muted") or (audio_solo and not fl.get("solo"))):
             for c in clips:
                 c["volume"] = 0.0
 

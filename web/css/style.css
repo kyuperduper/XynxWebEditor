@@ -1659,3 +1659,88 @@ select{appearance:none;padding-right:26px;
   .suno-inline{flex-direction:column;align-items:flex-start;gap:8px}
   .suno-inline .btn{width:100%;justify-content:center}
 }
+
+/* ============================================================
+   v31 — 저장 상태 배지 · 처리 위치 · 자막 목록 · 무음 후보
+   ============================================================ */
+.save-chip{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 9px;border:1px solid var(--line);
+  border-radius:999px;background:rgba(255,255,255,.02);color:var(--muted);font:inherit;font-size:11px;
+  font-weight:600;letter-spacing:-.01em;cursor:pointer;white-space:nowrap;transition:color .15s,border-color .15s,background .15s}
+.save-chip:hover{color:var(--text);border-color:var(--line-strong);background:rgba(255,255,255,.03)}
+.save-chip .dot{width:6px;height:6px;border-radius:50%;background:#5a6478;flex:none}
+.save-chip[data-state="dirty"] .dot{background:#e3b458}
+.save-chip[data-state="saving"] .dot{background:#7aa7ff;animation:pulseDot 1s infinite}
+.save-chip[data-state="saved"] .dot{background:var(--ok)}
+.save-chip[data-state="error"]{color:#ffc2d1;border-color:rgba(255,120,150,.35);background:rgba(255,90,120,.08)}
+.save-chip[data-state="error"] .dot,.save-chip[data-state="media-error"] .dot{background:#ff5d7e}
+.save-chip[data-state="media-error"]{color:#ffc2d1;border-color:rgba(255,120,150,.35);background:rgba(255,90,120,.08)}
+.save-chip[data-state="conflict"]{color:#ffe0a3;border-color:rgba(255,196,90,.35);background:rgba(255,196,90,.08)}
+.save-chip[data-state="conflict"] .dot{background:#ffc45a}
+@keyframes pulseDot{0%,100%{opacity:1}50%{opacity:.35}}
+/* 모바일: 상단바 폭이 빠듯해 저장 상태를 브랜드 옆 점으로만 보여 준다 (누르면 저장 상태 시트) */
+.brand-btn{position:relative}
+.brand-save-dot{display:none;position:absolute;top:3px;right:4px;width:6px;height:6px;border-radius:50%;background:var(--ok);flex:none}
+.brand-save-dot[data-state="dirty"]{background:#e3b458}
+.brand-save-dot[data-state="saving"]{background:#7aa7ff;animation:pulseDot 1s infinite}
+.brand-save-dot[data-state="error"],.brand-save-dot[data-state="media-error"]{background:#ff5d7e}
+.brand-save-dot[data-state="conflict"]{background:#ffc45a}
+@media (max-width:720px){
+  .save-chip{display:none}
+  .brand-save-dot{display:inline-block}
+}
+
+.mi-sample{display:flex;flex-direction:column;align-items:flex-start;gap:2px;width:100%;margin-top:10px;
+  padding:12px 14px;border:1px dashed rgba(125,170,255,.4);border-radius:12px;cursor:pointer;text-align:left;
+  background:linear-gradient(180deg,rgba(96,140,255,.12),rgba(96,140,255,.03));color:var(--text);font:inherit}
+.mi-sample:hover{border-color:rgba(125,170,255,.7);background:linear-gradient(180deg,rgba(96,140,255,.18),rgba(96,140,255,.05))}
+.mi-sample b{font-size:12.5px;font-weight:700}
+.mi-sample em{font-style:normal;font-size:11px;color:var(--muted);line-height:1.45}
+
+.route-row{border:1px solid var(--line);border-radius:10px;padding:9px 11px;margin-bottom:8px;background:rgba(255,255,255,.02)}
+.route-row.on{border-color:rgba(62,213,152,.35);background:rgba(62,213,152,.06)}
+.route-row.off{opacity:.72}
+.route-head{display:flex;align-items:center;gap:8px;justify-content:space-between}
+.route-head b{font-size:12px;font-weight:650}
+.route-badge{font-size:10px;font-weight:700;padding:2px 7px;border-radius:999px;border:1px solid var(--line);color:var(--muted)}
+.route-badge.on{color:#9ef0c0;border-color:rgba(62,213,152,.4);background:rgba(62,213,152,.1)}
+.route-badge.off{color:#ff9db5;border-color:rgba(255,120,150,.3)}
+.route-dest{font-size:11px;color:#c3cbdb;margin-top:5px;overflow-wrap:anywhere}
+.route-note{font-size:10.5px;color:var(--muted);margin-top:4px;line-height:1.45}
+
+.cap-tools{align-items:center;margin-bottom:10px}
+.cap-count{font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
+.cap-list{display:flex;flex-direction:column;gap:6px;max-height:52vh;overflow:auto;padding-right:2px}
+.cap-row{display:flex;gap:8px;align-items:flex-start;padding:8px;border:1px solid var(--line);border-radius:10px;
+  background:rgba(255,255,255,.02);transition:border-color .15s,background .15s}
+.cap-row.sel{border-color:rgba(125,170,255,.45);background:rgba(96,140,255,.08)}
+.cap-time{flex:none;min-width:52px;height:26px;padding:0 7px;border:1px solid var(--line);border-radius:7px;
+  background:rgba(255,255,255,.03);color:#cfe0ff;font:inherit;font-size:10.5px;font-weight:650;
+  font-variant-numeric:tabular-nums;cursor:pointer}
+.cap-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px}
+.cap-text{width:100%;resize:vertical;border:1px solid transparent;border-radius:7px;background:transparent;
+  color:var(--text);font:inherit;font-size:13px;line-height:1.4;padding:4px 6px;min-height:26px}
+.cap-text:hover{border-color:var(--line)}
+.cap-text:focus{outline:none;border-color:rgba(125,170,255,.55);background:rgba(0,0,0,.22)}
+.cap-meta{font-size:10px;color:var(--muted);padding-left:6px}
+
+.ac-cands{display:flex;flex-direction:column;gap:6px;margin:8px 0;max-height:34vh;overflow:auto}
+.ac-cand{display:flex;align-items:center;gap:9px;padding:7px 9px;border:1px solid var(--line);border-radius:9px;
+  background:rgba(255,255,255,.02)}
+.ac-cand.sel{border-color:rgba(125,170,255,.35);background:rgba(96,140,255,.06)}
+.ac-cand.playing{border-color:rgba(62,213,152,.5);background:rgba(62,213,152,.09)}
+.ac-cand-pick{flex:none;display:flex;align-items:center}
+.ac-cand-body{flex:1;min-width:0;display:flex;flex-direction:column}
+.ac-cand-body b{font-size:11.5px;font-weight:650;font-variant-numeric:tabular-nums}
+.ac-cand-body em{font-style:normal;font-size:10.5px;color:var(--muted)}
+.ac-cand-play{flex:none}
+
+.relink-list{display:flex;flex-direction:column;gap:7px;margin:10px 0}
+.relink-row{display:flex;align-items:center;gap:10px;justify-content:space-between;padding:9px 11px;
+  border:1px solid var(--line);border-radius:10px;background:rgba(255,255,255,.02)}
+.relink-info{display:flex;flex-direction:column;min-width:0;gap:2px}
+.relink-info b{font-size:12px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.relink-info em{font-style:normal;font-size:10.5px;color:var(--muted)}
+.storage-list{list-style:none;margin:8px 0 0;padding:0;display:flex;flex-direction:column;gap:5px}
+.storage-list li{display:flex;align-items:baseline;gap:8px;justify-content:space-between;padding:7px 9px;
+  border:1px solid var(--line);border-radius:8px;background:rgba(255,90,120,.05);font-size:11.5px}
+.storage-list li em{font-style:normal;font-size:10.5px;color:var(--muted)}

@@ -18,6 +18,16 @@
 완성된 오디오를 **IndexedDB 보관함 + A1(BGM)/A2 오디오 트랙**에 자동으로 넣습니다.
 로컬/TX2 엔진이 없어도 **Cloudflare Pages Functions**(`functions/suno/[[path]].js`)로 같은 기능이 동작합니다.
 
+6차 확장(v31, 2026-12)은 **작업이 끊겨도 이어지는 편집**입니다 — 프로젝트마다 저장 세대(`rev`)를 두어
+두 탭이 같은 프로젝트를 고쳐도 늦은 쓰기가 최신 편집을 덮지 않고 **사본으로 보존**되며, 저장 상태
+(`변경됨 → 저장 중 → 저장됨 / 오류 / 충돌`)가 상단 배지에 그대로 보입니다. 기기 저장이 실패하면
+**미저장 파일명**과 **즉시 project.json 백업**을 안내하고, 프로젝트를 열 때 V1·V2·PIP·A2·BGM **모든 트랙**의
+누락 원본을 찾아 파일 하나로 **한 번에 다시 연결**합니다. 큰 영상도 이름·크기가 아니라 **내용 SHA-256**으로
+구분하고(업로드 캐시), 업로드·렌더 **취소**가 실제 요청을 끊으며(남은 청크 0건) 다시 시작하면 이미 올린 조각부터
+이어 올립니다. 마지막 자막이 영상보다 길 때의 **프로젝트 종료 시각을 프리뷰와 FFmpeg 가 같게** 맞추고
+(0.4초 오차 허용 → **1프레임** 검증), **자막 목록 교정(SRT)** · **무음 후보 미리 듣기** · **샘플 3클립 시작**을
+한국어 쇼츠 흐름에 붙였습니다. 가져오기·내보내기·자막 교정 시트는 `ui-import.js` · `ui-export.js` · `ui-captions.js` 로 분리했습니다.
+
 4차 AI 확장(2026-12)으로 상단바 **`[AI]`** 버튼에 **내장 AI 편집 채팅**이 붙었습니다 —
 "맨 앞뒤 0.8초 페이드", "무음 구간 자동 컷", "3초 지점 분할", "4:5로 바꿔줘" 처럼 말하면
 LLM 이 돌려준 JSON 액션이 **지금 타임라인에 바로 적용**되고 **Undo 1회**로 통째로 되돌아갑니다.
@@ -158,6 +168,25 @@ GitHub Pages 라이브(14·15) · 엔진 동봉 앱(16) · **비주얼 이펙트
 | **저장** | IndexedDB `xynx_studio_db` **v2** — `projects` 스토어 + `state.activeProjectId`. 자동 저장은 **지금 연 프로젝트**에만 쓰고, 한 프로젝트를 열면 그 클립·자막·BGM 이 그대로 돌아온다 |
 | **옛 저장본** | 예전 단일 `state.project`(또는 localStorage 미러)는 첫 실행 때 `내 프로젝트 1` 로 자동 이전 (하위 호환 키도 계속 기록) |
 | **미디어 공유** | 미디어는 보관함 전체가 함께 쓴다 — `pruneUnusedMedia` 는 **모든 프로젝트가 참조하는 미디어를 빼고** 미사용만 지운다 (다른 프로젝트의 미디어가 날아가지 않음) |
+
+### 저장 복구 · 대용량 · 프리뷰 일치 · 자막 교정 (v31)
+- **저장 세대(rev)와 충돌**: 프로젝트마다 `rev` 를 두고, 저장할 때 읽었던 세대보다 저장소가 앞서 있고
+  **내용이 실제로 달라졌을 때만** 충돌로 봅니다. 충돌하면 이 탭의 편집을 `… 사본` 으로 보관하고 이후 저장도
+  그 사본으로 이어져, 두 탭이 서로의 최신 편집을 덮지 않습니다. 배지는 `변경됨 → 저장 중 → 저장됨 / 오류 / 충돌`.
+- **저장 실패 표시**: `saveMedia()` 의 실패를 UI 로 전달해 미저장 파일명을 보여 주고 **project.json 즉시 백업**
+  버튼을 제공합니다(`저장 상태` 시트 · 상단 저장 배지).
+- **전 트랙 누락 복구**: V1 클립·V2 레이어·PIP·A2 오디오·BGM 의 미디어 참조를 모두 모아 없는 파일만
+  위치 이름과 함께 목록으로 보여 주고, 파일을 고르면 같은 `mediaId` 로 라이브러리에 올려 **모든 참조가 한 번에** 연결됩니다.
+- **내용 SHA-256 · 이어올리기 · 취소**: 큰 파일도 조각씩 읽어 내용 해시를 만들고(`js/hash.js`),
+  `/upload/check` 의 `haveParts` 로 이미 올린 조각을 건너뜁니다. 업로드·렌더 요청에 `AbortSignal` 을 넘겨
+  취소하면 진행 중 요청이 끊기고 **남은 청크는 0건**입니다.
+- **처리 위치 안내**: 내보내기 시트가 지금 경로(브라우저 단독 / 로컬 엔진 / 원격·동봉 서버)의
+  **처리 위치와 전송 목적지**를 실제 연결 상태에 맞춰 보여 줍니다.
+- **프리뷰 ↔ FFmpeg 종료 시각**: 마지막 자막·오디오가 영상보다 길면 프로젝트 끝도 그 시각입니다
+  (`tests/fixtures/duration-parity.json` — 영상 5.8초 + 자막 6.0초 → 양쪽 180프레임). 렌더 검증은
+  0.4초 느슨한 오차 대신 **프레임 단위(±1)** 로 확인합니다.
+- **한국어 쇼츠 흐름**: `샘플 3클립으로 바로 시작` · **무음 후보 미리 듣기**(구간만 재생 후 고른 것만 컷) ·
+  **자막 목록 교정**(한 줄 수정 · 이전/다음 이동 · SRT 내보내기).
 
 ### 3차 AI 확장 — 무음 구간 자동 컷 (자동 편집)
 | 단계 | 내용 |
@@ -386,9 +415,11 @@ shorts-editor/
 │   ├── css/style.css         프로 NLE 톤 다크 UI (표면 위계 · 헤어라인 · tabular-nums)
 │   ├── js/icons.js           커스텀 벡터 아이콘 세트 (24 그리드 · stroke 1.6 · currentColor)
 │   ├── js/sfx.js             내장 효과음 12종 PCM 합성 + 미리보기/예약 재생
-│   ├── js/state.js           프로젝트 모델 v2 · 타임라인 · 정규화(v1 호환)
+│   ├── js/state.js           프로젝트 모델 v2 · 타임라인 · 정규화(v1 호환) · 프로젝트 종료 시각
 │   ├── js/history.js         실행취소/다시실행 (60단계)
-│   ├── js/storage.js         IndexedDB: 프로젝트 + 여러 미디어 + 엔진 주소
+│   ├── js/storage.js         IndexedDB: 프로젝트(rev·충돌 감지) + 여러 미디어 + 엔진 주소
+│   ├── js/hash.js            조각씩 읽는 SHA-256 — 업로드 캐시 키(내용 해시)
+│   ├── js/captions.js        자막 목록 모델 · SRT (순수 함수)
 │   ├── js/media.js           미디어 라이브러리 (video/img/audio, 썸네일·필름스트립·파형)
 │   ├── js/progress.js        미디어 임포트 로딩 바 (단계·%·파일명/용량·오류 정리)
 │   ├── js/segment.js         브라우저 AI 누끼(Selfie Segmentation) 마스크 캐시
@@ -397,10 +428,14 @@ shorts-editor/
 │   ├── js/player.js          멀티 클립 재생 (마스터 클록·크로스페이드)
 │   ├── js/timeline.js        멀티트랙 타임라인 UI (블록·핸들·전환·파형·줌)
 │   ├── js/ui.js              화면 조립 · 직접 조작 · 시트 · 내보내기 흐름
+│   ├── js/ui-import.js       가져오기 화면 · 순서 대기열 · 누락 원본 재연결 · 샘플 시작
+│   ├── js/ui-export.js       내보내기 시트 · 처리 위치/전송 목적지 안내
+│   ├── js/ui-captions.js     자막 목록 교정 시트 (한 줄 수정 · 이전/다음 · SRT)
 │   ├── js/export.js          FFmpeg 클라이언트(청크 업로드·캐시) / MediaRecorder
 │   ├── js/notify.js          PWA 완료 알림 (권한·토글·SW 알림) — 아이폰은 홈 화면 PWA 전용
 │   ├── js/suno.js            Suno MCP 음악 만들기 (연결 상태·생성 폴링·보관함 저장·A1/A2 삽입)
 │   ├── sw.js · pwa.js        서비스 워커(Network-First) · 등록
+│   ├── samples/              샘플 3클립 (편집 흐름 바로 시작)
 │   └── icons/ · manifest.webmanifest
 ├── local/                    로컬·원격 FFmpeg 렌더러 (+ /app/ 로 편집기 동봉 서빙)
 │   ├── server.py             /health /upload/check /upload/chunk /render /extract-audio
@@ -412,7 +447,7 @@ shorts-editor/
 │   └── setup-tx2.sh          Jetson TX2 + Tailscale 원클릭 세팅 (suno_mcp.py 포함)
 ├── functions/suno/[[path]].js  Cloudflare Pages Function — 엔진 없이 /suno/* (OAuth PKCE · 암호화 쿠키)
 ├── docs/                     PRD · ARCHITECTURE · TECH_STACK
-├── tests/                    e2e_web.py (Playwright) · test_mcp.py (stdio·/mcp) · 미디어 생성
+├── tests/                    e2e_web.py · phase2_browser.py (Playwright) · test_mcp.py · 미디어 생성
 └── screenshots/              실제 동작 화면
 ```
 
@@ -423,9 +458,9 @@ shorts-editor/
 ```bash
 cd shorts-editor
 
-# 한 번에 — Node 단위·회귀 테스트(200 체크) / Python 스위트(브라우저·엔진 포함)
+# 한 번에 — Node 단위·회귀 테스트(231 체크) / Python 스위트(브라우저·엔진 포함)
 npm test                            # node --test (모든 *.test.js · 서버 기동·Undo·SW 캐시 포함)
-npm run test:py                     # Cloudflare Function → SW 리다이렉트 → Suno MCP → 렌더 → MCP → iOS PWA → E2E
+npm run test:py                     # Cloudflare Function → SW 리다이렉트 → Suno MCP → 렌더 → MCP → iOS PWA → E2E → v31 브라우저
 
 python3 tests/e2e_web.py            # Chromium + FFmpeg 엔진 전체 검증 (224 체크, ~4분)
 python3 tests/ios_pwa_check.py --shot   # 아이폰 PWA 전체화면(안전 영역 인셋) 빠른 검증 (13 체크)
@@ -434,7 +469,8 @@ python3 tests/test_mcp.py           # MCP stdio + /mcp + AI 엔드포인트 (107
 python3 tests/test_suno_mcp.py      # Suno MCP — OAuth PKCE · SSE · /suno/* 라우트 (62 체크, 모의 Suno)
 python3 tests/test_cloudflare_functions.py  # Pages Function — Mock Request/Env + V8 실행 (40 체크)
 python3 tests/sw_redirect_check.py  # /index.html → / 308 리다이렉트 · SW 프리캐시·오프라인 폴백 (14 체크)
-python3 tests/render_check.py       # CLI 렌더 규격 + 1차 확장 + AI 누끼 픽셀 (50 체크)
+python3 tests/render_check.py       # CLI 렌더 + 종료 시각·프레임 일치·전환·한글 자막·키프레임·V2·음소거/솔로 (64 체크)
+python3 tests/phase2_browser.py     # v31 — 샘플 시작·자막 교정/SRT·미저장 백업·두 탭 충돌·전 트랙 재연결·무음 미리듣기 (30 체크)
 python3 tests/test_setup_pipe.py    # curl … | bash 설치 → 모듈 4개 + /health (파이프 실행)
 python3 tests/review_check.py       # 리뷰 수정 회귀 — 숨긴 V1·자막 트랙·V1 이후 트랙·libass·V1 없는 PIP (43 체크)
 python3 tests/review_browser.py     # 리뷰 수정 회귀(Chromium) — 줌 토스트·V1 빈 저장본·삭제한 <video>·libass 경고 (26 체크)
@@ -461,7 +497,7 @@ python3 tests/make_live_screenshots.py  # 배포 후 라이브 Pages·/app 화�
 python3 local/ai.py --status        # AI 설치 상태(누끼·자막 엔진) 확인
 ```
 
-E2E 가 확인하는 것(173개 체크):
+E2E 가 확인하는 것(224개 체크):
 - 100dvh 한 화면(데스크톱 1440×900 · 모바일 390×844) 가로/세로 넘침 없음
 - 멀티 클립(영상2+사진1) · 필름스트립 · 전환 버튼 · 분할 · 핸들 트림 · 실행취소/다시실행
 - **미디어 임포트 로딩 바**: 파일명·용량·단계(`읽기→썸네일 n/6→파형→저장`)·%·파일 순서 ·

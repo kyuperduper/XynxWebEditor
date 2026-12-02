@@ -9,7 +9,11 @@
    ============================================================ */
 'use strict';
 
-/* v30 (2026-12-02): 오프라인 캐시 정리 범위를 이 제품 접두사(xynx-)로 제한.
+/* v31 (2026-12-02): 저장 복구·대용량 해시·프리뷰↔렌더 일치·한국어 자막 교정.
+     · js/hash.js(스트리밍 SHA-256) · js/captions.js(자막 목록·SRT) 추가
+     · js/ui-import.js · js/ui-export.js · js/ui-captions.js (ui.js 에서 분리) 프리캐시
+     · web/samples/sample-1~3.mp4 는 '샘플 3클립으로 바로 시작' 이 쓴다 (없으면 네트워크에서 받는다)
+   v30 (2026-12-02): 오프라인 캐시 정리 범위를 이 제품 접두사(xynx-)로 제한.
      · activate 는 같은 오리진의 모든 캐시가 아니라 xynx-* 만, 그중 현재 이름은 남긴다
      · CLEAR_CACHE 도 같다 — 같은 도메인의 다른 앱 캐시(unrelated-app-cache 등)는 보존
    v29 (2026-12-02): Suno MCP — 오디오 시트의 「Suno로 음악 만들기」와 /suno/* API.
@@ -82,7 +86,7 @@
    v10 (2026-12-01): 모바일 390px 가로 넘침 수정 · 정적 호스팅 /health 404 제거
    (js/engine-config.js 추가) — 설치된 사용자도 바로 받도록 캐시 이름을 올린다.
    v9 (2026-11-30): iOS 홈 화면 PWA 전체화면 — 상단바 safe-area·100dvh 셸. */
-const CACHE_NAME = 'xynx-studio-shell-v30';
+const CACHE_NAME = 'xynx-studio-shell-v31';
 /* 이 제품이 소유한 캐시 접두사 — 같은 오리진의 다른 앱 캐시는 건드리지 않는다 */
 const CACHE_PREFIX = 'xynx-';
 
@@ -97,7 +101,9 @@ const SHELL = [
   './js/engine-config.js',
   './js/icons.js',
   './js/progress.js',
+  './js/hash.js',
   './js/state.js',
+  './js/captions.js',
   './js/import-order.js',
   './js/sfx.js',
   './js/storage.js',
@@ -114,6 +120,9 @@ const SHELL = [
   './js/export.js',
   './js/shortcuts.js',
   './js/timeline.js',
+  './js/ui-import.js',
+  './js/ui-export.js',
+  './js/ui-captions.js',
   './js/ui.js',
   './js/main.js',
   './js/pwa.js',

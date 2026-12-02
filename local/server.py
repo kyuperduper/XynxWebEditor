@@ -1459,13 +1459,21 @@ class Handler(BaseHTTPRequestHandler):
                 "chunks": entry.get("total") or 1,
             })
         # 이어올리기: 이미 받은 조각이 있으면 알려준다
+        # chunk: 클라이언트가 쓰는 조각 크기(기본 4MB). 조각 번호는 이 크기로 계산한다.
+        try:
+            chunk_size = int((query.get("chunk") or ["0"])[0] or 0)
+        except ValueError:
+            chunk_size = 0
+        if chunk_size <= 0:
+            chunk_size = 4 * 1024 * 1024
         total = 0
         if size > 0:
-            total = max(1, (size + 4 * 1024 * 1024 - 1) // (4 * 1024 * 1024))
+            total = max(1, (size + chunk_size - 1) // chunk_size)
         with CACHE_LOCK:
             have = sorted(_existing_parts(key, total)) if total else []
         return self._send_json({"ok": True, "cached": False, "haveParts": have,
-                                "mediaId": "", "name": name, "size": size})
+                                "mediaId": "", "name": name, "size": size,
+                                "chunkSize": chunk_size, "total": total})
 
     def _upload_chunk(self) -> None:
         key = unquote(self.headers.get("X-Upload-Key") or "")

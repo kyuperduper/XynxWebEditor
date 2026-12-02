@@ -130,6 +130,26 @@
     return totalRemoved(removals);
   }
 
+  /* 무음 후보(원본 시간)에서 남길 구간을 계산한다 — 후보를 미리 듣고 고른 뒤 자를 때 쓴다.
+     silences: [{start,end}] (원본 시간) · from~to: 클립이 쓰는 원본 구간 */
+  function keepSegmentsFromSilences(silences, from, to) {
+    const s0 = Math.max(0, num(from, 0));
+    const e0 = Math.max(s0, num(to, 0));
+    if (!(e0 > s0)) return [];
+    const list = (silences || []).map((s) => ({
+      start: Math.max(s0, num(s && s.start, 0)),
+      end: Math.min(e0, num(s && s.end, 0)),
+    })).filter((s) => s.end - s.start > 1e-6).sort((a, b) => a.start - b.start);
+    const keep = [];
+    let cursor = s0;
+    for (const s of list) {
+      if (s.start > cursor + 1e-6) keep.push({ start: round(cursor, 3), end: round(s.start, 3) });
+      cursor = Math.max(cursor, s.end);
+    }
+    if (e0 > cursor + 1e-6) keep.push({ start: round(cursor, 3), end: round(e0, 3) });
+    return keep;
+  }
+
   /* 클립 하나에 keepSegments 적용 — 프로젝트를 직접 고치고 요약을 돌려준다.
      · 한 번도 자르지 않았으면 changed:false (history 를 비울 필요 없게)
      · 전부 무음(남길 조각 없음)이면 아무것도 지우지 않고 ok:false */
@@ -175,5 +195,5 @@
     };
   }
 
-  SE.autocut = { MIN_PIECE, planPieces, planRemovals, shiftTime, totalRemoved, applyRipple, cutClip };
+  SE.autocut = { MIN_PIECE, planPieces, planRemovals, shiftTime, totalRemoved, applyRipple, cutClip, keepSegmentsFromSilences };
 })(window);
