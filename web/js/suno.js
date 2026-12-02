@@ -71,7 +71,7 @@
   async function probeBackend(base) {
     const url = base + '/suno/status?origin=' + encodeURIComponent(global.location.origin || '');
     try {
-      const res = await timeoutFetch(url, { headers: { Accept: 'application/json' } }, 2600);
+      const res = await timeoutFetch(url, { headers: authHeaders({ Accept: 'application/json' }) }, 2600);
       if (!res.ok) return false;
       const info = await res.json();
       return !!(info && info.ok !== false);
@@ -116,8 +116,20 @@
     return base + path;
   }
 
+  /* 터널 엔진(--auth-token)이면 X-Xynx-Token 을 더한다 (같은 오리진 프록시에는 붙이지 않는다) */
+  function authHeaders(extra) {
+    const headers = Object.assign({}, extra || {});
+    const isEngine = !!(state.backend && state.backend.kind === 'engine');
+    if (isEngine && SE.exporters && typeof SE.exporters.engineHeaders === 'function') {
+      const withToken = SE.exporters.engineHeaders(headers);
+      return withToken;
+    }
+    return headers;
+  }
+
   async function api(path, opts, ms) {
     const init = Object.assign({ headers: {} }, opts || {});
+    init.headers = authHeaders(init.headers);
     if (init.body && typeof init.body !== 'string') {
       init.headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(init.body);
@@ -610,7 +622,7 @@
     state.phase = '오디오를 내려받아 보관함에 넣는 중…';
     updateProgress();
     const res = await timeoutFetch(apiUrl('/suno/audio?url=' + encodeURIComponent(clip.audioUrl)),
-      { headers: { Accept: 'audio/*' } }, 120000);
+      { headers: authHeaders({ Accept: 'audio/*' }) }, 120000);
     if (!res.ok) throw new Error('오디오를 내려받지 못했습니다 (HTTP ' + res.status + ').');
     const blob = await res.blob();
     if (!blob || !blob.size) throw new Error('내려받은 오디오가 비었습니다.');

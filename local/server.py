@@ -6,7 +6,8 @@
 fetch 로 호출할 수 있도록 CORS 를 허용한다.
 
 엔드포인트
-  GET  /health                       상태/ffmpeg/폰트/업로드 캐시 정보
+  GET  /health                       상태/ffmpeg/폰트/업로드 캐시 정보 (토큰 설정 시 최소 응답)
+  GET  /media-dir/list?path=&q=      지정 미디어 폴더 목록 (--media-dir)
   GET  /upload/check?key=&name=&size=  이미 올린 미디어인지 확인 (해시 키)
   POST /upload/chunk                4MB 청크 업로드 (헤더 X-Upload-*)
        → 마지막 조각이 도착하면 서버가 조립하고 mediaId 를 돌려준다
@@ -38,6 +39,12 @@ fetch 로 호출할 수 있도록 CORS 를 허용한다.
 사용 예
   python3 server.py
   python3 server.py --port 5000 --cache-dir ~/.cache/xynx-media
+  python3 server.py --host 0.0.0.0 --auth-token $XYNX_TOKEN --media-dir ~/Videos
+
+터널 노출(Cloudflare Tunnel · Tailscale Funnel)
+  --auth-token <TOKEN> 또는 XYNX_AUTH_TOKEN 이 있으면 /health·정적 편집기·Suno 콜백을
+  제외한 모든 엔드포인트가 `Authorization: Bearer <TOKEN>` 또는 `X-Xynx-Token: <TOKEN>`
+  을 요구한다 (hmac.compare_digest). 토큰이 없으면 지금까지와 똑같이 동작한다.
 """
 
 from __future__ import annotations
@@ -68,6 +75,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mcp_server import handle_payload as mcp_handle_payload  # noqa: E402
 from mcp_server import SERVICE as MCP_SERVICE  # noqa: E402
 import suno_mcp  # noqa: E402  — Suno MCP(OAuth PKCE + Streamable HTTP) 클라이언트
+import media_dir as MediaDir  # noqa: E402  — --media-dir 허용 폴더 조회
 from mcp_server import TOOLS as MCP_TOOLS, VERSION as MCP_VERSION  # noqa: E402
 import ai as AI  # noqa: E402  (배경 제거 · 자동 자막)
 from render import (  # noqa: E402
@@ -97,7 +105,7 @@ from render import (  # noqa: E402
 )
 
 SERVICE = "xynx-editor-renderer"
-VERSION = "1.9.0"
+VERSION = "1.10.0"
 HOST_DEFAULT = "127.0.0.1"
 PORT_DEFAULT = 4789
 
@@ -140,6 +148,81 @@ def _env_list(name: str) -> list[str]:
 
 def mcp_token() -> str:
     return (os.environ.get("XYNX_MCP_TOKEN") or "").strip()
+
+
+# ---------------------------------------------------------------------------
+# 터널용 인증 토큰 (--auth-token · XYNX_AUTH_TOKEN)
+#   · 토큰이 있으면 공개 경로(/health·정적 편집기·Suno 콜백)를 뺀 모든 엔드포인트가
+#     Authorization: Bearer <토큰> 또는 X-Xynx-Token: <토큰> 을 요구한다.
+#   · 토큰이 없으면 지금까지처럼 그대로 동작한다 (로컬 단독 실행 100% 호환).
+#   · 값 비교는 hmac.compare_digest 로 한다 (길이·문자 비교 타이밍 차이 제거).
+# ---------------------------------------------------------------------------
+
+# 로그인 없이 열려야 하는 경로: 브라우저가 헤더를 붙일 수 없는 것들
+PUBLIC_PATHS = frozenset({
+    "/", "/index.html",
+    "/health", "/api/health",
+    "/app", "/app/",
+    "/js/engine-config.js", "/app/js/engine-config.js", "/web/js/engine-config.js",
+    "/favicon.ico",
+    # Suno OAuth 콜백 — Suno 가 브라우저를 이 주소로 되돌려 보낸다 (헤더를 못 붙임).
+    #   일회용 state(PKCE)로만 통과하므로 토큰 없이 열어도 안전하다.
+    "/suno/auth/callback",
+})
+PUBLIC_PREFIXES = ("/app/",)
+
+
+def auth_token() -> str:
+    """지정된 액세스 토큰 (CLI --auth-token > STATE > XYNX_AUTH_TOKEN)."""
+    return (STATE.get("authToken") or os.environ.get("XYNX_AUTH_TOKEN") or "").strip()
+
+
+def auth_required() -> bool:
+    return bool(auth_token())
+
+
+def token_matches(given: str, expected: str) -> bool:
+    if not expected:
+        return False
+    try:
+        return hmac.compare_digest(str(given or "").encode("utf-8"), expected.encode("utf-8"))
+    except (TypeError, ValueError):
+        return False
+
+
+def request_token(headers) -> str:
+    """요청 헤더의 토큰 — Authorization: Bearer 또는 X-Xynx-Token."""
+    auth = str(headers.get("Authorization") or "").strip()
+    if auth.lower().startswith("bearer "):
+        given = auth[7:].strip()
+        if given:
+            return given
+    return str(headers.get("X-Xynx-Token") or "").strip()
+
+
+def request_authorized(headers) -> bool:
+    """토큰이 없거나, 설정된 토큰과 일치하면 True."""
+    expected = auth_token()
+    if not expected:
+        return True
+    given = request_token(headers)
+    if token_matches(given, expected):
+        return True
+    return bool(mcp_token()) and token_matches(given, mcp_token())
+
+
+def is_public_path(path: str) -> bool:
+    p = str(path or "")
+    if p in PUBLIC_PATHS:
+        return True
+    return any(p.startswith(prefix) for prefix in PUBLIC_PREFIXES)
+
+
+def auth_error(headers) -> tuple[int, str] | None:
+    """일반 엔드포인트의 인증 검사 — 거부면 (status, message), 통과면 None."""
+    if request_authorized(headers):
+        return None
+    return (401, "인증 토큰이 필요합니다 — Authorization: Bearer <토큰> 또는 X-Xynx-Token 헤더로 보내세요.")
 
 
 def client_is_loopback(addr: str) -> bool:
@@ -186,17 +269,21 @@ def origin_is_allowed(origin: str) -> bool:
 
 def mcp_auth_error(headers, remote_addr: str) -> tuple[int, str] | None:
     """MCP 요청을 거부해야 하면 (status, message), 통과면 None."""
+    # 토큰(터널용 액세스 토큰 또는 XYNX_MCP_TOKEN)이 설정돼 있으면 토큰이 1차 관문이다.
+    #   맞는 토큰을 가진 요청은 Host/Origin 검사 없이 통과한다 — Cloudflare Tunnel 같은
+    #   임의 호스트 이름으로 들어와도 --auth-token 하나로 쓸 수 있게 하기 위해서다.
+    #   (토큰을 모르는 DNS 리바인딩 요청은 여기서 401 로 끝난다)
+    general = auth_token()
+    token = mcp_token()
+    if general or token:
+        given = request_token(headers)
+        if token_matches(given, general) or token_matches(given, token):
+            return None
+        return (401, "MCP 인증이 필요합니다 — Authorization: Bearer <토큰> 또는 X-Xynx-Token 헤더로 보내세요.")
     if not host_is_allowed(headers.get("Host")):
         return (403, "허용되지 않은 Host 입니다 — XYNX_ALLOWED_HOSTS 로 허용할 호스트를 지정하세요.")
     if not origin_is_allowed(headers.get("Origin")):
         return (403, "허용되지 않은 Origin 입니다 — XYNX_ALLOWED_ORIGINS 로 허용할 오리진을 지정하세요.")
-    token = mcp_token()
-    if token:
-        auth = str(headers.get("Authorization") or "")
-        given = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-        if not given or not hmac.compare_digest(given, token):
-            return (401, "MCP 인증이 필요합니다 — Authorization: Bearer <XYNX_MCP_TOKEN>")
-        return None
     if not client_is_loopback(remote_addr):
         return (403, "원격 MCP 접근은 XYNX_MCP_TOKEN 을 설정해야 합니다 (미설정 시 루프백만 허용).")
     return None
@@ -364,6 +451,8 @@ STATE = {
     "lastUpload": None,
     "cacheDir": "",
     "cacheCount": 0,
+    "authToken": "",        # 터널용 액세스 토큰 (--auth-token · XYNX_AUTH_TOKEN)
+    "mediaDir": "",          # 지정 미디어 폴더 (--media-dir · XYNX_MEDIA_DIR)
 }
 JOBS: dict[str, dict] = {}
 JOBS_LOCK = threading.Lock()
@@ -908,7 +997,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header(
             "Access-Control-Allow-Headers",
-            "Content-Type, Accept, Range, Origin, Authorization, X-Requested-With, "
+            "Content-Type, Accept, Range, Origin, Authorization, X-Requested-With, X-Xynx-Token, "
             "X-Upload-Key, X-Upload-Name, X-Upload-Index, X-Upload-Total, X-Upload-Size, "
             "Mcp-Protocol-Version, Mcp-Session-Id",
         )
@@ -969,8 +1058,18 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         query = parse_qs(parsed.query)
 
+        # 터널용 토큰이 설정되면 공개 경로 외에는 모두 인증이 필요하다
+        if not is_public_path(parsed.path):
+            denied = auth_error(self.headers)
+            if denied:
+                return self._send_json({"ok": False, "error": denied[1], "code": "unauthorized"},
+                                       status=denied[0],
+                                       extra={"WWW-Authenticate": 'Bearer realm="xynx-editor"'})
+
         if parsed.path in ("/health", "/api/health"):
             return self._health()
+        if parsed.path == "/media-dir/list":
+            return self._media_dir_list(query)
         if parsed.path == "/upload/check":
             return self._upload_check(query)
         if parsed.path == "/upload/stats":
@@ -1017,6 +1116,16 @@ class Handler(BaseHTTPRequestHandler):
         route = parsed.path
         if route.startswith("/api/"):
             route = route[4:]
+        # 터널용 토큰이 설정되면 공개 경로 외에는 모두 인증이 필요하다 (/mcp 포함)
+        if not is_public_path(parsed.path):
+            denied = auth_error(self.headers)
+            if denied:
+                # 본문(업로드 청크)을 읽지 않고 거절하므로 연결을 닫아 다음 요청이 섞이지 않게 한다
+                self.close_connection = True
+                return self._send_json({"ok": False, "error": denied[1], "code": "unauthorized"},
+                                       status=denied[0],
+                                       extra={"WWW-Authenticate": 'Bearer realm="xynx-editor"',
+                                              "Connection": "close"})
         try:
             if route == "/upload/chunk":
                 return self._upload_chunk()
@@ -1092,6 +1201,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def _health(self) -> None:
         _cleanup_jobs()
+        # 토큰이 설정된 서버(터널)는 토큰 없는 /health 에 최소 정보만 돌려준다.
+        #   연결 확인·포트 찾기에는 충분하고, ffmpeg 경로·폰트·도구 목록은 내보내지 않는다.
+        if auth_required() and not request_authorized(self.headers):
+            return self._send_json({
+                "status": "ok", "ok": True, "service": SERVICE, "version": VERSION,
+                "auth": {"required": True, "scheme": "Bearer", "header": "X-Xynx-Token"},
+            })
         with JOBS_LOCK:
             running = sum(1 for j in JOBS.values() if j["state"] in ("queued", "running"))
         sub_support = subtitle_filter_support(STATE["ffmpeg"]) if STATE.get("ffmpeg") else {
@@ -1154,6 +1270,8 @@ class Handler(BaseHTTPRequestHandler):
                          "note": "공식 Suno MCP — 곡 생성은 Suno 크레딧을 씁니다."},
             },
             "upload": self._upload_stats(),
+            "auth": {"required": auth_required(), "scheme": "Bearer", "header": "X-Xynx-Token"},
+            "mediaDir": self._media_dir_health(),
             "output": {"width": ASPECTS[DEFAULT_ASPECT][0], "height": ASPECTS[DEFAULT_ASPECT][1],
                        "aspect": DEFAULT_ASPECT, "fps": 30,
                        "aspects": [{"id": k, "width": v[0], "height": v[1]} for k, v in ASPECTS.items()],
@@ -1162,6 +1280,38 @@ class Handler(BaseHTTPRequestHandler):
             "uptimeSeconds": round(time.time() - STATE["started_at"], 1),
         }
         self._send_json(payload)
+
+    # --- 지정 미디어 폴더 (--media-dir) ------------------------------------
+    #  서버를 켤 때 한 폴더를 열어 두면 원격(MCP·웹)에서 그 폴더의 영상·사진·오디오를
+    #  상대 경로로 찾아 바로 편집·렌더할 수 있다. 폴더 밖(../ · 절대경로 · 심볼릭 링크)은
+    #  media_dir 모듈이 403 으로 막는다.
+    def _media_dir_health(self) -> dict:
+        if not STATE.get("mediaDir"):
+            return {"enabled": False}
+        return MediaDir.describe(STATE["mediaDir"])
+
+    def _media_dir_list(self, query: dict) -> None:
+        root = STATE.get("mediaDir") or ""
+        if not root:
+            return self._send_json(
+                {"ok": False, "code": "media_dir_unset",
+                 "error": "미디어 폴더가 지정되지 않았습니다 — 서버를 --media-dir <폴더> 로 실행하세요."},
+                status=404)
+        try:
+            listing = MediaDir.list_media(
+                root,
+                sub=unquote((query.get("path") or query.get("dir") or [""])[0]),
+                q=unquote((query.get("q") or [""])[0]),
+                kind=(query.get("kind") or [""])[0],
+                limit=(query.get("limit") or [MediaDir.DEFAULT_LIST_LIMIT])[0],
+                recursive=(query.get("recursive") or ["1"])[0] not in ("0", "false", "no"),
+            )
+        except MediaDir.MediaDirError as exc:
+            return self._send_json(exc.as_dict(), status=exc.status)
+        # 폴더의 절대 경로는 내보내지 않는다 (이름만)
+        listing.pop("root", None)
+        listing["rootName"] = os.path.basename(root)
+        self._send_json(listing)
 
     # --- Suno MCP (OAuth 2.0 PKCE + Streamable HTTP) ----------------------
     #  공식 Suno MCP(https://api.suno.com/mcp)를 로컬/TX2 엔진에서 대신 호출한다.
@@ -2101,17 +2251,20 @@ border-radius:6px}a{color:#7cd8ff}h1{font-size:22px}li{margin:4px 0}</style>
 <p><b><a href="/app/">▶ 편집기 열기 (/app/)</a></b> — 엔진과 같은 오리진이라 브라우저의 로컬 네트워크 차단 없이 바로 렌더할 수 있습니다.</p>
 <ul>
 <li><code>GET /health</code> — 상태 확인 (업로드 캐시 통계 포함)</li>
+<li><code>GET /media-dir/list?path=&amp;q=</code> — 지정 미디어 폴더 목록 (<code>--media-dir</code>)</li>
 <li><code>GET /upload/check?key=…</code> — 이미 올린 미디어인지 확인</li>
 <li><code>POST /upload/chunk</code> — 4MB 청크 업로드 (헤더 X-Upload-*)</li>
 <li><code>POST /render</code> — JSON(media 매핑) 또는 multipart(clip_0…)</li>
 <li><code>POST /extract-audio</code> — 오디오만 추출</li>
 <li><code>POST /auto-cut</code> — 무음 구간 자동 컷</li>
 <li><code>POST /ai/chat</code> — 내장 AI 편집 채팅용 LLM 프록시</li>
-<li><code>POST /mcp</code> — MCP 서버 (Claude·Cursor 원격 연결, 툴 20종)</li>
+<li><code>POST /mcp</code> — MCP 서버 (Claude·Cursor 원격 연결, 툴 22종)</li>
 <li><code>/suno/*</code> — 공식 Suno MCP 연동 (OAuth PKCE 로그인 · 곡 생성 · 오디오 캐시)</li>
 <li><code>GET /render?job=ID</code> — 진행률, <code>&amp;download=1</code> — 결과 다운로드</li>
 </ul>
 <p>웹 편집기를 열고 상단 배지가 <b>FFmpeg 연결됨</b>으로 바뀌는지 확인하세요.</p>
+<p>터널(Cloudflare Tunnel · Tailscale Funnel)로 열었다면 <code>--auth-token</code> 으로 켜 둔 토큰을
+편집기의 <b>렌더 엔진 설정 → 액세스 토큰</b>에도 넣어야 렌더·업로드가 됩니다.</p>
 </html>"""
         return self._send_bytes(html.encode("utf-8"), "text/html; charset=utf-8")
 
@@ -2123,7 +2276,9 @@ border-radius:6px}a{color:#7cd8ff}h1{font-size:22px}li{margin:4px 0}</style>
 def build_server(host: str = HOST_DEFAULT, port: int = PORT_DEFAULT,
                  ffmpeg: str | None = None, font_family: str | None = None,
                  font_dir: str | None = None, font_file: str | None = None,
-                 cache_dir: str | None = None) -> ThreadingHTTPServer:
+                 cache_dir: str | None = None,
+                 auth_token: str | None = None,
+                 media_dir: str | None = None) -> ThreadingHTTPServer:
     STATE["ffmpeg"] = ffmpeg or find_ffmpeg()
     STATE["ffmpeg_version"] = ffmpeg_version(STATE["ffmpeg"])
     STATE["ffprobe"] = find_ffprobe(STATE["ffmpeg"])
@@ -2133,6 +2288,17 @@ def build_server(host: str = HOST_DEFAULT, port: int = PORT_DEFAULT,
     default_cache = os.environ.get("XYNX_CACHE_DIR") or os.path.join(
         os.path.dirname(os.path.abspath(__file__)), ".media_cache")
     init_cache(os.path.abspath(cache_dir or default_cache))
+    # 터널용 인증 토큰 · 지정 미디어 폴더 (인자 > 환경변수 > 없음)
+    STATE["authToken"] = str(auth_token if auth_token is not None
+                             else os.environ.get("XYNX_AUTH_TOKEN") or "").strip()
+    raw_media = str(media_dir if media_dir is not None
+                    else os.environ.get("XYNX_MEDIA_DIR") or "").strip()
+    if raw_media:
+        STATE["mediaDir"] = MediaDir.media_root(raw_media)
+        # MCP 툴(mcp_server.py)도 같은 폴더를 보도록 환경변수에 반영한다
+        os.environ["XYNX_MEDIA_DIR"] = STATE["mediaDir"]
+    else:
+        STATE["mediaDir"] = ""
     httpd = ThreadingHTTPServer((host, port), Handler)
     httpd.daemon_threads = True
     return httpd
@@ -2147,12 +2313,21 @@ def main(argv=None) -> int:
     ap.add_argument("--font-dir", help="폰트 디렉터리")
     ap.add_argument("--font-file", help="자막용 폰트 파일 경로")
     ap.add_argument("--cache-dir", help="업로드 미디어 캐시 폴더 (기본 local/.media_cache)")
+    ap.add_argument("--auth-token", metavar="TOKEN",
+                    help="터널 노출용 액세스 토큰 (또는 XYNX_AUTH_TOKEN) — 설정하면 /health·"
+                         "정적 편집기를 뺀 모든 요청에 Authorization: Bearer 또는 X-Xynx-Token 필요")
+    ap.add_argument("--media-dir", metavar="PATH",
+                    help="편집할 로컬 미디어 폴더 (또는 XYNX_MEDIA_DIR) — GET /media-dir/list · MCP list_media_dir")
     args = ap.parse_args(argv)
 
     try:
         httpd = build_server(args.host, args.port, args.ffmpeg,
-                             args.font_family, args.font_dir, args.font_file, args.cache_dir)
+                             args.font_family, args.font_dir, args.font_file, args.cache_dir,
+                             auth_token=args.auth_token, media_dir=args.media_dir)
     except RenderError as exc:
+        print(f"오류: {exc}", file=sys.stderr)
+        return 2
+    except MediaDir.MediaDirError as exc:
         print(f"오류: {exc}", file=sys.stderr)
         return 2
     except OSError as exc:
@@ -2168,6 +2343,15 @@ def main(argv=None) -> int:
     print(f"  ffmpeg: {STATE['ffmpeg']}")
     print(f"  자막 폰트: {STATE['font_family']} ({STATE['font_file'] or '시스템 기본'})")
     print(f"  미디어 캐시: {STATE['cacheDir']} ({STATE['cacheCount']}개)")
+    print(f"  미디어 폴더: {STATE['mediaDir'] or '지정 안 됨 (--media-dir)'}")
+    if STATE["authToken"]:
+        print("  인증: 켜짐 — Authorization: Bearer <토큰> 또는 X-Xynx-Token 헤더 필요")
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            print("  (터널 주소로 공개됩니다 — 토큰을 잊으면 서버를 다시 켜 새 토큰을 만드세요)")
+    else:
+        print("  인증: 꺼짐 — 로컬 단독 실행 (터널로 열 때는 --auth-token 을 쓰세요)")
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            print("  ⚠ 주의: 토큰 없이 외부 주소에 바인딩하면 누구나 렌더·MCP 를 쓸 수 있습니다.")
     print("  중지: Ctrl+C")
     try:
         httpd.serve_forever()

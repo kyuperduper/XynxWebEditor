@@ -20,8 +20,14 @@
     return SE.exporters ? SE.exporters.engineBase() : 'http://127.0.0.1:4789';
   }
 
+  /* 터널 엔진(--auth-token)이면 X-Xynx-Token 을 함께 보낸다 — 토큰이 없으면 빈 객체 */
+  function engineHeaders(extra) {
+    if (SE.exporters && typeof SE.exporters.engineHeaders === 'function') return SE.exporters.engineHeaders(extra);
+    return Object.assign({}, extra || {});
+  }
+
   async function features() {
-    const res = await fetch(`${base()}/health`, { cache: 'no-store', mode: 'cors' });
+    const res = await fetch(`${base()}/health`, { cache: 'no-store', mode: 'cors', headers: engineHeaders() });
     if (!res.ok) throw new Error(`엔진 응답 HTTP ${res.status}`);
     const info = await res.json();
     const f = info.features || {};
@@ -44,7 +50,7 @@
   async function postJson(path, payload, signal) {
     const res = await fetch(`${base()}${path}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: engineHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(payload),
       signal,
     });

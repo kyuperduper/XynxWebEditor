@@ -787,6 +787,9 @@ select{appearance:none;padding-right:26px;
 .engine-mode.on em{color:#9fc3ff}
 .engine-remote-field{margin-bottom:9px}
 .engine-remote-field input{font-size:12px}
+.engine-token-field{margin-bottom:9px}
+.engine-token-field input{font-size:12px;letter-spacing:.06em}
+.engine-token-field em{font-style:normal;color:var(--muted);opacity:.75}
 .switch.engine-fallback{margin:0 0 11px;font-size:11px;line-height:1.35;align-items:flex-start}
 .switch.engine-fallback span{white-space:normal}
 .switch.engine-fallback.disabled{opacity:.45}

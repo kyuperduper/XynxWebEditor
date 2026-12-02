@@ -44,7 +44,7 @@ LLM 이 돌려준 JSON 액션이 **지금 타임라인에 바로 적용**되고 
 - 고화질 MP4 는 **로컬/원격 FFmpeg 엔진**이 편집 내역만 받아 렌더링합니다.
   원격 엔진에는 **바뀐 미디어만 4MB 청크로 병렬 업로드**하고, 이미 올린 파일은
   해시로 확인해 **다시 보내지 않습니다**(Cyberduck 식 캐시).
-- **MCP 서버**(`local/mcp_server.py`) — Claude Desktop · Claude Code · Cursor 가 영상 편집 툴 20종을
+- **MCP 서버**(`local/mcp_server.py`) — Claude Desktop · Claude Code · Cursor 가 영상 편집 툴 22종을
   직접 호출합니다(로컬 stdio · 원격 `POST /mcp`). [→ §8](#8-mcp-서버-claude-desktop--claude-code--cursor)
 - **Suno MCP BGM**(2026-12) — 오디오 시트 · 트랙 메뉴의 **`Suno로 음악 만들기`**. 공식 Suno MCP 로 곡을 만들어
   **A1·A2 트랙에 자동 삽입**(생성은 Suno 크레딧 사용). 엔진 `/suno/*` 또는 Cloudflare Pages `/suno/*` 사용.
@@ -316,6 +316,49 @@ curl -fsSL https://raw.githubusercontent.com/kyuperduper/XynxWebEditor/main/loca
 웹 앱 주소 뒤에 `?engine=https://<기기>.tailnet.ts.net` 를 붙이면 그 주소가 저장되고
 주소창에서는 파라미터가 정리됩니다. 상단 ⚙ 에서 언제든 바꿀 수 있습니다.
 
+### 터널로 열기 (Cloudflare Tunnel · Tailscale Funnel) — 토큰 인증 + 로컬 미디어 폴더
+집 밖에서 폰·노트북으로 **집 컴퓨터의 FFmpeg 엔진**을 쓰려면 터널로 엔진을 열고 **토큰을 켭니다.**
+토큰이 없으면 그 주소를 아는 사람 누구나 렌더·업로드·MCP 를 쓸 수 있습니다.
+
+```bash
+cd shorts-editor/local
+
+# ① 토큰을 정해 엔진을 켠다 (+ 편집할 미디어 폴더 하나)
+export XYNX_AUTH_TOKEN="$(python3 -c 'import secrets;print(secrets.token_urlsafe(24))')"
+python3 server.py --auth-token "$XYNX_AUTH_TOKEN" --media-dir ~/Videos/xynx
+#   같은 뜻: XYNX_AUTH_TOKEN=… XYNX_MEDIA_DIR=~/Videos/xynx python3 server.py
+
+# ② 터널을 연다 (엔진은 127.0.0.1 이면 충분하다)
+cloudflared tunnel --url http://127.0.0.1:4789          # → https://<무작위>.trycloudflare.com
+#   또는 Tailscale:  tailscale funnel 4789                # → https://<기기>.<tailnet>.ts.net
+```
+
+- **토큰이 켜지면** `/health` 는 최소 정보만 돌려주고(연결 확인용), 나머지 모든 엔드포인트
+  (`/mcp` · `/render` · `/upload/*` · `/media-dir/*` · `/suno/*` · `/ai/*`)는
+  `Authorization: Bearer <토큰>` 또는 `X-Xynx-Token: <토큰>` 을 요구합니다. 없거나 틀리면 **401**.
+  토큰 비교는 `hmac.compare_digest` 입니다. **토큰을 주지 않으면 지금까지와 100% 똑같이** 동작합니다.
+- 브라우저가 헤더를 붙일 수 없는 것만 토큰 없이 열립니다 — `/health` · `/app/` 정적 편집기 ·
+  `Suno OAuth 콜백`(일회용 state 로만 통과) · CORS preflight(OPTIONS).
+- **편집기 연결**: 터널 주소를 엔진 설정의 **외부 서버 주소**에 넣고, 같은 화면의
+  **액세스 토큰** 칸에 `--auth-token` 값을 붙여 저장하세요. 이후 렌더·업로드·Suno·AI 채팅 요청에
+  `X-Xynx-Token` 이 함께 갑니다(저장 키 `xynx_engine_token`, 이 기기 브라우저에만).
+  토큰이 없으면 상단 배지가 **연결 안 됨 · 액세스 토큰이 필요합니다** 로 알려 줍니다.
+- 토큰은 **저장할 때의 엔진 주소(오리진)에 묶입니다** — 나중에 `?engine=` 링크처럼 다른 주소로
+  바뀌면 그 주소로는 토큰을 보내지 않습니다(새 엔진이면 토큰을 다시 넣으세요).
+- **미디어 폴더**(`--media-dir`): 엔진이 그 폴더의 영상·사진·오디오만 상대 경로로 열어 줍니다.
+  `GET /media-dir/list?path=&q=&kind=&limit=&recursive=` → `{items:[{path,kind,size,mtime}], counts, …}`.
+  `../` · 절대 경로 · 폴더 밖을 가리키는 심볼릭 링크 · 허용 밖 확장자는 **403/400** 입니다.
+- 토큰을 바꾸려면 엔진을 다시 켜면 됩니다(토큰은 프로세스 인자·환경변수에만 있고 디스크에 저장하지 않음).
+
+```bash
+# 토큰이 켜진 엔진 확인
+curl -s http://127.0.0.1:4789/health                       # 최소 응답 (auth.required=true)
+curl -s -H "X-Xynx-Token: $XYNX_AUTH_TOKEN" \
+  http://127.0.0.1:4789/media-dir/list | head -c 400
+curl -s -X POST https://<터널주소>/mcp -H "X-Xynx-Token: $XYNX_AUTH_TOKEN" \
+  -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
 ### 엔진 설정 — 로컬 우선 · 외부 서버 원클릭 전환 · 자동 폴백
 상단 ⚙(또는 엔진 배지)을 누르면 나오는 엔진 설정에서 **모드 칩 한 번**으로 갈아탑니다.
 
@@ -329,7 +372,8 @@ curl -fsSL https://raw.githubusercontent.com/kyuperduper/XynxWebEditor/main/loca
 - **「로컬이 꺼져 있으면 외부 서버 자동 사용」** 토글로 자동 폴백을 끌 수 있습니다.
 - 지금 어느 엔진에 붙었는지(로컬/외부 · 주소 · ffmpeg 판)를 상태 줄과 상단 배지에 표시합니다.
 - 저장 키: `xynx_engine_url`(지금 쓸 주소) · `xynx_remote_engine_url`(외부 서버) ·
-  `xynx_engine_mode`(`auto`/`local`/`remote`) · `xynx_engine_fallback`(`1`/`0`). `?engine=` 동작은 그대로입니다.
+  `xynx_engine_mode`(`auto`/`local`/`remote`) · `xynx_engine_fallback`(`1`/`0`) ·
+  `xynx_engine_token`(터널 엔진 액세스 토큰, 비어 있으면 안 보냄). `?engine=` 동작은 그대로입니다.
 
 ### 첫 미디어 비율 자동 · 안전영역 가이드
 - 빈 프로젝트에 **첫 영상/사진**을 넣으면 실제 해상도로 비율을 맞춥니다 —
@@ -484,8 +528,11 @@ node --test tests/projects.test.js  # 멀티 프로젝트 저장·전환·이름
 node --test tests/ai-editor.test.js # AI 편집 — 응답 파싱·액션 실행·Undo 1회·컨텍스트·프롬프트·배선 (41 체크)
 node --test tests/autocut.test.js   # 무음 자동 컷 타임라인(ripple) + POST /auto-cut 실제 ffmpeg 감지 (9 체크)
 node --test tests/engine-modes.test.js   # 엔진 모드 해석(auto/local/remote)·자동 폴백·?engine= 호환 (21 체크)
+node --test tests/engine-token.test.js   # 터널 토큰 — 헤더 전송·오리진 고정(?engine= 누출 차단)·토큰 필요 판정 (8 체크)
 node --test tests/aspect-auto.test.js    # 첫 미디어 비율 자동 선택·빈 캔버스 판단 (12 체크)
 python3 tests/mcp_security_check.py # MCP 토큰·Host/Origin · 프로젝트/미디어 경로 제한 (27 체크)
+python3 tests/test_tunnel_auth.py   # 터널 토큰(401/200·최소 /health·하위 호환) · --media-dir 목록·경로 탈출 차단 · MCP 로컬 편집→렌더 (72 체크)
+python3 tests/tunnel_token_browser.py  # 편집기 → 터널 엔진 — 토큰 입력·저장·X-Xynx-Token 전송·새로고침 (17 체크)
 node --test tests/state-fixes.test.js tests/mcp-security.test.js   # 상태 모델 · MCP/렌더 보호 (17 체크)
 node --test tests/timeline-scrub.test.js   # 스크럽 감각 — 스크럽 중 핀치 차단·플레이헤드 1:1·seek rAF 스로틀·자석 (8 체크)
 node --test tests/preview-pinch.test.js    # 프리뷰 핀치 떨림 — PIP 위치 고정·다른 손가락 무시·Undo 1단계·캔버스 밖 pointerup·블러 정리 (8 체크)
@@ -548,7 +595,7 @@ python3 local/render.py --clip a.mp4 --project project.json \
 > 편집기 **안에서** 말로 고치는 기능은 **내장 AI 편집**(상단바 `[AI]`, `web/js/ai-editor.js` + 엔진 `POST /ai/chat`)입니다.
 > MCP 는 Claude Desktop·Cursor 처럼 **편집기 밖의 AI** 가 같은 엔진과 project.json 을 쓰게 하는 통로입니다.
 
-### 툴 20종 (project.json v3 와 100% 호환)
+### 툴 22종 (project.json v3 와 100% 호환 · 로컬 미디어 폴더 포함)
 | 툴 | 하는 일 |
 |---|---|
 | `inspect_media(path)` | 영상·사진·오디오 메타데이터(해상도 · 길이 · fps · 오디오 유무) |
@@ -571,18 +618,25 @@ python3 local/render.py --clip a.mp4 --project project.json \
 | `add_track(project_path, type, name=None)` | 트랙 추가 (`video` → V2·V3…, `audio` → A2·A3…, `subtitle` → S2·S3…) |
 | `set_track(project_path, track, muted/solo/hidden/locked/name)` | 트랙 상태 변경 (`track` 은 id 또는 `V2`·`A2` 같은 이름) |
 | `add_track_item(project_path, track, media_path, track_start, …)` | 비디오 트랙엔 레이어 클립(scale·x·y·opacity), 오디오 트랙엔 오디오 클립(trim·volume·loop), 자막 트랙엔 text |
+| `list_media_dir(dir="", q="", kind="", limit=200, recursive=True)` | `--media-dir`/`XYNX_MEDIA_DIR` 로 연 **로컬 미디어 폴더** 목록 — 상대 경로·종류(video/audio/image)·크기·수정 시각 (읽기 전용) |
+| `add_local_media_clip(project_path, media_path, track="V1", …)` | 미디어 폴더의 영상·사진·오디오를 **V1(본선)·V2(레이어)·A1(BGM)·A2(오디오)** 에 바로 넣는다 — 이어서 `render_video` 한 번이면 MP4 |
 
 - 클립 파일 경로는 `clips[].path` 에 함께 저장됩니다 (웹의 `mediaId` 와 나란히). 그래서 업로드 없이
   로컬 파일을 그대로 렌더합니다. 같은 project.json 을 웹 편집기에서 열어 이어서 편집할 수도 있습니다.
 - `add_clip` 의 `color_preset` 은 웹과 같은 6종(`none/vivid/cinema/mono/soft/punch`), `zoom`·`pan` 은 크롭입니다.
 - `add_pip` 은 PIP 파일 경로도 저장해 `render_video` 가 업로드 없이 합성합니다.
+- `list_media_dir` · `add_local_media_clip` 은 **파일을 올리지 않고** 엔진이 연 폴더의 경로로 바로
+  렌더합니다. `media_path` 는 `list_media_dir` 가 준 **미디어 폴더 기준 상대 경로**이고,
+  `../` · 절대 경로 · 폴더 밖 심볼릭 링크 · 허용 밖 확장자는 isError 로 거부됩니다.
+  (MCP 프로세스에 폴더를 알리려면 `XYNX_MEDIA_DIR=/path` 를 설정하세요 — `--media-dir` 로 켠
+  서버는 같은 값을 프로세스 환경에 넣어 둡니다.)
 - `auto_captions` · `remove_background` 는 AI 패키지가 없으면 **설치 명령이 담긴 isError**(자막) 또는
   **설정 저장 + warnings**(누끼)를 돌려줍니다. 테스트는 `XYNX_AI_MOCK=1`(결정론적 결과) /
   `XYNX_AI_DISABLE=1`(미설치 경로) 로 검증합니다.
 
 ### 연결하기
 ```bash
-python3 local/mcp_server.py --check    # 툴 20종 · ffmpeg 확인
+python3 local/mcp_server.py --check    # 툴 22종 · ffmpeg 확인
 python3 tests/test_mcp.py              # stdio + /mcp 전체 시나리오 (실제 MP4/M4A)
 ```
 
@@ -601,7 +655,7 @@ python3 tests/test_mcp.py              # stdio + /mcp 전체 시나리오 (실�
   }
 }
 ```
-저장한 뒤 앱을 완전히 종료했다 다시 열면 `xynx-editor` 가 **툴 20개**로 보입니다.
+저장한 뒤 앱을 완전히 종료했다 다시 열면 `xynx-editor` 가 **툴 22개**로 보입니다.
 **Claude Code**
 ```bash
 claude mcp add xynx-editor -- python3 /ABSOLUTE/PATH/XynxWebEditor/local/mcp_server.py
@@ -637,6 +691,7 @@ claude mcp list                                                                 
 순서로 스스로 호출합니다.
 
 **원격 `/mcp`** — `server.py` 가 `127.0.0.1:4789` 에서 열리고 Tailscale serve 가 HTTPS 로 감쌉니다.
+(터널로 열 때는 `--auth-token <토큰>` 을 함께 주고 `X-Xynx-Token: <토큰>` 헤더를 붙입니다 — 위 §2 「터널로 열기」)
 ```bash
 python3 local/server.py                 # 또는 setup-tx2.sh 의 systemd 서비스
 tailscale serve --bg 4789               # → https://<기기>.<tailnet>.ts.net
@@ -648,6 +703,8 @@ stateless 라서 세션 id 가 필요 없고, 알림은 `202`, 파싱 오류는 
 **MCP 접근 보호 (기본값은 로컬만)**
 - `local/server.py` 는 `127.0.0.1` 에만 바인드하고, `/mcp` 는 **루프백 요청만** 통과시킵니다.
   원격에 열려면 `XYNX_MCP_TOKEN=<토큰>` 을 설정하고 요청에 `Authorization: Bearer <토큰>` 을 붙이세요.
+- `--auth-token`/`XYNX_AUTH_TOKEN` 을 켜면 `/mcp` 도 그 토큰 하나로 통과합니다(Host·Origin 검사보다 우선 —
+  Cloudflare Tunnel 처럼 호스트 이름이 매번 바뀌어도 됩니다). 토큰이 없을 때만 Host·Origin 검사가 적용됩니다.
 - `Host`·`Origin` 이 허용 목록 밖이면 `403` 입니다(DNS 리바인딩·교차 사이트 호출 차단).
   Tailscale 처럼 다른 호스트 이름으로 들어오는 경우 `XYNX_ALLOWED_HOSTS=<기기>.<tailnet>.ts.net`
   (여러 개는 쉼표) · 브라우저 오리진은 `XYNX_ALLOWED_ORIGINS=https://...` 로 허용합니다.

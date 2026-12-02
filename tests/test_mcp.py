@@ -287,8 +287,10 @@ def run_stdio(tmp: str) -> dict:
                     "add_sfx", "set_effect", "add_pip", "set_subtitle_animation",
                     "set_chromakey", "auto_captions", "remove_background"]
         v3_tools = ["list_tracks", "add_track", "set_track", "add_track_item"]
-        check("tools/list 20종 (기존 16 + v3 트랙 4)",
-              len(tools) == 20 and names[:16] == expected and names[16:] == v3_tools,
+        media_tools = ["list_media_dir", "add_local_media_clip"]
+        check("tools/list 22종 (기존 16 + v3 트랙 4 + 미디어 폴더 2)",
+              len(tools) == 22 and names[:16] == expected and names[16:20] == v3_tools
+              and names[20:] == media_tools,
               ", ".join(map(str, names)))
         check("모든 툴에 description", all(str(t.get("description") or "").strip() for t in tools))
         check("모든 툴 inputSchema object", all(
@@ -636,8 +638,9 @@ def run_http() -> dict:
         mcp_feat = (health.get("features") or {}).get("mcp") or {}
         check("/health 에 mcp 기능 노출", mcp_feat.get("path") == "/mcp"
               and mcp_feat.get("server") == "xynx-web-editor"
-              and len(mcp_feat.get("tools") or []) == 20
-              and "add_track_item" in (mcp_feat.get("tools") or []),
+              and len(mcp_feat.get("tools") or []) == 22
+              and "add_track_item" in (mcp_feat.get("tools") or [])
+              and "add_local_media_clip" in (mcp_feat.get("tools") or []),
               json.dumps(mcp_feat, ensure_ascii=False)[:160])
         feats = health.get("features") or {}
         check("/health AI 기능 노출", (feats.get("autoCaptions") or {}).get("engine") == "mock"
@@ -663,8 +666,8 @@ def run_http() -> dict:
 
         status, _h, body = http_post(base + "/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         names = [t.get("name") for t in ((body or {}).get("result") or {}).get("tools") or []]
-        check("POST /mcp tools/list 20종", status == 200 and len(names) == 20
-              and "list_tracks" in names, ", ".join(map(str, names)))
+        check("POST /mcp tools/list 22종", status == 200 and len(names) == 22
+              and "list_tracks" in names and "list_media_dir" in names, ", ".join(map(str, names)))
 
         status, _h, body = http_post(base + "/mcp", {
             "jsonrpc": "2.0", "id": 3, "method": "tools/call",

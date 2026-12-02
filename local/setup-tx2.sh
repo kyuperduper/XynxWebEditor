@@ -140,10 +140,10 @@ else
 fi
 
 # 엔진이 필요로 하는 모든 파이썬 모듈 — 하나라도 빠지면 ImportError 로 서비스가 죽는다.
-ENGINE_FILES="${ENGINE_FILES:-server.py render.py mcp_server.py suno_mcp.py sfx.py ai.py README.md}"
+ENGINE_FILES="${ENGINE_FILES:-server.py render.py mcp_server.py media_dir.py suno_mcp.py sfx.py ai.py README.md}"
 
 if [ -z "$LOCAL_DIR" ] || [ ! -f "$LOCAL_DIR/server.py" ]; then
-  step "렌더 엔진 파일 내려받기 (server.py · render.py · mcp_server.py · suno_mcp.py · sfx.py · ai.py)"
+  step "렌더 엔진 파일 내려받기 (server.py · render.py · mcp_server.py · media_dir.py · suno_mcp.py · sfx.py · ai.py)"
   DATA_DIR="${XDG_DATA_HOME:-$RUN_HOME/.local/share}/xynx-render"
   mkdir -p "$DATA_DIR"
   command -v curl >/dev/null 2>&1 || die "curl 이 필요합니다: sudo apt-get install -y curl"
@@ -205,7 +205,7 @@ if ! "$PYTHON_BIN" - "$LOCAL_DIR" <<'PYCHECK'
 import importlib, sys, traceback
 sys.path.insert(0, sys.argv[1])
 failed = []
-for name in ("render", "sfx", "mcp_server", "ai", "server"):
+for name in ("render", "sfx", "media_dir", "mcp_server", "ai", "server"):
     try:
         importlib.import_module(name)
     except Exception:
@@ -215,9 +215,9 @@ print("modules ok" if not failed else "missing: " + ",".join(failed))
 sys.exit(0 if not failed else 1)
 PYCHECK
 then
-  die "엔진 모듈을 불러오지 못했습니다. $LOCAL_DIR 의 파일을 확인하세요 (mcp_server.py · sfx.py 포함)."
+  die "엔진 모듈을 불러오지 못했습니다. $LOCAL_DIR 의 파일을 확인하세요 (mcp_server.py · media_dir.py · sfx.py 포함)."
 fi
-ok "server · render · mcp_server · sfx · ai 모듈 확인"
+ok "server · render · mcp_server · media_dir · sfx · ai 모듈 확인"
 
 # ── 2) ffmpeg · 한글 폰트 ─────────────────────────────────────────────────
 step "2/4  ffmpeg · 한글 폰트 확인"

@@ -20,6 +20,9 @@ Cursor · 기타 MCP 호스트)에 연결할 수 있다.
   2차 확장 (AI·캡컷 패리티)
   add_sfx        set_effect      add_pip       set_subtitle_animation
   set_chromakey  auto_captions   remove_background
+  list_tracks    add_track       set_track     add_track_item
+  3차 확장 (로컬 미디어 폴더)
+  list_media_dir  add_local_media_clip
 
 문서: local/README.md §8, README.md §9
 """
@@ -44,9 +47,10 @@ if HERE not in sys.path:
 import render as R  # noqa: E402  (같은 폴더의 렌더 엔진)
 import ai as AI  # noqa: E402  (배경 제거 · 자동 자막 — 선택 패키지)
 import sfx as SFX  # noqa: E402  (내장 효과음 12종)
+import media_dir as MD  # noqa: E402  (지정 미디어 폴더 — XYNX_MEDIA_DIR)
 
 SERVICE = "xynx-web-editor"
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 
 # 지원하는 MCP 프로토콜 버전 (최신이 기본)
 MCP_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -1092,6 +1096,200 @@ def tool_add_track_item(args: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# 지정 미디어 폴더 — list_media_dir · add_local_media_clip
+#   서버가 --media-dir / XYNX_MEDIA_DIR 로 열어 둔 폴더만 본다. 경로 탈출(../·절대경로·
+#   심볼릭 링크)은 media_dir 모듈이 막고, 여기서는 ToolError 로 돌려준다.
+# ---------------------------------------------------------------------------
+
+LOCAL_TRACKS = ("V1", "V2", "A1", "A2")
+
+
+def media_root() -> str:
+    """지정 미디어 폴더 (없으면 ToolError 로 실행 방법을 알려준다)."""
+    try:
+        return MD.media_root()
+    except MD.MediaDirError as exc:
+        raise ToolError(str(exc), {"code": exc.code}) from exc
+
+
+def _resolve_local_media(rel: str) -> tuple[str, str, str]:
+    """미디어 폴더 안의 상대 경로 → (절대 경로, 종류, 정규화 상대 경로)."""
+    root = media_root()
+    try:
+        return MD.resolve(root, rel)
+    except MD.MediaDirError as exc:
+        raise ToolError(str(exc), {"code": exc.code}) from exc
+
+
+def tool_list_media_dir(args: dict) -> dict:
+    root = media_root()
+    try:
+        listing = MD.list_media(
+            root,
+            sub=str(args.get("dir") or args.get("subdir") or args.get("path") or ""),
+            q=str(args.get("q") or args.get("query") or ""),
+            kind=str(args.get("kind") or ""),
+            limit=_int(args.get("limit"), MD.DEFAULT_LIST_LIMIT, 1, MD.MAX_LIST_LIMIT),
+            recursive=_bool(args.get("recursive"), True),
+        )
+    except MD.MediaDirError as exc:
+        raise ToolError(str(exc), {"code": exc.code}) from exc
+    listing["rootName"] = os.path.basename(root)
+    listing.pop("root", None)
+    listing["hint"] = ("add_local_media_clip(project_path=…, media_path=<items[i].path>, track='V1') 로 "
+                       "타임라인에 넣은 뒤 render_video 로 바로 렌더할 수 있습니다.")
+    return listing
+
+
+def _ensure_media_track(project: dict, ref: str) -> dict:
+    """V1/V2/A1/A2 트랙을 찾고, 없으면 요청한 이름으로 만든다."""
+    for t in _ensure_tracks(project):
+        if str(t.get("name")) == ref:
+            return t
+    ttype = "video" if ref.startswith("V") else "audio"
+    track = {"id": "trk_" + uuid.uuid4().hex[:7], "type": ttype, "name": "", "order": 2,
+             "muted": False, "solo": False, "hidden": False, "locked": False, "items": []}
+    project["tracks"].append(track)
+    _ensure_tracks(project)
+    if str(track.get("name")) != ref:
+        raise ToolError(f"{ref} 트랙을 만들지 못했습니다 (지금 이름: {track.get('name')}). "
+                        "list_tracks 로 트랙 이름을 확인하세요.")
+    return track
+
+
+def _local_media_item(track: dict, meta: dict, full: str, kind: str, ref: str, args: dict) -> dict:
+    """V2(영상 레이어) · A2(자유 오디오) 아이템 — add_track_item 과 같은 스키마."""
+    start = max(0.0, _num(args.get("track_start"), 0.0))
+    speed = _num(args.get("speed"), 1.0, 0.25, 4.0)
+    src_dur = _num(meta.get("duration"), 0.0)
+    media_id = "m_" + uuid.uuid4().hex[:8]
+    if track.get("type") == "video":
+        if kind == "audio":
+            raise ToolError("오디오 파일은 영상 트랙(V1·V2)에 넣을 수 없습니다 — A1(BGM)·A2(오디오)를 쓰세요.")
+        if kind == "image":
+            dur = _num(args.get("duration") if args.get("duration") is not None else args.get("src_end"),
+                       3.0, 0.2, IMAGE_MAX_SECONDS)
+            src_start = 0.0
+        else:
+            src_start = _num(args.get("src_start") if args.get("src_start") is not None
+                             else args.get("source_start"), 0.0, 0.0)
+            end_raw = args.get("src_end")
+            src_end = src_dur if end_raw is None else _num(end_raw, src_dur, 0.0)
+            if src_dur > 0:
+                src_end = min(src_end, src_dur)
+            if src_end - src_start < CLIP_MIN_SECONDS:
+                raise ToolError(f"클립 길이가 너무 짧습니다 ({src_end - src_start:.2f}s): "
+                                f"src_start({src_start:.2f}) < src_end({src_end:.2f}) 여야 합니다.")
+            dur = (src_end - src_start) / speed
+        preset = str(args.get("color_preset") or "none").strip().lower()
+        if preset not in FILTER_PRESETS:
+            raise ToolError(f"color_preset 은 {', '.join(FILTER_PRESETS)} 중 하나여야 합니다 "
+                            f"(받은 값: {preset!r}).")
+        f = FILTER_PRESETS[preset]
+        return {
+            "id": "clip_" + uuid.uuid4().hex[:8], "kind": "image" if kind == "image" else "video",
+            "mediaId": media_id, "path": full, "name": os.path.basename(full),
+            "width": int(meta.get("width") or 0), "height": int(meta.get("height") or 0),
+            "sourceDuration": round(src_dur, 3),
+            "start": round(src_start, 3),
+            "end": round(dur if kind == "image" else src_end, 3),
+            "speed": speed, "volume": _num(args.get("volume"), 1.0, 0.0, 1.0),
+            "muted": bool(args.get("muted")),
+            "crop": {"zoom": _num(args.get("zoom"), 1.0, 1.0, 4.0),
+                     "panX": _num(args.get("pan_x"), 0.0, -1.0, 1.0),
+                     "panY": _num(args.get("pan_y"), 0.0, -1.0, 1.0)},
+            "filter": {"preset": preset, **f},
+            "transition": {"type": "none", "duration": 0.0},
+            "visual": {"effect": "none", "intensity": 1.0},
+            "chroma": dict(R.CHROMA_DEFAULT),
+            "bgRemove": {"enabled": False, "mode": "blur", "color": "#101014", "feather": 0.35,
+                         "maskPath": ""},
+            "fadeIn": _num(args.get("fade_in"), 0.0, 0.0, 5.0),
+            "fadeOut": _num(args.get("fade_out"), 0.0, 0.0, 5.0),
+            "voice": "none", "denoise": False, "reverse": False, "freezeAt": 0.0,
+            "opacity": _num(args.get("opacity"), 1.0, 0.0, 1.0),
+            "keyframes": [], "speedCurve": None,
+            "tlStart": round(start, 3), "trackId": track["id"],
+            "x": _num(args.get("x"), 0.5, -0.5, 1.5),
+            "y": _num(args.get("y"), 0.5, -0.5, 1.5),
+            "scale": _num(args.get("scale"), 1.0, 0.05, 2.0),
+        }
+    # 자유 오디오 트랙 (A2)
+    if kind == "image":
+        raise ToolError("사진은 오디오 트랙에 넣을 수 없습니다 — V1·V2 를 쓰세요.")
+    if not meta.get("has_audio"):
+        raise ToolError(f"오디오 스트림이 없는 파일입니다: {os.path.basename(full)}")
+    trim_start = _num(args.get("src_start") if args.get("src_start") is not None
+                      else args.get("trim_start"), 0.0, 0.0)
+    trim_end = src_dur if args.get("src_end") is None else _num(args.get("src_end"), src_dur, 0.05)
+    trim_end = min(trim_end, src_dur) if src_dur > 0 else trim_end
+    dur = _num(args.get("duration"), max(0.05, trim_end - trim_start), 0.05, 3600.0)
+    return {
+        "id": "aitem_" + uuid.uuid4().hex[:8], "kind": "audio", "mediaId": media_id,
+        "path": full, "name": os.path.basename(full),
+        "start": round(start, 3), "duration": round(dur, 3),
+        "trimStart": round(trim_start, 3), "trimEnd": round(max(trim_start + 0.05, trim_end), 3),
+        "sourceDuration": round(src_dur, 3),
+        "loop": _bool(args.get("loop"), True) and dur > max(0.05, trim_end - trim_start) + 0.05,
+        "volume": _num(args.get("volume"), 0.8, 0.0, 1.0), "muted": bool(args.get("muted")),
+        "fadeIn": _num(args.get("fade_in"), 0.0, 0.0, 5.0),
+        "fadeOut": _num(args.get("fade_out"), 0.0, 0.0, 5.0),
+        "trackId": track["id"],
+    }
+
+
+def tool_add_local_media_clip(args: dict) -> dict:
+    """미디어 폴더의 영상·사진·오디오를 V1/V2/A1/A2 트랙에 넣는다.
+    V1 은 타임라인 본선(add_clip), A1 은 BGM(set_bgm), V2·A2 는 레이어 항목이다."""
+    project_path = _arg(args, "project_path")
+    rel = _arg(args, "media_path")
+    full, kind, clean = _resolve_local_media(str(rel))
+    ref = str(args.get("track") or "V1").strip().upper()
+    if ref not in LOCAL_TRACKS:
+        raise ToolError(f"track 은 {', '.join(LOCAL_TRACKS)} 중 하나여야 합니다 (받은 값: {ref!r}).")
+    media_info = {"path": clean, "name": os.path.basename(clean), "kind": kind,
+                  "size": os.path.getsize(full)}
+
+    if ref == "A1":
+        if kind == "image":
+            raise ToolError("사진은 BGM 으로 넣을 수 없습니다.")
+        payload = tool_set_bgm({
+            "project_path": project_path, "audio_path": full,
+            "volume": args.get("volume"), "loop": args.get("loop"),
+            "track_start": args.get("track_start"),
+        })
+        payload.update({"track": "A1", "media": media_info,
+                        "hint": "A1 은 BGM 트랙입니다 — 프로젝트 BGM 으로 들어갔습니다."})
+        return payload
+
+    if ref == "V1":
+        if kind == "audio":
+            raise ToolError("오디오 파일은 V1 에 넣을 수 없습니다 — A1(BGM)·A2(오디오)를 쓰세요.")
+        clip_args = {"project_path": project_path, "media_path": full}
+        for key in ("src_start", "src_end", "speed", "color_preset", "zoom", "pan_x", "pan_y"):
+            if args.get(key) is not None:
+                clip_args[key] = args[key]
+        payload = tool_add_clip(clip_args)
+        payload.update({"track": "V1", "media": media_info})
+        payload.pop("clip_index", None)
+        payload["clipIndex"] = len(_read_project(project_path)[0].get("clips") or []) - 1
+        return payload
+
+    project, path = _read_project(project_path)
+    track = _ensure_media_track(project, ref)
+    meta = _probe_media(full)
+    if str(track.get("type")) == "video" and str(meta.get("kind")) == "audio":
+        raise ToolError("오디오 파일은 영상 트랙에 넣을 수 없습니다 — A2 를 쓰세요.")
+    item = _local_media_item(track, meta, full, kind, ref, args)
+    track.setdefault("items", []).append(item)
+    _write_project(project, path)
+    return {
+        "ok": True, "project_path": path, "track": ref, "trackId": track["id"],
+        "media": media_info, "item": item, "duration": _timeline_total(project),
+    }
+
+
+# ---------------------------------------------------------------------------
 # 툴 9 — extract_audio
 # ---------------------------------------------------------------------------
 
@@ -1851,6 +2049,73 @@ TOOLS: list[dict] = [
         },
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
     },
+    {
+        "name": "list_media_dir",
+        "title": "미디어 폴더 목록",
+        "description": ("서버가 --media-dir / XYNX_MEDIA_DIR 로 열어 둔 로컬 미디어 폴더의 영상·사진·오디오 "
+                        "목록(상대 경로·종류·크기·수정 시각)을 읽습니다. 하위 폴더·검색어(q)·종류(kind)로 "
+                        "고를 수 있고, 폴더 밖(../·절대 경로·심볼릭 링크)은 거부됩니다. 읽기 전용."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "dir": {"type": "string", "description": "볼 하위 폴더 (미디어 폴더 기준 상대 경로, 기본 전체)"},
+                "q": {"type": "string", "description": "파일 경로에 포함될 검색어 (선택)"},
+                "kind": {"type": "string", "enum": list(MD.KINDS), "description": "종류 필터 (선택)"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": MD.MAX_LIST_LIMIT,
+                          "default": MD.DEFAULT_LIST_LIMIT, "description": "돌려줄 최대 개수"},
+                "recursive": {"type": "boolean", "default": True, "description": "하위 폴더까지 볼지"},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "add_local_media_clip",
+        "title": "미디어 폴더 영상 넣기",
+        "description": ("지정 미디어 폴더의 영상·사진·오디오를 프로젝트 타임라인에 바로 넣습니다. "
+                        "track=V1(본선 타임라인) · V2(위 레이어) · A1(BGM) · A2(자유 오디오). "
+                        "media_path 는 미디어 폴더 기준 상대 경로(list_media_dir 의 items[].path)입니다. "
+                        "넣은 뒤 render_video 로 바로 렌더할 수 있습니다."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string", "description": "project.json 경로"},
+                "media_path": {"type": "string", "description": "미디어 폴더 기준 상대 경로 (예: 2026-12/shot01.mp4)"},
+                "track": {"type": "string", "enum": list(LOCAL_TRACKS), "default": "V1",
+                          "description": "넣을 트랙 (V1·V2·A1·A2)"},
+                "track_start": {"type": "number", "minimum": 0, "default": 0,
+                                "description": "타임라인에서 시작할 초 (V2·A1·A2)"},
+                "src_start": {"type": "number", "minimum": 0, "default": 0,
+                              "description": "원본에서 시작할 초 (영상·오디오)"},
+                "src_end": {"type": ["number", "null"], "default": None,
+                            "description": "원본에서 끝날 초 (사진은 표시 길이 초, 기본 3)"},
+                "duration": {"type": ["number", "null"], "default": None,
+                             "description": "타임라인에 놓을 길이(초) — A2·사진에서 기본값을 덮어쓴다"},
+                "speed": {"type": "number", "minimum": 0.25, "maximum": 4, "default": 1.0,
+                          "description": "배속 (0.25~4)"},
+                "volume": {"type": "number", "minimum": 0, "maximum": 1,
+                           "description": "볼륨 (기본: V1·V2 1.0, A1 0.35, A2 0.8)"},
+                "muted": {"type": "boolean", "default": False},
+                "loop": {"type": "boolean", "default": True, "description": "A1·A2: 길이만큼 반복"},
+                "color_preset": {"type": "string", "enum": list(FILTER_PRESETS), "default": "none"},
+                "zoom": {"type": "number", "minimum": 1, "maximum": 4, "default": 1.0},
+                "pan_x": {"type": "number", "minimum": -1, "maximum": 1, "default": 0.0},
+                "pan_y": {"type": "number", "minimum": -1, "maximum": 1, "default": 0.0},
+                "x": {"type": "number", "minimum": -0.5, "maximum": 1.5, "default": 0.5,
+                      "description": "V2 레이어 가로 중심"},
+                "y": {"type": "number", "minimum": -0.5, "maximum": 1.5, "default": 0.5,
+                      "description": "V2 레이어 세로 중심"},
+                "scale": {"type": "number", "minimum": 0.05, "maximum": 2, "default": 1.0,
+                          "description": "V2 레이어 크기"},
+                "opacity": {"type": "number", "minimum": 0, "maximum": 1, "default": 1.0},
+                "fade_in": {"type": "number", "minimum": 0, "maximum": 5, "default": 0},
+                "fade_out": {"type": "number", "minimum": 0, "maximum": 5, "default": 0},
+            },
+            "required": ["project_path", "media_path"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    },
 ]
 
 TOOL_MAP = {
@@ -1874,6 +2139,8 @@ TOOL_MAP = {
     "add_track": tool_add_track,
     "set_track": tool_set_track,
     "add_track_item": tool_add_track_item,
+    "list_media_dir": tool_list_media_dir,
+    "add_local_media_clip": tool_add_local_media_clip,
 }
 
 INSTRUCTIONS = (
@@ -1885,7 +2152,10 @@ INSTRUCTIONS = (
     "렌더 전에 get_project 로 총 길이와 클립 순서를 확인하면 좋다. "
     "자막 start/end 는 클립이 아니라 결과 타임라인 시간(초)이다. "
     "자유 멀티트랙: list_tracks 로 트랙을 보고, add_track(video/audio/subtitle) → "
-    "add_track_item 으로 V2·A2·S2 에 클립을 놓고, set_track 으로 muted/solo/hidden/locked 를 바꾼다."
+    "add_track_item 으로 V2·A2·S2 에 클립을 놓고, set_track 으로 muted/solo/hidden/locked 를 바꾼다. "
+    "로컬 미디어 폴더: 서버가 --media-dir · XYNX_MEDIA_DIR 로 폴더를 열어 두면 list_media_dir 로 "
+    "영상·사진·오디오를 찾고, add_local_media_clip(media_path=상대 경로, track=V1/V2/A1/A2) 으로 "
+    "바로 타임라인에 넣어 render_video 까지 한 번에 끝낼 수 있다 (폴더 밖 경로는 거부된다)."
 )
 
 

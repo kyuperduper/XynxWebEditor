@@ -4494,6 +4494,8 @@
     }
     const remoteEl = $('engineRemote');
     if (remoteEl && document.activeElement !== remoteEl) remoteEl.value = X.remoteEngineUrl();
+    const tokenEl = $('engineToken');
+    if (tokenEl && document.activeElement !== tokenEl) tokenEl.value = X.engineToken ? X.engineToken() : '';
     const fb = $('engineFallback');
     if (fb) fb.checked = X.fallbackRemote();
     const fbRow = $('engineFallbackRow');
@@ -4577,6 +4579,16 @@
   async function saveEngineInput() {
     const remoteEl = $('engineRemote');
     if (remoteEl) { const v = X.setRemoteEngineUrl(remoteEl.value); remoteEl.value = v; }
+    const tokenEl = $('engineToken');
+    if (tokenEl && X.setEngineToken) {
+      const before = X.engineToken();
+      const token = X.setEngineToken(tokenEl.value);
+      tokenEl.value = token;
+      if (token !== before) {
+        setEngineStatus(token ? '액세스 토큰을 저장했습니다.' : '액세스 토큰을 지웠습니다.',
+          token ? 'ok' : 'warn');
+      }
+    }
     const advEl = $('engineUrl');
     if (advEl && advEl.value.trim()) {
       const typed = X.normalizeEngineUrl(advEl.value);
@@ -4604,6 +4616,7 @@
     X.setEngineMode('auto');
     X.setFallbackRemote(true);
     X.resetEngineBase();
+    if (X.setEngineToken) X.setEngineToken('');
     syncEngineControls();
     closeEngineSettings();
     toast('엔진 설정을 기본값(자동 · 로컬 우선)으로 되돌렸습니다.', 'ok', 3600);
@@ -5015,6 +5028,12 @@
       });
     }
     if ($('engineFallback')) $('engineFallback').addEventListener('change', () => { toggleEngineFallback(); });
+    if ($('engineToken')) {
+      /* 토큰은 저장 버튼(또는 Enter)으로만 반영한다 — 입력 중 재연결 방지 */
+      $('engineToken').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); $('engineToken').blur(); saveEngineInput(); }
+      });
+    }
     $('engineUrl').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); saveEngineInput(); } });
     $('enginePopover').addEventListener('click', (e) => { if (e.target === $('enginePopover')) closeEngineSettings(); });
 

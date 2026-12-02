@@ -49,7 +49,9 @@
     if (!fetchImpl) throw new Error('이 브라우저에서는 파일을 보낼 수 없습니다.');
     const form = new global.FormData();
     form.append('file', file, String(file.name || 'image.heic'));
-    const init = { method: 'POST', body: form };
+    const headers = (SE.exporters && typeof SE.exporters.engineHeaders === 'function')
+      ? SE.exporters.engineHeaders() : {};
+    const init = { method: 'POST', body: form, headers };
     const timeout = Number(opts.timeout) > 0 ? Number(opts.timeout) : 45000;
     let timer = 0;
     if (global.AbortController) {

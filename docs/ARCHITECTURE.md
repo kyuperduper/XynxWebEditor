@@ -254,7 +254,8 @@ cy    = even((dh−H)/2 − panY·(dh−H)/2)
 
 | 엔드포인트 | 설명 |
 |---|---|
-| `GET /health` | ffmpeg/폰트/기능/업로드 캐시 통계 |
+| `GET /health` | ffmpeg/폰트/기능/업로드 캐시 통계 (토큰이 켜지면 토큰 없는 요청엔 최소 응답) |
+| `GET /media-dir/list` | `--media-dir` 로 연 로컬 미디어 폴더 목록(상대 경로·종류·크기·수정 시각) — `../`·절대 경로·심볼릭 링크 탈출 `403` |
 | `GET /upload/check` | 해시 키로 캐시 확인(+이어올리기 조각 목록) |
 | `POST /upload/chunk` | 청크 저장, 마지막 조각에서 조립·등록 |
 | `POST /render` | JSON(mediaId 매핑) 또는 multipart(`clip_0…`), `?async=1` |
@@ -263,7 +264,7 @@ cy    = even((dh−H)/2 − panY·(dh−H)/2)
 | `GET /upload/stats` | 업로드 횟수·바이트·캐시 히트 |
 | `POST /auto-captions` | AI 자동 자막 (`mediaId\|path`/multipart + `language`) → `segments`·`srt` |
 | `POST /remove-bg` | AI 누끼 — 이미지 PNG / 영상 마스크 MP4(`maskPath`) |
-| `POST /mcp` | MCP JSON-RPC (툴 16종) |
+| `POST /mcp` | MCP JSON-RPC (툴 22종 — 미디어 폴더 `list_media_dir`·`add_local_media_clip` 포함) |
 | `GET /suno/status` · `POST /suno/auth/start` | Suno MCP 연결 상태 · OAuth PKCE 로그인 URL(동적 등록 포함) |
 | `GET /suno/auth/callback` · `POST /suno/auth/logout` | 코드→토큰 교환(팝업 postMessage) · 연결 해제 |
 | `GET /suno/tools` · `POST /suno/generate` · `GET /suno/generate?ids=` | tools/list · 곡 생성 · 완료 폴링(audio_url) |
@@ -272,7 +273,12 @@ cy    = even((dh−H)/2 − panY·(dh−H)/2)
 
 - `ThreadingHTTPServer` + 렌더 세마포어(2). 작업은 1시간 뒤 파일까지 정리.
 - multipart 는 디스크로 스풀한 뒤 boundary 를 스캔(메모리에 영상 전체를 올리지 않음).
-- CORS: Origin 반사 + `X-Upload-*` 헤더 허용 + Private Network Access 프리플라이트 허용.
+- CORS: Origin 반사 + `X-Upload-*`·`X-Xynx-Token` 헤더 허용 + Private Network Access 프리플라이트 허용.
+- 터널 인증(`--auth-token` · `XYNX_AUTH_TOKEN`): 공개 경로(`/health`·`/app/*`·`/js/engine-config.js`·
+  Suno 콜백·OPTIONS)를 뺀 모든 요청에 `Authorization: Bearer` 또는 `X-Xynx-Token` 을 요구하고
+  `hmac.compare_digest` 로 비교한다. 토큰 미설정이면 기존 동작 그대로다.
+- 미디어 폴더(`local/media_dir.py`): `realpath` 기준으로 루트 안쪽만 열고, 허용 확장자
+  (`video`·`audio`·`image`)만 다룬다. 숨김·자격 증명 폴더는 목록에서도 뺀다.
 
 ## 14. 1차 캡컷 패리티 레이어
 

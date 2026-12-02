@@ -17,6 +17,8 @@
   const REMOTE_KEY = 'xynx_remote_engine_url';
   const MODE_KEY = 'xynx_engine_mode';
   const FALLBACK_KEY = 'xynx_engine_fallback';
+  const TOKEN_KEY = 'xynx_engine_token';   /* 터널 엔진 액세스 토큰 (--auth-token) */
+  const TOKEN_ORIGIN_KEY = 'xynx_engine_token_origin';  /* 토큰을 보내도 되는 엔진 오리진 목록 */
   const LOCAL_BASE = 'http://127.0.0.1:4789';
   const ENGINE_MODES = ['auto', 'local', 'remote'];      /* 엔진 모드 */
   const LOCAL_PROBE_MS = 1200;                           /* 데스크톱: 로컬은 빠르게 포기한다 */
@@ -99,6 +101,73 @@
     activeSource = '';
     persistEngineConfig();
     return m;
+  }
+
+  /* ---------- 엔진 액세스 토큰 (터널 · --auth-token) ----------
+     서버를 `--auth-token <토큰>` 으로 열면 /health 를 뺀 모든 요청에 X-Xynx-Token 헤더가
+     필요하다. 토큰이 없으면 헤더를 붙이지 않아 지금까지와 똑같이 동작한다(100% 호환). */
+  function engineToken() {
+    return String(lsGet(TOKEN_KEY) || '').trim();
+  }
+
+  function originOf(url) {
+    try {
+      const parsed = new URL(String(url || '').trim());
+      return parsed.origin && parsed.origin !== 'null' ? parsed.origin : '';
+    } catch (e) { return ''; }
+  }
+
+  /* 토큰을 받아도 되는 엔진 오리진 — `?engine=` 링크로 엉뚱한 주소가 끼어들어도
+     저장한 토큰이 그쪽으로 새지 않게 한다. */
+  function tokenOrigins() {
+    return String(lsGet(TOKEN_ORIGIN_KEY) || '').split(',').map(s => s.trim()).filter(Boolean);
+  }
+
+  function rememberTokenOrigin(origin) {
+    const list = tokenOrigins();
+    if (!origin || list.indexOf(origin) >= 0) return list;
+    list.push(origin);
+    lsSet(TOKEN_ORIGIN_KEY, list.slice(-6).join(','));
+    return list;
+  }
+
+  /* 토큰 저장 — 지금 쓰는 엔진·외부 서버 주소의 오리진을 함께 기억한다 */
+  function setEngineToken(token, extraOrigins) {
+    const v = String(token == null ? '' : token).trim();
+    if (!v) {
+      lsDel(TOKEN_KEY);
+      lsDel(TOKEN_ORIGIN_KEY);
+      return '';
+    }
+    lsSet(TOKEN_KEY, v);
+    const hints = [].concat(extraOrigins || [], [engineBase(), remoteEngineUrl()]);
+    for (const hint of hints) {
+      const origin = originOf(hint);
+      if (origin) rememberTokenOrigin(origin);
+    }
+    return v;
+  }
+
+  function hasEngineToken() {
+    return !!engineToken();
+  }
+
+  /* 엔진 요청 헤더 — 토큰이 있고 그 주소가 허용된 엔진 오리진일 때만 X-Xynx-Token 을 더한다 */
+  function engineHeaders(extra, target) {
+    const headers = Object.assign({}, extra || {});
+    const token = engineToken();
+    if (!token) return headers;
+    const origin = originOf(target == null ? engineBase() : target);
+    const allowed = tokenOrigins();
+    if (allowed.length && origin && allowed.indexOf(origin) < 0) return headers;
+    headers['X-Xynx-Token'] = token;
+    return headers;
+  }
+
+  /* 401 을 받았을 때 화면에 보여 줄 안내 — 토큰 때문인지 주소 때문인지 구분 */
+  function authHint(status) {
+    if (Number(status) !== 401) return '';
+    return '엔진이 액세스 토큰을 요구합니다 — 렌더 엔진 설정의 「액세스 토큰」에 --auth-token 값을 넣고 저장하세요.';
   }
 
   function fallbackRemote() {
@@ -224,9 +293,18 @@
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs || 1800);
     try {
-      const res = await fetch(`${target}/health`, { signal: ctrl.signal, cache: 'no-store', mode: 'cors' });
-      if (!res.ok) return { ok: false, url: target, error: `HTTP ${res.status}` };
+      const res = await fetch(`${target}/health`, { signal: ctrl.signal, cache: 'no-store', mode: 'cors',
+        headers: engineHeaders(null, target) });
+      if (!res.ok) {
+        const hint = authHint(res.status);
+        return { ok: false, url: target, error: hint ? `HTTP ${res.status} — ${hint}` : `HTTP ${res.status}` };
+      }
       const info = await res.json();
+      /* 토큰이 켜진 엔진은 토큰 없는 /health 에 최소 정보만 준다 → 연결됨으로 오해하지 않는다 */
+      if (info && info.auth && info.auth.required === true && !info.ffmpeg) {
+        return { ok: false, url: target, info, needsToken: true,
+          error: '액세스 토큰이 필요합니다 — 렌더 엔진 설정의 「액세스 토큰」에 --auth-token 값을 넣고 저장하세요.' };
+      }
       return { ok: info.status === 'ok', info, url: target };
     } catch (e) {
       return { ok: false, url: target, error: e.name === 'AbortError' ? '응답 없음' : e.message };
@@ -392,7 +470,7 @@
       + `&size=${file.size || 0}&chunk=${chunkSize}`;
     let info = null;
     try {
-      const res = await fetch(checkUrl, { cache: 'no-store', mode: 'cors', signal });
+      const res = await fetch(checkUrl, { cache: 'no-store', mode: 'cors', signal, headers: engineHeaders() });
       if (res.status === 404) throw Object.assign(new Error('no-upload-api'), { code: 404 });
       if (res.ok) info = await res.json();
     } catch (e) {
@@ -429,20 +507,21 @@
         cache: 'no-store',
         mode: 'cors',
         signal,
-        headers: {
+        headers: engineHeaders({
           'Content-Type': 'application/octet-stream',
           'X-Upload-Key': key,
           'X-Upload-Name': encodeURIComponent(name),
           'X-Upload-Index': String(index),
           'X-Upload-Total': String(total),
           'X-Upload-Size': String(file.size || 0),
-        },
+        }),
         body: blob,
       });
       if (!res.ok) {
         let msg = `청크 업로드 실패 (HTTP ${res.status})`;
         try { const j = await res.json(); if (j.error) msg = j.error; } catch (e) { /* ignore */ }
-        throw new Error(msg);
+        const hint = authHint(res.status);
+        throw new Error(hint ? `${msg} — ${hint}` : msg);
       }
       const data = await res.json().catch(() => ({}));
       if (data && data.mediaId) mediaId = data.mediaId;
@@ -573,7 +652,7 @@
     };
     const res = await fetch(`${base}/render?async=1`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: engineHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(payload),
       signal,
     });
@@ -581,7 +660,8 @@
     if (!res.ok) {
       let msg = `렌더 요청 실패 (HTTP ${res.status})`;
       try { const j = await res.json(); if (j.error) msg = j.error; } catch (e) { /* ignore */ }
-      throw new Error(msg);
+      const hint = authHint(res.status);
+      throw new Error(hint ? `${msg} — ${hint}` : msg);
     }
     if (ctype.includes('video/')) {
       onProgress && onProgress(1);
@@ -594,7 +674,7 @@
     for (;;) {
       if (signal && signal.aborted) throw new DOMException('canceled', 'AbortError');
       await new Promise(r => setTimeout(r, 700));
-      const st = await fetch(`${base}/render?job=${jobId}`, { cache: 'no-store', signal });
+      const st = await fetch(`${base}/render?job=${jobId}`, { cache: 'no-store', signal, headers: engineHeaders() });
       const data = await st.json();
       if (data.state === 'error') throw new Error(data.message || data.error || '렌더링 실패');
       const p = Math.max(0.02, Math.min(0.99, data.progress || 0));
@@ -602,7 +682,7 @@
       if (data.state === 'done') break;
     }
     onProgress && onProgress(0.99, { phase: 'render' });
-    const dl = await fetch(`${base}/render?job=${jobId}&download=1`, { signal });
+    const dl = await fetch(`${base}/render?job=${jobId}&download=1`, { signal, headers: engineHeaders() });
     if (!dl.ok) throw new Error(`결과 다운로드 실패 (HTTP ${dl.status})`);
     return { blob: await dl.blob(), filename: `${baseName(project)}_${aspectTag(project)}.mp4`, warnings: aiWarnings };
   }
@@ -620,12 +700,13 @@
     if (bgmFile) form.append('bgm', bgmFile, bgmFile.name || 'bgm.mp3');
 
     onProgress && onProgress(0.05, { phase: 'upload' });
-    const res = await fetch(`${base}/render?async=1`, { method: 'POST', body: form, signal });
+    const res = await fetch(`${base}/render?async=1`, { method: 'POST', body: form, signal, headers: engineHeaders() });
     const ctype = res.headers.get('Content-Type') || '';
     if (!res.ok) {
       let msg = `렌더 요청 실패 (HTTP ${res.status})`;
       try { const j = await res.json(); if (j.error) msg = j.error; } catch (e) { /* ignore */ }
-      throw new Error(msg);
+      const hint = authHint(res.status);
+      throw new Error(hint ? `${msg} — ${hint}` : msg);
     }
     if (ctype.includes('video/')) {
       onProgress && onProgress(1);
@@ -637,13 +718,13 @@
     for (;;) {
       if (signal && signal.aborted) throw new DOMException('canceled', 'AbortError');
       await new Promise(r => setTimeout(r, 700));
-      const st = await fetch(`${base}/render?job=${jobId}`, { cache: 'no-store', signal });
+      const st = await fetch(`${base}/render?job=${jobId}`, { cache: 'no-store', signal, headers: engineHeaders() });
       const data = await st.json();
       if (data.state === 'error') throw new Error(data.message || data.error || '렌더링 실패');
       onProgress && onProgress(Math.max(0.05, Math.min(0.99, data.progress || 0)), { phase: 'render' });
       if (data.state === 'done') break;
     }
-    const dl = await fetch(`${base}/render?job=${jobId}&download=1`, { signal });
+    const dl = await fetch(`${base}/render?job=${jobId}&download=1`, { signal, headers: engineHeaders() });
     if (!dl.ok) throw new Error(`결과 다운로드 실패 (HTTP ${dl.status})`);
     return { blob: await dl.blob(), filename: `${baseName(project)}_${aspectTag(project)}.mp4` };
   }
@@ -658,11 +739,12 @@
     if (Number.isFinite(end)) form.append('end', String(end));
     form.append('format', fmt);
     const base = engineBase();
-    const res = await fetch(`${base}/extract-audio`, { method: 'POST', body: form, signal });
+    const res = await fetch(`${base}/extract-audio`, { method: 'POST', body: form, signal, headers: engineHeaders() });
     if (!res.ok) {
       let msg = `오디오 추출 실패 (HTTP ${res.status})`;
       try { const j = await res.json(); if (j.error) msg = j.error; } catch (e) { /* ignore */ }
-      throw new Error(msg);
+      const hint = authHint(res.status);
+      throw new Error(hint ? `${msg} — ${hint}` : msg);
     }
     const blob = await res.blob();
     if (!blob || !blob.size) throw new Error('추출된 오디오가 비어 있습니다.');
@@ -881,11 +963,12 @@
   }
 
   SE.exporters = {
-    ENGINE_KEY, REMOTE_KEY, MODE_KEY, FALLBACK_KEY, LOCAL_BASE, LOCAL_PROBE_MS, REMOTE_PROBE_MS,
+    ENGINE_KEY, REMOTE_KEY, MODE_KEY, FALLBACK_KEY, TOKEN_KEY, LOCAL_BASE, LOCAL_PROBE_MS, REMOTE_PROBE_MS,
     baseName, aspectTag, downloadBlob, saveProject, readProjectFile,
     normalizeEngineUrl, normalizeRemoteUrl, isLocalUrl, isMobileDevice,
     engineBase, setEngineBase, resetEngineBase, applyEngineQueryParam,
     remoteEngineUrl, setRemoteEngineUrl, engineMode, setEngineMode, fallbackRemote, setFallbackRemote,
+    engineToken, setEngineToken, hasEngineToken, engineHeaders, authHint, tokenOrigins, originOf,
     engineConfig, resolveEngineBase, checkEngine, checkBestEngine, processingPlan,
     activeEngine: () => ({ url: engineBase(), source: activeSource || 'none' }),
     renderLocal, renderLocalMultipart, extractAudioLocal, exportBrowser, pickMime,

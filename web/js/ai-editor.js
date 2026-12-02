@@ -848,6 +848,12 @@
     return str(url, 400).trim().replace(/\/+$/, '');
   }
 
+  /* 엔진 프록시 호출용 헤더 — 터널 엔진(--auth-token)이면 X-Xynx-Token 을 더한다 */
+  function engineHeaders(extra) {
+    if (SE.exporters && typeof SE.exporters.engineHeaders === 'function') return SE.exporters.engineHeaders(extra);
+    return Object.assign({}, extra || {});
+  }
+
   /* 커스텀 서버 주소 → 채팅 완성 엔드포인트 */
   function customEndpoint(baseUrl) {
     const base = trimBase(baseUrl);
@@ -959,7 +965,7 @@
   async function callProxy(base, settings, messages, system) {
     const { res, body } = await fetchJson(`${trimBase(base)}/ai/chat`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: engineHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         provider: settings.provider,
         baseUrl: settings.provider === 'custom' ? trimBase(settings.baseUrl || PROVIDERS.custom.baseUrl) : '',
