@@ -19,6 +19,8 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
+const { loadSW } = require('./sw-harness');
+
 const ROOT = path.join(__dirname, '..');
 const WEB = path.join(ROOT, 'web');
 const FILES = ['state.js', 'history.js', 'autocut.js', 'ai-editor.js'];
@@ -567,9 +569,9 @@ test('local/server.py — POST /ai/chat 라우트 · 가드 · 키 비노출', (
   assert.ok(src.includes('"aiEditor": {"installed": True, "proxy": True'), '/health features.aiEditor 가 없다');
 });
 
-test('sw.js — v28 셸에 ai-editor.js와 AI API 예외', () => {
-  const sw = fs.readFileSync(path.join(WEB, 'sw.js'), 'utf8');
-  assert.match(sw, /xynx-studio-shell-v27/);
-  assert.ok(sw.includes("./js/ai-editor.js"), '셸 목록에 ai-editor.js 가 없다');
-  assert.ok(sw.includes('/ai\\/chat'), '/ai/chat 이 API 예외에 없다');
+test('sw.js — 셸에 ai-editor.js 와 AI API 예외', () => {
+  const sw = loadSW();
+  assert.match(sw.cacheName(), /^xynx-studio-shell-v\d+$/, '버전 문자열 대신 실제 CACHE_NAME 을 본다');
+  assert.ok(sw.shell().includes('./js/ai-editor.js'), '셸 목록에 ai-editor.js 가 없다');
+  assert.equal(sw.isApi('https://editor.test/XynxWebEditor/ai/chat'), true, '/ai/chat 이 API 예외에 없다');
 });

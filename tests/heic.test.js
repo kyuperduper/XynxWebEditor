@@ -19,7 +19,7 @@ const vm = require('vm');
 
 const WEB = path.join(__dirname, '..', 'web');
 const INDEX_HTML = fs.readFileSync(path.join(WEB, 'index.html'), 'utf8');
-const SW_JS = fs.readFileSync(path.join(WEB, 'sw.js'), 'utf8');
+const { loadSW } = require('./sw-harness');
 
 /* ---------------------------------------------------------------- 가짜 브라우저 */
 function makeEnv(opts) {
@@ -255,10 +255,15 @@ test('index.html — 순서 지정 대기열 요소와 모듈이 배선되어 �
   assert.ok(orderAt > 0 && uiAt > orderAt, 'import-order.js 가 ui.js 보다 먼저 로드돼야 한다');
 });
 
-test('sw.js — 캐시 v28 + import-order.js · autocut.js · ai-editor.js 셸 등록', () => {
-  assert.match(SW_JS, /xynx-studio-shell-v28/);
-  assert.ok(SW_JS.includes("./js/import-order.js"), '셸 목록에 import-order.js 가 없다');
-  assert.ok(SW_JS.includes("./js/ai-editor.js"), '셸 목록에 ai-editor.js 가 없다');
-  assert.ok(SW_JS.includes('/preview\\/heic'), 'API 경로에 /preview/heic 이 없다');
-  assert.ok(SW_JS.includes('/ai\\/chat'), 'API 경로에 /ai/chat 이 없다 (AI 프록시는 캐시 금지)');
+test('sw.js — 셸 등록(import-order·autocut·ai-editor)과 HEIC·AI API 예외', () => {
+  /* 버전 문자열(v28 …)을 소스에서 찾지 않고 모듈 값을 읽어 검사한다 */
+  const sw = loadSW();
+  assert.match(sw.cacheName(), /^xynx-studio-shell-v\d+$/, '캐시 이름이 제품 접두사 + 버전 형식이 아니다');
+  for (const mod of ['./js/import-order.js', './js/autocut.js', './js/ai-editor.js']) {
+    assert.ok(sw.shell().includes(mod), `셸 목록에 ${mod} 가 없다`);
+  }
+  assert.equal(sw.isApi('https://editor.test/XynxWebEditor/preview/heic?name=a.heic'), true,
+    'HEIC 변환 요청은 캐시하지 않는다');
+  assert.equal(sw.isApi('https://editor.test/XynxWebEditor/ai/chat'), true,
+    'AI 프록시는 캐시하지 않는다');
 });
