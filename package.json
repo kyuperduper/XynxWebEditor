@@ -8,7 +8,10 @@
     "dev": "node server.js",
     "start": "node server.js",
     "build": "node --check server.js",
-    "lint": "node --check server.js"
+    "lint": "node --check server.js",
+    "test": "node --test --test-concurrency=1",
+    "test:node": "node --test --test-concurrency=1",
+    "test:py": "python3 tests/test_cloudflare_functions.py && python3 tests/sw_redirect_check.py && python3 tests/test_suno_mcp.py && python3 tests/render_check.py && python3 tests/test_mcp.py && python3 tests/ios_pwa_check.py && python3 tests/e2e_web.py"
   },
   "dependencies": {
     "express": "^5.3.0"

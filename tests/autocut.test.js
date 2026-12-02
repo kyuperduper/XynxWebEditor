@@ -189,7 +189,14 @@ function ffmpegBin() {
   const cand = process.env.FFMPEG_BIN || '/workspace/.tools/ffmpeg/ffmpeg';
   if (fs.existsSync(cand)) return cand;
   const probe = spawnSync('ffmpeg', ['-version'], { encoding: 'utf8' });
-  return probe.status === 0 ? 'ffmpeg' : '';
+  if (probe.status === 0) return 'ffmpeg';
+  /* PATH 에 없으면 파이썬 imageio-ffmpeg 의 정적 바이너리를 쓴다
+     (e2e_web.py · render_check.py 와 같은 폴백 — 엔진도 이 바이너리를 찾는다) */
+  const py = process.env.PYTHON || 'python3';
+  const viaPy = spawnSync(py, ['-c', 'import imageio_ffmpeg;print(imageio_ffmpeg.get_ffmpeg_exe())'],
+    { encoding: 'utf8' });
+  const bin = String(viaPy.stdout || '').trim();
+  return viaPy.status === 0 && bin && fs.existsSync(bin) ? bin : '';
 }
 
 function makeGapVideo(ffmpeg, outPath) {

@@ -6,7 +6,7 @@
   1.  RFC 9728 보호 자원 메타데이터 · RFC 8414 인가 서버 메타데이터 주소 규칙
   2.  동적 클라이언트 등록(RFC 7591) · PKCE S256 (verifier ↔ challenge)
   3.  인가 URL 파라미터(state·redirect_uri·resource·scope) · 콜백 코드 교환
-  4.  refresh_token 갱신 · 401 재시도 · 토큰 파일 권한(0600)
+  4.  refresh_token 갱신 · 401 재시도 · 토큰 파일 권한(0600, POSIX 한정 — Windows 는 건너뜀)
   5.  Streamable HTTP: initialize · Mcp-Session-Id · notifications/initialized(202)
   6.  tools/list — application/json 과 text/event-stream(SSE) 둘 다 파싱
   7.  tools/call — 하이픈/밑줄 툴 이름 후보 선택 · 결과(JSON·텍스트) 해석
@@ -54,6 +54,12 @@ def check(name: str, cond: bool, detail: str = "") -> bool:
         FAIL.append(name + tag)
         print(f"  ❌ {name}{tag}")
     return bool(cond)
+
+
+def skip(name: str, detail: str = "") -> None:
+    tag = "" if not detail else " — " + detail
+    SKIP.append(name + tag)
+    print(f"  ⏭  {name}{tag} (건너뜀)")
 
 
 def section(title: str) -> None:
@@ -437,8 +443,13 @@ def main() -> int:
     tokens = suno_mcp.connection()
     check("토큰 저장(연결됨·refresh 보유)", tokens["connected"] and tokens["hasRefreshToken"], str(tokens)[:120])
     token_file = suno_mcp.token_path()
-    mode = os.stat(token_file).st_mode & 0o777
-    check("토큰 파일 권한 0600", mode == 0o600, oct(mode))
+    if os.name == "posix":
+        mode = os.stat(token_file).st_mode & 0o777
+        check("토큰 파일 권한 0600", mode == 0o600, oct(mode))
+    else:
+        # Windows 에는 POSIX 권한 비트가 없다 — os.stat 은 0o666 같은 합성값을 돌려준다.
+        # 실제 보호는 ACL(소유자 전용)로 확인해야 하므로 여기서 실패로 만들지 않는다.
+        skip("토큰 파일 권한 0600", f"{os.name} — POSIX 비트 없음(ACL 별도 확인)")
     raw = open(token_file, encoding="utf-8").read()
     check("토큰 파일에 access/refresh 만 저장(비밀번호 없음)",
           "at-" in raw and "rt-" in raw and "password" not in raw)

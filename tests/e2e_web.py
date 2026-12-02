@@ -30,7 +30,7 @@
 
 사용:
   python3 tests/e2e_web.py [--skip-browser-export] [--keep]
-필요: playwright(python) + chromium, ffmpeg
+필요: python3(3.8+ 문법), playwright(python) + chromium, ffmpeg
 """
 from __future__ import annotations
 
@@ -562,23 +562,31 @@ def main() -> int:
             page.evaluate("SE.ui.closeSheet()")
             page.evaluate("window.__shorts.player.seek(5.65); window.__shorts.player.play()")
             page.wait_for_timeout(180)
+            # 보관함의 원본 <video> 가 아니라 재생 코드가 클립마다 만드는 요소
+            # (SE.media.sourceFor(clip, 'clip'))를 관찰하고, 두 클립의 크로스페이드 게인도 확인한다.
             both = page.evaluate("""() => {
               const p = window.__shorts.project, t = window.__shorts.player.currentTime();
               const map = SE.state.mapOutputTime(p, t);
-              const a = map.clip && SE.library.get(map.clip.mediaId);
+              const elFor = (c) => (c && SE.media && SE.media.sourceFor ? SE.media.sourceFor(c, 'clip') : null);
+              const a = map.clip ? elFor(map.clip) : null;
               const nc = map.transition && map.transition.nextClip;
-              const b = nc && SE.library.get(nc.mediaId);
+              const b = nc ? elFor(nc) : null;
+              const gains = Array.from(window.__shorts.player.gains(map).values());
               return {t: +t.toFixed(2), tr: map.transition && map.transition.type,
                       prog: map.transition && +map.transition.progress.toFixed(2),
-                      aPlaying: !!(a && a.video && !a.video.paused),
+                      aPlaying: !!(a && a.tagName === 'VIDEO' && !a.paused),
+                      aTime: a && a.tagName === 'VIDEO' ? +a.currentTime.toFixed(2) : null,
                       bKind: nc && nc.kind,
-                      bPlaying: !!(b && b.video && !b.video.paused),
-                      bReady: !!(b && (b.video || b.image))};
+                      bPlaying: !!(b && b.tagName === 'VIDEO' && !b.paused),
+                      bReady: !!(b && (b.tagName === 'VIDEO' || b.tagName === 'IMG')),
+                      crossfade: gains.filter((g) => g > 0.001 && g < 0.999).length,
+                      gainCount: gains.length};
             }""")
             page.evaluate("window.__shorts.player.pause()")
             b_ok = both["bPlaying"] if both.get("bKind") != "image" else both.get("bReady")
-            check("전환 구간에서 두 클립이 함께 준비·재생",
-                  both["tr"] == "dissolve" and 0 < both["prog"] < 1 and both["aPlaying"] and b_ok,
+            check("전환 구간에서 두 클립이 함께 준비·재생(클립별 요소·크로스페이드)",
+                  both["tr"] == "dissolve" and 0 < both["prog"] < 1 and both["aPlaying"] and b_ok
+                  and both["crossfade"] == 2,
                   str(both))
 
             # 영상 → 영상 전환: 두 <video> 가 동시에 재생된다
@@ -595,16 +603,26 @@ def main() -> int:
             both2 = page.evaluate("""() => {
               const p = window.__shorts.project, t = window.__shorts.player.currentTime();
               const map = SE.state.mapOutputTime(p, t);
-              const a = map.clip && SE.library.get(map.clip.mediaId);
-              const b = map.transition && SE.library.get(map.transition.nextClip.mediaId);
+              const elFor = (c) => (c && SE.media && SE.media.sourceFor ? SE.media.sourceFor(c, 'clip') : null);
+              const a = map.clip ? elFor(map.clip) : null;
+              const nb = map.transition && map.transition.nextClip;
+              const b = nb ? elFor(nb) : null;
+              const gains = Array.from(window.__shorts.player.gains(map).values());
               return {t: +t.toFixed(2), tr: map.transition && map.transition.type,
-                      a: !!(a && a.video && !a.video.paused),
-                      b: !!(b && b.video && !b.video.paused),
+                      a: !!(a && a.tagName === 'VIDEO' && !a.paused),
+                      b: !!(b && b.tagName === 'VIDEO' && !b.paused),
+                      aTime: a && a.tagName === 'VIDEO' ? +a.currentTime.toFixed(2) : null,
+                      bTime: b && b.tagName === 'VIDEO' ? +b.currentTime.toFixed(2) : null,
+                      aSrc: a && a.tagName === 'VIDEO' ? (a.dataset.xynxSlot || '') : '',
+                      bSrc: b && b.tagName === 'VIDEO' ? (b.dataset.xynxSlot || '') : '',
+                      crossfade: gains.filter((g) => g > 0.001 && g < 0.999).length,
                       prog: map.transition && +map.transition.progress.toFixed(2)};
             }""")
             page.evaluate("window.__shorts.player.pause()")
-            check("영상→영상 전환 두 클립 동시 재생",
-                  both2["tr"] == "dissolve" and both2["a"] and both2["b"], str(both2))
+            check("영상→영상 전환 두 클립 동시 재생(클립별 요소가 서로 다른 슬롯)",
+                  both2["tr"] == "dissolve" and both2["a"] and both2["b"] and both2["crossfade"] == 2
+                  and both2["aSrc"] != both2["bSrc"] and both2["aTime"] is not None
+                  and both2["bTime"] is not None, str(both2))
             page.click("#btnUndo")
             page.wait_for_timeout(200)
             page.click("#btnUndo")
@@ -1328,6 +1346,11 @@ def main() -> int:
                 topbar: r('.topbar'), padTop: cs.paddingTop, padLeft: cs.paddingLeft, padRight: cs.paddingRight,
                 logo: r('.brand .logo'), appMain: r('.app-main'), stage: r('#stage'), dock: r('#dock'),
                 ctxBar: r('#contextBar'), mainPadBottom: main.paddingBottom,
+                ctxPad: getComputedStyle(document.querySelector('#contextBar')).paddingBottom,
+                ctxBtnBottom: (() => {
+                  const btns = Array.from(document.querySelectorAll('#contextBar .ctx-btn'));
+                  return btns.length ? Math.max(...btns.map((b) => b.getBoundingClientRect().bottom)) : null;
+                })(),
                 htmlBg: getComputedStyle(document.documentElement).backgroundColor,
                 atStatus: (document.elementFromPoint(innerWidth / 2, 20) || {}).className || '',
               };
@@ -1346,9 +1369,13 @@ def main() -> int:
                   f"{ios['scrollW']}x{ios['scrollH']} / {ios['vw']}x{ios['vh']}")
             check("iOS 세로: 하단까지 꽉 참", abs(ios["appMain"]["bottom"] - ios["vh"]) <= 1,
                   f"app-main.bottom={ios['appMain']['bottom']:.1f}")
+            # 하단 안전영역은 .app-main 패딩이 아니라 하단 툴바(#contextBar)가 맡는다 —
+            # 툴바 배경은 홈 인디케이터 뒤까지 채우고, 버튼은 34px 위에서 끝나야 한다.
             check("iOS 세로: 툴바가 홈 인디케이터(34px) 위",
-                  ios["ctxBar"]["bottom"] <= ios["vh"] - 34 + 1 and ios["mainPadBottom"] == "34px",
-                  f"ctx.bottom={ios['ctxBar']['bottom']:.1f} · pad={ios['mainPadBottom']}")
+                  abs(ios["ctxBar"]["bottom"] - ios["vh"]) <= 1 and ios["ctxPad"] == "34px"
+                  and ios["ctxBtnBottom"] is not None and ios["ctxBtnBottom"] <= ios["vh"] - 34 + 1,
+                  f"ctx.bottom={ios['ctxBar']['bottom']:.1f} · pad={ios['ctxPad']} · "
+                  f"btn.bottom={ios['ctxBtnBottom']}")
             topbar_bg = mpage.evaluate("() => getComputedStyle(document.querySelector('.topbar')).backgroundColor")
             check("iOS 세로: 노치 자리 배경이 상단바 톤(검정 띠 없음)",
                   ios["htmlBg"] == topbar_bg, f"html={ios['htmlBg']} topbar={topbar_bg}")
@@ -1439,7 +1466,7 @@ def main() -> int:
             # V1 첫 클립을 V2 레인으로 드래그
             clip0 = page.evaluate("() => ({id: window.__shorts.project.clips[0].id, dur: window.__shorts.project.clips[0].end - window.__shorts.project.clips[0].start})")
             cb = page.locator(".lane-video .clip-block").first.bounding_box()
-            lane = page.locator(f'#tlLanes [data-track-id="{v2['id']}"]').bounding_box()
+            lane = page.locator(f"#tlLanes [data-track-id='{v2['id']}']").bounding_box()
             page.mouse.move(cb["x"] + cb["width"] / 2, cb["y"] + cb["height"] / 2)
             page.mouse.down()
             page.mouse.move(cb["x"] + cb["width"] / 2 + 24, lane["y"] + lane["height"] / 2, steps=14)
@@ -1737,6 +1764,43 @@ def main() -> int:
             print("  ·", "backend =", static_page.evaluate("JSON.stringify(SE.suno.state.backend)"))
             static_page.close()
             sctx.close()
+
+            # ---------------------------------------------------------- 19b
+            print("\n[19b] 새 문서 첫 편집 Undo — 편집 기록 P0 회귀")
+            # 깨끗한 컨텍스트 = 방금 만든 새 문서. 여기서 첫 편집이 기록되지 않던 결함을 잡는다.
+            fctx = browser.new_context(viewport={"width": 1440, "height": 900})
+            fpage = fctx.new_page()
+            fpage.goto(base, wait_until="load")
+            wait_ready(fpage)
+            fpage.wait_for_timeout(400)
+            st0 = fpage.evaluate("() => ({aspect: window.__shorts.project.aspect, past: SE.history.past.length, clips: window.__shorts.project.clips.length})")
+            check("새 문서 — 기록 비어 있음", st0["past"] == 0 and st0["aspect"] == "9:16" and st0["clips"] == 0, str(st0))
+
+            fpage.click('[data-aspect="4:5"]')
+            fpage.wait_for_timeout(300)
+            st1 = fpage.evaluate("() => ({aspect: window.__shorts.project.aspect, past: SE.history.past.length})")
+            check("새 문서의 첫 편집이 기록됨", st1["aspect"] == "4:5" and st1["past"] == 1, str(st1))
+
+            fpage.click("#btnUndo")
+            fpage.wait_for_timeout(350)
+            st2 = fpage.evaluate("() => ({aspect: window.__shorts.project.aspect, past: SE.history.past.length, future: SE.history.future.length})")
+            check("첫 편집 — Undo 1회로 복원", st2["aspect"] == "9:16" and st2["past"] == 0 and st2["future"] == 1, str(st2))
+
+            fpage.click("#btnRedo")
+            fpage.wait_for_timeout(350)
+            check("다시 실행 — 4:5 로 복귀", fpage.evaluate("() => window.__shorts.project.aspect") == "4:5")
+
+            fpage.click("#btnUndo")
+            fpage.wait_for_timeout(350)
+            fpage.click('[data-aspect="1:1"]')
+            fpage.wait_for_timeout(350)
+            st3 = fpage.evaluate("() => ({aspect: window.__shorts.project.aspect, future: SE.history.future.length, canRedo: SE.history.canRedo(), past: SE.history.past.length})")
+            check("Undo 뒤 새 편집 — 이전 Redo 무효",
+                  st3["aspect"] == "1:1" and st3["future"] == 0 and not st3["canRedo"] and st3["past"] == 1, str(st3))
+            fpage.click("#btnUndo")
+            fpage.wait_for_timeout(350)
+            check("새 편집도 Undo 1회로 복원", fpage.evaluate("() => window.__shorts.project.aspect") == "9:16")
+            fctx.close()
 
             # ---------------------------------------------------------- errors
             print("\n[20] 콘솔 오류")
