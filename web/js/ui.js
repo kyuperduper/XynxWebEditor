@@ -3858,24 +3858,69 @@
     return null;
   }
 
+  /* ---------------------------------------------------------------- 프리뷰 포인터 제스처
+     · 한 손가락 — 자막·PIP 이동 / 화면 팬. document 리스너가 그 pointerId 만 따른다.
+     · 두 손가락 — 핀치 크기 조절. 시작되는 순간 진행 중이던 한 손가락 제스처는 접는다.
+       (겹치면 두 손가락 좌표가 번갈아 들어와 PIP 가 부들부들 떨리고 중앙 스냅선이 깜빡였다)
+     · pointerup/pointercancel 은 document·window 에서 받는다 — 캔버스 밖에서 떼도 상태가 남지 않는다. */
+  const pvPointers = new Map();   /* 캔버스에 닿아 있는 손가락 (pointerId → 마지막 좌표) */
+  let pvPinch = null;             /* 진행 중인 핀치 */
+
+  /* 제스처 리스너를 모두 떼고 app.gesture 를 비운다 (히스토리는 여기서 건드리지 않는다) */
+  function detachGesture() {
+    const g = app.gesture;
+    if (!g) return null;
+    if (g.listeners) {
+      document.removeEventListener('pointermove', g.listeners.move);
+      document.removeEventListener('pointerup', g.listeners.up);
+      document.removeEventListener('pointercancel', g.listeners.cancel);
+      g.listeners = null;
+    }
+    app.gesture = null;
+    return g;
+  }
+
+  /* 진행 중인 한 손가락 제스처를 흔적 없이 접는다 — 핀치 시작·창 블러·놓친 pointerup.
+     실제로 움직였으면 그 편집을 확정하고, 아니면 히스토리에 잡아 둔 자리만 되돌린다.
+     탭으로 끝난 것이 아니므로 편집 시트는 열지 않는다. */
+  function cancelGesture() {
+    const g = detachGesture();
+    if (!g) return;
+    if (g.moved) { SE.history.end(); commit(); }
+    else SE.history.abort();
+    if ($('pvGuide')) $('pvGuide').hidden = true;
+    requestDraw();
+  }
+
   function startGesture(e, data) {
+    detachGesture();                       /* 안전망 — 보통은 pointerdown 이 미리 정리한다 */
     app.gesture = data;
+    data.pointerId = e.pointerId;
     data.startX = e.clientX;
     data.startY = e.clientY;
     data.rect = $('preview').getBoundingClientRect();
     const move = (ev) => onGestureMove(ev);
-    const up = () => {
-      document.removeEventListener('pointermove', move);
-      document.removeEventListener('pointerup', up);
+    const up = (ev) => {
+      if (ev && ev.pointerId !== undefined && ev.pointerId !== data.pointerId) return;
       onGestureEnd();
     };
+    const cancel = (ev) => {
+      if (ev && ev.pointerId !== undefined && ev.pointerId !== data.pointerId) return;
+      cancelGesture();
+    };
+    data.listeners = { move, up, cancel };
     document.addEventListener('pointermove', move);
     document.addEventListener('pointerup', up);
+    document.addEventListener('pointercancel', cancel);
   }
 
   function onGestureMove(e) {
     const g = app.gesture;
     if (!g) return;
+    /* 핀치 중에는 한 손가락 이동이 끼어들지 않고, 다른 손가락(pointerId)의 이동도 무시한다
+       — 두 좌표가 번갈아 들어오면 위치가 매 프레임 튀어 PIP 가 떨린다 */
+    if (pvPinch) return;
+    if (e && e.pointerId !== undefined && g.pointerId !== undefined && e.pointerId !== g.pointerId) return;
     const canvas = $('preview');
     const dx = (e.clientX - g.startX) * (canvas.width / Math.max(1, g.rect.width));
     const dy = (e.clientY - g.startY) * (canvas.height / Math.max(1, g.rect.height));
@@ -3934,8 +3979,7 @@
   }
 
   function onGestureEnd() {
-    const g = app.gesture;
-    app.gesture = null;
+    const g = detachGesture();
     if (!g) return;
     if (g.moved) { SE.history.end(); commit(); }
     else {
@@ -3948,27 +3992,103 @@
     requestDraw();
   }
 
+  /* PIP 가 화면에서 차지하는 배율 — 기본 scale × 지금 위치의 키프레임 배율.
+     핀치는 이 '화면에 보이는 배율' 을 기준으로 잡아야 시작 순간에 튀지 않는다. */
+  function pipAbsScale(pip) {
+    const local = Math.max(0, app.player ? app.player.currentTime() - pip.start : 0);
+    const kf = S.keyframeAt(pip.keyframes, local);
+    return S.clamp((pip.scale || 0.3) * (kf && kf.scale ? kf.scale : 1), 0.05, 1.5);
+  }
+
+  function clipAbsZoom(clip) {
+    if (!clip || !clip.crop) return 1;
+    const kf = S.keyframeAt(clip.keyframes, clipLocalTime(clip));
+    return S.clamp(kf && kf.scale ? kf.scale : (clip.crop.zoom || 1), S.CROP_ZOOM_MIN, S.CROP_ZOOM_MAX);
+  }
+
+  /* 두 번째 손가락이 닿은 순간 — 한 손가락 제스처를 먼저 접고 핀치 히스토리를 연다 */
+  function beginPinch() {
+    const [a, b] = Array.from(pvPointers.values());
+    const pip = selectedPip();
+    const clip = pip ? null : selectedClip();
+    cancelGesture();                       /* 팬·위치 이동은 여기서 끝 — 탭 시트는 열지 않는다 */
+    pvPinch = {
+      dist: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
+      pip,
+      clip,
+      base: pip ? pipAbsScale(pip) : (clip ? clipAbsZoom(clip) : 1),
+      moved: false,
+    };
+    if (pvPinch.dist <= 4) return;         /* 거의 겹친 두 손가락 — 배율이 폭주하므로 핀치를 열지 않는다 */
+    SE.history.begin(pip ? 'PIP 크기' : '확대');
+    if ($('pvGuide')) $('pvGuide').hidden = true;
+  }
+
+  /* 남은 두 손가락 거리로 기준을 다시 잡는다 — 손가락이 하나 빠지거나 더 닿아도 배율이 튀지 않게 */
+  function rebasePinch() {
+    const p = pvPinch;
+    if (!p || pvPointers.size < 2) return;
+    const [a, b] = Array.from(pvPointers.values());
+    p.dist = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
+    if (p.pip) p.base = pipAbsScale(p.pip);
+    else if (p.clip) p.base = clipAbsZoom(p.clip);
+  }
+
+  /* 핀치 중 — 크기(pip.scale·키프레임 또는 crop.zoom·키프레임)만 부드럽게 바꾸고 위치는 건드리지 않는다 */
+  function applyPinch() {
+    const p = pvPinch;
+    if (!p || pvPointers.size < 2 || !(p.dist > 4)) return;
+    const [a, b] = Array.from(pvPointers.values());
+    const dist = Math.hypot(a.x - b.x, a.y - b.y);
+    if (!(dist > 0)) return;
+    const ratio = dist / p.dist;
+    if (!Number.isFinite(ratio) || ratio <= 0) return;
+    if (Math.abs(ratio - 1) < 0.004 && !p.moved) return;   /* 아직 손가락이 눈에 띄게 벌어지지 않았다 */
+
+    if (p.pip) {
+      const pip = p.pip;
+      const next = S.clamp(p.base * ratio, 0.05, 1.5);
+      const local = Math.max(0, app.player.currentTime() - pip.start);
+      const slot = keyframeSlot(pip.keyframes, local, 0.35, { x: 0, y: 0, scale: 1, opacity: 1 });
+      if (slot) { slot.scale = S.round(S.clamp(next / Math.max(0.02, pip.scale), 1, 4), 3); pip.keyframes = S.normalizeKeyframes(pip.keyframes, pip.duration); }
+      else pip.scale = S.round(next, 3);
+      p.moved = true;
+      touch();
+      return;
+    }
+    const clip = p.clip;
+    if (!clip || !clip.crop) return;
+    const next = S.clamp(p.base * ratio, S.CROP_ZOOM_MIN, S.CROP_ZOOM_MAX);
+    const local = clipLocalTime(clip);
+    const slot = keyframeSlot(clip.keyframes, local, 0.35, { x: 0, y: 0, scale: p.base, opacity: 1 });
+    if (slot) { slot.scale = S.round(next, 3); clip.keyframes = S.normalizeKeyframes(clip.keyframes, S.clipDuration(clip)); }
+    else clip.crop.zoom = next;
+    p.moved = true;
+    touch();
+  }
+
+  /* 핀치 종료 — 움직였으면 한 단계로 확정, 아니면 히스토리에 남긴 자리만 되돌린다 */
+  function endPinch() {
+    const p = pvPinch;
+    pvPinch = null;
+    if (!p) return;
+    if (p.moved) { SE.history.end(); commit(); }
+    else SE.history.abort();
+    if ($('pvGuide')) $('pvGuide').hidden = true;
+    requestDraw();
+  }
+
   function bindPreview() {
     const canvas = $('preview');
     const wrap = $('previewWrap');
-    const pointers = new Map();
-    let pinch = null;
 
     canvas.addEventListener('pointerdown', (e) => {
       if (app.exporting) return;
-      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      if (pointers.size === 2) {
-        const [a, b] = Array.from(pointers.values());
-        const selPip = selectedPip();
-        pinch = {
-          dist: Math.hypot(a.x - b.x, a.y - b.y),
-          zoom: (selectedClip() || {}).crop ? selectedClip().crop.zoom : 1,
-          pipScale: selPip ? selPip.scale : 0.3,
-          pip: selPip,
-        };
-        return;
-      }
-      if (pointers.size > 2) return;
+      pvPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pvPointers.size === 2) { beginPinch(); return; }
+      if (pvPointers.size > 2) return;
+      /* 놓친 pointerup 으로 굳은 제스처가 남아 있으면 먼저 접는다 (히스토리도 함께 정리) */
+      if (app.gesture) cancelGesture();
       const pt = canvasPoint(e);
       const sub = hitSubtitle(pt);
       if (sub) {
@@ -4001,40 +4121,29 @@
       });
     });
 
-    canvas.addEventListener('pointerup', (e) => {
-      pointers.delete(e.pointerId);
-      if (pointers.size < 2) pinch = null;
-    });
-    canvas.addEventListener('pointercancel', (e) => { pointers.delete(e.pointerId); pinch = null; });
-
-    canvas.addEventListener('pointermove', (e) => {
-      if (!pointers.has(e.pointerId)) return;
-      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      if (pointers.size === 2 && pinch) {
-        const [a, b] = Array.from(pointers.values());
-        const dist = Math.hypot(a.x - b.x, a.y - b.y);
-        if (pinch.pip && pinch.dist > 4) {
-          const ratio = dist / pinch.dist;
-          const pip = pinch.pip;
-          const local = Math.max(0, app.player.currentTime() - pip.start);
-          const slot = keyframeSlot(pip.keyframes, local, 0.35, { x: 0, y: 0, scale: 1, opacity: 1 });
-          const next = S.clamp(pinch.pipScale * ratio, 0.05, 1.5);
-          if (slot) { slot.scale = S.round(S.clamp(next / Math.max(0.02, pip.scale), 1, 4), 3); pip.keyframes = S.normalizeKeyframes(pip.keyframes, pip.duration); }
-          else pip.scale = S.round(next, 3);
-          touch();
-          return;
-        }
-        const clip = selectedClip();
-        if (clip && pinch.dist > 4) {
-          const local = clipLocalTime(clip);
-          const slot = keyframeSlot(clip.keyframes, local, 0.35, { x: 0, y: 0, scale: pinch.zoom, opacity: 1 });
-          const next = S.clamp(pinch.zoom * (dist / pinch.dist), S.CROP_ZOOM_MIN, S.CROP_ZOOM_MAX);
-          if (slot) { slot.scale = S.round(next, 3); clip.keyframes = S.normalizeKeyframes(clip.keyframes, S.clipDuration(clip)); }
-          else clip.crop.zoom = next;
-          touch();
-        }
-      }
-    });
+    /* 손가락 추적은 document 에서 — 캔버스 밖으로 나가거나 그 밖에서 떼도 상태가 비워진다 */
+    const onDocMove = (e) => {
+      if (!pvPointers.has(e.pointerId)) return;
+      pvPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pvPinch) applyPinch();
+    };
+    const onDocUp = (e) => {
+      if (!pvPointers.delete(e.pointerId)) return;
+      if (!pvPinch) return;
+      if (pvPointers.size < 2) endPinch();
+      else rebasePinch();          /* 손가락 하나가 빠져도 남은 둘로 배율이 튀지 않게 */
+    };
+    document.addEventListener('pointermove', onDocMove);
+    document.addEventListener('pointerup', onDocUp);
+    document.addEventListener('pointercancel', onDocUp);
+    /* 앱이 백그라운드로 가면 pointerup 을 못 받는다 — 굳은 손가락·핀치를 남기지 않는다 */
+    const resetPointers = () => {
+      pvPointers.clear();
+      if (pvPinch) endPinch();
+      cancelGesture();
+    };
+    global.addEventListener('blur', resetPointers);
+    document.addEventListener('visibilitychange', () => { if (document.hidden) resetPointers(); });
 
     canvas.addEventListener('wheel', (e) => {
       const pip = selectedPip();
@@ -5020,6 +5129,14 @@
     /* 캡컷식 순서 지정 대기열 */
     stageFiles, insertStaged, renderStaging, stagingState: () => (importUi ? importUi.stagingState() : { entries: [], order: [] }), startSample: () => (importUi ? importUi.startSample() : 0), openRelink: (refs) => openRelinkSheet(refs), missingMedia,
     select, selectedClip, activeClip, updateTransport,
+    /* 프리뷰 포인터 상태 — 테스트·진단용 (손가락 수·핀치 여부·진행 중인 제스처) */
+    bindPreview,
+    previewGestureState: () => ({
+      pointers: pvPointers.size,
+      pinching: !!pvPinch,
+      gesture: app.gesture ? app.gesture.kind : null,
+      pinchMoved: pvPinch ? !!pvPinch.moved : false,
+    }),
     addPipFiles, addPipFile, addSfx, openPipSheet, openSfxSheet, previewSfx,
     freezeFrame, setSpeedCurve, applyReverse, addKeyframe, keyframeSlot, getPipSource,
     toggleKeyframeAtPlayhead, refreshKeyframeBtn, keyframeTarget, toggleFade,

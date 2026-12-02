@@ -460,7 +460,7 @@ shorts-editor/
 ```bash
 cd shorts-editor
 
-# 한 번에 — Node 단위·회귀 테스트(249 체크) / Python 스위트(브라우저·엔진 포함)
+# 한 번에 — Node 단위·회귀 테스트(258 체크) / Python 스위트(브라우저·엔진 포함)
 npm test                            # node --test (모든 *.test.js · 서버 기동·Undo·SW 캐시 포함)
 npm run test:py                     # Cloudflare Function → SW 리다이렉트 → Suno MCP → 렌더 → MCP → iOS PWA → E2E → v32 브라우저
 
@@ -488,6 +488,7 @@ node --test tests/aspect-auto.test.js    # 첫 미디어 비율 자동 선택·�
 python3 tests/mcp_security_check.py # MCP 토큰·Host/Origin · 프로젝트/미디어 경로 제한 (27 체크)
 node --test tests/state-fixes.test.js tests/mcp-security.test.js   # 상태 모델 · MCP/렌더 보호 (17 체크)
 node --test tests/timeline-scrub.test.js   # 스크럽 감각 — 스크럽 중 핀치 차단·플레이헤드 1:1·seek rAF 스로틀·자석 (8 체크)
+node --test tests/preview-pinch.test.js    # 프리뷰 핀치 떨림 — PIP 위치 고정·다른 손가락 무시·Undo 1단계·캔버스 밖 pointerup·블러 정리 (8 체크)
 node --test tests/pwa-notify.test.js      # PWA 완료 알림 — 권한 허용/거부/미지원·아이폰 탭 잠금·SW push/click (18 체크)
 node --test server.test.js          # 서버 기동 · 정적 자산 · /suno 하위 경로 프록시 · /health (3 체크)
 node --test tests/python-cmd.test.js     # Python 탐색 — PYTHON 우선·Windows(python·py -3)·OS 별 후보 순서 (9 체크)

@@ -95,8 +95,15 @@
       this.gesture = false;
       const json = this._json();
       const top = this.past[this.past.length - 1];
-      if (top && top.json === json && !this.future.length) this.past.pop();
-      this.lastJson = json;
+      if (top && top.json === json && !this.future.length) {
+        this.past.pop();
+        /* 되돌렸으니 '기록된 지점' 이 없다 — undo/redo 와 같은 규칙으로 기준을 비운다.
+           여기서 lastJson 을 지금 상태로 맞추면 바로 이어지는 begin() 이
+           '같은 상태' 로 걸러지며 되돌릴 기준을 잃는다 (예: PIP 탭→핀치, 크기 조절이 Undo 불가) */
+        this.lastJson = null;
+      } else {
+        this.lastJson = json;
+      }
       this._emit();
     }
 

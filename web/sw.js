@@ -9,7 +9,14 @@
    ============================================================ */
 'use strict';
 
-/* v33: 프리즈 프레임 원본 영상 다시 연결.
+/* v34: 프리뷰 PIP·클립 핀치 떨림 수정 — 한 손가락 제스처와 핀치가 겹치지 않는다.
+     · js/ui.js — 두 번째 손가락이 닿으면 진행 중이던 한 손가락 제스처(자막·PIP 이동·화면 팬)를
+       먼저 접고 핀치 히스토리를 연다. onGestureMove 는 그 pointerId 만 따르고, pointerup/pointercancel 은
+       document·window 에서 받아 캔버스 밖에서 떼도 유령 포인터가 남지 않는다 (창 블러·가려짐도 정리).
+     · js/history.js — abort() 가 아무것도 바꾸지 않은 항목을 되돌릴 때 기준(lastJson)을 비운다.
+       바로 이어지는 begin() 이 '같은 상태' 로 걸러져 크기 조절이 Undo 불가가 되던 문제.
+     · tests/preview-pinch.test.js 추가 — PIP 위치 고정·Undo 1단계·캔버스 밖 pointerup 회귀.
+   v33: 프리즈 프레임 원본 영상 다시 연결.
    v32 (2026-12-02): 저장 레이스·릴링크 검증·Windows Python 탐색.
      · js/storage.js — 저장을 단일 readwrite 트랜잭션으로(읽기·충돌 판정·원본/사본 쓰기 원자화).
        두 탭이 동시에 저장해도 한쪽은 사본으로 보존된다.
@@ -93,7 +100,7 @@
    v10 (2026-12-01): 모바일 390px 가로 넘침 수정 · 정적 호스팅 /health 404 제거
    (js/engine-config.js 추가) — 설치된 사용자도 바로 받도록 캐시 이름을 올린다.
    v9 (2026-11-30): iOS 홈 화면 PWA 전체화면 — 상단바 safe-area·100dvh 셸. */
-const CACHE_NAME = 'xynx-studio-shell-v33';
+const CACHE_NAME = 'xynx-studio-shell-v34';
 /* 이 제품이 소유한 캐시 접두사 — 같은 오리진의 다른 앱 캐시는 건드리지 않는다 */
 const CACHE_PREFIX = 'xynx-';
 
