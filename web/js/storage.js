@@ -350,7 +350,10 @@
     out = out || [];
     if (!json || typeof json !== 'object') return out;
     const push = (v, where, name, kind) => {
-      if (v && typeof v === 'string' && v !== BGM_ID) out.push({ id: v, where: where || '', name: String(name || ''), kind: String(kind || '') });
+      if (v && typeof v === 'string' && v !== BGM_ID) {
+        const sourceKind = kind === 'freeze' ? 'video' : String(kind || '');
+        out.push({ id: v, where: where || '', name: String(name || ''), kind: sourceKind });
+      }
     };
     (json.clips || []).forEach((c, i) => push(c && c.mediaId, 'V1 클립 ' + (i + 1), c && c.name, c && c.kind));
     (json.pips || []).forEach((p, i) => push(p && p.mediaId, 'PIP ' + (i + 1), p && p.name, p && p.kind));

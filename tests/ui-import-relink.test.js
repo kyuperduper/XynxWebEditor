@@ -15,6 +15,7 @@ const vm = require('vm');
 
 const WEB = path.join(__dirname, '..', 'web');
 const STATE_JS = fs.readFileSync(path.join(WEB, 'js', 'state.js'), 'utf8');
+const STORAGE_JS = fs.readFileSync(path.join(WEB, 'js', 'storage.js'), 'utf8');
 const IMPORT_JS = fs.readFileSync(path.join(WEB, 'js', 'ui-import.js'), 'utf8');
 
 /* media.js 의 kindOf 와 같은 규칙 (media.js 는 DOM 이 필요해 통째로 싣지 않는다) */
@@ -62,7 +63,8 @@ function loadImport() {
     has: (id) => opened.has(id),
     dispose: (id) => opened.delete(id),
   };
-  SE.storage = { deleteMedia: () => Promise.resolve(true) };
+  vm.runInContext(STORAGE_JS, sandbox, { filename: 'storage.js' });
+  SE.storage.deleteMedia = () => Promise.resolve(true);
 
   const project = SE.state.createProject();
   const app = { project };
@@ -126,6 +128,22 @@ function projectWithClip(SE) {
 }
 
 const V1_REF = { id: 'm_v1', name: 'v1.mp4', kind: 'video', where: ['V1 클립 1'] };
+
+test('프리즈 프레임만 남아도 원본 영상을 연결하고 원본 캡처 시각으로 길이를 확인한다', async () => {
+  for (const [duration, tooShort] of [[3, true], [8, false]]) {
+    const env = loadImport();
+    env.app.project.clips.push(env.SE.state.createClip({
+      kind: 'freeze', mediaId: 'm_v1', name: 'v1.mp4', width: 1080, height: 1920,
+      start: 0, end: 1.5, freezeAt: 5, sourceDuration: 8,
+    }));
+    assert.equal(env.ui.openRelink(), 1);
+    env.ui.pickRelinkTarget('m_v1');
+    assert.equal(env.el('fileRelink').accept, 'video/*');
+    assert.equal(await env.ui.attachRelink(videoFile('v1.mp4', duration)), 1);
+    assert.equal(env.ui.relinkState().refs.length, 0);
+    assert.equal(errToasts(env.toasts).some((message) => /V1 클립 1.*5초/.test(message)), tooShort);
+  }
+});
 
 test('종류가 다르면 연결하지 않고 누락 목록에 남긴다', async () => {
   const env = loadImport();

@@ -306,7 +306,11 @@
       const clipUse = (c, where) => {
         if (!c || c.mediaId !== id) return;
         const kind = String(c.kind || 'video');
-        if (kind === 'image' || kind === 'freeze') return;   /* 사진·정지 화면은 원본 길이 제한이 없다 */
+        if (kind === 'image') return;
+        if (kind === 'freeze') {
+          push(c.freezeAt, where);
+          return;
+        }
         /* 실제로 쓰는 구간의 끝(end = 소스 아웃 지점). sourceDuration 은 원본 전체 길이라
            트림한 클립에 쓰면 필요보다 긴 파일을 요구하는 오경고가 된다. */
         push(Number(c.end) || Number(c.sourceDuration) || 0, where);

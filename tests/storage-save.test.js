@@ -96,16 +96,21 @@ test('missingMediaRefs — 기기에 없는 파일만 골라 위치와 함께 �
   assert.equal(missing.find(m => m.id === 'm_a2').kind, 'audio');
 });
 
-test('저장 상태 — 변경됨 → 저장 중 → 저장됨, 마지막 저장 시각이 남는다', async () => {
+test('저장 상태 — 변경됨 → 저장 중 → 저장됨, 마지막 저장 시각이 남는다', { timeout: 5000 }, async (t) => {
   const { SE } = loadStorage();
   const seen = [];
-  SE.storage.onSaveStatus((s) => seen.push(s.status));
+  const completed = new Promise((resolve) => {
+    const unsubscribe = SE.storage.onSaveStatus((info) => {
+      seen.push(info.status);
+      if (info.status === 'saved' || info.status === 'error') resolve(info);
+    });
+    t.after(unsubscribe);
+  });
   SE.storage.saveProjectSoon(() => richProject(SE));
   assert.equal(SE.storage.saveStatus().status, 'dirty');
-  await new Promise((r) => setTimeout(r, 450));
+  const st = await completed;
+  assert.equal(st.status, 'saved', st.error);
   assert.deepEqual(seen.filter(s => s !== 'dirty').slice(0, 2), ['saving', 'saved']);
-  const st = SE.storage.saveStatus();
-  assert.equal(st.status, 'saved');
   assert.ok(st.at > 0);
 });
 

@@ -18,6 +18,7 @@ const os = require('os');
 const path = require('path');
 const vm = require('vm');
 const { spawn, spawnSync } = require('child_process');
+const { resolvePython } = require('../python-cmd');
 
 const WEB = path.join(__dirname, '..', 'web');
 const STATE_JS = fs.readFileSync(path.join(WEB, 'js', 'state.js'), 'utf8');
@@ -185,15 +186,14 @@ test('cutClip — 원래 전환은 마지막 조각이 이어받는다', () => {
 });
 
 /* ---------------------------------------------------------------- B. 엔진 */
-function ffmpegBin() {
+function ffmpegBin(python) {
   const cand = process.env.FFMPEG_BIN || '/workspace/.tools/ffmpeg/ffmpeg';
   if (fs.existsSync(cand)) return cand;
   const probe = spawnSync('ffmpeg', ['-version'], { encoding: 'utf8' });
   if (probe.status === 0) return 'ffmpeg';
   /* PATH 에 없으면 파이썬 imageio-ffmpeg 의 정적 바이너리를 쓴다
      (e2e_web.py · render_check.py 와 같은 폴백 — 엔진도 이 바이너리를 찾는다) */
-  const py = process.env.PYTHON || 'python3';
-  const viaPy = spawnSync(py, ['-c', 'import imageio_ffmpeg;print(imageio_ffmpeg.get_ffmpeg_exe())'],
+  const viaPy = spawnSync(python.command, [...python.args, '-c', 'import imageio_ffmpeg;print(imageio_ffmpeg.get_ffmpeg_exe())'],
     { encoding: 'utf8' });
   const bin = String(viaPy.stdout || '').trim();
   return viaPy.status === 0 && bin && fs.existsSync(bin) ? bin : '';
@@ -210,9 +210,9 @@ function makeGapVideo(ffmpeg, outPath) {
   if (res.status !== 0) throw new Error('테스트 영상 생성 실패: ' + (res.stderr || '').slice(-300));
 }
 
-function startEngine(ffmpeg, cacheDir) {
+function startEngine(python, ffmpeg, cacheDir) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.env.PYTHON || 'python3', ['-u',
+    const child = spawn(python.command, [...python.args, '-u',
       path.join(__dirname, '..', 'local', 'server.py'),
       '--port', '0', '--ffmpeg', ffmpeg, '--cache-dir', cacheDir,
     ], { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -225,6 +225,7 @@ function startEngine(ffmpeg, cacheDir) {
       if (m) { clearTimeout(timer); resolve({ child, base: `http://127.0.0.1:${m[1]}` }); }
     });
     child.stderr.on('data', (buf) => { err += buf.toString(); });
+    child.on('error', (error) => { clearTimeout(timer); reject(error); });
     child.on('exit', (code) => { clearTimeout(timer); reject(new Error('엔진 종료 ' + code + ': ' + err.slice(-300))); });
   });
 }
@@ -249,14 +250,16 @@ async function uploadFile(base, filePath, key) {
 }
 
 test('엔진 — POST /auto-cut 이 실제 무음을 찾고 keepSegments 를 돌려준다', async (t) => {
-  const ffmpeg = ffmpegBin();
+  const python = await resolvePython();
+  assert.ok(python, '자동 컷 엔진 검사에 사용할 Python을 찾지 못했습니다.');
+  const ffmpeg = ffmpegBin(python);
   if (!ffmpeg) { t.skip('ffmpeg 가 없습니다'); return; }
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xynx-autocut-'));
   const video = path.join(tmp, 'gaps.mp4');
   makeGapVideo(ffmpeg, video);
   let engine = null;
   try {
-    engine = await startEngine(ffmpeg, path.join(tmp, 'cache'));
+    engine = await startEngine(python, ffmpeg, path.join(tmp, 'cache'));
 
     const health = await (await fetch(engine.base + '/health')).json();
     assert.equal(health.ok, true);
@@ -317,12 +320,14 @@ test('엔진 — POST /auto-cut 이 실제 무음을 찾고 keepSegments 를 돌
 });
 
 test('엔진 — /auto-cut 검증 (mediaId 없음 · 허용 밖 경로 · 잘못된 JSON)', async (t) => {
-  const ffmpeg = ffmpegBin();
+  const python = await resolvePython();
+  assert.ok(python, '자동 컷 엔진 검사에 사용할 Python을 찾지 못했습니다.');
+  const ffmpeg = ffmpegBin(python);
   if (!ffmpeg) { t.skip('ffmpeg 가 없습니다'); return; }
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xynx-autocut-sec-'));
   let engine = null;
   try {
-    engine = await startEngine(ffmpeg, path.join(tmp, 'cache'));
+    engine = await startEngine(python, ffmpeg, path.join(tmp, 'cache'));
     const bad = await fetch(engine.base + '/auto-cut', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ mediaId: 'nope' }),
