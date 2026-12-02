@@ -730,6 +730,7 @@
     try { rec = await idbGet(STORE_PROJECTS, pid); } catch (e) { rec = null; }
     if (!rec) return { ok: false, error: '프로젝트를 찾지 못했습니다.' };
     await setActiveProject(pid);
+    diverted.delete(pid);
     return { ok: true, id: pid, name: rec.name || DEFAULT_PROJECT_NAME };
   }
 
@@ -940,8 +941,9 @@
       lastRev.set(id, rev);
       if (seenJson) lastSavedFingerprint.set(id, seenJson);
     }
-    /* 이 탭에서 처음 여는 저장본이면 충돌 이동도 초기화한다 */
-    if (id && !diverted.has(id)) diverted.delete(id);
+    /* 프로젝트를 다시 열면 그 프로젝트의 '사본으로 넘어가기'도 끝난다 —
+       사용자가 보관함에서 원본을 골랐으면 앞으로의 저장은 원본으로 간다. */
+    if (id) diverted.delete(id);
     return { project, source, savedAt, id, rev, writer };
   }
 
