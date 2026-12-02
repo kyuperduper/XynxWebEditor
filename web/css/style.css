@@ -104,6 +104,18 @@ input,textarea,select,
   -webkit-user-select:text;user-select:text;-webkit-touch-callout:default;
 }
 
+/* ── iOS Safari 더블 탭 확대·탭 지연 방지 ───────────────────────
+   touch-action:manipulation = 스크롤·핀치 확대는 그대로, "더블 탭 확대"만 끈다.
+   → 버튼을 두 번 빠르게 눌러도 화면이 확대되지 않고, 첫 탭이 지연 없이 바로 먹는다.
+   ※ #preview·.preview-wrap(touch-action:none)과 `.clip-block`·`.tl-ruler`(none/pan-x) 등
+      제스처를 직접 다루는 요소는 이 목록에 없거나 뒤에서 더 구체적으로 선언되어 그대로 유지된다
+      (touch-action 은 자손에게 상속되지 않고, 요소별 선언이 우선한다). */
+html,body{touch-action:manipulation}
+button,.btn,.icon-btn,.ctx-btn,.aspect-chip,.snap-btn,.play-btn,.kf-btn,.fit-btn,.ai-btn,.ai-chip,.save-chip,
+.mi-card,.mi-add,input,select,textarea,label,a[href]{
+  touch-action:manipulation;
+}
+
 .ico{display:block;flex:none;overflow:visible}
 :where(button,input,textarea,select,[tabindex]):focus-visible{
   outline:2px solid rgba(76,141,255,.7);outline-offset:2px;

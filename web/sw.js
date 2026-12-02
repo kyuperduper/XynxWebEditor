@@ -9,7 +9,14 @@
    ============================================================ */
 'use strict';
 
-/* v34: 프리뷰 PIP·클립 핀치 떨림 수정 — 한 손가락 제스처와 핀치가 겹치지 않는다.
+/* v35: 아이폰 더블 탭 확대·탭 지연 방지 + 프리뷰 바인딩 1회 가드.
+     · css/style.css — html·body 와 버튼/입력 등 대화형 요소에 `touch-action: manipulation`.
+       두 번 빠르게 탭해도 화면이 확대되지 않고 첫 탭이 지연 없이 먹는다.
+       제스처를 직접 다루는 #preview·.preview-wrap(none)·클립 블록·눈금자(none/pan-x)는 종전 그대로.
+     · index.html — 뷰포트에 interactive-widget=resizes-content 추가(키보드가 화면을 밀어내지 않게).
+     · js/ui.js — bindPreview() 에 1회 바인딩 가드(_bound)와 bindPreview.reset() 추가.
+       한 캔버스에 포인터·휠 리스너가 두 번 붙어 제스처가 겹치는 것을 막는다.
+   v34: 프리뷰 PIP·클립 핀치 떨림 수정 — 한 손가락 제스처와 핀치가 겹치지 않는다.
      · js/ui.js — 두 번째 손가락이 닿으면 진행 중이던 한 손가락 제스처(자막·PIP 이동·화면 팬)를
        먼저 접고 핀치 히스토리를 연다. onGestureMove 는 그 pointerId 만 따르고, pointerup/pointercancel 은
        document·window 에서 받아 캔버스 밖에서 떼도 유령 포인터가 남지 않는다 (창 블러·가려짐도 정리).
@@ -100,7 +107,7 @@
    v10 (2026-12-01): 모바일 390px 가로 넘침 수정 · 정적 호스팅 /health 404 제거
    (js/engine-config.js 추가) — 설치된 사용자도 바로 받도록 캐시 이름을 올린다.
    v9 (2026-11-30): iOS 홈 화면 PWA 전체화면 — 상단바 safe-area·100dvh 셸. */
-const CACHE_NAME = 'xynx-studio-shell-v34';
+const CACHE_NAME = 'xynx-studio-shell-v35';
 /* 이 제품이 소유한 캐시 접두사 — 같은 오리진의 다른 앱 캐시는 건드리지 않는다 */
 const CACHE_PREFIX = 'xynx-';
 

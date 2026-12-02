@@ -4079,6 +4079,10 @@
   }
 
   function bindPreview() {
+    /* 1회 바인딩 가드 — 같은 캔버스에 포인터·휠 리스너를 두 번 붙이면 한 번의 터치가
+       두 번 처리되어 제스처·핀치가 겹친다. 재초기화가 필요한 테스트는 bindPreview.reset() */
+    if (bindPreview._bound) return;
+    bindPreview._bound = true;
     const canvas = $('preview');
     const wrap = $('previewWrap');
 
@@ -4187,6 +4191,8 @@
     /* 가져오기 화면·대기열 바인딩은 ui-import.js 가 맡는다 */
     if (importUi) importUi.bindStatic();
   }
+  /* 테스트·재초기화용 — 다음 bindPreview() 호출이 다시 리스너를 붙이게 한다 */
+  bindPreview.reset = () => { bindPreview._bound = false; };
 
   /* ---------------------------------------------------------------- 내보내기 실행 */
   function openModal(title, status) {
