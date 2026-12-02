@@ -6,7 +6,8 @@
    · 목록 · 새 프로젝트 · 전환 · 이름 · 복제 · 삭제
    · 저장은 지금 연 프로젝트로만 가고, 빈 프로젝트는 보관함에 유령을 만들지 않는다
    · pruneUnusedMedia 는 다른 프로젝트가 쓰는 미디어를 절대 지우지 않는다
-   (실제 브라우저 IndexedDB 대신 메모리 가짜 IDB 를 쓴다 — 동작 규칙은 같다)
+   (실제 브라우저 IndexedDB 대신 메모리 가짜 IDB 를 쓴다 — 동작 규칙은 같다:
+    비동기 요청·커밋 뒤 oncomplete·트랜잭션 직렬화. tests/fake-idb.js)
 */
 
 const test = require('node:test');
@@ -19,65 +20,7 @@ const WEB = path.join(__dirname, '..', 'web');
 const STATE_JS = fs.readFileSync(path.join(WEB, 'js', 'state.js'), 'utf8');
 const STORAGE_JS = fs.readFileSync(path.join(WEB, 'js', 'storage.js'), 'utf8');
 
-/* ---------------------------------------------------------------- 가짜 IndexedDB */
-function makeRequest() {
-  return { result: undefined, error: null, onsuccess: null, onerror: null, onupgradeneeded: null };
-}
-
-function makeIndexedDB() {
-  const dbs = new Map();   /* name → { version, stores: Map(name → Map(key → value)) } */
-
-  function makeDb(rec) {
-    return {
-      objectStoreNames: { contains: (name) => rec.stores.has(name) },
-      createObjectStore(name) {
-        if (!rec.stores.has(name)) rec.stores.set(name, new Map());
-        return { name, keyPath: null };
-      },
-      transaction(storeNames) {
-        const names = Array.isArray(storeNames) ? storeNames.slice() : [storeNames];
-        for (const n of names) {
-          if (!rec.stores.has(n)) throw new Error('NotFoundError: ' + n);
-        }
-        const tx = {
-          oncomplete: null, onerror: null, onabort: null, error: null,
-          objectStore(name) {
-            const map = rec.stores.get(name);
-            return {
-              get(key) { const r = makeRequest(); r.result = map.get(key); return r; },
-              put(value, key) { const r = makeRequest(); map.set(key, value); r.result = key; return r; },
-              delete(key) { const r = makeRequest(); map.delete(key); return r; },
-              clear() { map.clear(); return makeRequest(); },
-              getAllKeys() { const r = makeRequest(); r.result = Array.from(map.keys()); return r; },
-            };
-          },
-        };
-        setTimeout(() => { try { if (tx.oncomplete) tx.oncomplete(); } catch (e) { /* ignore */ } }, 0);
-        return tx;
-      },
-    };
-  }
-
-  function open(name, version) {
-    const req = makeRequest();
-    setTimeout(() => {
-      let rec = dbs.get(name);
-      if (!rec) { rec = { version: 0, stores: new Map() }; dbs.set(name, rec); }
-      const db = makeDb(rec);
-      const target = version || 1;
-      if (target > (rec.version || 0)) {
-        rec.version = target;
-        req.result = db;
-        try { if (req.onupgradeneeded) req.onupgradeneeded(); } catch (e) { /* ignore */ }
-      }
-      req.result = db;
-      if (req.onsuccess) req.onsuccess();
-    }, 0);
-    return req;
-  }
-
-  return { open, _dbs: dbs };
-}
+const { makeRequest, makeIndexedDB } = require('./fake-idb');
 
 function makeLocalStorage() {
   const map = new Map();

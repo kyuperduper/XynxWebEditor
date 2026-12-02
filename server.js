@@ -4,6 +4,7 @@ const path = require('path');
 const http = require('http');
 const { spawn } = require('child_process');
 const express = require('express');
+const { resolvePython } = require('./python-cmd');
 
 const WEB_DIR = path.join(__dirname, 'web');
 const LOCAL_SERVER_PY = path.join(__dirname, 'local', 'server.py');
@@ -17,27 +18,52 @@ function enginePort() {
 }
 
 let engineProc = null;
+let pythonPromise = null;      /* 실행 가능한 Python 커맨드 탐색(PYTHON → OS 별 후보) 결과 */
+let engineGen = 0;             /* stopPythonEngine 이 탐색 중인 기동을 취소할 수 있게 */
+
+/* 이 기기에서 실제로 실행되는 Python 커맨드 — 한 번만 찾고 재사용한다.
+   Windows 는 `python`·`py -3` 만 있고 `python3` 가 없는 경우가 흔해서 고정 문자열을 쓰지 않는다. */
+function pythonCommand() {
+  if (!pythonPromise) {
+    pythonPromise = resolvePython().then((info) => {
+      if (info) {
+        const line = [info.command].concat(info.args).join(' ');
+        console.log(`[xynx] 동봉 엔진 Python: ${line}${info.source === 'PYTHON' ? ' (PYTHON 환경변수)' : ''}`);
+      }
+      return info;
+    }).catch(() => null);
+  }
+  return pythonPromise;
+}
 
 function ensurePythonEngine() {
   if (engineProc || process.env.XYNX_DISABLE_ENGINE === '1') return;
-  try {
-    engineProc = spawn(
-      'python3',
-      [LOCAL_SERVER_PY, '--host', ENGINE_HOST, '--port', String(enginePort())],
-      {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: { ...process.env },
-      }
-    );
-    engineProc.on('exit', () => {
+  /* 탐색은 비동기(프로세스를 실제로 띄워 확인) — 첫 요청은 프록시가 502 로 먼저 돌아갈 수 있고,
+     그 사이 엔진이 뜨면 다음 요청부터 정상 응답한다 (웹 UI 는 /health 를 재시도한다). */
+  const gen = engineGen;
+  pythonCommand().then((info) => {
+    if (!info || !info.command) return;
+    if (gen !== engineGen) return;                 /* 그 사이 stopPythonEngine 이 불렸다 */
+    if (engineProc || process.env.XYNX_DISABLE_ENGINE === '1') return;
+    try {
+      engineProc = spawn(
+        info.command,
+        [...(info.args || []), LOCAL_SERVER_PY, '--host', ENGINE_HOST, '--port', String(enginePort())],
+        {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: { ...process.env },
+        }
+      );
+      engineProc.on('exit', () => {
+        engineProc = null;
+      });
+      engineProc.on('error', () => {
+        engineProc = null;
+      });
+    } catch (_err) {
       engineProc = null;
-    });
-    engineProc.on('error', () => {
-      engineProc = null;
-    });
-  } catch (_err) {
-    engineProc = null;
-  }
+    }
+  }).catch(() => { /* Python 없음 — 엔진 없이 편집기만 뜬다 */ });
 }
 
 function isLoopback(addr) {
@@ -300,6 +326,7 @@ function createApp({ startEngine = true } = {}) {
 }
 
 function stopPythonEngine() {
+  engineGen += 1;               /* 아직 시작하지 않은 기동도 취소 */
   if (engineProc) {
     try {
       engineProc.kill('SIGTERM');
@@ -330,5 +357,6 @@ if (require.main === module) {
 
 module.exports = {
   createApp, WEB_DIR, DEFAULT_ENGINE_PORT, ENGINE_HOST, enginePort, ensurePythonEngine, stopPythonEngine,
+  pythonCommand,
   mcpGuard, isLoopback, renderGuard, splitHost, hostAllowedForSocket, originAllowedForRequest,
 };

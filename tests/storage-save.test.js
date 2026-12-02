@@ -18,64 +18,7 @@ const WEB = path.join(__dirname, '..', 'web');
 const STATE_JS = fs.readFileSync(path.join(WEB, 'js', 'state.js'), 'utf8');
 const STORAGE_JS = fs.readFileSync(path.join(WEB, 'js', 'storage.js'), 'utf8');
 
-function makeRequest() {
-  return { result: undefined, error: null, onsuccess: null, onerror: null, onupgradeneeded: null };
-}
-
-/* 공유 가능한 가짜 IndexedDB. failOn('projects') 로 쓰기 실패를 흉내 낸다. */
-function makeIndexedDB() {
-  const dbs = new Map();
-  const faults = { store: '', error: null };
-  function makeDb(rec) {
-    return {
-      objectStoreNames: { contains: (name) => rec.stores.has(name) },
-      createObjectStore(name) {
-        if (!rec.stores.has(name)) rec.stores.set(name, new Map());
-        return { name, keyPath: null };
-      },
-      transaction(storeNames) {
-        const names = Array.isArray(storeNames) ? storeNames.slice() : [storeNames];
-        for (const n of names) if (!rec.stores.has(n)) throw new Error('NotFoundError: ' + n);
-        const tx = {
-          oncomplete: null, onerror: null, onabort: null, error: null,
-          objectStore(name) {
-            const map = rec.stores.get(name);
-            return {
-              get(key) { const r = makeRequest(); r.result = map.get(key); return r; },
-              put(value, key) {
-                if (faults.store && faults.store === name && faults.error) throw faults.error;
-                const r = makeRequest(); map.set(key, value); r.result = key; return r;
-              },
-              delete(key) { const r = makeRequest(); map.delete(key); return r; },
-              clear() { map.clear(); return makeRequest(); },
-              getAllKeys() { const r = makeRequest(); r.result = Array.from(map.keys()); return r; },
-            };
-          },
-        };
-        setTimeout(() => { try { if (tx.oncomplete) tx.oncomplete(); } catch (e) { /* ignore */ } }, 0);
-        return tx;
-      },
-    };
-  }
-  function open(name, version) {
-    const req = makeRequest();
-    setTimeout(() => {
-      let rec = dbs.get(name);
-      if (!rec) { rec = { version: 0, stores: new Map() }; dbs.set(name, rec); }
-      const db = makeDb(rec);
-      const target = version || 1;
-      if (target > (rec.version || 0)) {
-        rec.version = target;
-        req.result = db;
-        try { if (req.onupgradeneeded) req.onupgradeneeded(); } catch (e) { /* ignore */ }
-      }
-      req.result = db;
-      if (req.onsuccess) req.onsuccess();
-    }, 0);
-    return req;
-  }
-  return { open, _dbs: dbs, faults };
-}
+const { makeIndexedDB } = require('./fake-idb');
 
 function makeLocalStorage() {
   const map = new Map();
@@ -231,6 +174,59 @@ test('두 탭 충돌 — 늦은 쓰기가 최신 편집을 덮지 않고 사본�
   /* 원본은 여전히 B 것 */
   const originalAgain = await tabB.SE.storage.loadProject();
   assert.equal(originalAgain.project.clips[0].name, 'B 의 최신 편집.mp4');
+});
+
+test('두 탭이 동시에 저장해도 둘 다 보존된다 — 한 트랜잭션 안에서 읽고 쓰는 원자적 저장', async () => {
+  const db = makeIndexedDB();
+  const tabA = loadStorage(db);
+  const tabB = loadStorage(db);
+  await tabA.SE.storage.saveProjectNow(richProject(tabA.SE));   /* rev 1 */
+  const pid = tabA.SE.storage.getActiveProjectId();
+  assert.ok(pid);
+  await tabB.SE.storage.switchProject(pid);
+
+  /* 두 탭이 같은 리비전(1)을 연 채로 각자 편집했다 */
+  const aLoaded = await tabA.SE.storage.loadProject();
+  const bLoaded = await tabB.SE.storage.loadProject();
+  assert.equal(aLoaded.rev, 1);
+  assert.equal(bLoaded.rev, 1);
+  const aProject = aLoaded.project;
+  const bProject = bLoaded.project;
+  aProject.clips[0].name = 'A 동시 편집.mp4';
+  bProject.clips[0].name = 'B 동시 편집.mp4';
+
+  /* 동시에 저장 — 저장소가 트랜잭션을 직렬화하므로 한쪽은 원본, 다른 쪽은 사본 */
+  const [aRes, bRes] = await Promise.all([
+    tabA.SE.storage.saveProjectNow(aProject, { baseRev: 1 }),
+    tabB.SE.storage.saveProjectNow(bProject, { baseRev: 1 }),
+  ]);
+  const direct = [aRes, bRes].filter(r => r === true || (r && r.ok === true));
+  const conflicts = [aRes, bRes].filter(r => r && r.conflict === true);
+  assert.equal(direct.length, 1, '한쪽은 원본에 저장: ' + JSON.stringify([aRes, bRes]));
+  assert.equal(conflicts.length, 1, '다른 쪽은 사본으로 보존: ' + JSON.stringify([aRes, bRes]));
+
+  /* 저장소에 두 편집이 모두 남는다 (덮어쓰기 없음) */
+  const store = db._dbs.get('xynx_studio_db').stores.get('projects');
+  const raws = Array.from(store.values());
+  assert.equal(raws.length, 2, '원본 + 사본: ' + raws.map(r => r.name).join(','));
+  const names = raws.map(r => r.project.clips[0].name).sort();
+  assert.deepEqual(names, ['A 동시 편집.mp4', 'B 동시 편집.mp4']);
+  const original = raws.find(r => r.id === pid);
+  const copy = raws.find(r => r.id !== pid);
+  assert.equal(original.rev, 2, '원본은 한 번만 덮였다');
+  assert.equal(copy.rev, 1);
+  assert.equal(copy.conflictOf, pid, '사본은 원본을 가리킨다');
+
+  /* 둘 다 다시 열린다 */
+  const firstLoaded = await tabA.SE.storage.switchProject(original.id).then(() => tabA.SE.storage.loadProject());
+  assert.equal(firstLoaded.project.clips[0].name, original.project.clips[0].name);
+  const secondLoaded = await tabA.SE.storage.switchProject(copy.id).then(() => tabA.SE.storage.loadProject());
+  assert.equal(secondLoaded.project.clips[0].name, copy.project.clips[0].name);
+
+  /* 보관함에도 2개, 목록에서 둘 다 집힌다 */
+  const list = await tabB.SE.storage.listProjects();
+  assert.equal(list.length, 2);
+  assert.equal(list.filter(p => p.clipCount === 1).length, 2);
 });
 
 test('같은 탭에서 연속 저장은 rev 를 하나씩 올린다', async () => {

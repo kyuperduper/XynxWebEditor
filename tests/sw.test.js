@@ -67,15 +67,16 @@ test('API 경로는 서비스 워커가 가로채지 않는다', () => {
 });
 
 test('activate — 이 제품 캐시만 정리하고 이웃 앱 캐시는 남긴다', async () => {
+  const seed = loadSW();
+  const current = seed.cacheName();
   const sw = loadSW([
     'xynx-studio-shell-v28',
     'xynx-studio-shell-v29',
-    'xynx-studio-shell-v31',
+    current,
     'xynx-audio-cache',
     'unrelated-app-cache',
     'other-product-v1',
   ]);
-  const current = 'xynx-studio-shell-v31';
   assert.equal(sw.cacheName(), current, '테스트 기준 캐시 이름이 실제 상수와 다르다');
 
   await sw.dispatch('activate');
@@ -89,19 +90,21 @@ test('activate — 이 제품 캐시만 정리하고 이웃 앱 캐시는 남긴
 });
 
 test('CLEAR_CACHE 메시지 — 이 제품 캐시만 지우고 이웃 앱 캐시는 남긴다', async () => {
+  const current = loadSW().cacheName();
   const sw = loadSW([
-    'xynx-studio-shell-v31',
+    current,
     'xynx-audio-cache',
     'unrelated-app-cache',
   ]);
   await sw.dispatch('message', { data: { type: 'CLEAR_CACHE' } });
 
-  assert.deepEqual(sw.deleted().sort(), ['xynx-audio-cache', 'xynx-studio-shell-v31'].sort());
+  assert.deepEqual(sw.deleted().sort(), ['xynx-audio-cache', current].sort());
   assert.deepEqual(sw.keys(), ['unrelated-app-cache']);
 });
 
 test('알 수 없는 메시지는 캐시를 건드리지 않는다', async () => {
-  const sw = loadSW(['xynx-studio-shell-v31', 'unrelated-app-cache']);
+  const current = loadSW().cacheName();
+  const sw = loadSW([current, 'unrelated-app-cache']);
   await sw.dispatch('message', { data: { type: 'SOMETHING_ELSE' } });
   assert.deepEqual(sw.deleted(), []);
 });

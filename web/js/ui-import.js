@@ -263,7 +263,82 @@
     }
 
     /* ---------------------------------------------------------------- 누락 파일 다시 연결 */
-    const relink = { refs: [], pending: '', busy: false };
+    const relink = { refs: [], pending: '', busy: false, acceptWas: undefined };
+
+    const RELINK_KIND_LABEL = { video: '영상', image: '사진', audio: '오디오' };
+    const RELINK_ACCEPT = { video: 'video/*', image: 'image/*', audio: 'audio/*' };
+
+    function relinkKindLabel(kind) {
+      return RELINK_KIND_LABEL[kind] || String(kind || '파일');
+    }
+
+    function relinkTarget(id) {
+      for (const r of relink.refs) if (r && r.id === id) return r;
+      return null;
+    }
+
+    /* 파일 선택 창이 처음부터 같은 종류만 보여 주도록 accept 를 맞춘다 (원래 값은 나중에 되돌린다) */
+    function setRelinkAccept(kind) {
+      const input = $('fileRelink');
+      if (!input) return;
+      if (relink.acceptWas === undefined) relink.acceptWas = input.accept || '';
+      input.accept = RELINK_ACCEPT[kind] || '';
+    }
+
+    function restoreRelinkAccept() {
+      const input = $('fileRelink');
+      if (!input || relink.acceptWas === undefined) return;
+      input.accept = relink.acceptWas;
+      relink.acceptWas = undefined;
+    }
+
+    /* 이 원본(id)을 참조하는 클립·레이어·PIP·오디오가 요구하는 원본 시간의 최대 끝 지점.
+       짧은 파일로 바꿔 끼우면 뒤쪽이 검게·무음으로 나오므로 미리 알려 준다. */
+    function requiredSourceUse(id) {
+      const uses = [];
+      let json = null;
+      try { json = S.toJSON(app.project); } catch (e) { return { end: 0, where: [] }; }
+      if (!json || typeof json !== 'object') return { end: 0, where: [] };
+      const push = (seconds, where) => {
+        const t = Number(seconds);
+        if (Number.isFinite(t) && t > 0.05) uses.push({ end: t, where: String(where || '') });
+      };
+      const clipUse = (c, where) => {
+        if (!c || c.mediaId !== id) return;
+        const kind = String(c.kind || 'video');
+        if (kind === 'image' || kind === 'freeze') return;   /* 사진·정지 화면은 원본 길이 제한이 없다 */
+        /* 실제로 쓰는 구간의 끝(end = 소스 아웃 지점). sourceDuration 은 원본 전체 길이라
+           트림한 클립에 쓰면 필요보다 긴 파일을 요구하는 오경고가 된다. */
+        push(Number(c.end) || Number(c.sourceDuration) || 0, where);
+      };
+      (json.clips || []).forEach((c, i) => clipUse(c, 'V1 클립 ' + (i + 1)));
+      (json.pips || []).forEach((p, i) => {
+        if (!p || p.mediaId !== id || String(p.kind || '') === 'image') return;
+        push(Number(p.duration) || 0, 'PIP ' + (i + 1));
+      });
+      for (const t of json.tracks || []) {
+        if (!t || typeof t !== 'object' || t.legacy) continue;
+        const label = String(t.name || (t.type === 'video' ? 'V' : t.type === 'subtitle' ? 'S' : 'A'));
+        (Array.isArray(t.items) ? t.items : []).forEach((it, i) => {
+          if (!it || it.mediaId !== id) return;
+          if (t.type === 'audio') push(Number(it.trimEnd) || Number(it.duration) || 0, label + ' ' + (i + 1));
+          else clipUse(it, label + ' ' + (i + 1));
+        });
+      }
+      const bgm = json.bgm || {};
+      if (bgm && bgm.mediaId === id) push(Number(bgm.trimEnd) || Number(bgm.duration) || 0, 'BGM');
+      let end = 0;
+      for (const u of uses) end = Math.max(end, u.end);
+      return { end, where: uses.map((u) => u.where).filter(Boolean) };
+    }
+
+    function relinkTime(sec) {
+      const t = Math.max(0, Number(sec) || 0);
+      if (t < 60) return (Math.round(t * 10) / 10) + '초';
+      const m = Math.floor(t / 60);
+      const s = Math.round(t - m * 60);
+      return m + ':' + String(s).padStart(2, '0');
+    }
 
     function missingRefs() {
       if (!SE.storage || !SE.storage.missingMediaRefs) return [];
@@ -275,6 +350,7 @@
     function openRelink(refs) {
       relink.refs = (refs || missingRefs()).slice();
       relink.pending = '';
+      restoreRelinkAccept();
       if (!relink.refs.length) { toast('원본이 모두 연결되어 있습니다.', 'ok', 2200); return 0; }
       ctx.openSheet('relink');
       return relink.refs.length;
@@ -302,17 +378,35 @@
         <div class="relink-list">${rows}</div>
         <p class="hint">원본을 찾지 못해도 편집·자막·내보내기 설정은 그대로 남아 있습니다. 나중에 다시 연결할 수 있습니다.</p>`;
       $('sheetBody').querySelectorAll('[data-relink]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          relink.pending = btn.dataset.relink;
-          const input = $('fileRelink');
-          if (input) { input.value = ''; input.click(); }
-        });
+        btn.addEventListener('click', () => { pickRelinkTarget(btn.dataset.relink); });
       });
+    }
+
+    /* 시트에서 '파일 선택' — 대상을 기억하고 대상 종류에 맞춰 파일 선택 창을 좁힌다 */
+    function pickRelinkTarget(id) {
+      relink.pending = String(id || '');
+      const target = relinkTarget(relink.pending);
+      /* 같은 종류의 파일만 고르도록 accept 를 맞춘다 (원래 값은 연결 후에 되돌린다) */
+      setRelinkAccept(target && target.kind ? String(target.kind) : '');
+      const input = $('fileRelink');
+      if (input) { input.value = ''; input.click(); }
+      return relink.pending;
     }
 
     async function attachRelink(file) {
       const id = relink.pending;
       if (!id || !file) return 0;
+      const target = relinkTarget(id);
+      const wantKind = target && target.kind ? String(target.kind) : '';
+      /* 새 파일의 종류 — openMedia 전에 본다. 종류가 다르면 이 슬롯을 덮어쓰지 않는다. */
+      const fileKind = SE.media && SE.media.kindOf ? SE.media.kindOf(file) : '';
+      if (wantKind && fileKind && wantKind !== fileKind) {
+        toast(`'${(target && target.name) || '원본'}' 자리는 ${relinkKindLabel(wantKind)}인데 고른 파일은 ${relinkKindLabel(fileKind)}입니다 — 같은 종류의 파일을 골라 주세요.`, 'err', 5600);
+        /* 이 슬롯은 그대로 두고 다시 고를 수 있게 pending 을 유지한다 */
+        restoreRelinkAccept();
+        renderRelink();
+        return 0;
+      }
       relink.busy = true;
       renderRelink();
       const job = SE.importProgress.begin({ total: 1, label: '원본 다시 연결' });
@@ -322,10 +416,30 @@
           toast('파일을 열지 못했습니다: ' + ((item && item.error) || '형식을 확인해 주세요.'), 'err', 4600);
           return 0;
         }
+        const itemKind = String(item.kind || fileKind || '');
+        if (wantKind && itemKind && wantKind !== itemKind) {
+          /* 열린 결과가 다른 종류면 이 슬롯을 그대로 비워 둔다 — 누락 목록에 남긴다.
+             openMedia 가 이 id 로 이미 올려 둔 항목도 되돌린다. */
+          try { SE.library.dispose(id); } catch (e) { /* ignore */ }
+          try {
+            const p = SE.storage && SE.storage.deleteMedia ? SE.storage.deleteMedia(id) : null;
+            if (p && typeof p.catch === 'function') p.catch(() => {});
+          } catch (e) { /* ignore */ }
+          toast(`'${(target && target.name) || '원본'}' 자리는 ${relinkKindLabel(wantKind)}인데 고른 파일은 ${relinkKindLabel(itemKind)}입니다 — 같은 종류의 파일을 골라 주세요.`, 'err', 5600);
+          return 0;
+        }
         relink.refs = relink.refs.filter(r => r.id !== id);
         relink.pending = '';
         if (ctx.afterRelink) ctx.afterRelink();
         toast('원본을 연결했습니다 — 이 원본을 쓰는 클립·레이어·PIP·오디오가 함께 살아났습니다.', 'ok', 4200);
+        /* 같은 종류라도 너무 짧으면 알려 준다 — 뒤쪽이 검게·무음으로 나오는 것을 미리 막는다 */
+        const need = requiredSourceUse(id);
+        const have = Number(item.duration) || 0;
+        if (need.end > 0 && have > 0 && have + 0.05 < need.end) {
+          const where = need.where.slice(0, 3).join(' · ');
+          const more = need.where.length > 3 ? ' 외 ' + (need.where.length - 3) + '곳' : '';
+          toast(`연결은 했지만 새 원본이 짧습니다 — ${where}${more} 이(가) ${relinkTime(need.end)} 지점까지 쓰는데 고른 파일은 ${relinkTime(have)}입니다. 그 뒤는 화면이 멈추거나 소리가 끊길 수 있어요.`, 'err', 6800);
+        }
         return 1;
       } catch (err) {
         toast('파일을 열지 못했습니다: ' + (err && err.message ? err.message : err), 'err', 4600);
@@ -333,6 +447,7 @@
       } finally {
         job.finish();
         relink.busy = false;
+        restoreRelinkAccept();
         renderRelink();
       }
     }
@@ -383,7 +498,8 @@
       stageFiles, insertStaged, renderStaging, clearStaging, bindStatic,
       stagingState: () => ({ entries: staging.entries, order: staging.order }),
       relinkMode: () => !!staging.relink,
-      startSample, openRelink, renderRelink, attachRelink, missingRefs,
+      startSample, openRelink, renderRelink, attachRelink, missingRefs, pickRelinkTarget,
+      requiredSourceUse,
       relinkState: () => ({ refs: relink.refs.slice(), busy: relink.busy }),
       samples: SAMPLE_FILES,
     };

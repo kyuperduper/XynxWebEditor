@@ -283,6 +283,8 @@ ffmpeg -version            # 없으면 설치 (macOS: brew install ffmpeg)
 cd shorts-editor/local
 python3 server.py          # → http://127.0.0.1:4789
 ```
+> Windows 에서는 `python3` 가 없는 경우가 많습니다. Node 서버(`npm start` → `server.js`)는
+> `PYTHON` 환경변수 → `python` → `py -3` → `python3` 순으로 **실제 실행되는 Python 을 찾아** 동봉 엔진을 띄웁니다.
 가장 간단한 길은 서버가 함께 열어 주는 **http://127.0.0.1:4789/app/** 입니다.
 편집기와 엔진이 같은 오리진이라 브라우저의 로컬 네트워크 차단이 없습니다.
 (서버 첫 화면의 **▶ 편집기 열기** 링크)
@@ -458,9 +460,9 @@ shorts-editor/
 ```bash
 cd shorts-editor
 
-# 한 번에 — Node 단위·회귀 테스트(231 체크) / Python 스위트(브라우저·엔진 포함)
+# 한 번에 — Node 단위·회귀 테스트(249 체크) / Python 스위트(브라우저·엔진 포함)
 npm test                            # node --test (모든 *.test.js · 서버 기동·Undo·SW 캐시 포함)
-npm run test:py                     # Cloudflare Function → SW 리다이렉트 → Suno MCP → 렌더 → MCP → iOS PWA → E2E → v31 브라우저
+npm run test:py                     # Cloudflare Function → SW 리다이렉트 → Suno MCP → 렌더 → MCP → iOS PWA → E2E → v32 브라우저
 
 python3 tests/e2e_web.py            # Chromium + FFmpeg 엔진 전체 검증 (224 체크, ~4분)
 python3 tests/ios_pwa_check.py --shot   # 아이폰 PWA 전체화면(안전 영역 인셋) 빠른 검증 (13 체크)
@@ -470,7 +472,7 @@ python3 tests/test_suno_mcp.py      # Suno MCP — OAuth PKCE · SSE · /suno/* 
 python3 tests/test_cloudflare_functions.py  # Pages Function — Mock Request/Env + V8 실행 (40 체크)
 python3 tests/sw_redirect_check.py  # /index.html → / 308 리다이렉트 · SW 프리캐시·오프라인 폴백 (14 체크)
 python3 tests/render_check.py       # CLI 렌더 + 종료 시각·프레임 일치·전환·한글 자막·키프레임·V2·음소거/솔로 (64 체크)
-python3 tests/phase2_browser.py     # v31 — 샘플 시작·자막 교정/SRT·미저장 백업·두 탭 충돌·전 트랙 재연결·무음 미리듣기 (30 체크)
+python3 tests/phase2_browser.py     # v32 — 샘플 시작·자막 교정/SRT·미저장 백업·두 탭 충돌·전 트랙 재연결·무음 미리듣기 (30 체크)
 python3 tests/test_setup_pipe.py    # curl … | bash 설치 → 모듈 4개 + /health (파이프 실행)
 python3 tests/review_check.py       # 리뷰 수정 회귀 — 숨긴 V1·자막 트랙·V1 이후 트랙·libass·V1 없는 PIP (43 체크)
 python3 tests/review_browser.py     # 리뷰 수정 회귀(Chromium) — 줌 토스트·V1 빈 저장본·삭제한 <video>·libass 경고 (26 체크)
@@ -488,6 +490,9 @@ node --test tests/state-fixes.test.js tests/mcp-security.test.js   # 상태 모�
 node --test tests/timeline-scrub.test.js   # 스크럽 감각 — 스크럽 중 핀치 차단·플레이헤드 1:1·seek rAF 스로틀·자석 (8 체크)
 node --test tests/pwa-notify.test.js      # PWA 완료 알림 — 권한 허용/거부/미지원·아이폰 탭 잠금·SW push/click (18 체크)
 node --test server.test.js          # 서버 기동 · 정적 자산 · /suno 하위 경로 프록시 · /health (3 체크)
+node --test tests/python-cmd.test.js     # Python 탐색 — PYTHON 우선·Windows(python·py -3)·OS 별 후보 순서 (9 체크)
+node --test tests/storage-save.test.js   # 저장 상태·용량 초과·두 탭 충돌·동시 저장 원자성 (8 체크)
+node --test tests/ui-import-relink.test.js  # 누락 원본 다시 연결 — 종류 불일치 차단·짧은 원본 경고·accept (8 체크)
 node --test tests/history.test.js   # 편집 기록 — 첫 편집·첫 드래그·AI 배치 Undo 1회, Undo 뒤 Redo 무효 (10 체크)
 node --test tests/sw.test.js        # 서비스 워커 — 캐시 정리 범위(xynx- 만)·프리캐시 목록·API 예외 (6 체크)
 python3 local/render.py --check     # ffmpeg/폰트/기능 확인

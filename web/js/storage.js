@@ -799,6 +799,94 @@
     return { ok: true, id: pid, deletedActive: wasActive, activeId: next, name: rec.name || '' };
   }
 
+  /* 저장 한 번을 단일 readwrite 트랜잭션(projects + state) 안에서 끝낸다.
+     읽기(현재 레코드·세대) → 충돌 판정 → 원본 갱신 / 사본 생성 → 활성 id 표시를
+     한 트랜잭션에 모은다. IndexedDB 는 같은 스토어의 readwrite 트랜잭션을 직렬화하므로
+     두 탭이 동시에 저장해도 뒤 트랜잭션은 앞 트랜잭션이 쓴 rev 를 읽는다.
+     (예전에는 idbGet 으로 먼저 읽고 별도 idbPut 으로 썼다 — 둘 다 같은 prevRev 를 읽어
+     충돌 검사를 통과하고 뒤쪽 저장이 앞쪽 편집을 덮어썼다.)
+     돌려주는 값: { kind:'saved', pid, rev, name, record }
+                | { kind:'conflict', pid, prevRev, baseRev, copyId, record }
+                | { kind:'empty' }  (레코드도 없고 저장할 내용도 없음) */
+  function writeProjectRecord(pid, json, project, opts) {
+    const hasContent = jsonHasContent(json);
+    return openDb().then((db) => new Promise((resolve, reject) => {
+      let tx = null;
+      try { tx = db.transaction([STORE_PROJECTS, STORE_STATE], 'readwrite'); } catch (e) { reject(e); return; }
+      const projects = tx.objectStore(STORE_PROJECTS);
+      const states = tx.objectStore(STORE_STATE);
+      let out = null;
+      let failure = null;
+      let settled = false;
+      const finish = () => { if (!settled) { settled = true; resolve(out); } };
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        failure = err;
+        try { tx.abort(); } catch (e) { /* 이미 끝난 트랜잭션 */ }
+        reject(err);
+      };
+      tx.oncomplete = finish;
+      tx.onerror = () => fail(failure || tx.error || new Error('IndexedDB 트랜잭션 실패'));
+      tx.onabort = () => fail(failure || tx.error || new Error('IndexedDB 트랜잭션이 취소되었습니다.'));
+
+      /* 다른 탭이 먼저 덮었다 → 이 탭의 편집을 '사본'으로 보관한다.
+         사본 이름은 같은 트랜잭션 안에서 기존 레코드 이름을 읽어 정한다. */
+      const writeCopy = (prev, prevRev, baseRev) => {
+        const listReq = projects.getAll();
+        listReq.onerror = () => fail(listReq.error);
+        listReq.onsuccess = () => {
+          try {
+            const records = (Array.isArray(listReq.result) ? listReq.result : []).filter((r) => r && r.id);
+            const copyId = newProjectId();
+            const copyRec = buildRecord(copyId, json, project, {
+              name: copyName(prev && prev.name || DEFAULT_PROJECT_NAME, records),
+              createdAt: Date.now(), updatedAt: Date.now(), rev: 1, writer: SESSION_WRITER, conflictOf: pid,
+            });
+            projects.put(copyRec, copyId);
+            out = { kind: 'conflict', pid, prevRev, baseRev, copyId, name: copyRec.name, record: copyRec };
+          } catch (err) { fail(err); }
+        };
+      };
+
+      const getReq = projects.get(pid);
+      getReq.onerror = () => fail(getReq.error);
+      getReq.onsuccess = () => {
+        try {
+          const prev = getReq.result;
+          if (!prev && !hasContent) { out = { kind: 'empty' }; return; }
+          const prevRev = prev ? num(prev.rev, 0) : 0;
+          const baseRev = opts.baseRev != null ? num(opts.baseRev, 0)
+            : (lastRev.has(pid) ? num(lastRev.get(pid), 0) : prevRev);
+          const foreign = !!(prev && prev.writer && prev.writer !== SESSION_WRITER);
+          /* 이 탭이 마지막으로 본 내용과 저장소의 내용이 다를 때만 '진짜 충돌'이다.
+             다른 탭을 열기만 해도 자동 저장이 한 번 돌기 때문에, 세대만 보고 충돌로 보면
+             아무것도 안 고친 탭끼리 사본이 생긴다. */
+          const prevFingerprint = prev ? (prev.fingerprint || projectFingerprint(prev.project)) : '';
+          const seenFingerprint = lastSavedFingerprint.get(pid) || '';
+          const changedElsewhere = !seenFingerprint || !prevFingerprint || prevFingerprint !== seenFingerprint;
+          if (prev && !opts.force && foreign && prevRev > baseRev && changedElsewhere) {
+            writeCopy(prev, prevRev, baseRev);
+            return;
+          }
+          const rec = buildRecord(pid, json, project, {
+            name: (prev && prev.name) || nextProjectName(prev ? [prev] : []),
+            createdAt: (prev && prev.createdAt) || Date.now(),
+            updatedAt: Date.now(),
+            rev: prevRev + 1,
+            writer: SESSION_WRITER,
+          });
+          projects.put(rec, pid);
+          /* 예전 버전 호환 — 마지막으로 저장한 프로젝트를 단일 키에도 남긴다 */
+          states.put({ project: json, savedAt: rec.savedAt }, PROJECT_ID);
+          /* 지금 연 프로젝트 표시도 같은 트랜잭션에서 — 저장 직후에 탭이 닫혀도 남는다 */
+          states.put({ id: pid, savedAt: rec.savedAt }, ACTIVE_PROJECT_KEY);
+          out = { kind: 'saved', pid, rev: rec.rev, name: rec.name, record: rec };
+        } catch (err) { fail(err); }
+      };
+    }));
+  }
+
   /* 지금 열어 둔 프로젝트에 저장한다.
      돌려주는 값은 성공/실패 boolean 이 아니라 결과 객체다:
        { ok:true, id, rev, name, record } | { ok:false, error }
@@ -820,50 +908,20 @@
       /* 이 탭이 충돌로 사본에 넘어간 뒤에는 사본 id 로 계속 저장한다 (남의 최신 편집을 덮지 않는다) */
       const pid = (id && diverted.get(id)) || id || (hasContent ? newProjectId() : '');
       if (!pid) { lastSaveResult = { ok: false, empty: true }; setSaveStatus('saved'); return false; }  /* 빈 새 편집 */
-      const prev = await idbGet(STORE_PROJECTS, pid).catch(() => null);
-      if (!prev && !hasContent) { lastSaveResult = { ok: false, empty: true }; setSaveStatus('idle'); return false; }
-      const prevRev = prev ? num(prev.rev, 0) : 0;
-      const baseRev = opts.baseRev != null ? num(opts.baseRev, 0)
-        : (lastRev.has(pid) ? num(lastRev.get(pid), 0) : prevRev);
-      const foreign = !!(prev && prev.writer && prev.writer !== SESSION_WRITER);
-      /* 이 탭이 마지막으로 본 내용과 저장소의 내용이 다를 때만 '진짜 충돌'이다.
-         다른 탭을 열기만 해도 자동 저장이 한 번 돌기 때문에, 세대만 보고 충돌로 보면
-         아무것도 안 고친 탭끼리 사본이 생긴다. */
-      const prevFingerprint = prev ? (prev.fingerprint || projectFingerprint(prev.project)) : '';
-      const seenFingerprint = lastSavedFingerprint.get(pid) || '';
-      const changedElsewhere = !seenFingerprint || !prevFingerprint || prevFingerprint !== seenFingerprint;
-      if (prev && !opts.force && foreign && prevRev > baseRev && changedElsewhere) {
-        /* 다른 탭이 이 세대를 먼저 덮었다 — 이 탭의 편집은 같은 내용을 담은 '사본'으로 보관한다. */
-        const records = await listProjectRecords();
-        const copyId = newProjectId();
-        const copyRec = buildRecord(copyId, json, project, {
-          name: copyName(prev.name || DEFAULT_PROJECT_NAME, records),
-          createdAt: Date.now(), updatedAt: Date.now(), rev: 1, writer: SESSION_WRITER, conflictOf: pid,
-        });
-        await idbPut(STORE_PROJECTS, copyId, copyRec);
-        lastRev.set(copyId, 1);
-        diverted.set(pid, copyId);
-        lastConflict = { projectId: pid, copyId, remoteRev: prevRev, baseRev, at: Date.now() };
-        lastSaveResult = { ok: false, conflict: true, id: pid, copyId, remoteRev: prevRev };
+      const out = await writeProjectRecord(pid, json, project, opts);
+      if (out.kind === 'empty') { lastSaveResult = { ok: false, empty: true }; setSaveStatus('idle'); return false; }
+      if (out.kind === 'conflict') {
+        lastRev.set(out.copyId, 1);
+        diverted.set(out.pid, out.copyId);
+        lastConflict = { projectId: out.pid, copyId: out.copyId, remoteRev: out.prevRev, baseRev: out.baseRev, at: Date.now() };
+        lastSaveResult = { ok: false, conflict: true, id: out.pid, copyId: out.copyId, remoteRev: out.prevRev };
         setSaveStatus('conflict', lastConflict);
         return lastSaveResult;
       }
-      const rec = buildRecord(pid, json, project, {
-        name: (prev && prev.name) || nextProjectName(prev ? [prev] : []),
-        createdAt: (prev && prev.createdAt) || Date.now(),
-        updatedAt: Date.now(),
-        rev: prevRev + 1,
-        writer: SESSION_WRITER,
-      });
-      await Promise.all([
-        idbPut(STORE_PROJECTS, pid, rec),
-        /* 예전 버전 호환 — 마지막으로 저장한 프로젝트를 단일 키에도 남긴다 */
-        idbPut(STORE_STATE, PROJECT_ID, { project: json, savedAt: rec.savedAt }),
-      ]);
-      await setActiveProject(pid);
-      lastRev.set(pid, rec.rev);
-      lastSavedFingerprint.set(pid, rec.fingerprint);
-      lastSaveResult = { ok: true, id: pid, rev: rec.rev, name: rec.name, record: rec };
+      activeId = out.pid;
+      lastRev.set(out.pid, out.rev);
+      lastSavedFingerprint.set(out.pid, out.record.fingerprint);
+      lastSaveResult = { ok: true, id: out.pid, rev: out.rev, name: out.name, record: out.record };
       setSaveStatus('saved');
       return true;
     } catch (err) {

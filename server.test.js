@@ -8,13 +8,15 @@
 
    · 정적 자산은 실제 web/ 파일을 서빙해 확인한다.
    · /suno 프록시는 스텁 엔진(127.0.0.1)을 띄워 경로·메서드·본문이 그대로 전달되는지 본다.
-   · 동봉 Python 엔진 /health 는 python3 가 있는 환경에서만 실제로 띄워 확인한다. */
+   · 동봉 Python 엔진 /health 는 실행 가능한 Python(python-cmd.js 탐색 — PYTHON → OS 별 후보)이
+     있을 때만 실제로 띄워 확인하고, 없을 때만 skip 한다. */
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
 
 const { createApp, stopPythonEngine, enginePort } = require('./server');
+const { resolvePython } = require('./python-cmd');
 
 function listen(app) {
   return new Promise((resolve) => {
@@ -145,13 +147,10 @@ test('createApp — /suno 와 하위 경로를 엔진으로 그대로 프록시�
 });
 
 test('createApp({startEngine:true}) — 동봉 Python 엔진 /health 프록시', async (t) => {
-  const hasPython = await new Promise((resolve) => {
-    const probe = require('node:child_process').spawn('python3', ['-c', 'import sys; sys.exit(0)']);
-    probe.on('error', () => resolve(false));
-    probe.on('exit', (code) => resolve(code === 0));
-  });
-  if (!hasPython) {
-    t.skip('python3 없음 — 동봉 엔진 기동 검사는 건너뛴다');
+  /* 하드코딩한 'python3' 대신 공용 탐색(PYTHON → OS 별 후보)을 쓴다 — Windows 에서도 skip 되지 않는다 */
+  const python = await resolvePython();
+  if (!python) {
+    t.skip('실행 가능한 Python 이 없음 — 동봉 엔진 기동 검사는 건너뛴다');
     return;
   }
 
