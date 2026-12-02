@@ -443,7 +443,7 @@ python3 tests/ui_flow_check.py      # 상단바 선명도·빈 화면 안전영�
 python3 tests/autocut_projects_browser.py --shot  # 프로젝트 보관함(멀티 프로젝트) + 무음 자동 컷 브라우저 검증 (46 체크 · 1280×800 · 390×844 스크린샷)
 python3 tests/ai_editor_browser.py --shot  # 내장 AI 편집 채팅 — 상단바·패널·설정·모의 응답·Undo·/ai/chat 프록시 (52 체크)
 node --test tests/projects.test.js  # 멀티 프로젝트 저장·전환·이름·복제·삭제·마이그레이션·미디어 보존 (12 체크)
-node --test tests/ai-editor.test.js # AI 편집 — 응답 파싱·액션 실행·Undo 1회·컨텍스트·프롬프트·배선 (39 체크)
+node --test tests/ai-editor.test.js # AI 편집 — 응답 파싱·액션 실행·Undo 1회·컨텍스트·프롬프트·배선 (41 체크)
 node --test tests/autocut.test.js   # 무음 자동 컷 타임라인(ripple) + POST /auto-cut 실제 ffmpeg 감지 (9 체크)
 node --test tests/engine-modes.test.js   # 엔진 모드 해석(auto/local/remote)·자동 폴백·?engine= 호환 (21 체크)
 node --test tests/aspect-auto.test.js    # 첫 미디어 비율 자동 선택·빈 캔버스 판단 (12 체크)
