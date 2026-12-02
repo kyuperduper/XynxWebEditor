@@ -7,8 +7,14 @@ const express = require('express');
 
 const WEB_DIR = path.join(__dirname, 'web');
 const LOCAL_SERVER_PY = path.join(__dirname, 'local', 'server.py');
-const ENGINE_PORT = Number(process.env.XYNX_ENGINE_PORT) || 4789;
+const DEFAULT_ENGINE_PORT = 4789;
 const ENGINE_HOST = '127.0.0.1';
+
+/* 엔진 포트는 호출 시점에 읽는다 — 테스트가 다른 프로세스(스텁 엔진)를 가리키게 할 수 있다. */
+function enginePort() {
+  const raw = Number(process.env.XYNX_ENGINE_PORT);
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_ENGINE_PORT;
+}
 
 let engineProc = null;
 
@@ -17,7 +23,7 @@ function ensurePythonEngine() {
   try {
     engineProc = spawn(
       'python3',
-      [LOCAL_SERVER_PY, '--host', ENGINE_HOST, '--port', String(ENGINE_PORT)],
+      [LOCAL_SERVER_PY, '--host', ENGINE_HOST, '--port', String(enginePort())],
       {
         stdio: ['ignore', 'pipe', 'pipe'],
         env: { ...process.env },
@@ -178,12 +184,12 @@ function proxyToEngine(req, res) {
   ensurePythonEngine();
   const options = {
     hostname: ENGINE_HOST,
-    port: ENGINE_PORT,
+    port: enginePort(),
     path: req.originalUrl,
     method: req.method,
     headers: {
       ...req.headers,
-      host: `${ENGINE_HOST}:${ENGINE_PORT}`,
+      host: `${ENGINE_HOST}:${enginePort()}`,
     },
   };
 
@@ -257,9 +263,10 @@ function createApp({ startEngine = true } = {}) {
      같은 오리진 경로(/suno/*)만 그대로 넘긴다. 곡 생성은 Suno 크레딧을 쓰므로
      렌더 가드(같은 오리진·허용 Host)를 적용하고, MCP 토큰 가드는 걸지 않는다
      (원격 편집기에서도 자기 계정으로 Suno 를 쓸 수 있어야 한다). */
-  for (const route of ['/suno', '/suno/*']) {
-    app.all(route, renderGuard, proxyToEngine);
-  }
+  /* Express 5 는 path-to-regexp v8 을 써서 '/suno/*' 같은 정규식 표기가 아니라 오류다
+     (Missing parameter name …). app.use 는 '/suno' 와 그 하위 경로를 모두 받고,
+     프록시는 req.originalUrl 을 그대로 쓰므로 마운트 경로가 잘리지 않는다. */
+  app.use('/suno', renderGuard, proxyToEngine);
 
   /* 같은 오리진 동봉 엔진 표시 — 정적 호스팅은 web/js/engine-config.js(false)를 그대로 쓴다.
      서버가 편집기를 직접 서빙할 때는 같은 경로를 true 로 내려 /health 자동 탐색을 켠다. */
@@ -310,7 +317,7 @@ if (require.main === module) {
   const host = process.env.XYNX_BIND_HOST || process.env.HOST || '127.0.0.1';
   const app = createApp({ startEngine: true });
   const srv = app.listen(port, host, () => {
-    console.log(`XynxWebEditor server listening on http://${host}:${port} (FFmpeg engine on ${ENGINE_HOST}:${ENGINE_PORT})`);
+    console.log(`XynxWebEditor server listening on http://${host}:${port} (FFmpeg engine on ${ENGINE_HOST}:${enginePort()})`);
   });
   const shutdown = () => {
     stopPythonEngine();
@@ -322,6 +329,6 @@ if (require.main === module) {
 }
 
 module.exports = {
-  createApp, WEB_DIR, ensurePythonEngine, stopPythonEngine,
+  createApp, WEB_DIR, DEFAULT_ENGINE_PORT, ENGINE_HOST, enginePort, ensurePythonEngine, stopPythonEngine,
   mcpGuard, isLoopback, renderGuard, splitHost, hostAllowedForSocket, originAllowedForRequest,
 };
