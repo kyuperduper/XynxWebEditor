@@ -941,6 +941,11 @@
       throw err;
     }
     if (item && item.error) handle.fail(item.error);
+    /* 예전 저장본(meta 없음)을 복원했다 — 다음 복원부터 빠르도록 meta 를 채워 둔다 */
+    if (item && !item.error && opts.persist === false && opts.id && !opts.meta
+        && SE.storage && SE.storage.saveMediaMeta && SE.media && SE.media.metaOf) {
+      try { await SE.storage.saveMediaMeta(opts.id, SE.media.metaOf(item)); } catch (e) { /* ignore */ }
+    }
     return item;
   }
 

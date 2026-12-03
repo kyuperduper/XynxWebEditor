@@ -546,7 +546,7 @@
     return SE.library.elementFor(clip.mediaId, slot);
   }
 
-  SE.media = { MediaLibrary, kindOf, isHeic, heicToJpeg, seekTo, sourceFor };
+  SE.media = { MediaLibrary, kindOf, isHeic, heicToJpeg, seekTo, sourceFor, metaOf };
 
   /* 미디어 라이브러리 단일 인스턴스 */
   SE.library = new MediaLibrary();

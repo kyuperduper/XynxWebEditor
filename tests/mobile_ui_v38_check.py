@@ -523,6 +523,28 @@ def main() -> int:
         }""")
         check("400ms 안에 끝난 작업은 진행 바를 한 번도 띄우지 않는다", dp2["hidden"] and dp2["stillHidden"], str(dp2))
 
+        # 예전 저장본(meta 없음) — 한 번은 다시 만들고, 그 뒤 meta 를 채워 둔다
+        legacy = m.evaluate("""async () => {
+          const id = window.__shorts.project.clips[0].mediaId;
+          const rec = await SE.storage.loadMedia(id);
+          await SE.storage.saveMedia(id, rec.file);            /* meta 없이 다시 저장 — 예전 저장본 */
+          const after = await SE.storage.loadMedia(id);
+          return {id, hasMeta: !!(after && after.meta)};
+        }""")
+        check("meta 없는 예전 저장본을 만들었다 (검사 준비)", not legacy["hasMeta"], str(legacy))
+        m.reload(wait_until="load")
+        wait_ready(m)
+        m.wait_for_timeout(1500)
+        mig = m.evaluate("""async () => {
+          const id = window.__shorts.project.clips[0].mediaId;
+          const it = SE.library.get(id) || {};
+          const rec = await SE.storage.loadMedia(id);
+          return {thumb: String(it.thumb || '').length, ready: !!it.ready,
+                  meta: !!(rec && rec.meta && rec.meta.thumb)};
+        }""")
+        check("예전 저장본도 복원되고, 다음 복원을 위해 meta 를 채운다",
+              mig["thumb"] > 200 and mig["ready"] and mig["meta"], str(mig))
+
         # ── 스크린샷 ────────────────────────────────────────────────
         if args.shot:
             m.set_viewport_size({"width": 390, "height": 844})
