@@ -3401,8 +3401,18 @@
     const p = app.project;
     const bgm = p.bgm || S.DEFAULT_BGM;
     const item = bgm.mediaId ? SE.library.get(bgm.mediaId) : null;
+    const clip = selectedClip() || activeClip();
     $('sheetTitle').textContent = '오디오 · BGM';
     $('sheetBody').innerHTML = `
+      ${clip ? `<div class="section">
+        <p class="section-title">선택한 클립 소리 (${esc(clip.name || '클립')})</p>
+        <div class="field">
+          <div class="field-head"><label for="audioClipVol">클립 볼륨</label><output id="audioClipVolVal">${Math.round((clip.volume ?? 1) * 100)}%</output></div>
+          <input type="range" id="audioClipVol" min="0" max="100" step="1" value="${Math.round((clip.volume ?? 1) * 100)}">
+        </div>
+        <label class="switch"><input type="checkbox" id="audioClipMute" ${clip.muted ? 'checked' : ''}><span>이 클립만 음소거</span></label>
+      </div>` : ''}
+
       <div class="section">
         <p class="section-title">원본 클립 소리</p>
         <div class="field">
@@ -3453,6 +3463,17 @@
         <p class="hint">선택한 클립(없으면 첫 클립)의 구간을 오디오 파일로 저장합니다.</p>
       </div>`;
 
+    if (clip && $('audioClipVol')) {
+      liveRange($('audioClipVol'), '클립 볼륨', (v) => {
+        clip.volume = S.clamp(v / 100, 0, 1);
+        $('audioClipVolVal').textContent = Math.round(clip.volume * 100) + '%';
+        if (app.player) app.player.sync(true);
+      });
+      $('audioClipMute').addEventListener('change', (e) => {
+        SE.history.before('클립 음소거'); clip.muted = e.target.checked; commit();
+        if (app.player) app.player.sync(true);
+      });
+    }
     liveRange($('masterVol'), '전체 볼륨', (v) => {
       p.audio.volume = S.clamp(v / 100, 0, 1);
       $('masterVolVal').textContent = Math.round(p.audio.volume * 100) + '%';
