@@ -1384,16 +1384,15 @@
     if (sel.kind === 'clip') {
       const i = app.project.clips.findIndex(c => c.id === sel.id);
       if (i < 0) return false;
+      const beforeTime = app.player.currentTime();
       SE.history.before('클립 삭제');
       app.project.clips.splice(i, 1);
       const last = app.project.clips[app.project.clips.length - 1];
       if (last) last.transition = { type: 'none', duration: S.DEFAULT_TRANSITION.duration };
       app.selection = { kind: null, id: null };
-      /* 삭제한 자리로 클립이 당겨지므로 플레이헤드도 그 시작점으로 —
-         같은 위치에서 이어서 자르는 흐름이 끊기지 않는다. 마지막 클립을 지웠으면 끝으로. */
-      if (!app.project.clips.length) app.player.seek(0);
-      else if (i < app.project.clips.length) app.player.seek(S.clipStart(app.project, app.project.clips[i]));
-      else app.player.seek(S.duration(app.project));
+      /* 클립 삭제 시 플레이헤드는 제자리를 유지하되, 새 총 길이보다 뒤로만 넘어가지 않게 클램프 */
+      const newDur = S.duration(app.project);
+      app.player.seek(Math.min(beforeTime, newDur));
       S.prepareSubtitles(app.project);
       commit();
       toast('클립을 삭제했습니다. (원본 파일은 기기에 남아 있습니다)');

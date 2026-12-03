@@ -248,8 +248,8 @@ def main() -> int:
               f"shown={shown} afterCmd={hidden_by_cmd}")
         check("선택을 풀면 '삭제' 숨김", not hidden_by_clear, str(hidden_by_clear))
 
-        # ── 3. 삭제 후 헤드 이동 ─────────────────────────────────────
-        print("\n[선택 클립 삭제 → 헤드가 당겨진 다음 클립 시작점으로]")
+        # ── 3. 삭제 후 헤드 제자리 유지 ───────────────────────────────
+        print("\n[선택 클립 삭제 → 플레이헤드 제자리 유지]")
         m.evaluate("""() => {
           const S = window.SE.state;
           const p = S.fromJSON({
@@ -265,19 +265,20 @@ def main() -> int:
             subtitles: [], pips: [], sfx: [],
           });
           SE.ui.applyProject(p);
-          window.__shorts.player.seek(5.0);
+          window.__shorts.player.seek(2.5);
         }""")
         m.wait_for_timeout(400)
         r = m.evaluate("""() => {
-          const S = window.SE.state, app = window.__shorts;
-          const id = app.project.clips[1].id;              /* 두 번째 클립(2.0~4.0s)을 지운다 */
+          const app = window.__shorts;
+          const id = app.project.clips[0].id;              /* 첫 클립 삭제해도 2.5s 제자리 유지 */
           SE.ui.select('clip', id);
           SE.ui.deleteSelection();
-          return {t: +app.player.currentTime().toFixed(3), clips: app.project.clips.length,
-                  expect: S.clipStart(app.project, app.project.clips[1])};
+          return {t: +app.player.currentTime().toFixed(3), clips: app.project.clips.length};
         }""")
-        check("중간 클립 삭제 → 다음 클립 시작점(2.0s)으로", abs(r["t"] - r["expect"]) < 0.06,
-              f"t={r['t']} 기대={r['expect']:.2f} clips={r['clips']}")
+        check("첫 클립 삭제 → 플레이헤드 제자리(2.5s) 유지", abs(r["t"] - 2.5) < 0.06,
+              f"t={r['t']} clips={r['clips']}")
+        m.evaluate("() => { window.__shorts.player.seek(5.5); }")
+        m.wait_for_timeout(150)
         r = m.evaluate("""() => {
           const app = window.__shorts;
           SE.ui.select('clip', app.project.clips[app.project.clips.length - 1].id);
@@ -286,7 +287,7 @@ def main() -> int:
           return {t: +app.player.currentTime().toFixed(3), dur: +S.duration(app.project).toFixed(3),
                   clips: app.project.clips.length};
         }""")
-        check("마지막 클립 삭제 → 프로젝트 끝으로", abs(r["t"] - r["dur"]) < 0.06,
+        check("마지막 클립 삭제 → 새 총 길이로 클램프", abs(r["t"] - r["dur"]) < 0.06,
               f"t={r['t']} dur={r['dur']} clips={r['clips']}")
         r = m.evaluate("""() => {
           const app = window.__shorts;

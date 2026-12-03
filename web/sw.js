@@ -9,7 +9,8 @@
    ============================================================ */
 'use strict';
 
-/* v40: iOS PWA 상태바 불투명 검정 — apple-mobile-web-app-status-bar-style 을 black-translucent 에서 black 으로.
+/* v41: 클립 삭제 후 플레이헤드 제자리 유지(새 총 길이 이하로만 클램프).
+   v40: iOS PWA 상태바 불투명 검정 — apple-mobile-web-app-status-bar-style 을 black-translucent 에서 black 으로.
      · index.html — 상태바 뒤로 본문이 비쳐 반투명 흐림이 보이던 것을 없애고, 상태바는 불투명 검정(흰 글씨),
        웹 콘텐츠는 상태바 아래에서 시작한다. 안전영역 padding(env(safe-area-inset-*), --sat/--sab/--sal/--sar)과
        .topbar 레이아웃은 그대로라 데스크톱·모바일 브라우저·가로 모드 배치는 이전과 같다.
@@ -153,7 +154,7 @@
    v10 (2026-12-01): 모바일 390px 가로 넘침 수정 · 정적 호스팅 /health 404 제거
    (js/engine-config.js 추가) — 설치된 사용자도 바로 받도록 캐시 이름을 올린다.
    v9 (2026-11-30): iOS 홈 화면 PWA 전체화면 — 상단바 safe-area·100dvh 셸. */
-const CACHE_NAME = 'xynx-studio-shell-v40';
+const CACHE_NAME = 'xynx-studio-shell-v41';
 /* 이 제품이 소유한 캐시 접두사 — 같은 오리진의 다른 앱 캐시는 건드리지 않는다 */
 const CACHE_PREFIX = 'xynx-';
 
