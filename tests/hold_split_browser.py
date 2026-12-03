@@ -215,11 +215,19 @@ def main() -> int:
         page.wait_for_timeout(900)
         page.evaluate("() => { SE.ui.drawPreview(); }")
         page.wait_for_timeout(200)
-        info = page.evaluate("() => ({ ...window.SE.render.holdInfo(), out: window.__shorts.project.output })")
+        info = page.evaluate("""() => {
+          const c = document.getElementById('preview');
+          return { ...window.SE.render.holdInfo(), out: window.__shorts.project.output,
+                   preview: [c.width, c.height] };
+        }""")
         check("미리보기 한 장을 그리면 홀드가 유효하다", bool(info.get("valid")), str(info))
-        check("홀드 캔버스가 프로젝트 해상도와 같다",
-              info.get("width") == info["out"]["width"] and info.get("height") == info["out"]["height"],
-              f"{info.get('width')}×{info.get('height')} vs {info['out']}")
+        # v42 부터 프리뷰 캔버스는 화면에 보이는 크기(×DPR, 최대 540)로 그린다 — 홀드는 그 캔버스와 같아야 한다
+        check("홀드 캔버스가 프리뷰 캔버스 해상도와 같다 (늘어짐 없음)",
+              info.get("width") == info["preview"][0] and info.get("height") == info["preview"][1],
+              f"{info.get('width')}×{info.get('height')} vs preview {info['preview']} / out {info['out']}")
+        check("프리뷰 캔버스는 출력 해상도보다 크지 않다",
+              info["preview"][0] <= info["out"]["width"] and info["preview"][1] <= info["out"]["height"],
+              f"preview {info['preview']} ≤ out {info['out']['width']}×{info['out']['height']}")
 
         print("\n[3] 분할 — 키프레임이 경계에서 이어진다")
         page.evaluate("""() => {

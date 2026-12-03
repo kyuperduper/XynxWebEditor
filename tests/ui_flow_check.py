@@ -8,7 +8,7 @@
   3) 첫 미디어의 실제 해상도로 비율을 자동 선택한다
      (가로 → 16:9 · 세로 → 9:16 · 정사각 → 1:1 · 이미 클립이 있으면 유지 · 칩으로 직접 고르면 존중)
   4) '+ 미디어' 가 OS 파일 시트 대신 '미디어 불러오기' 모달을 띄우고,
-     카드 3개(보관함·파일 앱·프로젝트)에서 고른다
+     카드 5개(보관함·파일 앱·폴더 통째로 열기·project.json+영상·프로젝트)에서 고른다
   5) 고르면 바로 타임라인 — 중간 순서 지정 대기열 없이 고른 순서 그대로 들어가고 모달이 닫힌다
      (사진첩·파일 앱·드래그&드롭 · 실패 파일이 섞여도 성공한 파일은 들어간다)
   6) HEIC — 대기열 카드·썸네일이 깨지지 않고, 네이티브 디코딩이 안 되면 안내
@@ -277,7 +277,7 @@ def main() -> int:
                 check("정사각 이미지 → 1:1 자동 선택", st["aspect"] == "1:1" and st["out"] == [1080, 1080], str(st))
 
             # ---------------------------------------------------- 4) 미디어 불러오기 모달
-            print("\n· [4] '미디어 불러오기' 모달 — 카드 3개, 고르면 닫히고 타임라인에 추가")
+            print("\n· [4] '미디어 불러오기' 모달 — 카드 5개, 고르면 닫히고 타임라인에 추가")
             page.evaluate("""async () => {
                 try { await SE.storage.clearAll(); } catch (e) {}
                 localStorage.clear();
@@ -302,11 +302,14 @@ def main() -> int:
                 };
             }""")
             check("'+ 미디어' 가 모달을 띄운다", modal["open"] is True, str(modal["open"]))
-            check("카드 3개", modal["count"] == 3, str(modal["titles"]))
-            check("카드 순서 — 보관함 · 파일 앱 · 프로젝트",
-                  modal["titles"] == ["사진·영상 보관함", "파일 앱 · 로컬 폴더에서 찾기", "프로젝트 이어서 열기"],
+            check("카드 5개", modal["count"] == 5, str(modal["titles"]))
+            check("카드 순서 — 보관함 · 파일 앱 · 폴더 · JSON+영상 · 프로젝트",
+                  modal["titles"] == ["사진·영상 보관함", "파일 앱 · 로컬 폴더에서 찾기", "폴더 통째로 열기",
+                                      "project.json + 영상 함께 열기", "프로젝트 이어서 열기"],
                   str(modal["titles"]))
-            check("카드가 파일 입력과 직접 연결", modal["fors"] == ["fileMedia", "fileMediaFile", "fileProject"],
+            # 폴더 카드는 파일 입력이 아니라 showDirectoryPicker 를 여는 <button> 이다
+            check("카드가 파일 입력과 직접 연결 (폴더 카드는 버튼)",
+                  modal["fors"] == ["fileMedia", "fileMediaFile", None, "fileFolder", "fileProject"],
                   str(modal["fors"]))
             check("모달이 화면 안에 들어온다",
                   modal["box"]["top"] >= 0 and modal["box"]["bottom"] <= modal["vh"] + 0.5
@@ -623,8 +626,8 @@ def main() -> int:
             check("모바일 — 모달이 화면 안 (넘침 없음)",
                   mm["open"] and mm["card"]["top"] >= 0 and mm["card"]["bottom"] <= mm["vh"] + 0.5
                   and mm["card"]["left"] >= 0 and mm["card"]["right"] <= mm["vw"] + 0.5, str(mm["card"]))
-            check("모바일 — 카드 3개가 화면 폭 안, 높이 52px 이상",
-                  len(mm["cards"]) == 3 and all(c["h"] >= 52 and c["left"] >= 0 and c["right"] <= mm["vw"] + 0.5
+            check("모바일 — 카드 5개가 화면 폭 안, 높이 52px 이상",
+                  len(mm["cards"]) == 5 and all(c["h"] >= 52 and c["left"] >= 0 and c["right"] <= mm["vw"] + 0.5
                                                 for c in mm["cards"]), str(mm["cards"]))
             m.screenshot(path=os.path.join(OUT_DIR, "ui-media-modal-390.png")) if args.shot else None
 
