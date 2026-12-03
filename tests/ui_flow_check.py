@@ -9,8 +9,8 @@
      (가로 → 16:9 · 세로 → 9:16 · 정사각 → 1:1 · 이미 클립이 있으면 유지 · 칩으로 직접 고르면 존중)
   4) '+ 미디어' 가 OS 파일 시트 대신 '미디어 불러오기' 모달을 띄우고,
      카드 3개(보관함·파일 앱·프로젝트)에서 고른다
-  5) 캡컷식 순서 지정 대기열 — 고른 파일은 모달을 닫지 않고 썸네일+번호로 쌓이고,
-     탭한 순서(3 → 1 → 2)대로 [N개 순서대로 넣기] 로 타임라인에 들어간다
+  5) 고르면 바로 타임라인 — 중간 순서 지정 대기열 없이 고른 순서 그대로 들어가고 모달이 닫힌다
+     (사진첩·파일 앱·드래그&드롭 · 실패 파일이 섞여도 성공한 파일은 들어간다)
   6) HEIC — 대기열 카드·썸네일이 깨지지 않고, 네이티브 디코딩이 안 되면 안내
   7) HEIC + 렌더 엔진 — 네이티브 실패 시 POST /preview/heic 로 변환한 JPEG 으로 그린다
 
@@ -37,6 +37,8 @@ OUT_DIR = os.path.join(ROOT, "tests", "out")
 CLIP_L = os.path.join(MEDIA, "clip_landscape.mp4")
 CLIP_P = os.path.join(MEDIA, "clip_portrait.mp4")
 PHOTO = os.path.join(MEDIA, "photo_portrait.png")
+BGM = os.path.join(MEDIA, "bgm_loop.m4a")
+BROKEN = os.path.join(MEDIA, "broken_media.mp4")   # 임포트 실패 경로 검증용(재생 불가 파일)
 HEIC = os.path.join(MEDIA, "photo_test.heic")
 CHROME = os.environ.get("XYNX_CHROME", "/workspace/.tools/chrome-linux64/chrome")
 CHROME_ARGS = [a for a in os.environ.get("XYNX_CHROME_ARGS", "").split() if a]
@@ -107,49 +109,11 @@ STATE = """() => ({
   sel: (document.querySelector('[data-aspect].sel') || {}).dataset
         ? document.querySelector('[data-aspect].sel').dataset.aspect : null,
   modal: !document.getElementById('mediaImport').hidden,
-  stage: (() => {
-    const stage = document.getElementById('miStage');
-    const grid = document.getElementById('miGrid');
-    const btn = document.getElementById('miInsert');
-    const items = grid ? [...grid.querySelectorAll('.mi-item')] : [];
-    return {
-      visible: !!stage && !stage.hidden,
-      count: items.length,
-      cards: items.map(c => {
-        const n = c.querySelector('.mi-num');
-        const img = c.querySelector('img');
-        return {
-          name: (c.querySelector('.mi-name') || {}).textContent || '',
-          num: n && !n.classList.contains('off') ? Number(n.textContent) : 0,
-          sel: c.classList.contains('sel'),
-          thumb: img ? String(img.getAttribute('src') || '').slice(0, 11) : '',
-          dur: (c.querySelector('.mi-dur') || {}).textContent || '',
-        };
-      }),
-      countText: (document.getElementById('miStageCount') || {}).textContent || '',
-      insert: btn ? { hidden: btn.hidden, disabled: btn.disabled, text: btn.textContent.trim() } : null,
-      selectAll: (document.getElementById('miSelectAll') || {}).textContent || '',
-    };
-  })(),
+  /* 중간 순서 지정 대기열 패널이 DOM 에 남아 있지 않은지 */
+  queue: !!(document.getElementById('miStage') || document.getElementById('miInsert')
+            || document.getElementById('miGrid')),
   toasts: [...document.querySelectorAll('#toastWrap .toast')].map(t => t.textContent),
 })"""
-
-GRID = """() => {
-  const grid = document.getElementById('miGrid');
-  return grid ? [...grid.querySelectorAll('.mi-item')].map(c => {
-    const n = c.querySelector('.mi-num');
-    return { name: (c.querySelector('.mi-name') || {}).textContent || '',
-             num: n && !n.classList.contains('off') ? Number(n.textContent) : 0 };
-  }) : [];
-}"""
-
-WAIT_STAGE_READY = ("() => { const b = document.getElementById('miInsert');"
-                    " return !!b && !b.hidden && !b.disabled && /순서대로 넣기/.test(b.textContent); }")
-
-
-def read_grid(page) -> list[dict]:
-    return page.evaluate(GRID)
-
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="실사용 UI/UX 4건 브라우저 검증")
@@ -364,41 +328,36 @@ def main() -> int:
             page.wait_for_timeout(150)
             check("바깥(배경)을 눌러도 닫힌다", page.evaluate("() => document.getElementById('mediaImport').hidden") is True)
 
-            # 카드 1(보관함) → 파일 선택 → 대기열에 쌓이고, [1개 순서대로 넣기] 로 타임라인
+            # 카드 1(보관함) → 파일 선택 → 로딩 즉시 타임라인 · 모달 자동 닫힘
             page.click("[data-cmd='media']")
             page.wait_for_timeout(150)
             with page.expect_file_chooser() as fc:
                 page.click("#miLibrary")
             fc.value.set_files(CLIP_L)
-            page.wait_for_function(WAIT_STAGE_READY, timeout=60000)
-            st = page.evaluate(STATE)
-            check("보관함에서 골라도 모달이 닫히지 않는다 (대기열)", st["modal"] is True, str(st["modal"]))
-            check("대기열에 썸네일 카드 1개 + 1번 배지",
-                  st["stage"]["visible"] and st["stage"]["count"] == 1
-                  and st["stage"]["cards"][0]["num"] == 1, str(st["stage"]["cards"]))
-            check("하단 버튼이 '1개 순서대로 넣기'",
-                  st["stage"]["insert"]["text"] == "1개 순서대로 넣기", str(st["stage"]["insert"]))
-            check("고른 순간에는 타임라인에 아직 안 들어간다", st["clips"] == 0, str(st["clips"]))
-            page.screenshot(path=os.path.join(OUT_DIR, "ui-stage-1-1280.png")) if args.shot else None
-            page.click("#miInsert")
+            # 파일 선택 창이 닫히는 순간 이미 모달도 닫혀 있어야 한다 (기다리게 하지 않는다)
+            closed_at_pick = page.evaluate("() => document.getElementById('mediaImport').hidden")
+            check("보관함에서 고르면 곧바로 모달이 닫힌다", closed_at_pick is True, str(closed_at_pick))
+            check("중간 대기열 패널이 DOM 에 없다",
+                  page.evaluate("() => !document.getElementById('miStage') && !document.getElementById('miInsert')")
+                  is True)
             page.wait_for_function("() => window.__shorts.project.clips.length === 1", timeout=60000)
             page.wait_for_timeout(500)
             st = page.evaluate(STATE)
-            check("'1개 순서대로 넣기' 로 타임라인에 들어간다", st["clips"] == 1, str(st["clips"]))
-            check("넣고 나면 모달이 닫힌다", st["modal"] is False, str(st["modal"]))
+            check("고른 미디어가 바로 타임라인에 들어간다", st["clips"] == 1, str(st["clips"]))
+            check("들어간 뒤에도 모달은 닫혀 있다", st["modal"] is False and st["queue"] is False, str(st))
+            page.screenshot(path=os.path.join(OUT_DIR, "ui-direct-1-1280.png")) if args.shot else None
 
-            # 카드 2(파일 앱) → 파일 선택 → 대기열 → 넣기
+            # 카드 2(파일 앱) → 파일 선택 → 같은 방식으로 바로
             page.click("[data-cmd='media']")
             page.wait_for_timeout(150)
             with page.expect_file_chooser() as fc2:
                 page.click("#miFiles")
             fc2.value.set_files(CLIP_P)
-            page.wait_for_function(WAIT_STAGE_READY, timeout=60000)
-            page.click("#miInsert")
             page.wait_for_function("() => window.__shorts.project.clips.length === 2", timeout=60000)
             page.wait_for_timeout(400)
-            check("파일 앱 카드도 같은 방식으로 추가된다",
-                  page.evaluate("() => window.__shorts.project.clips.length") == 2)
+            st = page.evaluate(STATE)
+            check("파일 앱 카드도 고르면 바로 추가된다", st["clips"] == 2 and st["modal"] is False,
+                  f"{st['clips']} {st['modal']}")
             check("파일 앱 입력이 오디오까지 고를 수 있다",
                   "audio/*" in page.get_attribute("#fileMediaFile", "accept"),
                   page.get_attribute("#fileMediaFile", "accept"))
@@ -425,8 +384,8 @@ def main() -> int:
                   page.evaluate("() => window.__shorts.project.clips.length") == 2,
                   str(page.evaluate("() => window.__shorts.project.clips.length")))
 
-            # ---------------------------------------------------- 5) 캡컷식 순서 지정 대기열
-            print("\n· [5] 캡컷식 순서 지정 — 탭한 순서(3 → 1 → 2)대로 넣기")
+            # ---------------------------------------------------- 5) 고르면 바로 타임라인
+            print("\n· [5] 여러 개를 골라도 중간 단계 없이 고른 순서 그대로 타임라인")
 
             def reset_editor():
                 page.evaluate("""async () => {
@@ -442,73 +401,75 @@ def main() -> int:
             with page.expect_file_chooser() as fc4:
                 page.click("#miFiles")
             fc4.value.set_files([CLIP_L, CLIP_P, PHOTO])
-            page.wait_for_function(WAIT_STAGE_READY, timeout=90000)
-            grid = read_grid(page)
-            check("3개가 고른 순서대로 1·2·3 번호를 받는다",
-                  [c["num"] for c in grid] == [1, 2, 3]
-                  and [c["name"] for c in grid] == ["clip_landscape.mp4", "clip_portrait.mp4", "photo_portrait.png"],
-                  str(grid))
-            st = page.evaluate(STATE)
-            check("대기열에 3개 · 버튼은 '3개 순서대로 넣기'",
-                  st["stage"]["count"] == 3 and st["stage"]["insert"]["text"] == "3개 순서대로 넣기",
-                  str(st["stage"]["insert"]))
-            check("고른 것만 타임라인에 아직 없다", st["clips"] == 0, str(st["clips"]))
-            page.screenshot(path=os.path.join(OUT_DIR, "ui-stage-3-1280.png")) if args.shot else None
-
-            # 전체 해제 → 하나도 선택되지 않고 버튼 비활성
-            page.click("#miSelectAll")
-            page.wait_for_timeout(150)
-            st = page.evaluate(STATE)
-            check("전체 해제 — 0개 선택 + 넣기 버튼 비활성",
-                  all(c["num"] == 0 for c in st["stage"]["cards"]) and st["stage"]["insert"]["disabled"] is True,
-                  str(st["stage"]["insert"]))
-            check("보조 버튼이 '전체 선택'으로 바뀐다", st["stage"]["selectAll"] == "전체 선택", st["stage"]["selectAll"])
-
-            # 3 → 1 → 2 순서로 탭
-            for idx in (3, 1, 2):
-                page.click(f".mi-grid .mi-item:nth-child({idx}) .mi-pick")
-                page.wait_for_timeout(90)
-            grid = read_grid(page)
-            check("탭한 순서대로 번호가 다시 매겨진다 (3 → 1 → 2)",
-                  [c["num"] for c in grid] == [2, 3, 1], str(grid))
-            st = page.evaluate(STATE)
-            check("번호 배지가 선택된 카드에만 붙는다",
-                  sum(1 for c in st["stage"]["cards"] if c["sel"]) == 3, str(st["stage"]["cards"]))
-
-            # ◀ / ▶ 로 한 칸 옮기기 → 순서 초기화
-            page.click(".mi-grid .mi-item:nth-child(3) .mi-mv[data-move='1']")
-            page.wait_for_timeout(120)
-            grid = read_grid(page)
-            check("▶ — 선택 순서 안에서 한 칸 뒤로",
-                  [c["name"] for c in sorted(grid, key=lambda c: c["num"] or 99)]
-                  == ["clip_landscape.mp4", "photo_portrait.png", "clip_portrait.mp4"], str(grid))
-            page.click("#miResetOrder")
-            page.wait_for_timeout(120)
-            grid = read_grid(page)
-            check("순서 초기화 — 불러온 순서(1·2·3)로 되돌아간다",
-                  [c["num"] for c in grid] == [1, 2, 3], str(grid))
-
-            # 다시 3 → 1 → 2 로 지정해 넣기
-            page.click("#miSelectAll")   # 전체 해제
-            page.wait_for_timeout(120)
-            for idx in (3, 1, 2):
-                page.click(f".mi-grid .mi-item:nth-child({idx}) .mi-pick")
-                page.wait_for_timeout(90)
-            page.evaluate("() => SE.ui.insertStaged()")
+            closed_multi = page.evaluate("() => document.getElementById('mediaImport').hidden")
+            check("여러 개를 골라도 그 자리에서 모달이 닫힌다", closed_multi is True, str(closed_multi))
             page.wait_for_function("() => window.__shorts.project.clips.length === 3", timeout=90000)
-            page.wait_for_timeout(700)
+            page.wait_for_timeout(800)
             st = page.evaluate(STATE)
-            check("타임라인 클립 순서가 정확히 [3, 1, 2]",
-                  st["names"] == ["photo_portrait.png", "clip_landscape.mp4", "clip_portrait.mp4"],
+            check("고른 순서 그대로 3개가 들어간다",
+                  st["names"] == ["clip_landscape.mp4", "clip_portrait.mp4", "photo_portrait.png"],
                   str(st["names"]))
-            check("넣은 뒤 모달이 닫히고 대기열이 빈다",
-                  st["modal"] is False and st["stage"]["count"] == 0,
-                  f"modal={st['modal']} stage={st['stage']['count']}")
-            check("첫 미디어(세로 사진)로 비율을 자동 선택 — 9:16",
+            check("타임라인 블록 3개 · 중간 대기열 없음",
+                  page.locator('[data-block="clip"]').count() == 3 and st["queue"] is False,
+                  str(page.locator('[data-block="clip"]').count()))
+            check("첫 미디어(가로)로 비율을 자동 선택 — 16:9",
+                  st["aspect"] == "16:9" and st["out"] == [1920, 1080], str(st["out"]))
+            page.screenshot(path=os.path.join(ROOT, "screenshots", "31-direct-media-import.png"))
+            page.screenshot(path=os.path.join(OUT_DIR, "ui-direct-3-1280.png")) if args.shot else None
+
+            # 열지 못한 파일이 섞여도 성공한 파일은 그대로 들어간다
+            reset_editor()
+            page.click("[data-cmd='media']")
+            page.wait_for_timeout(150)
+            with page.expect_file_chooser() as fcb:
+                page.click("#miLibrary")
+            fcb.value.set_files([CLIP_P, BROKEN, PHOTO])
+            page.wait_for_function("() => window.__shorts.project.clips.length === 2", timeout=90000)
+            page.wait_for_timeout(600)
+            st = page.evaluate(STATE)
+            check("실패 파일이 섞여도 성공한 2개가 순서대로 들어간다",
+                  st["names"] == ["clip_portrait.mp4", "photo_portrait.png"], str(st["names"]))
+            check("실패 파일은 토스트로 알린다",
+                  any("열지 못했습니다" in t and "broken_media" in t for t in st["toasts"]),
+                  str(st["toasts"])[:200])
+
+            # 드래그&드롭도 대기열 없이 바로
+            reset_editor()
+            hidden_after_drop = page.evaluate("""async () => {
+                const res = await fetch('/tests/media/clip_portrait.mp4');
+                const blob = await res.blob();
+                const file = new File([blob], 'drag_portrait.mp4', { type: 'video/mp4' });
+                const dt = new DataTransfer();
+                dt.items.add(file);
+                document.getElementById('previewWrap').dispatchEvent(
+                    new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
+                return document.getElementById('mediaImport').hidden;
+            }""")
+            page.wait_for_function("() => window.__shorts.project.clips.length === 1", timeout=90000)
+            page.wait_for_timeout(500)
+            st = page.evaluate(STATE)
+            check("끌어다 놓아도 모달 없이 바로 타임라인",
+                  hidden_after_drop is True and st["names"] == ["drag_portrait.mp4"], f"{hidden_after_drop} {st['names']}")
+            check("끌어다 놓은 첫 미디어(세로)로 9:16 자동 선택",
                   st["aspect"] == "9:16" and st["out"] == [1080, 1920], str(st["out"]))
 
+            # 오디오를 고르면 BGM 으로 (클립은 늘지 않는다)
+            reset_editor()
+            if os.path.isfile(BGM):
+                page.click("[data-cmd='media']")
+                page.wait_for_timeout(150)
+                with page.expect_file_chooser() as fca:
+                    page.click("#miFiles")
+                fca.value.set_files(BGM)
+                page.wait_for_function("() => !!window.__shorts.project.bgm.mediaId", timeout=60000)
+                page.wait_for_timeout(400)
+                st = page.evaluate(STATE)
+                check("오디오를 고르면 BGM 으로 바로 붙는다",
+                      st["clips"] == 0 and page.evaluate("() => window.__shorts.project.bgm.mediaId") != ""
+                      and st["modal"] is False, str(st["clips"]))
+
             # ---------------------------------------------------- 6) HEIC (엔진 없이)
-            print("\n· [6] HEIC — 대기열 카드 · 네이티브 디코딩 실패 시 안내")
+            print("\n· [6] HEIC — 바로 타임라인 · 네이티브 디코딩 실패 시 안내")
             native_heic = False
             if heic_ok:
                 reset_editor()
@@ -525,14 +486,18 @@ def main() -> int:
                 with page.expect_file_chooser() as fc5:
                     page.click("#miFiles")
                 fc5.value.set_files(HEIC)
-                page.wait_for_function(WAIT_STAGE_READY, timeout=60000)
-                page.wait_for_timeout(300)
+                page.wait_for_function("() => window.__shorts.project.clips.length === 1", timeout=60000)
+                page.wait_for_timeout(400)
                 st = page.evaluate(STATE)
-                card0 = st["stage"]["cards"][0] if st["stage"]["cards"] else {}
-                check("HEIC 이 대기열 카드로 들어온다 (이름 유지)",
-                      st["stage"]["count"] == 1 and card0.get("name") == "photo_test.heic", str(card0))
-                check("HEIC 카드에 썸네일이 그려진다 (깨진 빈 칸이 아니다)",
-                      str(card0.get("thumb", "")).startswith("data:image"), str(card0.get("thumb")))
+                heic_item = page.evaluate("""() => {
+                    const it = [...SE.library.items.values()].filter(i => SE.media.isHeic(i.file)).pop();
+                    return it ? { name: it.name, thumb: String(it.thumb || '').slice(0, 11) } : null;
+                }""")
+                check("HEIC 이 클립으로 바로 들어온다 (이름 유지)",
+                      st["names"] == ["photo_test.heic"] and st["modal"] is False, str(st["names"]))
+                check("HEIC 썸네일이 그려진다 (깨진 빈 칸이 아니다)",
+                      bool(heic_item) and str(heic_item.get("thumb", "")).startswith("data:image"),
+                      str(heic_item))
                 if native_heic:
                     check("HEIC 네이티브 디코딩 — 안내 없이 바로 그린다",
                           not any("HEIC" in t for t in st["toasts"]), str(st["toasts"])[:160])
@@ -540,12 +505,7 @@ def main() -> int:
                     check("네이티브 실패 — '렌더 엔진 연결이 필요합니다' 안내",
                           any("HEIC" in t and "렌더 엔진 연결이 필요합니다" in t for t in st["toasts"]),
                           str(st["toasts"])[:200])
-                page.screenshot(path=os.path.join(OUT_DIR, "ui-heic-stage-1280.png")) if args.shot else None
-                page.click("#miInsert")
-                page.wait_for_function("() => window.__shorts.project.clips.length === 1", timeout=60000)
-                page.wait_for_timeout(400)
-                st = page.evaluate(STATE)
-                check("HEIC 사진도 클립으로 들어간다", st["names"] == ["photo_test.heic"], str(st["names"]))
+                page.screenshot(path=os.path.join(OUT_DIR, "ui-heic-direct-1280.png")) if args.shot else None
                 check("HEIC 페이지 오류 없음", not errors, "; ".join(errors[:3]))
 
             # ---------------------------------------------------- 7) HEIC + 렌더 엔진
@@ -572,7 +532,8 @@ def main() -> int:
                         with page.expect_file_chooser() as fc6:
                             page.click("#miFiles")
                         fc6.value.set_files(HEIC)
-                        page.wait_for_function(WAIT_STAGE_READY, timeout=90000)
+                        page.wait_for_function("() => window.__shorts.project.clips.length === 1",
+                                               timeout=90000)
                         page.wait_for_timeout(400)
                         info = page.evaluate("""() => {
                             const it = [...SE.library.items.values()].filter(i => SE.media.isHeic(i.file)).pop();
@@ -587,12 +548,12 @@ def main() -> int:
                               f"{info} · 샘플 {heic_wh}")
                         check("카드 썸네일이 변환된 JPEG(blob)을 쓰고 원본 URL 은 보존",
                               bool(info) and info["url"] == "blob:" and info["src"] == "blob:", str(info))
-                        card_img = page.evaluate("""() => {
-                            const c = document.querySelector('#miGrid .mi-item img');
-                            return c ? String(c.src).slice(0, 12) : '';
+                        thumb_img = page.evaluate("""() => {
+                            const it = [...SE.library.items.values()].filter(i => SE.media.isHeic(i.file)).pop();
+                            return it ? String(it.thumb || '').slice(0, 12) : '';
                         }""")
-                        check("카드 썸네일 img 가 변환 이미지(data URL)로 그려졌다",
-                              card_img.startswith("data:image"), card_img)
+                        check("HEIC 썸네일이 변환 이미지(data URL)로 그려졌다",
+                              thumb_img.startswith("data:image"), thumb_img)
                         page.screenshot(path=os.path.join(OUT_DIR, "ui-heic-engine-1280.png")) if args.shot else None
                     finally:
                         try:
@@ -666,43 +627,21 @@ def main() -> int:
                                                 for c in mm["cards"]), str(mm["cards"]))
             m.screenshot(path=os.path.join(OUT_DIR, "ui-media-modal-390.png")) if args.shot else None
 
-            # 모바일 — 순서 지정 대기열 레이아웃
+            # 모바일 — 파일을 고르면 대기열 없이 바로 타임라인
             with m.expect_file_chooser() as mfc:
                 m.click("#miFiles")
             mfc.value.set_files([CLIP_P, PHOTO])
-            m.wait_for_function(WAIT_STAGE_READY, timeout=90000)
-            ms = m.evaluate("""() => {
-                const card = document.querySelector('#mediaImport .media-card').getBoundingClientRect();
-                const items = [...document.querySelectorAll('#miGrid .mi-item')].map(el => {
-                    const r = el.getBoundingClientRect();
-                    return { l: +r.left.toFixed(1), r: +r.right.toFixed(1), w: +r.width.toFixed(1), h: +r.height.toFixed(1) };
-                });
-                const btn = document.getElementById('miInsert').getBoundingClientRect();
-                return {
-                    card: { t: +card.top.toFixed(1), b: +card.bottom.toFixed(1),
-                            l: +card.left.toFixed(1), r: +card.right.toFixed(1) },
-                    items, btn: { t: +btn.top.toFixed(1), b: +btn.bottom.toFixed(1), w: +btn.width.toFixed(1), h: +btn.height.toFixed(1) },
-                    label: document.getElementById('miInsert').textContent.trim(),
-                    vw: innerWidth, vh: innerHeight,
-                };
-            }""")
-            check("모바일 — 대기열 카드 2개가 화면 폭 안에 들어온다",
-                  len(ms["items"]) == 2 and all(c["l"] >= -0.5 and c["r"] <= ms["vw"] + 0.5 and c["w"] >= 84
-                                            for c in ms["items"]), str(ms["items"]))
-            check("모바일 — 모달이 화면 안(넘침 없음)",
-                  ms["card"]["t"] >= 0 and ms["card"]["b"] <= ms["vh"] + 0.5
-                  and ms["card"]["l"] >= 0 and ms["card"]["r"] <= ms["vw"] + 0.5, str(ms["card"]))
-            check("모바일 — '2개 순서대로 넣기' 버튼이 화면 안 + 높이 40px 이상",
-                  ms["label"] == "2개 순서대로 넣기" and ms["btn"]["t"] >= 0 and ms["btn"]["b"] <= ms["vh"] + 0.5
-                  and ms["btn"]["h"] >= 40, f"{ms['label']} {ms['btn']}")
-            m.screenshot(path=os.path.join(OUT_DIR, "ui-stage-390.png")) if args.shot else None
-            m.click("#miInsert")
+            m_closed = m.evaluate("() => document.getElementById('mediaImport').hidden")
             m.wait_for_function("() => window.__shorts.project.clips.length === 2", timeout=90000)
-            m.wait_for_timeout(400)
-            check("모바일 — 2개가 순서대로 타임라인에 들어간다",
-                  m.evaluate("() => window.__shorts.project.clips.map(c => c.name).join(',')")
-                  == "clip_portrait.mp4,photo_portrait.png",
-                  m.evaluate("() => window.__shorts.project.clips.map(c => c.name).join(',')"))
+            m.wait_for_timeout(500)
+            mnames = m.evaluate("() => window.__shorts.project.clips.map(c => c.name).join(',')")
+            check("모바일 — 고르면 모달이 바로 닫힌다", m_closed is True, str(m_closed))
+            check("모바일 — 2개가 고른 순서대로 바로 들어간다",
+                  mnames == "clip_portrait.mp4,photo_portrait.png", mnames)
+            check("모바일 — 중간 대기열 패널이 DOM 에 없다",
+                  m.evaluate("() => !document.getElementById('miStage') && !document.getElementById('miInsert')")
+                  is True)
+            m.screenshot(path=os.path.join(OUT_DIR, "ui-direct-390.png")) if args.shot else None
             check("콘솔 페이지 오류 0 (모바일)", not m_errors, "; ".join(m_errors[:3]))
             ctx.close()
             browser.close()

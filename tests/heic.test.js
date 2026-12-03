@@ -8,7 +8,7 @@
      고화질 JPEG 을 받아 미리보기·썸네일·캔버스에 쓴다 (원본 파일은 그대로 보존)
    · 엔진이 없거나 변환이 실패하면 파일명 플레이스홀더 + "렌더 엔진 연결이 필요합니다" 안내
    · HEIC 이 아닌 깨진 사진은 엔진으로 보내지 않는다
-   · 순서 지정 대기열(import-order.js) 과 서비스 워커 캐시(v20) 배선
+   · 고르면 바로 타임라인(중간 대기열 없음) 배선과 서비스 워커 캐시
 */
 
 const test = require('node:test');
@@ -241,27 +241,33 @@ test('index.html — 사진첩·파일 입력 accept 에 HEIC/HEIF 가 들어 �
   }
 });
 
-test('index.html — 순서 지정 대기열 요소와 모듈이 배선되어 있다', () => {
+test('index.html — 순서 지정 대기열 없이 고르면 바로 타임라인 (ui-import.js 배선)', () => {
+  /* 중간 대기열 패널은 없어졌다 — 파일을 고르면 로딩 즉시 타임라인으로 들어간다 */
   for (const id of ['miStage', 'miGrid', 'miInsert', 'miSelectAll', 'miResetOrder', 'miStageCount']) {
-    assert.ok(INDEX_HTML.includes('id="' + id + '"'), '#' + id + ' 가 없다');
+    assert.ok(!INDEX_HTML.includes('id="' + id + '"'), '#' + id + ' 가 아직 남아 있다');
   }
+  assert.ok(!INDEX_HTML.includes('js/import-order.js'), 'import-order.js 스크립트가 아직 남아 있다');
   /* 기존 카드 → 파일 입력 연결은 그대로 유지 */
   for (const pair of [['miLibrary', 'fileMedia'], ['miFiles', 'fileMediaFile'], ['miProject', 'fileProject']]) {
     assert.ok(INDEX_HTML.includes('for="' + pair[1] + '" id="' + pair[0] + '"'),
       `label[for=${pair[1]}] 연결이 바뀌었다`);
   }
-  const orderAt = INDEX_HTML.indexOf('js/import-order.js');
+  /* 샘플 시작 버튼도 그대로 */
+  assert.ok(INDEX_HTML.includes('id="miSample"'), '샘플 시작 버튼이 없다');
+  const importAt = INDEX_HTML.indexOf('js/ui-import.js');
   const uiAt = INDEX_HTML.indexOf('js/ui.js');
-  assert.ok(orderAt > 0 && uiAt > orderAt, 'import-order.js 가 ui.js 보다 먼저 로드돼야 한다');
+  assert.ok(importAt > 0 && uiAt > 0, 'ui.js·ui-import.js 가 배선되어야 한다');
+  assert.ok(uiAt > importAt, 'ui-import.js 는 SE.uiImport 를 먼저 등록해야 한다 (ui.js 보다 앞에 로드)');
 });
 
-test('sw.js — 셸 등록(import-order·autocut·ai-editor)과 HEIC·AI API 예외', () => {
+test('sw.js — 셸 등록(autocut·ai-editor)과 HEIC·AI API 예외', () => {
   /* 버전 문자열(v28 …)을 소스에서 찾지 않고 모듈 값을 읽어 검사한다 */
   const sw = loadSW();
   assert.match(sw.cacheName(), /^xynx-studio-shell-v\d+$/, '캐시 이름이 제품 접두사 + 버전 형식이 아니다');
-  for (const mod of ['./js/import-order.js', './js/autocut.js', './js/ai-editor.js']) {
+  for (const mod of ['./js/autocut.js', './js/ai-editor.js']) {
     assert.ok(sw.shell().includes(mod), `셸 목록에 ${mod} 가 없다`);
   }
+  assert.ok(!sw.shell().includes('./js/import-order.js'), '지운 import-order.js 가 셸에 남아 있다');
   assert.equal(sw.isApi('https://editor.test/XynxWebEditor/preview/heic?name=a.heic'), true,
     'HEIC 변환 요청은 캐시하지 않는다');
   assert.equal(sw.isApi('https://editor.test/XynxWebEditor/ai/chat'), true,

@@ -9,7 +9,12 @@
    ============================================================ */
 'use strict';
 
-/* v36: 클립 경계 튕(화면·소리) 제거 — 커팅으로 나뉜 연속 컷을 한 <video> 로 이어 쓴다.
+/* v37: 미디어를 고르면 타임라인에 바로 들어간다 — 중간 순서 지정 대기열 제거.
+     · js/ui-import.js — 사진첩·파일 앱·드래그&드롭으로 고른 파일은 로딩이 끝나는 즉시
+       고른 순서 그대로 V1 에 붙고 모달이 닫힌다(오디오는 BGM, 빈 클립이 1개면 그 클립에 연결,
+       열지 못한 파일은 토스트 후 나머지만 삽입). import-order.js 는 삭제.
+     · index.html·css/style.css — 대기열 패널(miStage·miGrid·miInsert)과 스타일 제거.
+   v36: 클립 경계 튕(화면·소리) 제거 — 커팅으로 나뉜 연속 컷을 한 <video> 로 이어 쓴다.
      · js/state.js — seamlessJoin·seamlessChains·seamlessHeadId·seamlessEdge 추가.
        같은 원본·이어진 시점(|A.end - B.start| <= 0.03)·전환 없음·일반 비디오인 인접 클립을
        하나의 연속 컷 체인으로 보고, 체인 첫 클립의 슬롯(같은 <video>)을 함께 쓴다.
@@ -114,11 +119,13 @@
    v13 (2026-12-01): 모바일(아이폰 세로) 캡컷식 UI — 하단 툴바 풀블리드 + 좌우 스와이프(아이콘 24px),
      프리뷰 풀블리드, 재생 44px·트랙 토글 22px, 앱 셸 높이(--app-h) 동기화로 하단 빈 여백 제거.
    v12 (2026-12-01): 코드 리뷰 8건 일괄 수정 — 줌 토스트 · v3 저장/복원 · 숨김 트랙 자막 · V1 이후 길이 · MCP 보호
+   v37 (2026-12-03): 미디어 선택 → 타임라인 바로 넣기. 중간 순서 지정 대기열(miStage·miInsert)을
+     없애고, 사진첩·파일 앱·드래그&드롭으로 고른 파일이 로딩 즉시 고른 순서대로 들어간다.
    v36 (2026-12-03): 터널 엔진 액세스 토큰(렌더 엔진 설정 · X-Xynx-Token) 전송.
    v10 (2026-12-01): 모바일 390px 가로 넘침 수정 · 정적 호스팅 /health 404 제거
    (js/engine-config.js 추가) — 설치된 사용자도 바로 받도록 캐시 이름을 올린다.
    v9 (2026-11-30): iOS 홈 화면 PWA 전체화면 — 상단바 safe-area·100dvh 셸. */
-const CACHE_NAME = 'xynx-studio-shell-v36';
+const CACHE_NAME = 'xynx-studio-shell-v37';
 /* 이 제품이 소유한 캐시 접두사 — 같은 오리진의 다른 앱 캐시는 건드리지 않는다 */
 const CACHE_PREFIX = 'xynx-';
 
@@ -136,7 +143,6 @@ const SHELL = [
   './js/hash.js',
   './js/state.js',
   './js/captions.js',
-  './js/import-order.js',
   './js/sfx.js',
   './js/storage.js',
   './js/history.js',

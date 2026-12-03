@@ -827,7 +827,7 @@
   }
 
   /* ---------------------------------------------------------------- 미디어 가져오기 (ui-import.js)
-     가져오기 화면·순서 지정 대기열·누락 원본 다시 연결·샘플 시작은 ui-import.js 로 분리했다.
+     가져오기 화면·고르면 바로 넣기·누락 원본 다시 연결·샘플 시작은 ui-import.js 로 분리했다.
      여기서는 기존 호출 이름을 그대로 유지하는 얇은 위임만 둔다 (E2E·단축키·드롭 경로 호환). */
   const importUi = (SE.uiImport && typeof SE.uiImport.create === 'function')
     ? SE.uiImport.create({
@@ -866,17 +866,8 @@
   function mediaImportOpen() {
     return !!(importUi && importUi.isOpen && importUi.isOpen());
   }
-  function stagingRelinkMode() {
-    return !!(importUi && importUi.relinkMode && importUi.relinkMode());
-  }
-  function stageFiles(files) {
-    return importUi ? importUi.stageFiles(files) : Promise.resolve(0);
-  }
-  function insertStaged() {
-    return importUi ? importUi.insertStaged() : Promise.resolve(0);
-  }
-  function renderStaging() {
-    if (importUi) importUi.renderStaging();
+  function importFiles(files) {
+    return importUi ? importUi.importFiles(files) : Promise.resolve(0);
   }
   function openRelinkSheet(refs) {
     return importUi ? importUi.openRelink(refs) : 0;
@@ -933,50 +924,10 @@
     return item;
   }
 
-  async function addFiles(fileList) {
-    const files = Array.from(fileList || []);
-    if (!files.length) return;
-    const job = SE.importProgress.begin({ total: files.length, label: '미디어 가져오는 중' });
-    try {
-      const videoFiles = [];
-      let bgmCount = 0;
-      for (const file of files) {
-        const kind = SE.media.kindOf(file);
-        if (kind === 'audio') { await setBgmFile(file, { job }); bgmCount += 1; continue; }
-        videoFiles.push(file);
-      }
-      if (!videoFiles.length) { if (bgmCount) commit(); return; }
-
-      /* 프로젝트를 먼저 열고 영상을 나중에 고른 경우: 비어 있는 클립에 그대로 연결 */
-      if (videoFiles.length === 1 && unboundClips().length) {
-        try {
-          const item = await openMedia(videoFiles[0], job);
-          if (item.error) { toast('미디어를 열지 못했습니다: ' + item.error, 'err', 4500); return; }
-          bindToUnbound(item);
-          return;
-        } catch (err) {
-          toast('미디어를 열지 못했습니다: ' + err.message, 'err', 4500);
-          return;
-        }
-      }
-
-      const opened = [];
-      for (const file of videoFiles) {
-        try {
-          const item = await openMedia(file, job);
-          if (item.error) {
-            toast(`'${file.name}' 을(를) 열지 못했습니다: ${item.error}`, 'err', 4500);
-            continue;
-          }
-          opened.push(item);
-        } catch (err) {
-          toast(`'${file.name}' 을(를) 열지 못했습니다: ${err.message}`, 'err', 4500);
-        }
-      }
-      if (opened.length) insertMediaItems(opened);
-    } finally {
-      job.finish();
-    }
+  /* 고른 미디어는 중간 대기열 없이 로딩이 끝나는 즉시 타임라인으로 — 실제 일은 ui-import.js 가 한다
+     (사진첩·파일 앱·드래그&드롭이 모두 이 한 길로 들어온다) */
+  function addFiles(fileList) {
+    return importFiles(fileList);
   }
 
   /* 프로젝트에 있던 빈 클립(mediaId 없는 클립)에 방금 고른 미디어를 연결한다 */
@@ -990,7 +941,7 @@
   }
 
   /* 이미 열린 미디어 아이템들을 받은 순서 그대로 V1 타임라인 끝에 붙인다.
-     대기열 삽입과 임의 경로(드래그·파일 선택) 삽입이 같은 규칙을 쓰도록 한 곳에 둔다.
+     고르면 바로 넣기(ui-import.js)도 이 규칙을 쓴다.
      첫 미디어일 때는 그 해상도로 프로젝트 비율을 자동 선택한다. */
   function insertMediaItems(items) {
     const list = (items || []).filter(Boolean);
@@ -2294,7 +2245,7 @@
     }
   }
 
-  /* 이미 열린 오디오 아이템을 BGM 으로 붙인다 (대기열에서 넣을 때도 같은 규칙) */
+  /* 이미 열린 오디오 아이템을 BGM 으로 붙인다 (고르면 바로 넣을 때도 같은 규칙) */
   function applyBgmItem(item, opts) {
     opts = opts || {};
     if (!item) return false;
@@ -4183,14 +4134,14 @@
     wrap.addEventListener('drop', (e) => {
       e.preventDefault();
       $('dropHint').classList.remove('drag');
-      /* 끌어다 놓은 파일도 순서를 정할 수 있게 대기열로 (모달이 열린다) */
-      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) stageFiles(e.dataTransfer.files);
+      /* 끌어다 놓은 파일도 그 자리에서 바로 타임라인에 — 순서를 다시 물지 않는다 */
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) addFiles(e.dataTransfer.files);
     });    $('dropHint').addEventListener('click', () => openMediaImport());
     if ($('btnMediaClose')) $('btnMediaClose').addEventListener('click', () => closeMediaImport());
     if ($('mediaImport')) {
       $('mediaImport').addEventListener('click', (e) => { if (e.target === $('mediaImport')) closeMediaImport(); });
     }
-    /* 가져오기 화면·대기열 바인딩은 ui-import.js 가 맡는다 */
+    /* 가져오기 화면(샘플·누락 원본 재연결) 바인딩은 ui-import.js 가 맡는다 */
     if (importUi) importUi.bindStatic();
   }
   /* 테스트·재초기화용 — 다음 bindPreview() 호출이 다시 리스너를 붙이게 한다 */
@@ -4958,17 +4909,13 @@
       const files = Array.from(e.target.files || []);
       e.target.value = '';
       if (!files.length) return;
-      /* 모달에서 골랐으면 순서 지정 대기열로 — 파일 입력을 직접 건드리는 경로(호환)는 그대로 바로 넣는다 */
-      if (mediaImportOpen() && !stagingRelinkMode()) { stageFiles(files); return; }
-      closeMediaImport();
+      /* 고르면 바로 타임라인 — 모달을 닫고 기다리게 하지 않는다 */
       addFiles(files);
     });
     if ($('fileMediaFile')) $('fileMediaFile').addEventListener('change', (e) => {
       const files = Array.from(e.target.files || []);
       e.target.value = '';
       if (!files.length) return;
-      if (mediaImportOpen() && !stagingRelinkMode()) { stageFiles(files); return; }
-      closeMediaImport();
       addFiles(files);
     });
     if ($('filePip')) $('filePip').addEventListener('change', (e) => {
@@ -5153,8 +5100,8 @@
     resetEngineInput, setEngineModeUi, saveEngineRemote, toggleEngineFallback, syncEngineControls,
     openMediaImport, closeMediaImport, restoreSession, clearSavedState, applyProject, markDirty, flushSave,
     mediaSaveFailed, openStorageSheet: () => openSheet('storage'), openCaptionList, refreshSaveChip,
-    /* 캡컷식 순서 지정 대기열 */
-    stageFiles, insertStaged, renderStaging, stagingState: () => (importUi ? importUi.stagingState() : { entries: [], order: [] }), startSample: () => (importUi ? importUi.startSample() : 0), openRelink: (refs) => openRelinkSheet(refs), missingMedia,
+    /* 캡컷식 순서 지정 대기열 대신 — 고르면 바로 타임라인 */
+    importFiles, startSample: () => (importUi ? importUi.startSample() : 0), openRelink: (refs) => openRelinkSheet(refs), missingMedia,
     select, selectedClip, activeClip, updateTransport,
     /* 프리뷰 포인터 상태 — 테스트·진단용 (손가락 수·핀치 여부·진행 중인 제스처) */
     bindPreview,

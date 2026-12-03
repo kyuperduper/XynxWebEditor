@@ -112,7 +112,7 @@ input,textarea,select,
       (touch-action 은 자손에게 상속되지 않고, 요소별 선언이 우선한다). */
 html,body{touch-action:manipulation}
 button,.btn,.icon-btn,.ctx-btn,.aspect-chip,.snap-btn,.play-btn,.kf-btn,.fit-btn,.ai-btn,.ai-chip,.save-chip,
-.mi-card,.mi-add,input,select,textarea,label,a[href]{
+.mi-card,input,select,textarea,label,a[href]{
   touch-action:manipulation;
 }
 
@@ -826,83 +826,6 @@ select{appearance:none;padding-right:26px;
   line-height:1.5;padding-top:9px;border-top:1px dashed var(--line);
 }
 .mi-drag b{color:#b9c6da;font-weight:600}
-
-/* ── 캡컷식 순서 지정 대기열 ─────────────────────────────── */
-.mi-stage{margin:12px 0 0;padding:11px 0 0;border-top:1px dashed var(--line)}
-.mi-stage-head{display:flex;align-items:center;gap:6px;margin-bottom:3px}
-.mi-stage-head b{font-size:12px;font-weight:700;color:#e7edf8}
-.mi-stage-count{font-size:10.5px;color:var(--muted);font-variant-numeric:tabular-nums}
-.mi-stage-head .spacer{flex:1}
-.mi-tool{
-  font:inherit;font-size:10.5px;font-weight:650;color:#a9bbd4;background:#0f131b;border:1px solid var(--line);
-  border-radius:7px;padding:4px 8px;cursor:pointer;transition:.14s;white-space:nowrap;
-}
-.mi-tool:hover{border-color:var(--line-strong);color:#dbe6f7}
-.mi-tool:active{background:#121824}
-.mi-stage-hint{margin:0 0 8px;font-size:10px;color:var(--muted-2);line-height:1.45}
-.mi-stage-hint b{color:#9fc3ff;font-weight:700}
-.mi-grid{
-  display:grid;grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:7px;
-  margin:0 0 9px;max-height:38vh;overflow-y:auto;overscroll-behavior:contain;
-  padding:1px;
-}
-.mi-item{display:flex;flex-direction:column;gap:3px;min-width:0}
-.mi-pick{
-  position:relative;display:block;width:100%;aspect-ratio:1;padding:0;cursor:pointer;
-  border-radius:9px;overflow:hidden;background:#0c111a;border:1.5px solid var(--line);transition:.14s;
-}
-.mi-pick:hover{border-color:var(--line-strong)}
-.mi-pick:active{transform:scale(.97)}
-.mi-item.sel .mi-pick{border-color:rgba(86,164,255,.85);box-shadow:0 0 0 1px rgba(86,164,255,.32)}
-.mi-thumb{position:absolute;inset:0;display:block;background:#0c111a}
-.mi-thumb img{width:100%;height:100%;object-fit:cover;display:block}
-.mi-thumb.audio{display:grid;place-items:center;color:#9fc3ff;background:linear-gradient(160deg,#101a2c,#0b1220)}
-.mi-thumb.audio svg{width:22px;height:22px}
-.mi-thumb.loading{background:linear-gradient(100deg,#0d121b 30%,#18202e 50%,#0d121b 70%);background-size:220% 100%;animation:miShimmer 1.15s linear infinite}
-@keyframes miShimmer{from{background-position:120% 0}to{background-position:-120% 0}}
-.mi-num{
-  position:absolute;left:5px;top:5px;min-width:19px;height:19px;padding:0 4px;border-radius:999px;
-  display:grid;place-items:center;font-size:10.5px;font-weight:800;line-height:1;color:#07101f;
-  background:#6fa8ff;box-shadow:0 2px 8px rgba(0,0,0,.45);font-variant-numeric:tabular-nums;
-}
-.mi-num.off{background:rgba(10,14,22,.6);border:1px solid rgba(255,255,255,.34);color:transparent;box-shadow:none}
-.mi-dur{
-  position:absolute;right:4px;bottom:4px;font-size:9px;font-weight:700;color:#eaf1ff;line-height:1;
-  background:rgba(6,10,18,.72);border-radius:4px;padding:2px 3px;font-variant-numeric:tabular-nums;
-}
-.mi-flag{
-  position:absolute;right:4px;top:4px;min-width:16px;height:16px;padding:0 3px;border-radius:5px;
-  display:grid;place-items:center;font-size:9.5px;font-weight:800;color:#ffd4db;background:rgba(190,40,66,.9);
-}
-.mi-name{font-size:9.5px;line-height:1.25;color:#9dabc2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:0 1px}
-.mi-item.sel .mi-name{color:#cfe0f7}
-.mi-move{display:flex;gap:4px;justify-content:center}
-.mi-mv{
-  width:30px;font:inherit;font-size:8.5px;line-height:1;color:#b8c8e0;background:#0f131b;
-  border:1px solid var(--line);border-radius:5px;padding:3px 0;cursor:pointer;transition:.14s;
-}
-.mi-mv:hover{border-color:var(--line-strong);color:#e4ecf9}
-.mi-mv:active{background:#161d29}
-.mi-mv:disabled{opacity:.26;cursor:default;border-color:var(--line)}
-.mi-stage-add{display:flex;gap:6px;margin:0 0 9px}
-.mi-add{
-  flex:1;display:flex;align-items:center;justify-content:center;gap:4px;cursor:pointer;text-align:center;
-  font-size:10.5px;font-weight:650;color:#a9c6ff;background:rgba(76,141,255,.1);
-  border:1px dashed rgba(76,141,255,.4);border-radius:8px;padding:7px 4px;
-}
-.mi-add:hover{background:rgba(76,141,255,.16);border-color:rgba(76,141,255,.6)}
-.mi-add:active{background:rgba(76,141,255,.22)}
-.mi-insert{
-  display:block;width:100%;font:inherit;font-size:12.5px;font-weight:750;color:#06101f;cursor:pointer;
-  background:linear-gradient(180deg,#79b0ff,#4c8dff);border:none;border-radius:10px;padding:12px 22px;
-  box-shadow:0 6px 18px rgba(48,110,225,.3);transition:.14s;
-}
-.mi-insert:hover{filter:brightness(1.06)}
-.mi-insert:active{transform:translateY(1px)}
-.mi-insert:disabled{opacity:.45;cursor:default;box-shadow:none;filter:none;transform:none}
-.mi-insert[hidden],.mi-stage[hidden]{display:none}
-.media-card.has-stage{width:min(94vw,440px)}
-.media-card.has-stage .mi-list,.media-card.has-stage .mi-drag,.media-card.has-stage .popover-desc{display:none}
 
 /* ── 키보드 단축키 모달 ───────────────────────────────────── */
 .shortcuts-layer{justify-content:center;align-items:center;padding:18px 12px}

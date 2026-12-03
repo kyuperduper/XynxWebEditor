@@ -316,7 +316,7 @@
         <svg class="ico" width="14" height="14" aria-hidden="true" focusable="false"><use href="#i-close"/></svg>
       </button>
     </div>
-    <p class="popover-desc">편집할 <b>영상·사진</b>을 고르세요. 여러 개를 한 번에 넣을 수 있습니다.</p>
+    <p class="popover-desc">편집할 <b>영상·사진</b>을 고르세요. 고르는 즉시 <b>고른 순서 그대로</b> 타임라인에 들어갑니다.</p>
     <div class="mi-list">
       <label class="mi-card" for="fileMedia" id="miLibrary">
         <span class="mi-ico"><svg class="ico" width="19" height="19" aria-hidden="true" focusable="false"><use href="#i-image"/></svg></span>
@@ -335,33 +335,10 @@
       </label>
     </div>
 
-    <!-- 캡컷식 순서 지정 대기열 — 고른 파일을 바로 넣지 않고 순서를 정한 뒤 넣는다 -->
-    <section class="mi-stage" id="miStage" hidden aria-label="불러온 미디어 순서">
-      <div class="mi-stage-head">
-        <b>불러온 미디어</b>
-        <span class="mi-stage-count" id="miStageCount">0개</span>
-        <span class="spacer"></span>
-        <button class="mi-tool" type="button" id="miSelectAll">전체 해제</button>
-        <button class="mi-tool" type="button" id="miResetOrder" title="불러온 순서로 되돌립니다">순서 초기화</button>
-      </div>
-      <p class="mi-stage-hint">탭한 순서대로 <b>1 → 2 → 3</b> 번호가 매겨집니다. 다시 탭하면 빠지고 뒤 번호가 당겨집니다.</p>
-      <div class="mi-grid" id="miGrid" role="group" aria-label="불러온 미디어 목록"></div>
-      <div class="mi-stage-add">
-        <label class="mi-add" for="fileMedia">
-          <svg class="ico" width="13" height="13" aria-hidden="true" focusable="false"><use href="#i-plus"/></svg><span>사진첩에서 더 추가</span>
-        </label>
-        <label class="mi-add" for="fileMediaFile">
-          <svg class="ico" width="13" height="13" aria-hidden="true" focusable="false"><use href="#i-plus"/></svg><span>파일에서 더 추가</span>
-        </label>
-      </div>
-    </section>
-
     <button class="mi-sample" id="miSample" type="button">
       <b>샘플 3클립으로 바로 시작</b>
       <em>편집 흐름을 바로 익혀 보세요 — 예시 영상 3개가 타임라인에 들어갑니다</em>
     </button>
-
-    <button class="mi-insert" id="miInsert" type="button" hidden>0개 순서대로 넣기</button>
 
     <p class="mi-drag" id="miDragHint">
       <svg class="ico" width="13" height="13" aria-hidden="true" focusable="false"><use href="#i-plus"/></svg>
@@ -507,7 +484,6 @@
 <script src="js/hash.js"></script>
 <script src="js/state.js"></script>
 <script src="js/captions.js"></script>
-<script src="js/import-order.js"></script>
 <script src="js/sfx.js"></script>
 <script src="js/storage.js"></script>
 <script src="js/history.js"></script>
