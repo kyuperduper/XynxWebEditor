@@ -2618,7 +2618,9 @@
   }
 
   /* ---------------------------------------------------------------- v3 트랙 관리 */
-  function trackToast(msg, kind) { toast(msg, kind || '', 2000); }
+  function trackToast(msg, kind, opts) { toast(msg, kind || '', 2000, opts); }
+  /* 드래그로 항목을 다른 트랙에 놓았을 때 — 타임라인 제스처 토스트와 같은 자리를 써서 겹치지 않는다 */
+  const TRACK_DROP_TOAST = { key: 'tl-gesture' };
 
   function toggleTrack(trackId, key) {
     const track = S.trackById(app.project, trackId);
@@ -2693,7 +2695,7 @@
       app.selection = { kind: 'layer', id: layer.id };
       S.prepareSubtitles(p);
       commit();
-      trackToast(`클립을 ${to.name} 로 옮겼습니다.`, 'ok');
+      trackToast(`클립을 ${to.name} 로 옮겼습니다.`, 'ok', TRACK_DROP_TOAST);
       return true;
     }
 
@@ -2713,7 +2715,7 @@
         p.clips.splice(at, 0, clip);
         app.selection = { kind: 'clip', id: clip.id };
         commit();
-        trackToast(`레이어를 ${to.name} 로 옮겼습니다.`, 'ok');
+        trackToast(`레이어를 ${to.name} 로 옮겼습니다.`, 'ok', TRACK_DROP_TOAST);
         return true;
       }
       from.items = S.trackItems(p, from).filter(x => x.id !== id);
@@ -2721,7 +2723,7 @@
       to.items.push(item);
       app.selection = { kind: 'layer', id: item.id };
       commit();
-      trackToast(`레이어를 ${to.name} 로 옮겼습니다.`, 'ok');
+      trackToast(`레이어를 ${to.name} 로 옮겼습니다.`, 'ok', TRACK_DROP_TOAST);
       return true;
     }
 
@@ -2735,7 +2737,7 @@
       if (to.legacy === 'subtitles') p.subtitles.push(sub); else to.items.push(sub);
       app.selection = { kind: 'sub', id: sub.id };
       commit();
-      trackToast(`자막을 ${to.name} 로 옮겼습니다.`, 'ok');
+      trackToast(`자막을 ${to.name} 로 옮겼습니다.`, 'ok', TRACK_DROP_TOAST);
       return true;
     }
 
@@ -2763,7 +2765,7 @@
         app.selection = { kind: 'aitem', id: item.id };
       }
       commit();
-      trackToast(`오디오를 ${to.name} 로 옮겼습니다.`, 'ok');
+      trackToast(`오디오를 ${to.name} 로 옮겼습니다.`, 'ok', TRACK_DROP_TOAST);
       return true;
     }
 
@@ -2778,7 +2780,7 @@
       to.items.push(item);
       app.selection = { kind: 'aitem', id: item.id };
       commit();
-      trackToast(`BGM 을 ${to.name} 로 옮겼습니다.`, 'ok');
+      trackToast(`BGM 을 ${to.name} 로 옮겼습니다.`, 'ok', TRACK_DROP_TOAST);
       return true;
     }
     return false;

@@ -28,6 +28,10 @@
 
   const STEP_CANDIDATES = [0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300];
   const LONG_PRESS_MS = 380;   /* 손가락으로 클립을 길게 누르면 순서 바꾸기 드래그로 넘어간다 */
+  /* 드래그·다듬기 중 가장자리 자동 스크롤 — 손가락을 타임라인 좌/우 끝에 대고 있으면
+     그 방향으로 뷰포트가 흘러가며 블록이 계속 늘어나거나 뒤쪽 클립 사이로 이동한다. */
+  const EDGE_PX = 44;          /* 뷰포트 가장자리에서 이만큼 안쪽이면 자동 스크롤 시작 */
+  const EDGE_MAX_STEP = 16;    /* 프레임당 최대 스크롤 픽셀 (빠르게 흘러도 놓치지 않게) */
 
   function el(tag, cls, html) {
     const n = document.createElement(tag);
@@ -64,6 +68,9 @@
       this.fitBtn = document.getElementById('btnZoomFit');
       this._drag = null;
       this._reorderTouchBlock = null;   /* 길게 눌러 순서를 바꾸는 동안 손가락 스크롤을 막는 리스너 */
+      this._edgeRaf = 0;            /* 가장자리 자동 스크롤 루프 */
+      this._edgePoint = null;       /* 그 루프가 쓰는 마지막 포인터 위치 */
+      this._edgeBusy = false;       /* 루프가 _onMove 를 부르는 중 — 새 루프를 만들지 않는다 */
       this._raf = 0;
       this._pinch = null;
       this._scrub = false;
@@ -178,6 +185,8 @@
       const drop = (e) => {
         this._pointers.delete(e.pointerId);
         if (this._pointers.size < 2) this._pinch = null;
+        /* 손을 떼면 자동 스크롤도 즉시 멈춘다(드래그가 끝났거나 취소됐다) */
+        if (!this._drag) this._stopEdgeScroll();
         /* 손을 떼면 잠시(320ms) 뒤에 seek 동기화를 다시 허용한다 — 미는 도중의 되돌림 방지 */
         if (this._userScrollUntil === Number.MAX_SAFE_INTEGER) {
           this._userScrollUntil = Date.now() + 320;
@@ -189,6 +198,7 @@
         this._pointers.clear();
         this._pinch = null;
         this._userScrollUntil = 0;
+        this._stopEdgeScroll();
         /* 앱이 백그라운드로 가면 pointerup 을 못 받을 수 있다 — 스크럽 상태가 굳지 않게 푼다 */
         if (this._scrubTapCancel) { const c = this._scrubTapCancel; this._scrubTapCancel = null; c(); }
         if (this._scrubReset) {
@@ -567,6 +577,80 @@
       }
     }
 
+    /* ------------------------------------------------ 가장자리 자동 스크롤 */
+    /* 제스처(_drag) 중에만 돈다 — 플레이헤드 스크럽은 _scrub 쪽 규칙을 그대로 쓴다.
+       지금 포인터가 좌(-1)/우(+1) 자동 스크롤 구간에 있는가 (뷰포트 밖이면 0) */
+    _edgeDir(x, y) {
+      const sc = this.scroll;
+      if (!sc) return 0;
+      const r = sc.getBoundingClientRect();
+      if (!r.width) return 0;
+      /* 타임라인 뷰포트 밖으로 세로로 벗어나면(다른 패널 위) 흘리지 않는다 */
+      if (y < r.top - 12 || y > r.bottom + 12) return 0;
+      if (x <= r.left + EDGE_PX) return -1;
+      if (x >= r.right - EDGE_PX) return 1;
+      return 0;
+    }
+
+    _edgeScrollUpdate(x, y, pointerId) {
+      if (!this._drag) { this._stopEdgeScroll(); return; }
+      this._edgePoint = { x, y, pointerId };
+      /* 가장자리가 아니면 루프를 만들지도, 돌리지도 않는다 */
+      if (!this._edgeDir(x, y)) { this._stopEdgeScroll(); return; }
+      /* 이미 도는 루프(또는 루프가 부른 _onMove)가 새 위치를 그대로 쓴다 */
+      if (this._edgeBusy || this._edgeRaf) return;
+      this._edgeRaf = requestAnimationFrame(() => this._edgeTick());
+    }
+
+    _stopEdgeScroll() {
+      if (this._edgeRaf) {
+        cancelAnimationFrame(this._edgeRaf);
+        this._edgeRaf = 0;
+      }
+      this._edgePoint = null;
+    }
+
+    /* 한 프레임 분량만큼 스크롤한다. 실제로 움직였으면 true. */
+    _edgeScrollStep(x, y) {
+      const sc = this.scroll;
+      const d = this._drag;
+      if (!sc || !d) return false;
+      const dir = this._edgeDir(x, y);
+      if (!dir) return false;
+      const r = sc.getBoundingClientRect();
+      /* 가장자리에 깊이 들어갈수록 빠르게 (44px → 3px, 0px → 16px) */
+      const depth = dir < 0 ? (r.left + EDGE_PX - x) : (x - (r.right - EDGE_PX));
+      const step = Math.min(EDGE_MAX_STEP, Math.max(3, depth * 0.36)) * dir;
+      const max = Math.max(0, sc.scrollWidth - sc.clientWidth);
+      const before = sc.scrollLeft;
+      /* 자동 스크롤이 모바일 중앙 플레이헤드를 통해 seek 를 부르지 않게 잠깐 가드한다 */
+      this._centerSyncUntil = Math.max(this._centerSyncUntil || 0, Date.now() + 140);
+      sc.scrollLeft = clamp(before + step, 0, max);
+      const moved = sc.scrollLeft - before;
+      if (!moved) return false;                       /* 이미 끝에 닿았다 */
+      d.autoScroll = (d.autoScroll || 0) + moved;
+      this._scrollLeftCache = sc.scrollLeft;
+      return true;
+    }
+
+    _edgeTick() {
+      this._edgeRaf = 0;
+      const d = this._drag;
+      const pt = this._edgePoint;
+      if (!d || !pt) return;
+      if (!this._edgeScrollStep(pt.x, pt.y)) return;    /* 가장자리 밖·끝 → 루프 정지 */
+      /* 스크롤된 만큼 같은 손가락 위치로 드래그 계산을 다시 한다 —
+         다듬기 길이·이동 위치·순서 삽입 자리·제스처 토스트가 계속 갱신된다 */
+      this._edgeBusy = true;
+      try {
+        this._onMove({ clientX: pt.x, clientY: pt.y, pointerId: pt.pointerId });
+      } finally {
+        this._edgeBusy = false;
+      }
+      if (!this._drag) return;
+      this._edgeRaf = requestAnimationFrame(() => this._edgeTick());
+    }
+
     _findLayer(project, id) {
       for (const track of S.tracksOf(project, 'video')) {
         if (track.legacy === 'clips') continue;
@@ -652,6 +736,93 @@
       SE.history.begin(names[drag.kind] || '편집');
     }
 
+    /* ------------------------------------------------------ 드래그·다듬기 실시간 안내 */
+    /* 손가락이 움직이는 동안 "지금 무엇을 얼마나 옮기고 있는지"를 한 자리에서 보여 준다.
+       반드시 같은 키('tl-gesture')의 제자리 교체 토스트를 쓴다 — 이동·다듬기마다 새 토스트가
+       위아래로 쌓이면 화면이 가득 차고 지금 값이 무엇인지 읽을 수 없다. */
+    _gesture(text) {
+      if (!text || !this.opts.toast) return;
+      this.opts.toast(text, '', 1500, { key: 'tl-gesture' });
+    }
+
+    /* 3.25s 처럼 소수 둘째 자리까지 — 다듬기 값이 0.01초 단위로 바뀌는 것을 그대로 보여 준다 */
+    _gSec(v) { return Math.max(0, S.num(v, 0)).toFixed(2) + 's'; }
+
+    _gSpan(start, dur) {
+      const a = Math.max(0, S.num(start, 0));
+      return this._gSec(a) + '~' + this._gSec(a + Math.max(0, S.num(dur, 0)));
+    }
+
+    /* 블록 라벨이 길면 토스트가 한 줄을 넘긴다 — 12자까지만 */
+    _gName(raw, fallback) {
+      const t = String(raw == null ? '' : raw).trim() || String(fallback || '');
+      return t.length > 12 ? t.slice(0, 12) + '…' : t;
+    }
+
+    _gMoveTrim(label, d, start, dur) {
+      const len = Math.max(0, S.num(dur, 0));
+      if (d.mode === 'move') return `${label} 이동 · ${this._gSpan(start, len)}`;
+      return `${label} 다듬기 · ${this._gSpan(start, len)} (길이 ${len.toFixed(1)}s)`;
+    }
+
+    /* 지금 조작 중인 항목의 안내 문구 — 값은 매번 프로젝트에서 새로 읽는다(제자리 갱신) */
+    _gestureFor(d, p) {
+      if (!d || !p) return '';
+      const track = d.trackId ? S.trackById(p, d.trackId) : null;
+      const tname = track && track.name ? track.name : '';
+      if (d.kind === 'clip') {
+        const clip = (p.clips || []).find(c => c.id === d.id);
+        if (!clip) return '';
+        const name = this._gName(clip.name, clip.kind === 'image' ? '사진' : (clip.kind === 'freeze' ? '프리즈' : '영상'));
+        const dur = S.clipDuration(clip);
+        if (d.mode === 'move') {
+          if (d.dropTrackId) {
+            const to = S.trackById(p, d.dropTrackId);
+            return `${name} 이동 · ${to ? to.name : ''} 트랙`;
+          }
+          return d.targetIndex === undefined ? '' : `순서 이동 · ${name} → ${d.targetIndex + 1}번째`;
+        }
+        /* 사진·프리즈는 원본 인점이 없다 — 앞을 당겨도 길이만 줄어든다 */
+        if (clip.kind === 'image' || clip.kind === 'freeze') return `${d.mode === 'trim-l' ? '앞' : '뒤'} 다듬기 · 길이 ${dur.toFixed(1)}s`;
+        return d.mode === 'trim-l'
+          ? `앞 다듬기 · ${this._gSec(clip.start)} (길이 ${dur.toFixed(1)}s)`
+          : `뒤 다듬기 · ${this._gSec(clip.end)} (길이 ${dur.toFixed(1)}s)`;
+      }
+      if (d.kind === 'layer') {
+        const item = this._findLayer(p, d.id);
+        if (!item) return '';
+        const dur = S.clipDuration(item);
+        const label = (tname ? tname + ' ' : '') + this._gName(item.name, '레이어');
+        return this._gMoveTrim(label, d, S.num(item.tlStart, 0), dur);
+      }
+      if (d.kind === 'sub') {
+        const sub = this._findSub(p, d.id);
+        if (!sub) return '';
+        return this._gMoveTrim(tname || '자막', d, sub.start, Math.max(0, sub.end - sub.start));
+      }
+      if (d.kind === 'aitem') {
+        const item = this._findAudioItem(p, d.id);
+        if (!item) return '';
+        return this._gMoveTrim(tname || '오디오', d, item.start, S.audioItemDuration(item));
+      }
+      if (d.kind === 'pip') {
+        const pip = (p.pips || []).find(x => x.id === d.id);
+        if (!pip) return '';
+        return this._gMoveTrim(this._gName(pip.name, 'PIP'), d, pip.start, pip.duration);
+      }
+      if (d.kind === 'sfx') {
+        const b = (p.sfx || []).find(x => x.id === d.id);
+        if (!b) return '';
+        return this._gMoveTrim(this._gName(b.name, '효과음'), d, b.start, b.duration);
+      }
+      if (d.kind === 'bgm') {
+        const bgm = p.bgm;
+        if (!bgm) return '';
+        return this._gMoveTrim('BGM', d, bgm.trackStart, S.bgmLength(bgm));
+      }
+      return '';
+    }
+
     /* 손가락으로 길게 누르기 — 380ms 동안 거의 움직이지 않으면 클립 순서 바꾸기 드래그를 연다.
        그 전에 밀기 시작하면 종전처럼 타임라인 가로 스크롤에 양보한다(아무 일도 하지 않는다). */
     _armLongPress(e, block, id, trackId) {
@@ -687,6 +858,8 @@
         };
         this._drag = d;
         this._paintReorder(d, startX, startY);
+        /* 길게 눌러 잡은 자리가 가장자리라면 바로 자동 스크롤을 건다 */
+        this._edgeScrollUpdate(startX, startY, pid);
         try { if (global.navigator && global.navigator.vibrate) global.navigator.vibrate(12); } catch (err) { /* 무진동 기기 */ }
       };
       const timer = global.setTimeout(activate, LONG_PRESS_MS);
@@ -792,6 +965,8 @@
       d.bar.style.height = Math.max(12, laneRect.height + 2).toFixed(1) + 'px';
       d.lab.hidden = false;
       d.lab.textContent = `${to + 1}번째로`;
+      /* 토스트도 같은 자리에서 "순서 이동 · 이름 → n번째" 로 갱신된다 */
+      this._gesture(this._gestureFor(Object.assign({}, d, { targetIndex: to }), p));
       /* 라벨은 삽입 바 오른쪽에 — 카드·바를 가리지 않는다 */
       const labX = x + 9;
       d.lab.style.left = clamp(labX, laneRect.left + 4, Math.max(laneRect.left + 4, laneRect.right - 64)).toFixed(1) + 'px';
@@ -840,13 +1015,17 @@
     _onMove(e) {
       const d = this._drag;
       if (!d) return;
-      const dx = e.clientX - d.startX;
+      /* dx 에 자동 스크롤로 흐른 양을 더한다 — 손가락이 가장자리에 멈춰 있어도
+         타임라인이 흘러간 만큼 블록이 계속 늘어나고 이동한다(캡컷과 같은 감각) */
+      const dx = e.clientX - d.startX + (d.autoScroll || 0);
       const dy = e.clientY - d.startY;
       if (!d.moved && Math.abs(dx) < 3 && Math.abs(dy) < 6) return;
       d.moved = true;
       /* 클립 순서 바꾸기 — 프로젝트를 아직 건드리지 않고 카드·삽입 바만 움직인다.
          (매 이동마다 타임라인 전체를 다시 그리던 것을 없애 긴 프로젝트에서도 부드럽다)
          단, 다른 트랙(V2·V3) 위로 끌면 종전처럼 레인을 강조하고 삽입 바는 감춘다. */
+      /* 포인터가 타임라인 가장자리에 머무르면 다음 프레임부터 자동 스크롤을 시작한다 */
+      this._edgeScrollUpdate(e.clientX, e.clientY, e.pointerId);
       if (d.kind === 'clip' && d.mode === 'move') {
         const target = this._trackAtPoint(e.clientX, e.clientY, d.kind);
         /* d.trackId 가 비어 있는 옛 블록(트랙 표시 없는 V1 클립)은 같은 트랙으로 본다 */
@@ -856,6 +1035,7 @@
           if (d.bar) d.bar.hidden = true;
           if (d.lab) d.lab.hidden = true;
           if (d.ghost) d.ghost.style.opacity = '.55';
+          this._gesture(this._gestureFor(d, this.opts.getProject()));
           return;
         }
         this._paintDropTarget('');
@@ -999,10 +1179,12 @@
       }
       this.opts.touch();
       this._schedule();
+      this._gesture(this._gestureFor(d, p));
     }
 
     _onUp(e, cancelled) {
       const d = this._drag;
+      this._stopEdgeScroll();
       this._hideSnapLine();
       this._paintDropTarget('');
       if (!d) return;
@@ -1060,7 +1242,8 @@
       p.clips.splice(to, 0, clip);
       const last = p.clips[p.clips.length - 1];
       if (last) last.transition = { type: 'none', duration: S.DEFAULT_TRANSITION.duration };
-      this.opts.toast(`클립 순서를 ${to + 1}번째로 옮겼습니다.`);
+      /* 같은 제스처 토스트 자리를 그대로 쓴다 — 놓는 순간 확인 문구로 교체(쌓이지 않는다) */
+      if (this.opts.toast) this.opts.toast(`클립 순서를 ${to + 1}번째로 옮겼습니다.`, 'ok', 2400, { key: 'tl-gesture' });
     }
 
     /* ------------------------------------------------------------ 스크럽 */
