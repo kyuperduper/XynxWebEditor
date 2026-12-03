@@ -129,11 +129,9 @@ HOLD_PROBE = """async () => {
   R.drawFrame(ctx, project, 2.6, { getSource: (c) => (c.id === 'HB' ? seeking : red) });
   out.pxSeeking = px();
 
-  /* 4) 준비되면 초록으로 바뀐다 */
-  const ready = { tagName: 'VIDEO', readyState: 4, seeking: false, videoWidth: 320, videoHeight: 180 };
+  /* 4) 준비된 소스면 새 클립 픽셀(초록)로 바뀐다 */
   R.drawFrame(ctx, project, 2.7, { getSource: (c) => (c.id === 'HB' ? green : red) });
   out.pxReady = px();
-  out.readySourceSeen = !!ready;
 
   /* 5) 빈 프로젝트 — 홀드 버림 */
   const empty = S.createProject();

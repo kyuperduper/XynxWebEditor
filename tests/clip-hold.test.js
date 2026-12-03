@@ -300,7 +300,7 @@ test('전환 구간 — 준비 안 된 들어오는 클립은 그리지 않고 �
   assert.ok(out2.media.length <= 1, '준비 안 된 클립은 그리지 않는다');
 });
 
-/* ---------------------------------------------------------------- 4) 내보내기 경로 */
+/* ---------------------------------------------------------------- 4) 소스 판정 */
 test('이미지 클립과 freeze 는 늘 그릴 수 있다 (sourceDrawable)', () => {
   const img = { tagName: 'IMG', naturalWidth: 1080, naturalHeight: 1920 };
   assert.equal(R.sourceDrawable(img), true);
