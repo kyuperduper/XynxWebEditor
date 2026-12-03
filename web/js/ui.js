@@ -328,6 +328,10 @@
     const conflict = info.conflict;
     $('sheetTitle').textContent = '저장 상태';
     const rows = unsaved.map(it => `<li><b>${esc(it.name || '미디어')}</b><em>${esc(it.saveError || '저장 공간 부족')}</em></li>`).join('');
+    const cache = storageView.cache;
+    const cacheLine = cache
+      ? `이 프로젝트의 미디어 <b>${cache.count}개 · ${fmtBytes(cache.bytes)}</b>가 기기 저장소에 있습니다.`
+      : '이 프로젝트의 미디어 캐시 용량을 계산하는 중…';
     $('sheetBody').innerHTML = `
       <div class="sheet-note ${info.status === 'error' || unsaved.length ? 'warn' : ''}">
         상태: <b>${esc(saveStatusLabel(info))}</b>
@@ -346,6 +350,23 @@
         <p class="section-title">다른 탭이 먼저 저장했습니다</p>
         <p class="hint">이 탭의 편집은 <b>사본</b>으로 보관했습니다. 프로젝트 보관함에서 사본을 열어 이어서 편집할 수 있습니다.</p>
       </div>` : ''}
+      <div class="section" id="sec-storageCache">
+        <p class="section-title">미디어 캐시</p>
+        <p class="hint">${cacheLine}${cache && cache.missing ? ` · 원본을 다시 연결할 파일 ${cache.missing}개` : ''}</p>
+        ${storageView.confirm ? `
+        <div class="sheet-note warn">타임라인·자막·효과는 그대로 두고 <b>이 프로젝트의 미디어 파일·썸네일·파형 캐시만</b> 지웁니다.
+          다른 프로젝트가 쓰는 원본은 남깁니다. 원본은 나중에 '원본 다시 연결'로 다시 붙일 수 있습니다.</div>
+        <div class="row wrap">
+          <button class="btn danger small" id="btnClearCacheGo" type="button" ${storageView.busy ? 'disabled' : ''}>캐시 비우기</button>
+          <button class="btn ghost small" id="btnClearCacheCancel" type="button">취소</button>
+        </div>` : `
+        <div class="row wrap">
+          <button class="btn small" id="btnClearCache" type="button" ${(cache && cache.count) || storageView.busy ? '' : 'disabled'}>이 프로젝트 캐시 비우기 (편집본 유지)</button>
+          <button class="btn ghost small" id="btnRelinkMedia" type="button">원본 다시 연결</button>
+        </div>`}
+        <p class="hint">편집본은 그대로라 캐시를 비워도 타임라인·자막·효과 설정이 살아 있습니다. 다만 미리보기는 비어
+          보이므로, 계속 편집하려면 <b>원본 다시 연결</b>로 같은 파일을 골라 주세요.</p>
+      </div>
       <div class="section">
         <div class="row wrap">
           <button class="btn primary small" id="btnBackupJson" type="button">project.json 지금 백업</button>
@@ -368,6 +389,86 @@
       }
     });
     if ($('btnOpenLibrary')) $('btnOpenLibrary').addEventListener('click', () => { closeSheet(); openProjects(); });
+    if ($('btnClearCache')) $('btnClearCache').addEventListener('click', () => {
+      storageView.confirm = true;
+      renderStorageSheet();
+    });
+    if ($('btnClearCacheCancel')) $('btnClearCacheCancel').addEventListener('click', () => {
+      storageView.confirm = false;
+      renderStorageSheet();
+    });
+    if ($('btnClearCacheGo')) $('btnClearCacheGo').addEventListener('click', () => { clearProjectCache(); });
+    if ($('btnRelinkMedia')) $('btnRelinkMedia').addEventListener('click', () => {
+      const refs = missingMedia();
+      closeSheet();
+      openRelinkSheet(refs);
+    });
+    /* 용량을 모르거나 1.5초 넘게 지난 값이면 다시 계산해 이 자리만 갱신한다 */
+    if ((!storageView.cache || Date.now() - (storageView.at || 0) > 1500) && !storageView.loading) refreshStorageCache();
+  }
+
+  /* 이 프로젝트의 미디어 캐시 용량 — 목록을 읽는 동안에는 시트를 다시 그리지 않는다 */
+  const storageView = { cache: null, at: 0, confirm: false, busy: false, loading: false };
+
+  function fmtBytes(n) {
+    const b = Math.max(0, Number(n) || 0);
+    if (b >= 1024 * 1024 * 1024) return (b / (1024 * 1024 * 1024)).toFixed(1) + 'GB';
+    if (b >= 1024 * 1024) return (b / (1024 * 1024)).toFixed(1) + 'MB';
+    if (b >= 1024) return Math.round(b / 1024) + 'KB';
+    return b + 'B';
+  }
+
+  function refreshStorageCache() {
+    if (!SE.storage || typeof SE.storage.projectMediaCache !== 'function') return Promise.resolve(null);
+    if (storageView.loading) return Promise.resolve(storageView.cache);
+    storageView.loading = true;
+    return Promise.resolve(SE.storage.projectMediaCache(app.project)).then((info) => {
+      storageView.loading = false;
+      const prev = storageView.cache;
+      storageView.cache = info || null;
+      storageView.at = Date.now();
+      const same = !!(prev && info && prev.count === info.count && prev.bytes === info.bytes);
+      if (!same && app.sheet && app.sheet.kind === 'storage') renderStorageSheet();
+      return storageView.cache;
+    }).catch(() => {
+      storageView.loading = false;
+      /* 실패해도 '0개'로 두어 다시 그리기를 반복하지 않는다 */
+      storageView.cache = { ids: [], count: 0, bytes: 0, missing: 0, total: 0, error: true };
+      storageView.at = Date.now();
+      return null;
+    });
+  }
+
+  /* '이 프로젝트 캐시 비우기 (편집본 유지)' — 저장 레코드 + 메모리의 라이브러리 항목/버퍼를 함께 비운다 */
+  async function clearProjectCache() {
+    if (storageView.busy) return 0;
+    if (!SE.storage || typeof SE.storage.clearProjectMediaCache !== 'function') return 0;
+    storageView.busy = true;
+    let res = null;
+    try {
+      res = await SE.storage.clearProjectMediaCache(app.project);
+    } catch (e) {
+      res = { ok: false, cleared: [], bytes: 0, error: e && e.message ? e.message : String(e) };
+    }
+    storageView.busy = false;
+    storageView.confirm = false;
+    storageView.cache = null;
+    const cleared = (res && res.cleared) || [];
+    for (const id of cleared) {
+      try { if (app.mixer && app.mixer.dropMedia) app.mixer.dropMedia(id); } catch (e) { /* ignore */ }
+      try { if (SE.library && SE.library.dispose) SE.library.dispose(id); } catch (e) { /* ignore */ }
+    }
+    /* 편집본은 그대로 — 타임라인·미리보기만 다시 그린다 (저장 내용은 건드리지 않는다) */
+    try { app.player.sync(true); } catch (e) { /* ignore */ }
+    drawPreview();
+    if (app.timeline) app.timeline.render();
+    refreshToolbar();
+    refreshSaveChip();
+    if (app.sheet && app.sheet.kind === 'storage') renderStorageSheet();
+    if (res && res.ok === false) toast(res.error || '캐시를 비우지 못했습니다.', 'err', 5200);
+    else if (!cleared.length) toast('비울 미디어 캐시가 없습니다 — 이 프로젝트의 원본이 이미 기기에 없습니다.', 'ok', 3600);
+    else toast(`이 프로젝트 캐시를 비웠습니다 — ${cleared.length}개 · ${fmtBytes(res.bytes)} (편집본은 그대로). 원본은 '원본 다시 연결'로 다시 붙일 수 있습니다.`, 'ok', 6200);
+    return cleared.length;
   }
 
   /* ---------------------------------------------------------------- 프로젝트 보관함
@@ -5527,6 +5628,8 @@
     resetEngineInput, setEngineModeUi, saveEngineRemote, toggleEngineFallback, syncEngineControls,
     openMediaImport, closeMediaImport, restoreSession, clearSavedState, applyProject, markDirty, flushSave,
     mediaSaveFailed, openStorageSheet: () => openSheet('storage'), openCaptionList, refreshSaveChip,
+    /* 저장 상태 시트 — 이 프로젝트 캐시 비우기(편집본 유지) · 진단용 */
+    clearProjectCache: () => clearProjectCache(), projectCache: () => refreshStorageCache(),
     /* 캡컷식 순서 지정 대기열 대신 — 고르면 바로 타임라인 */
     importFiles, startSample: () => (importUi ? importUi.startSample() : 0), openRelink: (refs) => openRelinkSheet(refs), missingMedia,
     /* 폴더·JSON+영상 자동 연결 (테스트·진단용) */

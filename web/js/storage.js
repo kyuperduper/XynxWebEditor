@@ -460,6 +460,75 @@
     } catch (e) { /* ignore */ }
   }
 
+  /* ---------------------------------------------------------------- 프로젝트 미디어 캐시
+     '편집본은 남기고 이 프로젝트의 미디어·썸네일·파형 캐시만 비우기'.
+     프로젝트 JSON 이 참조하는 mediaId 의 STORE_MEDIA 레코드(파일 blob + meta.thumb/strip/peaks)를 지운다.
+     다른 프로젝트가 같은 mediaId 를 쓰면 그 파일은 남긴다 — 프로젝트를 오갈 때 미디어가 사라지면 안 된다. */
+  async function projectMediaCache(project) {
+    const out = { ids: [], count: 0, bytes: 0, missing: 0, total: 0 };
+    const json = serializeProject(project);
+    const ids = json ? Array.from(collectMediaIds(json)) : [];
+    const want = new Set(ids);
+    const list = await listMedia();
+    out.total = list.length;
+    const present = new Set();
+    for (const m of list) {
+      if (!want.has(m.id)) continue;
+      out.ids.push(m.id);
+      present.add(m.id);
+      out.count += 1;
+      out.bytes += Math.max(0, num(m.size, 0));
+    }
+    out.missing = ids.filter((id) => !present.has(id)).length;
+    return out;
+  }
+
+  /* 지금 프로젝트의 미디어 캐시를 비운다 — 편집본(타임라인·자막·효과)은 그대로 둔다.
+     돌려주는 값: { ok, cleared: [mediaId], kept: [mediaId], missing: [mediaId], bytes }
+       cleared — 지운 mediaId · kept — 다른 프로젝트가 써서/레거시 키라 남긴 mediaId
+       missing — 프로젝트가 참조하지만 기기에 저장되어 있지 않은 mediaId */
+  async function clearProjectMediaCache(project) {
+    const json = serializeProject(project);
+    const ids = json ? Array.from(collectMediaIds(json)) : [];
+    /* 지금 프로젝트 id (충돌로 사본에 넘어간 경우 그 사본도 지금 프로젝트다) */
+    const active = String(activeId || '');
+    const current = new Set([active, String(diverted.get(active) || '')].filter(Boolean));
+    /* 다른 프로젝트가 참조하는 미디어는 남긴다 */
+    const keep = new Set();
+    try {
+      const records = await listProjectRecords();
+      for (const rec of records) {
+        if (!rec || current.has(String(rec.id))) continue;
+        collectMediaIds(rec.project, keep);
+      }
+    } catch (e) {
+      /* 다른 프로젝트 목록을 못 읽으면 아무것도 지우지 않는다 (남의 원본을 지우는 것보다 안전) */
+      return { ok: false, cleared: [], kept: ids, missing: [], bytes: 0, error: '다른 프로젝트 목록을 읽지 못해 캐시를 비우지 않았습니다.' };
+    }
+    const cleared = [];
+    const kept = [];
+    const missing = [];
+    let bytes = 0;
+    for (const id of ids) {
+      if (!id || id === BGM_ID || id === LEGACY_VIDEO_ID || id === LEGACY_BGM_ID || keep.has(id)) {
+        kept.push(id);
+        continue;
+      }
+      let rec = null;
+      try { rec = await idbGet(STORE_MEDIA, id); } catch (e) { rec = null; }
+      if (!rec) { missing.push(id); continue; }   /* 기기에 저장되어 있지 않다 */
+      const size = Math.max(0, num(rec.size, 0));
+      try {
+        await idbDelete(STORE_MEDIA, id);
+        cleared.push(id);
+        bytes += size;
+      } catch (e) {
+        kept.push(id);
+      }
+    }
+    return { ok: true, cleared, kept, missing, bytes };
+  }
+
   /* ---------------------------------------------------------------- 프로젝트 */
   let activeId = '';            /* 지금 열어 둔 프로젝트 id */
   let ensurePromise = null;     /* 첫 실행 마이그레이션 1회 */
@@ -1090,6 +1159,7 @@
     saveEngineConfig, loadEngineConfig, clearEngineConfig, readEngineConfig,
     saveMedia, saveMediaMeta, loadMedia, deleteMedia, listMedia, pruneMedia, pruneUnusedMedia: pruneMedia,
     referencedMediaIds, collectMediaRefs, missingMediaRefs, loadLegacyVideo,
+    projectMediaCache, clearProjectMediaCache,
     /* 저장 상태 · 쓰기 세대 */
     SESSION_WRITER, saveStatus: saveStatusInfo, onSaveStatus, revOf, markClean,
     lastSaveResult: () => lastSaveResult, lastConflict: () => lastConflict,

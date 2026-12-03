@@ -9,7 +9,18 @@
    ============================================================ */
 'use strict';
 
-/* v45: 타임라인 드래그·다듬기 실시간 안내 — 조작 중인 항목과 값이 제자리 토스트로 갱신된다.
+/* v50: 페이드가 걸린 분리 오디오 미리보기 + '이 프로젝트 캐시 비우기 (편집본 유지)'.
+     · js/audio.js — 영상에서 떼어 낸 오디오(sourceKind='video')에 페이드 인/아웃이 걸려 있으면
+       원본 파일의 오디오를 decodeFile 로 1회 디코딩해 AudioBuffer 로 캐시하고
+       AudioBufferSourceNode → GainNode → destination 으로 직접 재생한다(페이드·볼륨 실시간).
+       iOS Safari 의 <video>.volume 읽기 전용·createMediaElementSource 버벅임, <audio src="blob:">
+       WAV 호환 문제를 피한다. 디코딩 전/실패 시에만 기존 <video> 로 폴백하고, 내보내기(요소 탭
+       믹싱) 중에는 setBufferPath(false) 로 끈다. clearAudioBufferCache/dropMedia 로 캐시·요소 정리.
+     · js/storage.js · js/ui.js — 저장 상태 시트에 이 프로젝트 미디어 캐시 개수·용량과
+       '이 프로젝트 캐시 비우기 (편집본 유지)' 버튼을 추가. 타임라인·자막·효과는 그대로 두고
+       이 프로젝트만 쓰는 STORE_MEDIA 레코드(파일·썸네일·파형)만 지운다(다른 프로젝트가 쓰는
+       원본은 남김). 지운 원본은 '원본 다시 연결'로 다시 붙일 수 있다.
+   v45: 타임라인 드래그·다듬기 실시간 안내 — 조작 중인 항목과 값이 제자리 토스트로 갱신된다.
      · js/timeline.js — 클립·레이어·자막·오디오·BGM·PIP·효과음을 끌거나 양끝을 다듬는 동안
        같은 키('tl-gesture')의 단일 슬롯 토스트로 "순서 이동 · 이름 → n번째", "앞/뒤 다듬기 · 값 (길이)",
        "{트랙} 이동/다듬기 · 시작s~끝s (길이)" 를 보여 준다. 값은 매 이동마다 프로젝트에서 새로 읽어
@@ -195,7 +206,7 @@
    v10 (2026-12-01): 모바일 390px 가로 넘침 수정 · 정적 호스팅 /health 404 제거
    (js/engine-config.js 추가) — 설치된 사용자도 바로 받도록 캐시 이름을 올린다.
    v9 (2026-11-30): iOS 홈 화면 PWA 전체화면 — 상단바 safe-area·100dvh 셸. */
-const CACHE_NAME = 'xynx-studio-shell-v49';
+const CACHE_NAME = 'xynx-studio-shell-v50';
 /* 이 제품이 소유한 캐시 접두사 — 같은 오리진의 다른 앱 캐시는 건드리지 않는다 */
 const CACHE_PREFIX = 'xynx-';
 
