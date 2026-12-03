@@ -9,7 +9,17 @@
    ============================================================ */
 'use strict';
 
-/* v35: 아이폰 더블 탭 확대·탭 지연 방지 + 프리뷰 바인딩 1회 가드.
+/* v36: 클립 경계 튕(화면·소리) 제거 — 커팅으로 나뉜 연속 컷을 한 <video> 로 이어 쓴다.
+     · js/state.js — seamlessJoin·seamlessChains·seamlessHeadId·seamlessEdge 추가.
+       같은 원본·이어진 시점(|A.end - B.start| <= 0.03)·전환 없음·일반 비디오인 인접 클립을
+       하나의 연속 컷 체인으로 보고, 체인 첫 클립의 슬롯(같은 <video>)을 함께 쓴다.
+     · js/media.js — sourceFor(clip, prefix, slotId): 체인 첫 클립의 슬롯을 받아 요소를 공유.
+     · js/ui.js — getSource() 가 seamlessHeadId(project, clip) 를 넘겨 체인 슬롯을 쓴다.
+     · js/player.js — ① 경계 1초 전부터 다음 클립의 playbackRate·시작 시점을 미리 맞추고
+       (프리롤), 0.12초 전부터 muted play() 로 디코딩·오디오 스타트를 데운다(일괄 pause 제외).
+       ② 클립 시작·끝 10ms 마이크로 페이드로 volume 0↔1 직각 점프의 틱/팝을 막고,
+       연속 컷 체인 내부 경계에서는 그 감쇠를 생략해 소리를 끊김 없이 잇는다.
+   v35: 아이폰 더블 탭 확대·탭 지연 방지 + 프리뷰 바인딩 1회 가드.
      · css/style.css — html·body 와 버튼/입력 등 대화형 요소에 `touch-action: manipulation`.
        두 번 빠르게 탭해도 화면이 확대되지 않고 첫 탭이 지연 없이 먹는다.
        제스처를 직접 다루는 #preview·.preview-wrap(none)·클립 블록·눈금자(none/pan-x)는 종전 그대로.

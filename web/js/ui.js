@@ -127,10 +127,12 @@
   }
 
   /* 클립·레이어는 슬롯별 <video> 를 쓴다 — 같은 원본이라도 클립마다 독립된 요소라
-     V1 과 V2 가 같은 영상을 다른 시점으로 동시에 재생해도 프레임이 겹치지 않는다. */
+     V1 과 V2 가 같은 영상을 다른 시점으로 동시에 재생해도 프레임이 겹치지 않는다.
+     단, 커팅으로 이어진 연속 컷 체인(V1)은 첫 클립의 <video> 하나를 이어 쓴다. */
   function getSource(clip) {
     if (!clip || !clip.mediaId) return null;
-    if (SE.media && SE.media.sourceFor) return SE.media.sourceFor(clip, 'clip');
+    const headId = S.seamlessHeadId ? S.seamlessHeadId(app.project, clip) : '';
+    if (SE.media && SE.media.sourceFor) return SE.media.sourceFor(clip, 'clip', headId);
     const item = SE.library.get(clip.mediaId);
     if (!item) return null;
     return clip.kind === 'image' ? item.image : item.video;

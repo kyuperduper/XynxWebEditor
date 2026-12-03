@@ -434,6 +434,127 @@
   }
   function transitionLabel(type) { return TRANSITION_LABELS[type] || TRANSITION_LABELS.none; }
 
+  /* ================================================================ 연속 컷 체인
+     하나의 클립을 커팅하면 V1 에 같은 원본·이어진 시점의 클립 두 개가 나란히 선다.
+     이런 경계에서는 <video> 를 갈아타지 않고 한 요소를 이어 쓰면(Seamless Handover)
+     디코딩·오디오 스타트 지연과 그로 인한 화면·소리 튐이 사라진다.
+
+     A→B 가 '연속 컷 경계' 인 조건 (모두 만족):
+       · 둘 다 일반 비디오 클립 (image·freeze 아님, reverse 아님)
+       · 같은 원본 (mediaId 가 있고 서로 같다)
+       · A→B 전환 효과가 없다 (전환은 A.transition 에 담긴다)
+       · 원본 시점이 이어진다 |A.end - B.start| <= 0.03
+     같은 체인은 첫 클립의 슬롯(= 같은 <video>)을 함께 쓴다. */
+  const SEAMLESS_EPS = 0.03;
+  let seamlessCache = { project: null, sig: null, info: null };
+  const seamlessFlags = new WeakMap();   /* clip → { start, end } */
+  const seamlessHeads = new WeakMap();   /* V1 clip → 체인 첫 클립 id */
+  const seamlessV1 = new WeakSet();      /* V1(project.clips) 클립 — 나머지는 자기 슬롯 */
+  const NO_EDGE = { start: false, end: false };
+
+  function isPlainVideoClip(clip) {
+    return !!clip && !clip.reverse && (clip.kind || 'video') === 'video';
+  }
+
+  /* A 바로 뒤에 B 가 이어져 한 <video> 로 재생될 수 있는가 */
+  function seamlessJoin(clipA, clipB) {
+    if (!isPlainVideoClip(clipA) || !isPlainVideoClip(clipB)) return false;
+    if (!clipA.mediaId || clipA.mediaId !== clipB.mediaId) return false;
+    if (transitionDuration(clipA, clipB, clipA.transition) > 0) return false;
+    return Math.abs(num(clipA.end, 0) - num(clipB.start, 0)) <= SEAMLESS_EPS;
+  }
+
+  /* V1 클립 배열 → { headOf: Map<clipId, headClipId>, chains: [{ head, ids }] }
+     클립 객체마다 앞/뒤가 이어졌는지(seamlessFlags)도 함께 기록한다. */
+  function seamlessChains(project) {
+    const clips = (project && project.clips) || [];
+    const headOf = new Map();      /* clipId → 체인 첫 클립 id */
+    const chains = [];             /* [{ head, ids: [...] }] */
+    let cur = null;
+    for (let i = 0; i < clips.length; i++) {
+      const clip = clips[i];
+      if (!clip) continue;
+      const id = clip.id || clip.mediaId || ('#' + i);
+      const joined = i > 0 && seamlessJoin(clips[i - 1], clip);
+      if (joined && cur) {
+        cur.ids.push(id);
+        headOf.set(id, cur.head);
+        if (clips[i - 1]) seamlessFlags.set(clips[i - 1], { start: seamlessEdge(clips[i - 1]).start, end: true });
+        seamlessFlags.set(clip, { start: true, end: false });
+        seamlessHeads.set(clip, cur.head);
+      } else {
+        cur = { head: id, ids: [id] };
+        chains.push(cur);
+        headOf.set(id, id);
+        seamlessFlags.set(clip, NO_EDGE);
+        seamlessHeads.set(clip, id);
+      }
+      seamlessV1.add(clip);
+    }
+    return { headOf, chains };
+  }
+
+  /* 프로젝트·클립이 바뀌면 체인을 다시 계산한다. 클립 배열은 커팅·트림 때 제자리에서
+     바뀌므로(같은 project 객체) 필드 서명으로도 본다 — 매 프레임 불러도 되도록 숫자 해시만 돈다. */
+  function seamlessSigStr(s, h) {
+    for (let i = 0; i < s.length; i++) h = (Math.imul(h, 31) + s.charCodeAt(i)) | 0;
+    return h;
+  }
+  function seamlessSigNum(v, h) {
+    return (Math.imul(h, 31) + (Math.round((Number(v) || 0) * 1000) | 0)) | 0;
+  }
+  function seamlessSignature(clips) {
+    let h = clips.length | 0;
+    for (const c of clips) {
+      if (!c) { h = (Math.imul(h, 31) + 7) | 0; continue; }
+      h = seamlessSigStr(c.id || '', h);
+      h = seamlessSigStr(c.mediaId || '', h);
+      h = seamlessSigStr(c.kind || 'v', h);
+      h = seamlessSigStr(c.reverse ? 'r' : '-', h);
+      h = seamlessSigNum(c.start, h);
+      h = seamlessSigNum(c.end, h);
+      h = seamlessSigNum(c.speed, h);
+      h = seamlessSigStr((c.transition && c.transition.type) || 'none', h);
+      h = seamlessSigNum(c.transition && c.transition.duration, h);
+    }
+    return h;
+  }
+
+  function seamlessInfo(project) {
+    const clips = (project && project.clips) || [];
+    const sig = seamlessSignature(clips);
+    if (seamlessCache.project === project && seamlessCache.sig === sig && seamlessCache.info) {
+      return seamlessCache.info;
+    }
+    seamlessCache = { project, sig, info: seamlessChains(project) };
+    return seamlessCache.info;
+  }
+
+  /* 이 클립이 함께 쓸 <video> 슬롯의 주인(체인 첫 클립) id.
+     프레임당 수백 번(일괄 pause 루프) 불리므로 WeakMap 에서 O(1) 로 읽고,
+     체인 계산은 player.sync 가 프레임마다 한 번(seamlessInfo) 갱신한다. */
+  function seamlessHeadId(project, clip) {
+    if (!clip) return '';
+    if (seamlessV1.has(clip)) {
+      const head = seamlessHeads.get(clip);
+      if (head) return head;
+    } else {
+      /* 처음 보는 클립(새 프로젝트·새 V1 클립) — 한 번 계산해 보고 판단한다 */
+      seamlessInfo(project);
+      if (!seamlessV1.has(clip)) return clip.id || clip.mediaId || '';
+      const head = seamlessHeads.get(clip);
+      if (head) return head;
+    }
+    return clip.id || clip.mediaId || '';
+  }
+
+  /* 클립의 앞/뒤가 연속 컷 체인 내부 경계인가 — 그 쪽 10ms 마이크로 페이드는 생략한다.
+     fadeFactor(clip, local) 이 프로젝트 없이 판단할 수 있도록 마지막 계산 결과를 본다. */
+  function seamlessEdge(clip) {
+    if (!clip) return NO_EDGE;
+    return seamlessFlags.get(clip) || NO_EDGE;
+  }
+
   /* ================================================================ v3 자유 멀티트랙
      tracks: [{ id, type:'video'|'audio'|'subtitle', name:'V1', order, muted, solo,
                 hidden, locked, items:[...] }]
@@ -1330,6 +1451,7 @@
     fromJSON, toJSON,
     aspectById, aspectByRatio, applyAspect, aspectForMedia, hasVisualMedia,
     normalizeClip, clipDuration, normalizeTransition, transitionDuration, transitionLabel,
+    SEAMLESS_EPS, seamlessJoin, seamlessChains, seamlessInfo, seamlessHeadId, seamlessEdge,
     normalizeVisual, normalizeChroma, normalizeKeyframes, normalizeSpeedCurve, keyframeAt,
     timeline, duration, mapOutputTime, clipStart,
     normalizeSubtitle, fitSubtitles, prepareSubtitles, activeSubtitles, hasContent,

@@ -18,6 +18,13 @@
   /* 볼륨·요소 키: 클립마다 고유한 아이디(같은 원본을 여러 번 써도 구분) */
   function clipKey(clip) { return (clip && (clip.id || clip.mediaId)) || ''; }
 
+  /* 경계 10ms 마이크로 페이드 — 클립 시작·끝에서 volume 이 0↔1 로 직각 점프하며
+     나는 '틱/팝' 을 막는다. 단, 연속 컷 체인 내부 경계(같은 <video> 를 이어 쓰는 곳)는
+     소리가 끊기지 않게 감쇠를 생략한다. */
+  const MICRO_FADE = 0.01;
+  const PREROLL_WINDOW = 1.0;   /* 다음 클립을 미리 준비하기 시작하는 남은 재생 시간 */
+  const PREROLL_WARM = 0.12;    /* 이만큼 남으면 muted 로 미리 재생해 디코딩·오디오 스타트를 데운다 */
+
   /* 페이드 인/아웃 계수 (로컬 시간 기준) */
   function fadeFactor(clip, local) {
     if (!clip) return 1;
@@ -25,6 +32,13 @@
     let g = 1;
     if (clip.fadeIn > 0) g = Math.min(g, clamp(local / clip.fadeIn, 0, 1));
     if (clip.fadeOut > 0) g = Math.min(g, clamp((dur - local) / clip.fadeOut, 0, 1));
+    const edge = S.seamlessEdge ? S.seamlessEdge(clip) : null;
+    if (!(edge && edge.start) && local < MICRO_FADE) {
+      g = Math.min(g, clamp(local / MICRO_FADE, 0, 1));
+    }
+    if (!(edge && edge.end) && dur - local < MICRO_FADE) {
+      g = Math.min(g, clamp((dur - local) / MICRO_FADE, 0, 1));
+    }
     return g;
   }
 
@@ -126,6 +140,8 @@
        키는 클립 아이디 — 같은 원본(mediaId)을 쓰는 두 클립이 서로의 볼륨을 덮어쓰지 않는다. */
     gains(map) {
       const p = this._project();
+      /* 마이크로 페이드가 연속 컷 경계를 알 수 있도록 체인 판단을 최신으로 둔다 */
+      if (S.seamlessInfo) S.seamlessInfo(p);
       const master = p.audio.muted ? 0 : clamp(p.audio.volume, 0, 1);
       const out = new Map();
       if (!map || !map.clip) return out;
@@ -147,6 +163,8 @@
     /* t 위치의 재생 상태를 모든 요소에 반영한다 */
     sync(scrubbing) {
       const p = this._project();
+      /* 연속 컷 체인·마이크로 페이드 판단을 먼저 갱신한다 (fadeFactor 가 같은 프레임에서 읽는다) */
+      if (S.seamlessInfo) S.seamlessInfo(p);
       const map = this.map(this.t);
       const playing = this.playing;
       const gains = this.gains(map);
@@ -179,6 +197,9 @@
         if (nc.kind === 'freeze') this._applyFreeze(nextEl, nc, g);
         else this._apply(nextEl, nc, this._sourceAt(nc, map.transition.nextSrcTime), playing, g, scrubbing);
       }
+      /* 다음 V1 클립 프리롤 — 비연속 경계에서 <video> 를 갈아타기 전에 시점·속도를 맞춰 둔다 */
+      this._prerollNext(p, map, playing, used);
+
       /* 자유 비디오 트랙(V2, V3…) — 활성 레이어만 재생하고 나머지는 멈춘다 */
       const layers = S.videoLayers ? S.videoLayers(p, this.t) : [];
       const layerEls = new Set();
@@ -260,6 +281,59 @@
       if (!clip || !clip.reverse) return srcTime;
       const rev = (clip.end || 0) - (srcTime - (clip.start || 0));
       return clamp(rev, clip.start || 0, clip.end || rev);
+    }
+
+    /* 다음 V1 클립 프리롤 (Pre-seek & Warmup).
+       현재 클립이 끝나기 1초 전부터, 전환 없이 뒤따르는 다음 비디오 클립의 <video> 에
+       재생 속도와 시작 시점을 미리 맞춰 디코딩 대기(readyState>=2) 상태로 두고,
+       0.12초 전부터는 muted 로 미리 play() 해 경계 순간의 화면·소리 지연(튕김)을 없앤다.
+       일시정지·스크러빙 중에는 play() 하지 않고 seek 만 한다.
+       같은 <video> 를 이어 쓰는 연속 컷 체인은 준비할 것이 없다. */
+    _prerollNext(p, map, playing, used) {
+      if (!map || !map.clip || map.transition) return;
+      const remaining = S.clipDuration(map.clip) - (map.local || 0);
+      if (remaining > PREROLL_WINDOW) return;
+      const items = S.timeline(p).items;
+      const nextItem = items[map.index + 1];
+      const nc = nextItem && nextItem.clip;
+      if (!nc || nc.kind === 'image' || nc.kind === 'freeze') return;
+      if (nextItem.tdIn > 0) return;                 /* 전환 경계는 두 요소를 동시에 돌린다 */
+      const cur = this.getSource(map.clip);
+      const el = this.getSource(nc);
+      if (!el || el === cur) return;                 /* 연속 컷 체인: 같은 <video> 를 이어 쓴다 */
+      used.add(el);                                  /* 아래 일괄 pause 에서 살려 둔다 */
+      this._bind(el);
+      const speed = Math.abs(nc.speed || 1);
+      const rate = clamp(speed * Math.abs(this.shuttleRate || 1), 0.25, 4);
+      if (Math.abs((el.playbackRate || 1) - rate) > 0.005) {
+        try { el.playbackRate = rate; } catch (e) { /* ignore */ }
+      }
+      const startAt = nc.reverse ? (nc.end || 0) : (nc.start || 0);
+      const warm = playing && !nc.reverse && (this.shuttleRate || 1) > 0 && remaining <= PREROLL_WARM;
+      let at = startAt;
+      if (warm) {
+        /* 워밍업 동안 요소는 speed×남은시간 만큼 앞으로 나아간다 → 그만큼 앞에서 굴려
+           경계 도달 순간에 정확히 시작 시점에 닿게 한다 (클립 앞부분이 건너뛰지 않게). */
+        at = startAt - speed * Math.max(0, remaining);
+      }
+      const maxAt = Math.max(0, (el.duration || nc.sourceDuration || startAt) - 0.02);
+      at = clamp(at, 0, maxAt);
+      /* 워밍업 중에 재생을 멈췄다면 붙잡아 둔다 (소리 없이 계속 디코딩하지 않게) */
+      if (!playing && !el.paused) {
+        try { el.pause(); } catch (e) { /* ignore */ }
+      }
+      if (el.paused) {
+        const limit = warm ? 0.02 : (nc.reverse ? 0.06 : 0.25);
+        if (!Number.isFinite(el.currentTime) || Math.abs((el.currentTime || 0) - at) > limit) {
+          try { el.currentTime = at; } catch (e) { /* ignore */ }
+        }
+        if (warm && playing) {
+          el.volume = 0;
+          el.muted = true;
+          const pr = el.play();
+          if (pr && pr.catch) pr.catch(() => {});
+        }
+      }
     }
 
     _apply(el, clip, srcTime, playing, gain, scrubbing) {

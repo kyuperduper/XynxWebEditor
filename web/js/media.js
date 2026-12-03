@@ -482,14 +482,16 @@
     });
   }
 
-  /* 클립·레이어·PIP → 재생 요소. kind==='image' 는 공유 <img>, 영상은 슬롯별 <video>. */
-  function sourceFor(clip, prefix) {
+  /* 클립·레이어·PIP → 재생 요소. kind==='image' 는 공유 <img>, 영상은 슬롯별 <video>.
+     slotId 를 주면 그 클립의 슬롯을 함께 쓴다 — 연속 컷 체인이 첫 클립의 <video> 하나를
+     이어 쓰도록(Seamless Handover) ui.js 가 seamlessHeadId(project, clip) 를 넘긴다. */
+  function sourceFor(clip, prefix, slotId) {
     if (!clip || !clip.mediaId) return null;
     const item = SE.library.get(clip.mediaId);
     if (!item) return null;
     const kind = clip.kind || (item.kind === 'image' ? 'image' : 'video');
     if (kind === 'image') return item.image;
-    const slot = (prefix || 'item') + ':' + (clip.id || clip.mediaId);
+    const slot = (prefix || 'item') + ':' + (slotId || clip.id || clip.mediaId);
     return SE.library.elementFor(clip.mediaId, slot);
   }
 
