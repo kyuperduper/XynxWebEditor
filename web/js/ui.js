@@ -1042,6 +1042,12 @@
     /* 원래 전환은 뒤쪽 클립이 이어받는다 */
     second.transition = { ...(clip.transition || S.DEFAULT_TRANSITION) };
     clip.transition = { type: 'none', duration: S.DEFAULT_TRANSITION.duration };
+    /* 키프레임도 자른 자리에서 이어지게 둘로 나눈다 — 경계에서 확대·위치·불투명도가 풀리지 않는다 */
+    const kf = S.splitClipKeyframes(clip.keyframes, local, local, S.round(it.dur - local, 3));
+    if (kf) {
+      first.keyframes = kf.first;
+      second.keyframes = kf.second;
+    }
     app.project.clips.splice(idx + 1, 0, second);
     app.selection = { kind: 'clip', id: second.id };
     commit();

@@ -59,7 +59,7 @@
 | `media.js` | Blob URL, `<video>`/`<img>`/`<audio>`, 메타, 필름스트립(6프레임), peaks(1600버킷). `report(stage,pct)` 로 읽기·썸네일·파형·저장 단계를 알린다 | state, storage, audio |
 | `progress.js` | `SE.importProgress.begin({total})` → `job.file()`·`handle.stage()`·`job.finish()`. 파일명·용량·단계·%·오류를 그리고, 최소 표시 시간 뒤 스스로 사라진다 | icons |
 | `icons.js` | SVG 심볼 스프라이트 + `SE.icons.icon()` — 이모지 없는 단일 아이콘 세트 | — |
-| `render-core.js` | 순수 그리기. 프리뷰·내보내기 공용 | state, segment |
+| `render-core.js` | 순수 그리기. 프리뷰·내보내기 공용. V1 클립이 아직 준비 전(`seeking`·`readyState<2`)이면 직전 유효 프레임(오프스크린 홀드)을 유지 | state, segment |
 | `segment.js` | MediaPipe Selfie Segmentation 로더 · 120ms 스로틀 마스크 캐시 · 폴백 상태 | — |
 | `ai.js` | `/auto-captions`·`/remove-bg` 클라이언트, 마스크 준비(ensureMasks), 자막 시각 환산 | state, export |
 | `player.js` | 재생 클록·요소 동기화·볼륨 계산 | state |
@@ -292,6 +292,7 @@ cy    = even((dh−H)/2 − panY·(dh−H)/2)
 | PIP | `drawPips` — `pipMotion`(키프레임) → `drawImage` | `_pip_stage` — `scale` + `overlay(enable=between)` |
 | 자막 애니메이션 | `subtitleAnim` — alpha/scale/dy/reveal | ASS `\fad`·`\t`·`\move`·문자 단위 Dialogue |
 | 키프레임 | `keyframeAt` 선형 보간 → 크롭/투명도 | `scale eval=frame` + `crop` x/y 식 + `blend all_expr` |
+| 클립 분할 | `state.splitClipKeyframes` — 자른 자리 보간값을 앞 끝(t=local)·뒤 시작(t=0)에 넣어 둘로 나눔 | (같은 keyframe 배열을 project.json 으로 받음) |
 | 프리즈/역재생 | `kind='freeze'`(요소를 freezeAt 에 멈춤) / `reverse` | `tpad=stop_mode=clone` / `reverse`·`areverse` |
 
 **일관성 규칙**: 웹과 FFmpeg 는 같은 상수(`state.js` ↔ `render.py`)를 쓰고,

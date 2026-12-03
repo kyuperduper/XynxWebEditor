@@ -397,6 +397,31 @@
     return { ...last };
   }
 
+  /* 클립을 local(클립 로컬 초)에서 나눌 때 키프레임을 두 조각으로 나눈다.
+     경계에서의 보간값(mid)을 앞 클립의 끝점(t=local)과 뒤 클립의 시작점(t=0)에 같이 넣어
+     확대(scale)·위치(x,y)·불투명도(opacity)가 경계에서 100%로 풀리지 않고 그대로 이어지게 한다.
+     · firstDur·secondDur: 각 조각의 길이(초) — normalizeKeyframes 의 t 상한
+     돌려주는 값: { first, second } 또는 키프레임이 없으면 null */
+  function splitClipKeyframes(raw, local, firstDur, secondDur) {
+    const list = Array.isArray(raw) ? raw : [];
+    if (!list.length) return null;
+    const at = clamp(num(local, 0), 0, Math.max(0, num(firstDur, list[list.length - 1].t)));
+    const mid = keyframeAt(list, at);
+    if (!mid) return null;
+    const ESP = 1e-6;
+    const firstRaw = list.filter(k => k && k.t < at - ESP).map(k => ({ ...k }));
+    /* 자를 지점 앞에 키프레임이 하나도 없으면 시작(t=0) 값도 넣어 앞 클립의 모양을 지킨다 */
+    if (!firstRaw.length) firstRaw.push({ ...(keyframeAt(list, 0) || mid), t: 0 });
+    firstRaw.push({ ...mid, t: round(at, 3) });
+    const secondRaw = list.filter(k => k && k.t > at + ESP)
+      .map(k => ({ ...k, t: round(k.t - at, 3) }));
+    secondRaw.unshift({ ...mid, t: 0 });
+    return {
+      first: normalizeKeyframes(firstRaw, firstDur),
+      second: normalizeKeyframes(secondRaw, secondDur),
+    };
+  }
+
   function filterPreset(id) {
     return FILTER_PRESETS.find(f => f.id === id) || FILTER_PRESETS[0];
   }
@@ -1452,7 +1477,7 @@
     aspectById, aspectByRatio, applyAspect, aspectForMedia, hasVisualMedia,
     normalizeClip, clipDuration, normalizeTransition, transitionDuration, transitionLabel,
     SEAMLESS_EPS, seamlessJoin, seamlessChains, seamlessInfo, seamlessHeadId, seamlessEdge,
-    normalizeVisual, normalizeChroma, normalizeKeyframes, normalizeSpeedCurve, keyframeAt,
+    normalizeVisual, normalizeChroma, normalizeKeyframes, normalizeSpeedCurve, keyframeAt, splitClipKeyframes,
     timeline, duration, mapOutputTime, clipStart,
     normalizeSubtitle, fitSubtitles, prepareSubtitles, activeSubtitles, hasContent,
     normalizePip, preparePips, activePips, pipEnd,

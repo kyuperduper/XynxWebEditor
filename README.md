@@ -111,6 +111,12 @@ GitHub Pages 라이브(14·15) · 엔진 동봉 앱(16) · **비주얼 이펙트
 - **화면 페이드 인/아웃**: 클립 페이드가 소리(`afade`)뿐 아니라 **화면 알파**에도 걸립니다
   (프리뷰 `globalAlpha` · FFmpeg `fade=t=in/out`). 타임라인 맨 앞 `◐` / 맨 뒤 `◑` 를 탭하면 0.8초 토글.
 - **클립 순서 이동**(◀/▶, 타임라인에서 몸통 드래그) · **복제** · **분할(플레이헤드)** · 삭제.
+- **경계 프레임 홀드(v39)**: 다음 클립의 `<video>` 가 아직 준비되지 않았을 때(`seeking` 또는 `readyState < 2`)
+  미완성 프레임·검정·플레이스홀더 대신 **직전에 정상으로 그린 프레임**을 유지합니다(오프스크린 홀드 캔버스).
+  전환(페이드/디졸브/와이프) 구간에서도 준비되지 않은 쪽은 그리지 않습니다.
+- **분할 키프레임 재정렬(v39)**: 키프레임(확대·위치·불투명도)이 있는 클립을 나누면 자른 자리의 보간값을
+  앞 클립 끝과 뒤 클립 시작에 같이 넣어 **경계에서 100%로 풀리지 않고** 그대로 이어집니다.
+  UI 분할·레이저·AI `split_clip` 이 같은 규칙을 씁니다.
 - **전환**: 클립 사이 `⚡` → `없음 / 페이드 / 디졸브 / 와이프`, 길이 0.1~1.0초(클립 길이의 절반으로 자동 제한).
 - **자막**: 프리뷰에서 탭하면 편집 시트, 끌면 자유 좌표(x·y) 이동(중앙 스냅), 시간축 블록 이동/트림, 크기·색·박스/외곽선·굵게.
 - **색감/필터**: `기본 / 선명 / 시네마 / 흑백 / 소프트 / 강렬` 프리셋 + 밝기·대비·채도 미세 조절.
@@ -504,7 +510,7 @@ shorts-editor/
 ```bash
 cd shorts-editor
 
-# 한 번에 — Node 단위·회귀 테스트(261 체크) / Python 스위트(브라우저·엔진 포함)
+# 한 번에 — Node 단위·회귀 테스트(287 체크) / Python 스위트(브라우저·엔진 포함)
 npm test                            # node --test (모든 *.test.js · 서버 기동·Undo·SW 캐시 포함)
 npm run test:py                     # Cloudflare Function → SW 리다이렉트 → Suno MCP → 렌더 → MCP → iOS PWA → E2E → 2차 브라우저
 
@@ -524,6 +530,9 @@ python3 tests/engine_ui_check.py    # 엔진 설정 — 로컬 우선·모드 �
 python3 tests/ui_flow_check.py      # 상단바 선명도·빈 화면 안전영역·첫 미디어 비율 자동·미디어 모달 (66 체크)
 python3 tests/autocut_projects_browser.py --shot  # 프로젝트 보관함(멀티 프로젝트) + 무음 자동 컷 브라우저 검증 (50 체크 · 1280×800 · 390×844 스크린샷)
 python3 tests/ai_editor_browser.py --shot  # 내장 AI 편집 채팅 — 상단바·패널·설정·모의 응답·Undo·/ai/chat 프록시 (52 체크)
+python3 tests/hold_split_browser.py # 클립 경계 프레임 홀드·분할 키프레임 재정렬 — 캔버스 픽셀·실제 UI 분할 (18 체크)
+node --test tests/clip-hold.test.js      # 경계 홀드 — seeking/readyState<2 동안 직전 유효 프레임·빈 프로젝트/해상도 초기화·전환 (8 체크)
+node --test tests/split-keyframes.test.js # 분할 키프레임 — 경계값 동일·곡선 재현·UI/AI 배선 (9 체크)
 node --test tests/projects.test.js  # 멀티 프로젝트 저장·전환·이름·복제·삭제·마이그레이션·미디어 보존 (12 체크)
 node --test tests/ai-editor.test.js # AI 편집 — 응답 파싱·액션 실행·Undo 1회·컨텍스트·프롬프트·배선 (41 체크)
 node --test tests/autocut.test.js   # 무음 자동 컷 타임라인(ripple) + POST /auto-cut 실제 ffmpeg 감지 (9 체크)

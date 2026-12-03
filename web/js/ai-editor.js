@@ -487,6 +487,12 @@
     }
     second.transition = { ...(clip.transition || S.DEFAULT_TRANSITION) };
     clip.transition = { type: 'none', duration: (S.DEFAULT_TRANSITION || {}).duration || 0.4 };
+    /* 키프레임도 자른 자리에서 이어지게 둘로 나눈다 (ui.js splitAtTime 과 같은 규칙) */
+    const kf = S.splitClipKeyframes(clip.keyframes, local, local, round(dur - local, 3));
+    if (kf) {
+      clip.keyframes = kf.first;
+      second.keyframes = kf.second;
+    }
     clips.splice(clipIndex + 1, 0, second);
     return second;
   }

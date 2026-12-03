@@ -141,6 +141,92 @@
     return [parseInt(h.slice(0, 2), 16) || 0, parseInt(h.slice(2, 4), 16) || 0, parseInt(h.slice(4, 6), 16) || 0];
   }
 
+  /* ---------------------------------------------------------------- 홀드 프레임 */
+  /* 클립 경계에서 다음 <video> 가 아직 그릴 수 없는 동안(seeking·readyState<2) 미완성 프레임이나
+     플레이스홀더 대신 직전에 정상으로 그려 둔 프레임을 유지한다 — 1프레임 검정/튐/비율 풀림 방지.
+     정상(readyState>=2 이고 seeking 아님)으로 그린 프레임만 홀드 캔버스에 담는다. */
+  const HOLD = { canvas: null, ctx: null, valid: false, project: null };
+
+  /* 이 소스를 지금 그려도 온전한 한 장이 나오는가 (이미지는 늘 그렇다) */
+  function sourceDrawable(src) {
+    if (!src) return false;
+    if (src.tagName === 'VIDEO') return src.readyState >= 2 && !src.seeking;
+    return true;
+  }
+
+  /* 프로젝트가 비었거나 비율/해상도가 바뀌면 홀드를 버린다 */
+  function resetHold() { HOLD.valid = false; HOLD.project = null; }
+
+  function holdInfo() {
+    return {
+      valid: !!HOLD.valid,
+      width: HOLD.canvas ? HOLD.canvas.width : 0,
+      height: HOLD.canvas ? HOLD.canvas.height : 0,
+    };
+  }
+
+  /* 방금 그린 한 프레임을 홀드 캔버스에 복사한다 (V1 클립을 그린 직후) */
+  function captureHold(ctx, project, W, H) {
+    try {
+      if (!HOLD.canvas) {
+        HOLD.canvas = global.document.createElement('canvas');
+        HOLD.ctx = HOLD.canvas.getContext('2d');
+      }
+      if (HOLD.canvas.width !== W || HOLD.canvas.height !== H) {
+        HOLD.canvas.width = W;
+        HOLD.canvas.height = H;
+        HOLD.valid = false;
+      }
+      const hc = HOLD.ctx;
+      hc.setTransform(1, 0, 0, 1, 0, 0);
+      hc.globalAlpha = 1;
+      hc.globalCompositeOperation = 'source-over';
+      hc.filter = 'none';
+      hc.clearRect(0, 0, W, H);
+      hc.drawImage(ctx.canvas, 0, 0);
+      HOLD.valid = true;
+      HOLD.project = project;
+      return true;
+    } catch (e) {
+      resetHold();
+      return false;
+    }
+  }
+
+  /* 홀드해 둔 프레임을 화면에 그린다 — 없거나 다른 프로젝트·다른 해상도면 false */
+  function drawHold(ctx, project, W, H) {
+    if (!HOLD.valid || !HOLD.canvas || HOLD.project !== project) return false;
+    if (HOLD.canvas.width !== W || HOLD.canvas.height !== H) return false;
+    try {
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.filter = 'none';
+      ctx.imageSmoothingEnabled = true;
+      ctx.drawImage(HOLD.canvas, 0, 0);
+      ctx.restore();
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /* V1 클립 한 장 — 그릴 수 없으면 홀드 프레임으로 대신한다.
+     돌려주는 값: 'drawn'(정상) · 'held'(직전 프레임 유지) · 'nosrc'(미디어 없음) · 'none'(아직 준비 전)·
+     미디어가 없으면 'nosrc' 에서만 플레이스홀더 안내를 띄운다 (준비 중에는 배경만 남긴다). */
+  function drawMainClip(ctx, project, clip, src, W, H, local) {
+    if (!src) {
+      resetHold();
+      return 'nosrc';
+    }
+    if (sourceDrawable(src) && drawClipLayer(ctx, project, clip, src, W, H, local)) {
+      captureHold(ctx, project, W, H);
+      return 'drawn';
+    }
+    return drawHold(ctx, project, W, H) ? 'held' : 'none';
+  }
+
   /* ---------------------------------------------------------------- 클립 프레임 */
   function clipMotion(clip, local) {
     const crop = (clip && clip.crop) || { zoom: 1, panX: 0, panY: 0 };
@@ -458,12 +544,17 @@
     const p = clamp(tr.progress, 0, 1);
     const clipA = map.clip;
     const clipB = tr.nextClip;
-    const hasA = !!srcA;
-    const hasB = !!srcB;
+    /* 들어오는/나가는 <video> 가 아직 준비되지 않았으면(seeking·readyState<2) 미완성 프레임을 그리지 않는다 */
+    const hasA = sourceDrawable(srcA);
+    const hasB = sourceDrawable(srcB);
+    const drawA = () => {
+      if (hasA) drawClipLayer(ctx, project, clipA, srcA, W, H, map.local);
+      else if (!drawHold(ctx, project, W, H)) drawPlaceholder(ctx, W, H);
+    };
 
     if (tr.type === 'fade') {
       if (p < 0.5 || !hasB) {
-        if (hasA) drawClipLayer(ctx, project, clipA, srcA, W, H, map.local); else drawPlaceholder(ctx, W, H);
+        drawA();
         fillBlack(ctx, W, H, Math.min(1, p * 2));
       } else {
         drawClipLayer(ctx, project, clipB, srcB, W, H, tr.nextLocal);
@@ -472,7 +563,7 @@
       return;
     }
 
-    if (hasA) drawClipLayer(ctx, project, clipA, srcA, W, H, map.local); else drawPlaceholder(ctx, W, H);
+    drawA();
     if (!hasB) return;
 
     if (tr.type === 'wipeleft') {
@@ -802,12 +893,19 @@
     const layers = SE.state.videoLayers ? SE.state.videoLayers(project, t) : [];
     if (!v1Hidden) {
       if (!map.clip) {
+        resetHold();
         if (!layers.length) drawPlaceholder(ctx, W, H, opts.placeholder);
       } else if (map.transition && map.transition.type !== 'none') {
         drawTransitionFrame(ctx, project, map, getSource(map.clip), getSource(map.transition.nextClip), W, H);
-      } else if (!drawClipLayer(ctx, project, map.clip, getSource(map.clip), W, H, map.local)) {
-        if (!layers.length) drawPlaceholder(ctx, W, H, '이 클립의 미디어를 다시 열 수 없습니다');
+      } else {
+        const shown = drawMainClip(ctx, project, map.clip, getSource(map.clip), W, H, map.local);
+        if (shown === 'nosrc' && !layers.length) {
+          drawPlaceholder(ctx, W, H, '이 클립의 미디어를 다시 열 수 없습니다');
+        }
       }
+    } else {
+      /* V1 을 숨겼으면 유지할 V1 프레임도 없다 — 다시 켰을 때 옛 프레임이 새지 않게 버린다 */
+      resetHold();
     }
 
     /* V2, V3… — 아래에서 위로 합성 */
@@ -831,5 +929,6 @@
     layoutSubtitle, wrapLines, hexToRgba, fillBackground, drawPlaceholder,
     applyChromaKey, drawPips, pipRect, pipMotion, subtitleAnim, clipMotion, filterCss,
     drawLayerItem, layerRect,
+    sourceDrawable, resetHold, holdInfo,
   };
 })(window);
