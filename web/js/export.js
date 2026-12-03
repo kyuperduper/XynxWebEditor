@@ -801,8 +801,10 @@
     }
     const audios = [];
     /* 자유 오디오 트랙(영상에서 분리한 소리 포함) — 시작이 늦은 블록도 믹스에 들어가도록 요소를 미리 만든다.
-       내보내기는 요소의 소리를 그대로 탭해 섞으므로, 페이드 분리 오디오의 버퍼 재생은 잠시 끈다. */
-    if (player.mixer && player.mixer.setBufferPath) { try { player.mixer.setBufferPath(false); } catch (e) { /* ignore */ } }
+       내보내기는 요소의 소리를 그대로 탭해 섞으므로, 버퍼 재생(클립·분리 오디오·BGM)은 잠시 끄고
+       오클루전으로 가려진 V1 <video> 도 멈추지 않게 한다(멈추면 탭할 소리가 사라진다). */
+    if (player.setBufferPath) { try { player.setBufferPath(false); } catch (e) { /* ignore */ } }
+    if (player.setOcclusionCull) { try { player.setOcclusionCull(false); } catch (e) { /* ignore */ } }
     if (player.mixer && player.mixer.prepare) { try { player.mixer.prepare(project); } catch (e) { /* ignore */ } }
     for (const track of (S.tracksOf ? S.tracksOf(project, 'audio') : [])) {
       if (track.legacy) continue;
@@ -909,7 +911,8 @@
       stopped = true;
       cancelAnimationFrame(raf);
       if (signal) signal.removeEventListener('abort', onAbort);
-      if (player.mixer && player.mixer.setBufferPath) { try { player.mixer.setBufferPath(true); } catch (e) { /* ignore */ } }
+      if (player.setBufferPath) { try { player.setBufferPath(true); } catch (e) { /* ignore */ } }
+      if (player.setOcclusionCull) { try { player.setOcclusionCull(true); } catch (e) { /* ignore */ } }
       if (sfxHandle) { try { sfxHandle.stop(); } catch (e) { /* ignore */ } }
       stream.getTracks().forEach(t => t.stop());
       if (mix) { try { mix.stop(); } catch (e) { /* ignore */ } }

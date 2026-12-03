@@ -72,6 +72,10 @@
       this._used = new Set();
       this._gainCtx = { master: 1, trackGain: 1 };
       this._lastClipIndex = -1;
+      /* V1·V2 클립의 페이드·볼륨·오클루전 소리를 AudioBuffer 로 내는 라우터 (iOS 볼륨 읽기 전용 회피) */
+      this.clipAudio = (SE.audio && SE.audio.ClipAudioRouter) ? new SE.audio.ClipAudioRouter() : null;
+      this._bufferOff = false;      /* 내보내기 등 요소 경로를 강제할 때 true */
+      this.cullOccluded = true;     /* 위 레이어가 덮은 V1/하위 레이어의 <video> 를 쉬게 한다 */
       this.onClipIndex = null;      /* 활성 V1 클립이 바뀔 때 ui 가 붙잡는 콜백(요소 정리) */
       this.playBlocked = '';        /* 마지막 play() 거부 사유(자동재생 정책 등) */
       this._preroll = null;         /* 다음 클립 준비 상태 — { key, clipId, el, seeked, ready, warm, remaining } */
@@ -84,6 +88,24 @@
     setSfx(ctrl) { this.sfx = ctrl || null; }
     setMixer(ctrl) { this.mixer = ctrl || null; }
     setPipSource(fn) { this.getPipSource = fn || this.getSource; }
+
+    /* 미리보기의 AudioBuffer 재생을 켜고 끈다 — 내보내기에서는 요소를 탭해 섞어야 하므로 끈다 */
+    setBufferPath(on) {
+      this._bufferOff = on === false;
+      if (this.clipAudio) this.clipAudio.setBufferPath(on);
+      if (this.mixer && this.mixer.setBufferPath) this.mixer.setBufferPath(on);
+      if (this.bgm && this.bgm.setBufferPath) this.bgm.setBufferPath(on);
+      return !this._bufferOff;
+    }
+
+    /* 오클루전으로 가려진 V1/하위 레이어의 <video> 를 재생하지 않는다 (내보내기는 오디오 탭 때문에 끈다) */
+    setOcclusionCull(on) { this.cullOccluded = on !== false; }
+
+    /* 원본이 사라졌을 때 디코딩해 둔 클립·오디오 버퍼를 걷어낸다 */
+    dropAudioCache(mediaId) {
+      if (this.clipAudio) this.clipAudio.clearAudioBufferCache(mediaId);
+      if (this.mixer && this.mixer.clearAudioBufferCache) this.mixer.clearAudioBufferCache(mediaId);
+    }
     /* 지금 플레이어가 붙잡고 있는 요소들 — 미디어 라이브러리가 슬롯을 정리할 때 보호한다 */
     liveElements() { return this._live; }
 
@@ -216,56 +238,98 @@
       const used = this._used;
       used.clear();
       const ctx = this._gainCtx || { master: 1, trackGain: 1 };
+      /* 오클루전 컬링 — 위 V2 레이어가 화면 전체를 불투명하게 덮으면 V1·하위 레이어의 <video> 는
+         이번 프레임에 쓰지 않는다(디코더 동시 가동·그리기 비용을 막는다).
+         가려졌어도 소리는 살아야 하므로 아래 AudioBuffer 경로에 계속 넘긴다. */
+      const out = p.output || {};
+      const occl = (this.cullOccluded && SE.render && SE.render.occlusionAt && out.width > 0 && out.height > 0)
+        ? SE.render.occlusionAt(p, this.t, out.width, out.height)
+        : null;
+      const v1Covered = !!(occl && occl.skipV1);
+      const coveredItems = (occl && occl.hidden) ? occl.hidden : null;
+      const bufEntries = [];
       let freezeEl = null;
-      if (map.clip && map.clip.mediaId) {
+      if (map.clip && map.clip.mediaId && !v1Covered) {
         const el = this.getSource(map.clip);
         if (el && map.clip.kind !== 'image') used.add(el);
         if (el && map.clip.kind === 'freeze') freezeEl = el;
       }
       let nextEl = null;
-      if (map.transition && map.transition.type !== 'none' && map.transition.nextClip.mediaId
+      if (!v1Covered && map.transition && map.transition.type !== 'none' && map.transition.nextClip.mediaId
         && map.transition.nextClip.kind !== 'image') {
         nextEl = this.getSource(map.transition.nextClip);
         if (nextEl) used.add(nextEl);
       }
 
       /* 이번 프레임 활성 클립의 요소 — 프리롤 정리가 이것을 멈추면 안 된다 */
-      this._activeEl = (map.clip && map.clip.mediaId && map.clip.kind !== 'image') ? this.getSource(map.clip) : null;
+      this._activeEl = (!v1Covered && map.clip && map.clip.mediaId && map.clip.kind !== 'image') ? this.getSource(map.clip) : null;
 
       /* 활성 클립 */
       if (map.clip && map.clip.mediaId && map.clip.kind !== 'image') {
-        const el = this.getSource(map.clip);
         const g = gains.has(clipKey(map.clip)) ? gains.get(clipKey(map.clip)) : 0;
         const hear = this._audible(map.clip, ctx.trackGain);
-        if (map.clip.kind === 'freeze') this._applyFreeze(el, map.clip, g, hear);
-        else this._apply(el, map.clip, this._sourceAt(map.clip, map.srcTime), playing, g, scrubbing, hear);
+        const buf = this._bufferWanted(map.clip, hear, v1Covered);
+        if (buf) {
+          bufEntries.push({
+            key: 'c:' + clipKey(map.clip), clip: map.clip,
+            srcTime: this._sourceAt(map.clip, map.srcTime), gain: g, rate: this._bufferRate(map.clip),
+          });
+        }
+        if (!v1Covered) {
+          const el = this.getSource(map.clip);
+          if (map.clip.kind === 'freeze') this._applyFreeze(el, map.clip, g, hear && !buf);
+          else this._apply(el, map.clip, this._sourceAt(map.clip, map.srcTime), playing, g, scrubbing, hear && !buf, buf);
+        }
       }
       /* 들어오는 클립 (전환) */
       if (nextEl && map.transition) {
         const nc = map.transition.nextClip;
         const g = gains.has(clipKey(nc)) ? gains.get(clipKey(nc)) : 0;
         const hear = this._audible(nc, ctx.trackGain);
-        if (nc.kind === 'freeze') this._applyFreeze(nextEl, nc, g, hear);
-        else this._apply(nextEl, nc, this._sourceAt(nc, map.transition.nextSrcTime), playing, g, scrubbing, hear);
+        const buf = this._bufferWanted(nc, hear, false);
+        if (buf) {
+          bufEntries.push({
+            key: 'c:' + clipKey(nc), clip: nc,
+            srcTime: this._sourceAt(nc, map.transition.nextSrcTime), gain: g, rate: this._bufferRate(nc),
+          });
+        }
+        if (nc.kind === 'freeze') this._applyFreeze(nextEl, nc, g, hear && !buf);
+        else this._apply(nextEl, nc, this._sourceAt(nc, map.transition.nextSrcTime), playing, g, scrubbing, hear && !buf, buf);
       }
       /* 다음 V1 클립 프리롤 — 비연속 경계에서 <video> 를 갈아타기 전에 시점·속도를 맞춰 둔다 */
-      this._prerollNext(p, map, playing, used);
+      if (v1Covered) this._prerollClear();
+      else this._prerollNext(p, map, playing, used);
 
       /* 자유 비디오 트랙(V2, V3…) — 활성 레이어만 재생하고 나머지는 멈춘다 */
       const layers = S.videoLayers ? S.videoLayers(p, this.t) : [];
       for (const layer of layers) {
         const item = layer.item;
         if (!item || !item.mediaId) continue;
+        if (coveredItems && coveredItems.has(item)) continue;   /* 위 레이어가 완전히 가림 — 요소도 안 만든다 */
         const el = this.getSource(item);
         if (!el) continue;
         used.add(el);
         const trackGain = S.videoTrackGain ? S.videoTrackGain(p, layer.track) : 1;
         const hear = this._audible(item, trackGain);
-        const g = clamp(item.volume, 0, 1) * fadeFactor(item, layer.local) * trackGain
+        const g = (item.volume === undefined ? 1 : clamp(item.volume, 0, 1)) * fadeFactor(item, layer.local) * trackGain
           * (p.audio.muted ? 0 : clamp(p.audio.volume, 0, 1));
-        if (item.kind === 'freeze') this._applyFreeze(el, item, g, hear);
-        else this._apply(el, item, this._sourceAt(item, item.start + layer.local * (item.speed || 1)), playing, g, scrubbing, hear);
+        const buf = this._bufferWanted(item, hear, false);
+        if (buf) {
+          bufEntries.push({
+            key: 'l:' + clipKey(item), clip: item,
+            srcTime: this._sourceAt(item, item.start + layer.local * (item.speed || 1)),
+            gain: g, rate: this._bufferRate(item),
+          });
+        }
+        if (item.kind === 'image') {
+          /* 정지 그림 — 맞출 재생 상태가 없다 (used 에만 넣어 슬롯이 살아 있게) */
+        } else if (item.kind === 'freeze') this._applyFreeze(el, item, g, hear && !buf);
+        else this._apply(el, item, this._sourceAt(item, item.start + layer.local * (item.speed || 1)), playing, g, scrubbing, hear && !buf, buf);
       }
+
+      /* V1·V2 클립 소리 — 페이드·볼륨 조절이 있거나 화면 요소가 오클루전으로 멈춘 클립은
+         원본 AudioBuffer 가 소리를 낸다(iOS <video>.volume 읽기 전용 회피). 내보내기에는 요소 경로. */
+      if (this.clipAudio) this.clipAudio.sync(bufEntries, playing && (this.shuttleRate || 1) > 0);
 
       /* 붙잡고 있던 요소 중 이번 프레임에 쓰지 않는 것만 멈춘다 (없는 요소는 건드리지 않는다) */
       this._stopStale(used);
@@ -330,6 +394,12 @@
         preroll: this.prerollState(),
         unmutePending: this._unmute.size,
         playBlocked: this.playBlocked || '',
+        bufferPath: this._bufferOff ? 'off' : (this.clipAudio ? 'on' : 'none'),
+        clipBuffers: this.clipAudio ? { cached: this.clipAudio.buffers.size, voices: this.clipAudio.voices.size, failed: this.clipAudio.failed.size } : null,
+        occluded: (() => {
+          const o = (SE.render && SE.render.occlusionAt && p.output) ? SE.render.occlusionAt(p, this.t, p.output.width, p.output.height) : null;
+          return { v1: !!(o && o.skipV1), below: o ? o.hidden.size : 0 };
+        })(),
         context: (SE.sfx && SE.sfx.sharedContext) ? (SE.sfx.sharedContext() || {}).state || 'none' : 'none',
       };
     }
@@ -354,6 +424,31 @@
           if (name !== 'AbortError') this.playBlocked = name;
         });
       }
+    }
+
+    /* 이 클립의 소리를 AudioBuffer 로 낼 조건 — iOS 의 <video>.volume 읽기 전용을 피한다.
+       페이드·볼륨 조절이 있거나(요소로는 페이드가 안 먹는다), 오클루전으로 화면 요소를 멈춰도
+       소리는 살려야 할 때. 역재생·이미지·프리즈·음소거는 요소 경로(또는 무음) 그대로 둔다. */
+    _bufferWanted(clip, hear, occluded) {
+      if (!this.clipAudio || this._bufferOff) return false;
+      if (!clip || !clip.mediaId) return false;
+      if (clip.kind === 'image' || clip.kind === 'freeze') return false;
+      if (clip.reverse) return false;
+      /* 음성 변조·노이즈 감소는 요소 그래프(MediaElementSource)의 필터로 걸린다 —
+         버퍼 경로로 빼면 그 효과가 빠지므로 요소 경로를 유지한다. */
+      if ((clip.voice && clip.voice !== 'none') || clip.denoise) return false;
+      if (!hear) return false;
+      if (this.clipAudio.hasFailed(clip.mediaId)) return false;
+      if (this.clipAudio.canBuffer && !this.clipAudio.canBuffer()) return false;
+      if ((this.shuttleRate || 1) <= 0) return false;
+      if (occluded) return true;
+      return (Number(clip.fadeIn) > 0 || Number(clip.fadeOut) > 0
+        || (clip.volume !== undefined && Number(clip.volume) < 0.999));
+    }
+
+    /* 버퍼 재생 속도 — 클립 speed × 셔틀 배속 */
+    _bufferRate(clip) {
+      return clamp((Number(clip && clip.speed) || 1) * Math.abs(this.shuttleRate || 1), 0.25, 4);
     }
 
     /* 이 클립이 사용자 의도상 소리를 내야 하는가 — 페이드(volume 0)와 구분한다.
@@ -563,7 +658,7 @@
       if (pr.warm && !el.paused) { try { el.pause(); } catch (e) { /* ignore */ } }
     }
 
-    _apply(el, clip, srcTime, playing, gain, scrubbing, hear) {
+    _apply(el, clip, srcTime, playing, gain, scrubbing, hear, noVoice) {
       if (!el) return;
       this._bind(el);
       this._live.add(el);
@@ -574,8 +669,8 @@
       }
       const canHear = hear === undefined ? clamp(gain, 0, 1) > 0.001 : hear;
       this._setGain(el, revShuttle ? 0 : gain, canHear && !revShuttle);
-      /* 음성 변조 · 노이즈 감소 (WebAudio 필터) */
-      if ((clip.voice && clip.voice !== 'none') || clip.denoise) {
+      /* 음성 변조 · 노이즈 감소 (WebAudio 필터) — 버퍼가 소리를 낼 때는 요소 그래프를 만들지 않는다 */
+      if (!noVoice && ((clip.voice && clip.voice !== 'none') || clip.denoise)) {
         try { SE.audio.voiceApply(el, clip.voice, clip.denoise); } catch (e) { /* ignore */ }
       }
       if (!Number.isFinite(el.duration) && el.readyState < 1) return;
@@ -670,7 +765,13 @@
       this._raf = global.requestAnimationFrame(this._loop);
     }
 
-    destroy() { this._stopLoop(); this.playing = false; this._unmute.clear(); this._preroll = null; }
+    destroy() {
+      this._stopLoop();
+      this.playing = false;
+      this._unmute.clear();
+      this._preroll = null;
+      if (this.clipAudio) this.clipAudio.stopAll();
+    }
   }
 
   SE.Player = Player;

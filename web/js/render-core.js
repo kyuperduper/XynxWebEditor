@@ -41,11 +41,23 @@
   function even(n) { const r = Math.round(n); return r % 2 === 0 ? r : r + 1; }
   function clamp(v, lo, hi) { return Math.min(hi, Math.max(lo, v)); }
   function rnd(n) { return Math.round(n); }
+  function num(v, def) {
+    const n = typeof v === 'number' ? v : parseFloat(v);
+    return Number.isFinite(n) ? n : def;
+  }
 
   /* 화면 맞춤 줌 허용 범위 — 1 미만(축소)도 허용해 화면보다 작게 줄여 자유롭게 배치한다.
      local/render.py 의 CROP_ZOOM_MIN·CROP_ZOOM_MAX 와 같은 값이어야 한다. */
   const CROP_ZOOM_MIN = 0.2;
   const CROP_ZOOM_MAX = 4;
+
+  /* ---------------------------------------------------------------- 보간 품질
+     재생 중에는 매 프레임 1080p/4K 를 화면 크기로 줄여 그리므로 이중선형('low')이면 충분하다.
+     한 장을 오래 보는 일시정지·스크럽, 그리고 결과물인 내보내기에서는 'high' 로 되돌린다.
+     drawFrame({playing:true|false}) 이 모드를 정하고, drawClipFrame·drawLayerItem 이 따른다. */
+  let smoothing = 'high';
+  function setSmoothing(q) { smoothing = (q === 'low') ? 'low' : 'high'; return smoothing; }
+  function smoothingQuality() { return smoothing; }
 
   /* cover 로 채운 뒤 zoom/pan 을 적용한 결과 (웹·FFmpeg 공통 규칙)
      · dw·dh: 원본을 확대/축소한 크기(출력 픽셀) — zoom<1 이면 화면보다 작아진다
@@ -277,7 +289,7 @@
         ctx.translate(Math.sin(t * 41.3) * 9 * k, Math.cos(t * 37.7) * 9 * k);
       }
       ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = 'high';
+      ctx.imageSmoothingQuality = smoothing;
       /* 원본 전체를 확대/축소한 크기로 그 자리에 그린다 — 확대면 화면 밖으로 나가고,
          축소(zoom<1)면 화면 가운데(또는 팬 위치)에 작게 놓인다 (FFmpeg pad+crop 과 동일) */
       ctx.drawImage(src, 0, 0, size.w, size.h, c.ox, c.oy, c.dw, c.dh);
@@ -588,15 +600,89 @@
   /* ---------------------------------------------------------------- v3 비디오 레이어 */
   /* 자유 비디오 트랙 아이템: scale=1·가운데면 전체 프레임, 아니면 프레임을 그 크기로 줄여 얹는다.
      색감·이펙트·크로마키·누끼는 클립과 똑같은 경로(drawClipLayer)를 쓴다. */
-  function layerRect(item, W, H, src) {
+  /* 레이어가 화면에 놓이는 사각형 — size 는 원본 {w,h}. 모르면 출력 비율로 대신한다. */
+  function layerRectOf(item, W, H, size) {
     const scale = clamp(SE.state.num(item && item.scale, 1), 0.05, 3);
     const x = SE.state.num(item && item.x, 0.5);
     const y = SE.state.num(item && item.y, 0.5);
-    const size = frameSize(src);
-    const ratio = (size.w > 0 && size.h > 0) ? size.h / size.w : (H / W);
+    const ratio = (size && size.w > 0 && size.h > 0) ? size.h / size.w : (H / W);
     const w = Math.max(8, W * scale);
     const h = Math.max(8, w * ratio);
     return { x: x * W - w / 2, y: y * H - h / 2, w, h, scale, full: Math.abs(scale - 1) < 0.002 && Math.abs(x - 0.5) < 0.002 && Math.abs(y - 0.5) < 0.002 };
+  }
+
+  function layerRect(item, W, H, src) {
+    return layerRectOf(item, W, H, frameSize(src));
+  }
+
+  /* ---------------------------------------------------------------- 오클루전 컬링
+     '위 레이어가 아래를 완전히 가리는가'. 화면 전체를 불투명하게 덮는 레이어 뒤의
+     V1 클립·하위 V2 레이어는 그리지도, <video> 를 돌리지도 않는다 (디코더·drawImage 절약).
+     DOM 을 건드리지 않는 순수 판정 — 단위 테스트가 그대로 부른다.
+       · 숨긴 트랙 · 미디어 없음 → 덮지 않는다
+       · 크로마키 · 누끼 마스크 · 원형/모서리 마스크 · 흔들림 · 회전 → 가장자리가 비칠 수 있다
+       · blendMode 가 기본(normal/source-over)이 아니면 아래가 섞인다
+       · 최종 알파(불투명도 × 페이드 × 키프레임) < 0.999 → 아래가 비친다
+       · 크롭 줌·키프레임 scale < 1 → 화면보다 작게 그려져 여백이 생긴다
+       · layerRect 가 화면 밖으로 0.5px 도 남기지 않아야 한다 */
+  function layerOpaqueCover(layer, W, H, size) {
+    if (!layer || !(W > 0) || !(H > 0)) return false;
+    const item = layer.item;
+    const track = layer.track;
+    if (!item || !item.mediaId) return false;
+    if (track && track.hidden) return false;
+    if (item.chroma && item.chroma.enabled) return false;
+    const bg = item.bgRemove;
+    if (bg && bg.enabled && bg.mode !== 'original') return false;
+    const blend = String(item.blendMode || item.blend || 'normal');
+    if (blend && blend !== 'normal' && blend !== 'source-over') return false;
+    if (num(item.cornerRadius, 0) > 0 || num(item.roundMask, 0) > 0) return false;
+    if (item.mask && item.mask.enabled) return false;
+    if ((item.visual || {}).effect === 'shake') return false;
+    if (Math.abs(num(item.rotation, num(item.rotate, 0))) > 0.0001) return false;
+    const local = clamp(layer.local || 0, 0, 1e6);
+    const motion = clipMotion(item, local);
+    const dur = (SE.state && SE.state.clipDuration) ? SE.state.clipDuration(item) : undefined;
+    const alpha = clamp(motion.opacity, 0, 1) * fadeAlpha(item, local, dur);
+    if (alpha < 0.999) return false;
+    if (motion.zoom < 0.999) return false;
+    let sz = size;
+    if (!(sz && sz.w > 0 && sz.h > 0)) {
+      const iw = num(item.width, 0);
+      const ih = num(item.height, 0);
+      /* 원본 비율을 모르면 '덮는다'고 단정하지 않는다 (세로 원본이 가로 화면을 다 덮지 못할 수 있다) */
+      if (!(iw > 0 && ih > 0)) return false;
+      sz = { w: iw, h: ih };
+    }
+    const r = layerRectOf(item, W, H, sz);
+    return r.x <= 0.5 && r.y <= 0.5 && r.x + r.w >= W - 0.5 && r.y + r.h >= H - 0.5;
+  }
+
+  /* 가장 위쪽의 불투명 덮음 레이어 인덱스 (없으면 -1).
+     sizeOf(layer) → {w,h} · null(원본 메타로 판단) · false(지금 그릴 수 없어 덮지 않음) */
+  function opaqueCoverIndex(layers, W, H, sizeOf) {
+    const list = layers || [];
+    for (let i = list.length - 1; i >= 0; i--) {
+      let sz = null;
+      if (sizeOf) {
+        sz = sizeOf(list[i]);
+        if (sz === false) continue;
+      }
+      if (layerOpaqueCover(list[i], W, H, sz)) return i;
+    }
+    return -1;
+  }
+
+  /* 이 시각의 오클루전 상태 — player.js 가 가려진 V1/하위 레이어의 <video> 를 쉬게 하는 데 쓴다.
+     반환 { coverIndex, layers, hidden:Set(item), skipV1 } */
+  function occlusionAt(project, t, W, H, sizeOf) {
+    const layers = (SE.state && SE.state.videoLayers) ? SE.state.videoLayers(project, t) : [];
+    const coverIndex = (W > 0 && H > 0) ? opaqueCoverIndex(layers, W, H, sizeOf) : -1;
+    const hidden = new Set();
+    if (coverIndex >= 0) {
+      for (let i = 0; i < coverIndex; i++) hidden.add(layers[i].item);
+    }
+    return { coverIndex, layers, hidden, skipV1: coverIndex >= 0 };
   }
 
   function drawLayerItem(ctx, project, item, src, W, H, local, alphaMul) {
@@ -613,7 +699,7 @@
     /* 페이드·불투명도는 drawClipLayer 가 임시 캐버스에 이미 반영했다 */
     ctx.globalAlpha = clamp(alphaMul === undefined ? 1 : alphaMul, 0, 1);
     ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
+    ctx.imageSmoothingQuality = smoothing;
     ctx.drawImage(canvas, r.x, r.y, r.w, r.h);
     ctx.restore();
     return true;
@@ -881,6 +967,8 @@
   /* ---------------------------------------------------------------- 한 프레임 */
   function drawFrame(ctx, project, t, opts) {
     opts = opts || {};
+    /* 재생 중에만 보간을 낮춘다 — 일시정지·스크럽·내보내기(playing 미지정)는 'high' */
+    setSmoothing(opts.playing === true ? 'low' : 'high');
     const W = ctx.canvas.width, H = ctx.canvas.height;
     const getSource = opts.getSource || function () { return null; };
     const getPipSource = opts.getPipSource || getSource;
@@ -891,7 +979,18 @@
     const v1 = tracks.find(tr => tr.legacy === 'clips');
     const v1Hidden = !!(v1 && v1.hidden);
     const layers = SE.state.videoLayers ? SE.state.videoLayers(project, t) : [];
-    if (!v1Hidden) {
+    /* 오클루전 컬링 — 위 레이어가 화면 전체를 불투명하게 덮으면 그 아래(V1·하위 V2)는 그리지 않는다.
+       그릴 수 없는(원본 없음·준비 전) 레이어는 덮는 것으로 치지 않아 검은 화면이 생기지 않는다. */
+    const coverIndex = opaqueCoverIndex(layers, W, H, function (layer) {
+      const src = getSource(layer.item);
+      const sz = frameSize(src);
+      if (!src || !sz.w || !sz.h || !sourceDrawable(src)) return false;
+      return sz;
+    });
+    if (coverIndex >= 0) {
+      /* V1 이 가려졌다 — 홀드 프레임을 버려 나중에 다시 드러날 때 낡은 프레임이 새지 않게 한다 */
+      resetHold();
+    } else if (!v1Hidden) {
       if (!map.clip) {
         resetHold();
         if (!layers.length) drawPlaceholder(ctx, W, H, opts.placeholder);
@@ -908,8 +1007,9 @@
       resetHold();
     }
 
-    /* V2, V3… — 아래에서 위로 합성 */
-    for (const layer of layers) {
+    /* V2, V3… — 아래에서 위로 합성 (덮는 레이어보다 아래는 건너뛴다) */
+    for (let i = Math.max(0, coverIndex); i < layers.length; i++) {
+      const layer = layers[i];
       drawLayerItem(ctx, project, layer.item, getSource(layer.item), W, H, layer.local);
     }
 
@@ -928,7 +1028,9 @@
     drawFrame, drawClipFrame, drawClipLayer, drawTransitionFrame, drawSubtitle, drawSafeZone,
     layoutSubtitle, wrapLines, hexToRgba, fillBackground, drawPlaceholder,
     applyChromaKey, drawPips, pipRect, pipMotion, subtitleAnim, clipMotion, filterCss,
-    drawLayerItem, layerRect,
+    drawLayerItem, layerRect, layerRectOf,
+    layerOpaqueCover, opaqueCoverIndex, occlusionAt,
+    setSmoothing, smoothingQuality,
     sourceDrawable, resetHold, holdInfo,
   };
 })(window);

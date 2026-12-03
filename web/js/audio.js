@@ -17,6 +17,23 @@
     return Number.isFinite(n) ? n : def;
   }
 
+  /* AudioBuffer 로 소리를 내면 원본 전체를 32bit float 로 풀어 들고 있게 된다
+     (48kHz 스테레오 기준 1분 ≈ 23MB). 아주 긴 파일은 메모리를 지키려고 요소 경로로 둔다. */
+  const MAX_BUFFER_SEC = 240;
+
+  /* 사용자 제스처 안에서 부른다 — iOS 는 제스처 밖의 resume() 을 무시한다.
+     재생 시작·스크럽·재생/정지 버튼에서 한 번씩 깨워 두면 이후 자동 재생이 정상 동작한다. */
+  function ensureRunning() {
+    const ctx = (SE.sfx && typeof SE.sfx.sharedContext === 'function') ? SE.sfx.sharedContext() : null;
+    if (!ctx) return Promise.resolve(null);
+    if (ctx.state === 'running') return Promise.resolve(ctx);
+    try {
+      const p = ctx.resume();
+      if (p && p.then) return p.then(() => ctx).catch(() => ctx);
+    } catch (e) { /* ignore */ }
+    return Promise.resolve(ctx);
+  }
+
   function audioContext() {
     const C = global.AudioContext || global.webkitAudioContext;
     if (!C) throw new Error('이 브라우저는 WebAudio 를 지원하지 않습니다. FFmpeg 엔진을 사용하세요.');
@@ -117,7 +134,10 @@
   }
 
   /* ---------------------------------------------------------------- BGM */
-  /* BGM 은 프로젝트의 트랙 설정(trackStart/trimStart/trimEnd/loop/volume)을 따라간다. */
+  /* BGM 은 프로젝트의 트랙 설정(trackStart/trimStart/trimEnd/loop/volume)을 따라간다.
+     iOS Safari 는 <audio>.volume 이 읽기 전용(1.0)이라 볼륨·페이드를 요소로 만들 수 없다.
+     그래서 볼륨이 1 미만이면 원본을 한 번 디코딩해 AudioBufferSourceNode → GainNode 로 소리를 내고
+     <audio> 요소는 세워 둔다. 내보내기(setBufferPath(false))에서는 요소 경로로 돌아간다. */
   class BgmController {
     constructor() {
       this.el = global.document ? global.document.createElement('audio') : null;
@@ -127,6 +147,13 @@
       this.duration = 0;
       this.mediaId = '';
       this.project = null;
+      this.volume = 0.35;
+      this.buffer = null;             /* 원본 AudioBuffer (볼륨 1 미만일 때) */
+      this.bufferPending = null;
+      this.bufferFailed = false;      /* 디코딩 실패 — 요소 경로 유지 */
+      this.bufferGen = 0;             /* 곡이 바뀐 세대 — 늦게 끝난 디코딩을 버린다 */
+      this.voice = null;              /* 지금 울리는 { src, gain, startedAt, offset, loop… } */
+      this.bufferPathEnabled = true;  /* 내보내기(요소 탭) 중에는 끈다 */
       if (this.el) {
         this.el.preload = 'auto';
         this.el.loop = false;                 /* 트림 구간 반복은 직접 계산한다 */
@@ -143,9 +170,10 @@
     apply(project) {
       this.project = project || null;
       const b = (project && project.bgm) || {};
-      const vol = clamp(num(b.volume, 0.35), 0, 1);
+      this.volume = b.muted ? 0 : clamp(num(b.volume, 0.35), 0, 1);
       this.name = String(b.name || this.name || '');
-      if (this.el) this.el.volume = b.muted ? 0 : vol;
+      /* 버퍼 경로일 때는 GainNode 가 출력을 쥐므로 요소 음량은 쓰이지 않는다 */
+      if (this.el && !this.voice) this.el.volume = this.volume;
     }
 
     load(file, mediaId) {
@@ -158,6 +186,7 @@
       this.el.src = this.url;
       this.el.load();
       this.duration = 0;
+      this._resetBuffer();
     }
 
     loadUrl(url, name, mediaId) {
@@ -169,9 +198,11 @@
       this.el.src = url;
       this.el.load();
       this.duration = 0;
+      this._resetBuffer();
     }
 
     clear() {
+      this._resetBuffer();
       if (!this.el) return;
       try { this.el.pause(); } catch (e) { /* ignore */ }
       this.el.removeAttribute('src');
@@ -182,6 +213,127 @@
       this.name = '';
       this.mediaId = '';
       this.duration = 0;
+    }
+
+    /* ---------- 버퍼(WebAudio) 경로 ---------- */
+    setBufferPath(on) {
+      this.bufferPathEnabled = on !== false;
+      if (!this.bufferPathEnabled) {
+        this._stopVoice();
+        /* 내보내기는 요소를 탭해 섞는다 — 음소거로 남으면 무음이 된다 */
+        if (this.el) {
+          try { this.el.muted = false; this.el.volume = this.volume; } catch (e) { /* ignore */ }
+        }
+      }
+      return this.bufferPathEnabled;
+    }
+
+    _resetBuffer() {
+      this._stopVoice();
+      this.buffer = null;
+      this.bufferPending = null;
+      this.bufferFailed = false;
+      this.bufferGen += 1;
+    }
+
+    _bufferCtx() {
+      if (!this.bufferPathEnabled) return null;
+      if (!SE.sfx || typeof SE.sfx.sharedContext !== 'function') return null;
+      let ctx = null;
+      try { ctx = SE.sfx.sharedContext(); } catch (e) { ctx = null; }
+      if (!ctx || ctx.state !== 'running') return null;
+      return ctx;
+    }
+
+    _decodeBuffer() {
+      if (this.buffer || this.bufferFailed || this.bufferPending) return this.bufferPending;
+      const url = this.url;
+      if (!url && !this.file) return null;
+      const gen = this.bufferGen;
+      /* 저장된 파일이 없으면(라이브러리 URL 만) 그 URL 을 읽어 디코딩한다 */
+      const file = this.file || {
+        name: this.name || 'bgm',
+        arrayBuffer: () => global.fetch(url).then((r) => r.arrayBuffer()),
+      };
+      const job = decodeFile(file).then((buf) => {
+        if (gen !== this.bufferGen) return null;      /* 그 사이 다른 곡으로 바뀌었다 */
+        if (buf && buf.length && buf.duration <= MAX_BUFFER_SEC) { this.buffer = buf; return buf; }
+        this.bufferFailed = true;
+        return null;
+      }).catch(() => {
+        if (gen === this.bufferGen) this.bufferFailed = true;
+        return null;
+      }).then((buf) => {
+        if (gen === this.bufferGen) this.bufferPending = null;
+        return buf;
+      });
+      this.bufferPending = job;
+      return job;
+    }
+
+    _stopVoice() {
+      const v = this.voice;
+      if (!v) return;
+      this.voice = null;
+      try { v.src.stop(); } catch (e) { /* 이미 끝났다 */ }
+      try { v.src.disconnect(); } catch (e) { /* ignore */ }
+      try { v.gain.disconnect(); } catch (e) { /* ignore */ }
+    }
+
+    /* 버퍼 재생 — target.time(파일 안 위치)·볼륨·반복을 GainNode 와 loopStart/End 로 맞춘다 */
+    _syncBuffer(ctx, target, playing, gain, bgm) {
+      const buf = this.buffer;
+      if (!buf) return false;
+      const trimStart = Math.max(0, num(bgm.trimStart, 0));
+      const trimEnd = Math.max(trimStart + 0.05, num(bgm.trimEnd, buf.duration || trimStart + 0.05));
+      const len = Math.max(0.05, trimEnd - trimStart);
+      const loop = !!bgm.loop;
+      const now = Number(ctx.currentTime) || 0;
+      const mod = (v, m) => ((v % m) + m) % m;
+      const want = loop ? trimStart + mod(target.time - trimStart, len) : target.time;
+      let v = this.voice;
+      if (v && (v.loop !== loop
+        || Math.abs((v.loopStart || 0) - trimStart) > 0.01
+        || Math.abs((v.loopEnd || 0) - trimEnd) > 0.01)) {
+        this._stopVoice();
+        v = null;
+      }
+      if (v) {
+        let played = v.offset + (now - v.startedAt);
+        if (v.loop) played = trimStart + mod(played - trimStart, len);
+        if (!playing || Math.abs(played - want) > 0.25) {
+          this._stopVoice();
+          v = null;
+        }
+      }
+      if (!v && playing) {
+        try {
+          const src = ctx.createBufferSource();
+          src.buffer = buf;
+          if (loop) {
+            src.loop = true;
+            src.loopStart = trimStart;
+            src.loopEnd = Math.min(trimEnd, Number(buf.duration) || trimEnd);
+          }
+          const node = ctx.createGain();
+          node.gain.value = clamp(gain, 0, 1);
+          src.connect(node);
+          node.connect(ctx.destination);
+          const at = clamp(want, 0, Math.max(0, (Number(buf.duration) || 0) - 0.01));
+          const when = now + 0.01;
+          src.start(when, at);
+          v = { src, gain: node, startedAt: when, offset: at, loop, loopStart: trimStart, loopEnd: trimEnd };
+          this.voice = v;
+        } catch (e) { v = null; }
+      }
+      if (v) {
+        try {
+          const g = v.gain.gain;
+          if (g.setTargetAtTime) g.setTargetAtTime(clamp(gain, 0, 1), now, 0.008);
+          else g.value = clamp(gain, 0, 1);
+        } catch (e) { /* ignore */ }
+      }
+      return true;
     }
 
     /* 타임라인 시각 t 에 맞춰 BGM 위치를 계산한다 */
@@ -200,23 +352,49 @@
     syncTo(t, playing) {
       if (!this.active || !this.el) return;
       const bgm = (this.project && this.project.bgm) || {};
-      if (bgm.muted || num(bgm.volume, 0) <= 0) { this.pause(); return; }
+      const gain = clamp(num(bgm.volume, 0.35), 0, 1);
+      if (bgm.muted || gain <= 0) { this.pause(); return; }
       const target = this._target(t, bgm);
       if (target.paused) { this.pause(); return; }
+
+      /* 볼륨이 1 미만이면 iOS 에서 요소로는 만들 수 없다 → 원본 AudioBuffer 재생 */
+      const ctx = (gain < 0.999 && !this.bufferFailed) ? this._bufferCtx() : null;
+      if (ctx) {
+        if (!this.buffer) this._decodeBuffer();
+        if (this.buffer && this._syncBuffer(ctx, target, !!playing, gain, bgm)) {
+          /* 요소는 화면·내보내기용으로만 두고 소리는 버퍼가 낸다 */
+          try { this.el.muted = true; this.el.volume = 0; } catch (e) { /* ignore */ }
+          if (!this.el.paused) { try { this.el.pause(); } catch (e) { /* ignore */ } }
+          return;
+        }
+        /* 디코딩 중 — 볼륨 1 로 터지지 않게 요소를 세워 두고 기다린다 */
+        try { this.el.muted = true; this.el.volume = 0; } catch (e) { /* ignore */ }
+        if (!this.el.paused) { try { this.el.pause(); } catch (e) { /* ignore */ } }
+        return;
+      }
+
+      /* 요소 경로 (내보내기·디코딩 실패·볼륨 1) */
+      this._stopVoice();
+      try { this.el.muted = false; this.el.volume = clamp(gain, 0, 1); } catch (e) { /* ignore */ }
       const dur = this.el.duration > 0 ? this.el.duration : this.duration;
       const at = dur > 0 ? Math.min(target.time, Math.max(0, dur - 0.05)) : target.time;
       if (Math.abs((this.el.currentTime || 0) - at) > 0.25) {
         try { this.el.currentTime = at; } catch (e) { /* 메타데이터 전 */ }
       }
       if (playing) {
-        if (this.el.paused) this.el.play().catch(() => { /* 자동재생 정책 */ });
+        if (this.el.paused) {
+          const pr = this.el.play();
+          if (pr && pr.catch) pr.catch(() => { /* 자동재생 정책 */ });
+        }
       } else if (!this.el.paused) {
         this.el.pause();
       }
     }
 
     playFrom(t) { this.syncTo(t, true); }
-    pause() { if (this.el && !this.el.paused) this.el.pause(); }
+    pause() { this._stopVoice(); if (this.el && !this.el.paused) this.el.pause(); }
+    /* 지금 버퍼로 울리고 있는가 — 진단·테스트용 */
+    bufferState() { return { enabled: this.bufferPathEnabled, hasBuffer: !!this.buffer, failed: this.bufferFailed, voices: this.voice ? 1 : 0 }; }
   }
 
   /* ---------------------------------------------------------------- 자유 오디오 트랙 */
@@ -353,17 +531,18 @@
       const itemDur = Math.max(0.05, S.audioItemDuration ? S.audioItemDuration(item) : num(item.duration, 0));
       const trimEnd = Math.max(trimStart + 0.05, num(item.trimEnd, trimStart + itemDur));
       const want = S.audioItemSourceAt ? S.audioItemSourceAt(item, entry.local) : trimStart + num(entry.local, 0);
+      const rate = clamp(num(item.speed, 1), 0.25, 4);   /* 클립 속도(playbackRate) 반영 */
       const audible = S.trackAudible ? S.trackAudible(this.project, entry.track) : true;
       const gain = clamp(master * clamp(num(item.volume, 0.8), 0, 1) * this.fade(item, entry.local)
         * (item.muted ? 0 : 1) * (audible ? 1 : 0), 0, 1);
       const loop = !!(item.loop && itemDur > (trimEnd - trimStart) + 0.05);
       const now = Number(ctx.currentTime) || 0;
       let cur = this.bufSources.get(item.id);
-      if (cur && cur.mediaId !== item.mediaId) { this._stopBuffer(item.id); cur = null; }
+      if (cur && (cur.mediaId !== item.mediaId || Math.abs((cur.rate || 1) - rate) > 0.001)) { this._stopBuffer(item.id); cur = null; }
       if (cur) {
         /* 지금 흘러야 할 위치와 실제 재생 위치의 차이 — 크게 벌어졌으면 다시 건다 */
         const mod = (v, m) => ((v % m) + m) % m;
-        let played = cur.offset + (now - cur.startedAt);
+        let played = cur.offset + (now - cur.startedAt) * (cur.rate || 1);
         let target = want;
         if (cur.loop) {
           const len = Math.max(0.05, cur.loopEnd - cur.loopStart);
@@ -380,6 +559,7 @@
         try {
           const src = ctx.createBufferSource();
           src.buffer = buf;
+          if (src.playbackRate) src.playbackRate.value = rate;
           if (loop) { src.loop = true; src.loopStart = trimStart; src.loopEnd = trimEnd; }
           const node = ctx.createGain();
           node.gain.value = gain;
@@ -389,7 +569,7 @@
           const when = now + 0.01;
           src.start(when, at);
           /* offset 은 '있어야 할 위치(want)' 로 둔다 — 원본이 짧아 잘린 경우에도 매 프레임 다시 걸지 않게 */
-          cur = { src, gain: node, mediaId: item.mediaId, startedAt: when, offset: want, loop, loopStart: trimStart, loopEnd: trimEnd };
+          cur = { src, gain: node, mediaId: item.mediaId, startedAt: when, offset: want, rate, loop, loopStart: trimStart, loopEnd: trimEnd };
           this.bufSources.set(item.id, cur);
         } catch (e) { cur = null; }
       }
@@ -486,11 +666,21 @@
       const bctx = this._bufferCtx();
       if (!bctx) this.stopAllBuffers();
       this._warm(project, t);
+      /* 같은 원본(mediaId)을 쓰는 블록 중 하나라도 요소로 울려야 한다면(페이드 없음·디코딩 실패·
+         AudioContext 정지) 버퍼 경로를 쓸 수 없다 — 공용 요소를 세우면 그 블록의 소리까지 죽는다.
+         그런 원본은 모든 블록을 요소로 통일한다(소리는 살고, 페이드는 요소 볼륨으로 근사). */
+      const elementIds = new Set();
+      for (const entry of active) {
+        const id = String((entry.item && entry.item.mediaId) || '');
+        if (!id) continue;
+        if (!bctx || !this._needsBuffer(entry.item) || this.bufferFailed.has(id)) elementIds.add(id);
+      }
       for (const entry of active) {
         const item = entry.item;
+        const mediaKey = String(item.mediaId || '');
         /* 페이드가 걸린 분리 오디오 — 원본 AudioBuffer 를 WebAudio 로 직접 재생 (iOS 볼륨 제약 회피) */
-        if (bctx && this._needsBuffer(item)) {
-          if (this.audioBuffers.has(String(item.mediaId))) {
+        if (bctx && this._needsBuffer(item) && !elementIds.has(mediaKey)) {
+          if (this.audioBuffers.has(mediaKey)) {
             if (this._syncBuffer(entry, bctx, master)) {
               buffered.add(item.id);
               this._silenceElement(item.mediaId);
@@ -570,6 +760,156 @@
     stopAll() { this.pause(); }
 
     element(mediaId) { return this.els.get(mediaId) || null; }
+  }
+
+  /* ---------------------------------------------------------------- V1·V2 클립 소리용 버퍼 재생 */
+  /* 비디오 클립의 소리를 원본 AudioBuffer 로 직접 낸다 — iOS Safari 의 <video>.volume 읽기 전용을 피해
+     페이드 인/아웃과 볼륨을 GainNode 로 만든다. <video> 는 화면만 그리게 muted 로 두고,
+     오클루전으로 화면 요소를 멈춰 놓았을 때도 소리는 이 경로가 계속 낸다.
+     내보내기(setBufferPath(false))에서는 기존 요소 경로로 돌아간다(요소를 탭해 섞는다). */
+  class ClipAudioRouter {
+    constructor() {
+      this.buffers = new Map();    /* mediaId → AudioBuffer */
+      this.pending = new Map();    /* mediaId → 진행 중인 디코딩 Promise */
+      this.failed = new Set();     /* 디코딩 실패· 너무 긴 원본 — 요소 경로 유지 */
+      this.voices = new Map();     /* key → { src, gain, mediaId, startedAt, offset, rate } */
+      this.gen = 0;
+      this.enabled = true;
+    }
+
+    /* 지금 버퍼로 낼 수 있는 상태인가 (AudioContext running) */
+    canBuffer() { return !!this._ctx(); }
+    hasFailed(mediaId) { return this.failed.has(String(mediaId || '')); }
+    bufferFor(mediaId) { return this.buffers.get(String(mediaId || '')) || null; }
+    voiceKeys() { return Array.from(this.voices.keys()); }
+
+    _ctx() {
+      if (!this.enabled) return null;
+      if (!SE.sfx || typeof SE.sfx.sharedContext !== 'function') return null;
+      let ctx = null;
+      try { ctx = SE.sfx.sharedContext(); } catch (e) { ctx = null; }
+      if (!ctx || ctx.state !== 'running') return null;
+      return ctx;
+    }
+
+    _fileFor(mediaId) {
+      const lib = SE.library && SE.library.get ? SE.library.get(mediaId) : null;
+      if (!lib) return null;
+      if (lib.file) return lib.file;
+      if (lib.url) return { name: lib.name || 'media', arrayBuffer: () => global.fetch(lib.url).then((r) => r.arrayBuffer()) };
+      return null;
+    }
+
+    _decode(mediaId) {
+      const id = String(mediaId || '');
+      if (!id || this.buffers.has(id) || this.failed.has(id)) return null;
+      if (this.pending.has(id)) return this.pending.get(id);
+      const file = this._fileFor(id);
+      if (!file) { this.failed.add(id); return null; }
+      const gen = this.gen;
+      const job = decodeFile(file).then((buf) => {
+        if (gen !== this.gen) return null;
+        if (buf && buf.length && buf.duration <= MAX_BUFFER_SEC) { this.buffers.set(id, buf); return buf; }
+        this.failed.add(id);
+        return null;
+      }).catch(() => {
+        if (gen === this.gen) this.failed.add(id);
+        return null;
+      }).then((buf) => {
+        this.pending.delete(id);
+        return buf;
+      });
+      this.pending.set(id, job);
+      return job;
+    }
+
+    _stop(key) {
+      const cur = this.voices.get(String(key));
+      if (!cur) return;
+      this.voices.delete(String(key));
+      try { cur.src.stop(); } catch (e) { /* 이미 끝났다 */ }
+      try { cur.src.disconnect(); } catch (e) { /* ignore */ }
+      try { cur.gain.disconnect(); } catch (e) { /* ignore */ }
+    }
+
+    stopAll() {
+      for (const key of Array.from(this.voices.keys())) this._stop(key);
+    }
+
+    setBufferPath(on) {
+      this.enabled = on !== false;
+      if (!this.enabled) this.stopAll();
+      return this.enabled;
+    }
+
+    clearAudioBufferCache(mediaId) {
+      this.gen += 1;
+      const drop = (id) => {
+        for (const [key, cur] of Array.from(this.voices.entries())) {
+          if (cur && cur.mediaId === id) this._stop(key);
+        }
+        this.buffers.delete(id);
+        this.failed.delete(id);
+        this.pending.delete(id);
+      };
+      if (mediaId) { drop(String(mediaId)); return 1; }
+      const ids = new Set([...this.buffers.keys(), ...this.failed, ...this.pending.keys()]);
+      for (const id of ids) drop(id);
+      return ids.size;
+    }
+
+    /* 이번 프레임에 들어야 하는 클립들 — entries: [{ key, clip, srcTime, gain, rate }]
+       key 는 클립마다 고유(클립 id) · srcTime 은 원본 파일 안 위치(초) · rate 는 speed
+       돌려주는 값: 지금 버퍼로 울리는 보이스 수 */
+    sync(entries, playing) {
+      const list = entries || [];
+      const ctx = this._ctx();
+      if (!ctx) { this.stopAll(); return 0; }
+      const now = Number(ctx.currentTime) || 0;
+      const keep = new Set();
+      for (const e of list) {
+        const clip = e && e.clip;
+        const id = String((clip && clip.mediaId) || '');
+        if (!id) continue;
+        const key = String(e.key || clip.id || id);
+        keep.add(key);
+        const buf = this.buffers.get(id);
+        if (!buf) { this._decode(id); continue; }            /* 디코딩 중 — 이번 프레임은 조용히 */
+        if (!playing || !(e.gain > 0.0001)) { this._stop(key); continue; }
+        const rate = clamp(num(e.rate, 1) || 1, 0.25, 4);
+        const want = clamp(num(e.srcTime, 0), 0, Math.max(0, (Number(buf.duration) || 0) - 0.01));
+        let cur = this.voices.get(key);
+        if (cur && (cur.mediaId !== id || Math.abs((cur.rate || 1) - rate) > 0.001)) { this._stop(key); cur = null; }
+        if (cur) {
+          const played = cur.offset + (now - cur.startedAt) * (cur.rate || 1);
+          if (Math.abs(played - want) > 0.25) { this._stop(key); cur = null; }
+        }
+        if (!cur) {
+          try {
+            const src = ctx.createBufferSource();
+            src.buffer = buf;
+            if (src.playbackRate) src.playbackRate.value = rate;
+            const gain = ctx.createGain();
+            gain.gain.value = clamp(e.gain, 0, 1);
+            src.connect(gain);
+            gain.connect(ctx.destination);
+            const when = now + 0.01;
+            src.start(when, want);
+            cur = { src, gain, mediaId: id, startedAt: when, offset: want, rate };
+            this.voices.set(key, cur);
+          } catch (err) { cur = null; }
+        }
+        if (cur) {
+          try {
+            const g = cur.gain.gain;
+            if (g.setTargetAtTime) g.setTargetAtTime(clamp(e.gain, 0, 1), now, 0.008);
+            else g.value = clamp(e.gain, 0, 1);
+          } catch (err) { /* ignore */ }
+        }
+      }
+      for (const key of Array.from(this.voices.keys())) if (!keep.has(key)) this._stop(key);
+      return this.voices.size;
+    }
   }
 
   /* ---------------------------------------------------------------- 음성 변조 */
@@ -791,7 +1131,8 @@
   }
 
   SE.audio = {
-    audioContext, encodeWav, decodeFile, extractRangeToWav, computePeaks,
-    BgmController, TrackMixer, createExportMix, voiceApply, ensureGainChain, setElementGain, elementContextState,
+    audioContext, encodeWav, decodeFile, extractRangeToWav, computePeaks, ensureRunning,
+    MAX_BUFFER_SEC,
+    BgmController, TrackMixer, ClipAudioRouter, createExportMix, voiceApply, ensureGainChain, setElementGain, elementContextState,
   };
 })(window);

@@ -456,6 +456,7 @@
     const cleared = (res && res.cleared) || [];
     for (const id of cleared) {
       try { if (app.mixer && app.mixer.dropMedia) app.mixer.dropMedia(id); } catch (e) { /* ignore */ }
+      try { if (app.player && app.player.dropAudioCache) app.player.dropAudioCache(id); } catch (e) { /* ignore */ }
       try { if (SE.library && SE.library.dispose) SE.library.dispose(id); } catch (e) { /* ignore */ }
     }
     /* 편집본은 그대로 — 타임라인·미리보기만 다시 그린다 (저장 내용은 건드리지 않는다) */
@@ -843,6 +844,8 @@
       getSource,
       getPipSource,
       guides,
+      /* 재생 중에만 보간 품질을 낮춘다 — 멈춘 화면·내보내기는 high */
+      playing: !!(app.player && app.player.playing),
     });
     updateOverlay();
   }
@@ -5311,7 +5314,7 @@
       /* 재생 중 플레이헤드·눈금자를 끌면 먼저 깨끗하게 멈추고(프레임 미리보기), 놓으면 다시 재생한다.
          재생 루프와 드래그가 동시에 시각을 밀어 서로 싸우던 문제의 수정. */
       pauseForScrub: () => { app.player.pause(); requestDraw(); updateTransport(); },
-      resumeAfterScrub: () => { if (!app.player.playing) app.player.play(); requestDraw(); updateTransport(); },
+      resumeAfterScrub: () => { kickAudio(); if (!app.player.playing) app.player.play(); requestDraw(); updateTransport(); },
       toggleFade: (id, which) => toggleFade(id, which),
       openTransition: (i) => openTransitionSheet(i),
       openClip: (id) => openClipSheet(id),
@@ -5353,6 +5356,7 @@
     });
 
     $('btnPlay').addEventListener('click', () => {
+      kickAudio();
       app.player.toggle();
       if (app.player.playing) app.player.sync(false);
     });
@@ -5558,12 +5562,16 @@
     global.addEventListener('beforeunload', flushSave);
     document.addEventListener('visibilitychange', () => { if (document.hidden) flushSave(); });
 
-    /* 첫 손가락·키 입력에서 오디오 컨텍스트를 깨운다 — 음성 변조·노이즈 감소로 WebAudio 경로를
-       쓰는 클립은 컨텍스트가 suspended 면 소리가 나지 않는다(모바일 자동재생 정책). */
+    /* 첫 손가락·키 입력에서 오디오 컨텍스트를 깨운다 — 음성 변조·노이즈 감소·AudioBuffer 페이드로
+       WebAudio 경로를 쓰는 소리는 컨텍스트가 suspended 면 나지 않는다(iOS 자동재생 정책).
+       resume() 은 제스처 안에서 불러야 확실히 먹으므로 재생·스크럽 버튼에서도 함께 부른다. */
     const kickAudio = () => {
       try {
-        const c = SE.sfx && SE.sfx.sharedContext ? SE.sfx.sharedContext() : null;
-        if (c && c.state === 'suspended' && c.resume) c.resume();
+        if (SE.audio && SE.audio.ensureRunning) SE.audio.ensureRunning();
+        else {
+          const c = SE.sfx && SE.sfx.sharedContext ? SE.sfx.sharedContext() : null;
+          if (c && c.state === 'suspended' && c.resume) c.resume();
+        }
       } catch (e) { /* ignore */ }
       /* 자동재생 정책으로 막혔던 재생을 제스처가 생긴 지금 다시 시도한다 */
       if (app.player && app.player.playing && app.player.playBlocked) {
@@ -5572,6 +5580,7 @@
     };
     document.addEventListener('pointerdown', kickAudio, true);
     document.addEventListener('keydown', kickAudio, true);
+    app.kickAudio = kickAudio;
 
 
     const qEngine = X.applyEngineQueryParam();

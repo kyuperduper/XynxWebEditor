@@ -278,6 +278,19 @@ tailscale serve --bg --https=9443 http://127.0.0.1:19443
 | **오디오 분리 (J·L 컷)** | 클립 시트·오디오 시트의 **오디오 분리** 버튼: 클립의 소리만 A1·A2 블록으로 떼어 내고 원본 영상은 음소거합니다(Undo 1회). 블록은 원본 영상 전체 길이(`sourceDuration`)까지 양끝을 늘일 수 있고, 이후 영상을 더 자르거나 지워도 남아 재생·내보내기 됩니다. 비디오에서 떼어 낸 소리는 `<video>` 요소로 재생하고, FFmpeg 렌더도 `mediaId`=영상 경로로 그대로 믹싱합니다(원본 클립 음소거도 렌더에 반영) |
 | **코드** | `web/js/player.js` · `web/js/media.js` · `web/js/timeline.js` · `web/js/audio.js` · `web/js/state.js`(`detachClipAudio`) · `web/js/ui.js` · `local/render.py` |
 
+### 오클루전 컬링 · 전 트랙 오디오 페이드 (v51)
+| 항목 | 내용 |
+|---|---|
+| **오클루전 컬링** | V2 레이어가 **화면 전체를 불투명하게 덮고 있으면**, 그 아래 V1 클립과 하위 레이어는 **그리지도(`drawImage` 생략), `<video>` 를 돌리지도** 않습니다. 덮는 조건은 숨김 아님 · 최종 알파(불투명도×페이드×키프레임) ≥ 0.999 · 기본 블렌드 · 크로마키/누끼/원형·모서리 마스크 없음 · 흔들림/회전 없음 · 크롭 줌 ≥ 1 · 레이어 사각형이 화면을 0.5px 도 남기지 않고 덮음입니다. 가려진 V1 의 **낡은 홀드 프레임은 버려서** 다시 드러날 때 옛 화면이 새지 않습니다 — 길게 겹쳐 놓은 프로젝트에서 **디코더 수와 GPU 그리기 비용이 줄어** 발열·버벅임이 내려갑니다 |
+| **검은 화면 방지** | 덮는 레이어의 원본이 없거나 아직 준비 전(`readyState<2`)이면 **덮는 것으로 치지 않습니다**. 판정은 순수 함수 `render.layerOpaqueCover()`·`render.occlusionAt()` 이 하고, 프리뷰·내보내기·재생 엔진이 같은 판정을 씁니다 |
+| **재생 중 보간 품질** | 재생 중에는 `imageSmoothingQuality='low'`(화면 크기로 줄이는 이중선형), **일시정지·스크럽·내보내기는 `'high'`** — 보는 동안은 부드럽게, 결과물 화질은 그대로 |
+| **전 트랙 오디오 페이드** | iOS Safari 는 `<video>.volume`·`<audio>.volume` 이 **읽기 전용(1.0)** 이라 요소 볼륨으로 페이드를 만들 수 없습니다. v51 은 **V1·V2 비디오 클립, BGM(A1)** 까지 원본을 한 번 디코딩해 `AudioBufferSourceNode → GainNode` 로 소리를 내고 `<video>`/`<audio>` 는 **화면용으로만(muted)** 둡니다. 페이드 인/아웃·볼륨·음소거·재생 속도(`playbackRate`)가 모든 트랙에서 똑같이 동작합니다 |
+| **가려져도 소리는 산다** | 오클루전으로 화면 `<video>` 를 멈춘 클립도 소리는 AudioBuffer 가 계속 냅니다 — 화면은 가리고 소리는 살리는 컷(예: 배경 영상 위에 전체 화면 자막/이미지)에서 소리가 끊기지 않습니다 |
+| **공용 요소 보호** | 같은 원본(`mediaId`)을 쓰는 분리 오디오 블록이 겹칠 때 한 블록만 페이드여도, 요소가 필요한 다른 블록이 있으면 **공용 `<video>` 를 세우지 않습니다**(한쪽 소리가 함께 죽던 문제). 그 원본은 모든 블록이 요소로 통일됩니다 |
+| **내보내기** | 브라우저 내보내기는 요소의 소리를 그대로 탭해 섞으므로 `player.setBufferPath(false)` + `setOcclusionCull(false)` 로 **버퍼 재생과 요소 쉬기를 잠시 끕니다** — 결과물 오디오가 빠지지 않습니다 |
+| **캐시** | 서비스 워커 셸 `xynx-studio-shell-v51` — 앱을 새로고침(또는 다시 열기)하면 적용됩니다 |
+| **코드** | `web/js/render-core.js`(`layerOpaqueCover`·`opaqueCoverIndex`·`occlusionAt`·`setSmoothing`) · `web/js/player.js`(`setBufferPath`·`setOcclusionCull`·`_bufferWanted`) · `web/js/audio.js`(`ClipAudioRouter`·`BgmController` 버퍼 경로) · `web/js/export.js` · `web/js/ui.js` · `web/sw.js` |
+
 ### 내보내기
 | 경로 | 방식 | 결과 |
 |---|---|---|
@@ -534,7 +547,7 @@ shorts-editor/
 ```bash
 cd shorts-editor
 
-# 한 번에 — Node 단위·회귀 테스트(295 체크) / Python 스위트(브라우저·엔진 포함)
+# 한 번에 — Node 단위·회귀 테스트(342 체크) / Python 스위트(브라우저·엔진 포함)
 npm test                            # node --test (모든 *.test.js · 서버 기동·Undo·SW 캐시 포함)
 npm run test:py                     # Cloudflare Function → SW 리다이렉트 → Suno MCP → 렌더 → MCP → iOS PWA → E2E → 2차 브라우저
 
@@ -544,6 +557,10 @@ python3 tests/mobile_ui_check.py --shot # 모바일 캡컷 UI + 타임라인 손
 python3 tests/test_mcp.py           # MCP stdio + /mcp + AI 엔드포인트 (107 체크, 실제 MP4/M4A)
 python3 tests/test_suno_mcp.py      # Suno MCP — OAuth PKCE · SSE · /suno/* 라우트 (62 체크, 모의 Suno)
 python3 tests/test_cloudflare_functions.py  # Pages Function — Mock Request/Env + V8 실행 (40 체크)
+node --test tests/occlusion-culling.test.js  # v51 오클루전 컬링 — 덮는 조건·최상위 선택·V1 drawImage 스킵·홀드 프레임·보간 품질 (8 체크)
+node --test tests/clip-buffer-fade.test.js   # v51 전 트랙 AudioBuffer 페이드 — V1·V2·BGM·오클루전 소리 유지·내보내기 복귀·공용 요소 (9 체크)
+python3 tests/editor_v51_check.py --shot  # v51 — 실제 화면으로 오클루전(픽셀·drawImage 횟수)·V1/V2/BGM 버퍼 재생·보간 품질·내보내기 복귀 (29 체크)
+python3 tests/editor_v50_check.py --shot  # v50 — 페이드 분리 오디오 AudioBuffer·'이 프로젝트 캐시 비우기 (편집본 유지)' (27 체크)
 python3 tests/sw_redirect_check.py  # /index.html → / 308 리다이렉트 · SW 프리캐시·오프라인 폴백 (14 체크)
 python3 tests/render_check.py       # CLI 렌더 + 종료 시각·프레임 일치·전환·한글 자막·키프레임·V2·음소거/솔로 (64 체크)
 python3 tests/phase2_browser.py     # 샘플 시작·자막 교정/SRT·미저장 백업·두 탭 충돌·같은 순간 동시 저장·전 트랙 재연결·종류 불일치/짧은 원본·무음 미리듣기 (48 체크)
@@ -918,3 +935,51 @@ python3 tests/test_suno_mcp.py             # 모의 Suno 로 OAuth PKCE · SSE �
 python3 tests/test_cloudflare_functions.py # Pages Function — Mock Request/Env + 실제 V8 실행 (40 체크)
 python3 tests/e2e_web.py                   # Suno 패널 · A1/A2 자동 삽입 · 엔진 미연결 안내 · 390px
 ```
+
+---
+
+## 12. 용어 해설 — 자주 나오는 말 (XynxWebEditor 판)
+
+처음엔 낯선 말도 **비유 하나**로 잡아 두면 편집기에서 무슨 일이 일어나는지 바로 보입니다.
+아래는 이 앱에서 실제로 쓰는 뜻으로만 적었습니다.
+
+| 용어 | 한 줄 뜻 | 비유로 기억하기 |
+|---|---|---|
+| **오클루전 컬링**<br>Occlusion Culling | 화면에 **안 보이는 것**은 그리지도, 디코딩하지도 않고 건너뛰는 최적화. 여기서는 위 V2 레이어가 화면을 **완전히 불투명하게 덮으면** 그 아래 V1·하위 레이어를 쉬게 한다 | 벽 뒤에 있는 물건은 카메라에 안 잡히니 **조명도 안 켜는** 것. "가려진 건 일 안 시키기" |
+| **덮는 레이어 · 알파(불투명도)** | 레이어가 아래를 가리는 정도. `opacity 1` + 페이드 없음 + 화면 꽉 참 = 알파 1(완전 불투명). 반투명·페이드 중·모서리 둥글기·크로마키·누끼는 **가장자리가 비쳐** 덮는 것으로 치지 않는다 | 유리 vs 벽. **벽**만 뒤를 완전히 가린다 |
+| **디코더 (decoder)** | `<video>` 가 압축된 영상(H.264 등)을 **그릴 수 있는 그림**으로 풀어 주는 부품. 한 번에 여러 개를 돌리면 발열·메모리가 급증한다 | 요리사. 주문(클립)마다 요리사를 새로 부르면 주방이 터진다 — **필요한 요리사만** 부른다 |
+| **readyState** | 그 `<video>` 가 지금 그릴 준비가 얼마나 됐는지(0 없음 ~ 4 충분). `>=2` 면 한 프레임을 그릴 수 있다 | 택배 상태. **배송 준비 완료(2)** 여야 꺼내 쓸 수 있다 |
+| **프리롤 (Preroll)** | 다음 클립이 시작되기 **전에** 미리 슬롯을 잡고 시작 시점으로 시크해 디코딩을 데워 두는 것(3초 → 1.6초 → 0.18초 3단계) | 릴레이 경주에서 **달리면서 바통 받기**. 서 있는 채로 받으면 끊긴다 |
+| **홀드 프레임 (Hold Frame)** | 다음 `<video>` 가 아직 준비 안 됐을 때 검정·깨진 화면 대신 **직전에 정상으로 그린 한 장**을 붙잡아 보여 주는 것 | 말하다 숨이 찰 때 **직전 단어를 살짝 늘여** 끊김 없이 잇기 |
+| **마이크로 페이드 (Micro-fade)** | 볼륨을 0↔1로 **딱 끊지 않고 10ms 동안** 부드럽게 오르내려 '틱/팝' 소리를 없애는 것 | 문을 **천천히 닫으면** 소리가 안 난다. 쾅 닫으면 '탁' |
+| **크로스페이드 (Crossfade)** | 두 소리를 겹쳐 **하나는 줄이고 하나는 키우며** 넘기는 전환. 영상 쪽은 dissolve/fade 와 같은 곡선 | 두 사람이 겹쳐 말하다 **한 명씩 목소리를 바꾸는** 것 |
+| **AudioBuffer** | 오디오 파일 전체를 메모리에 **숫자 배열로 풀어 둔 것**. 요소(`<video>`/`<audio>`)를 거치지 않고 직접 재생·볼륨 조절할 수 있다 | 악보를 **미리 다 펼쳐 놓은 것**. 페이지를 넘기며 찾을 필요가 없다 |
+| **GainNode** | WebAudio 에서 소리 크기를 곱하는 **볼륨 손잡이**. 페이드 인/아웃은 이 손잡이를 매 프레임 돌려 만든다 | 수도꼭지. **틀어 두는 양**을 조절하면 소리가 서서히 커진다 |
+| **AudioContext** | WebAudio 의 작업 공간. **suspended** 면 소리가 안 나므로 사용자 제스처(터치·클릭) 안에서 `resume()` 해야 한다(iOS 정책) | 악기 전원. **손으로 스위치를 눌러야** 켜진다. 자동으로는 안 켜 준다 |
+| **muted vs volume** | `muted` 는 **소리 낼 의도**(켜다/끄다), `volume` 은 **크기**. iOS 는 `volume` 이 읽기 전용(항상 1.0)이라 페이드를 요소 볼륨으로 못 만든다 → v51 은 GainNode 로 만든다 | 스위치(`muted`)와 다이얼(`volume`). 아이폰은 **다이얼이 고장 나 있어서** 따로 볼륨 장치(GainNode)를 단다 |
+| **마스터 클록 (Master Clock)** | 모든 클립·자막·BGM 이 같은 시계(`requestAnimationFrame` + `performance.now()`)를 보며 재생되는 기준 시간 | 지휘자. **한 사람 박자**에 모두 맞춰야 합주가 안 어긋난다 |
+| **스크럽 (Scrub)** | 재생 바를 좌우로 끌며 **원하는 지점을 훑어보는** 것 | LP 판을 손으로 **앞뒤로 돌려** 소리를 찾는 것 |
+| **드리프트 (Drift)** | 시계는 흐르는데 요소가 그만큼 못 따라가 **시간이 벌어지는** 정도. 0.22초 넘으면 `currentTime` 을 다시 맞춘다 | 줄넘기에서 **발이 줄에 점점 뒤처지는** 것 — 한 번 맞춰 준다 |
+| **프레임 드롭 / jank** | 한 프레임을 16.7ms(60fps) 안에 못 그려 **덜컥거리는** 현상 | 만화를 **한 장씩 빠뜨리고** 넘기는 느낌 |
+| **키프레임 (Keyframe)** | 시간 위 두 점(예: 0초 확대 1배, 2초 확대 2배)을 찍고 **그 사이를 자동 보간**하는 것 | 지도에 **두 지점만 찍으면** 그 사이 길을 그려 주는 것 |
+| **MediaRecorder vs FFmpeg 렌더** | **브라우저 내보내기**는 화면을 실시간 녹화(빠르지만 길이만큼 걸림), **FFmpeg 렌더**는 편집 내역만 엔진에 보내 고화질로 다시 그림 | **화면 녹화** vs **원본으로 다시 인화**. 후자가 화질이 좋다 |
+| **PWA · 서비스 워커 셸 (SW)** | 홈 화면에 설치되는 웹앱과, 그 앱의 파일을 기기에 캐시해 두는 일꾼. 캐시 이름 `xynx-studio-shell-v51` 이 바뀌면 새 버전이 적용된다 | **비상식량 창고**. 한 번 채워 두면 인터넷 없이도 연다 |
+
+### 이 앱에서는 어디에 있나
+
+| 용어 | 파일 · 함수 |
+|---|---|
+| 오클루전 컬링 | `web/js/render-core.js` — `layerOpaqueCover()` · `opaqueCoverIndex()` · `occlusionAt()` / `web/js/player.js` `sync()` 의 `v1Covered`·`coveredItems` |
+| 덮는 조건(알파·크롭·마스크) | `render-core.js` `layerOpaqueCover()` + `clipMotion()`·`fadeAlpha()`·`layerRectOf()` |
+| 홀드 프레임 | `render-core.js` `captureHold()` · `drawHold()` · `resetHold()` |
+| 프리롤 | `player.js` `_prerollNext()` · `prerollState()` · 상수 `PREROLL_WINDOW`·`PREROLL_SEEK`·`PREROLL_WARM` |
+| 마이크로 페이드 | `player.js` `fadeFactor()` · `MICRO_FADE` |
+| 크로스페이드 | `render-core.js` `drawTransitionFrame()` · `player.js` `gains()` |
+| AudioBuffer · GainNode | `web/js/audio.js` `ClipAudioRouter`(V1·V2) · `BgmController`(A1) · `TrackMixer`(A2~) · `ensureRunning()` |
+| muted vs volume | `player.js` `_setGain()` · `_audible()` / `audio.js` `setElementGain()` · `ensureSimpleGain()` |
+| 마스터 클록 | `player.js` `_loop()` · `play()` · `seek()` |
+| 드리프트 보정 | `player.js` `_apply()` (0.22초 / 0.05초) · `audio.js` `_syncBuffer()` (0.25초) |
+| 보간 품질 | `render-core.js` `setSmoothing()` · `smoothingQuality()` — 재생 `low`, 일시정지·내보내기 `high` |
+| 키프레임 | `state.js` `keyframeAt()` · `render-core.js` `clipMotion()` |
+| 내보내기 경로 | `web/js/export.js` `exportBrowser()` — `player.setBufferPath(false)` · `setOcclusionCull(false)` |
+| SW 셸 캐시 | `web/sw.js` `CACHE_NAME` · `SHELL` |
