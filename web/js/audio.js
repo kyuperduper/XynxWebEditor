@@ -300,9 +300,10 @@
         if (drift > (playing ? 0.28 : 0.06)) {
           try { el.currentTime = target; } catch (e) { /* 메타데이터 전 */ }
         }
-        /* iOS Safari 등은 HTMLMediaElement.volume 이 읽기 전용이라 WebAudio GainNode 로 제어해야 페이드·볼륨이 먹는다 */
-        if (playing && (num(item.fadeIn, 0) > 0 || num(item.fadeOut, 0) > 0 || gain < 0.999)) {
-          ensureGainChain(el);
+        /* <video> 요소에 createMediaElementSource 를 걸면 iOS Safari 에서 재생이 버벅이거나 무음이 된다.
+           <audio> 요소이면서 AudioContext 가 running 일 때만 가벼운 단일 GainNode 로 페이드·볼륨을 제어한다. */
+        if (playing && el.tagName === 'AUDIO' && (num(item.fadeIn, 0) > 0 || num(item.fadeOut, 0) > 0 || gain < 0.999)) {
+          ensureSimpleGain(el);
         }
         /* 소리 있는 요소를 곧바로 play() 하면 모바일 자동재생 정책이 막을 수 있다.
            새로 시작할 때는 '무음 → 재생 → 볼륨·언뮤트' 순서로 건다 (플레이어와 같은 규칙). */
@@ -405,6 +406,36 @@
         }
       },
     };
+  }
+
+  function ensureSimpleGain(el) {
+    if (!el) return null;
+    let chain = voiceChains.get(el);
+    if (!chain) {
+      const ctx = (SE.sfx && SE.sfx.sharedContext) ? SE.sfx.sharedContext() : null;
+      if (!ctx || ctx.state !== 'running') return null;
+      try {
+        const src = ctx.createMediaElementSource(el);
+        const clipGain = ctx.createGain();
+        clipGain.gain.value = 1;
+        src.connect(clipGain);
+        clipGain.connect(ctx.destination);
+        chain = {
+          ctx, clipGain,
+          setGain(g) {
+            const v = clamp(g, 0, 1);
+            try {
+              if (clipGain.gain.cancelScheduledValues) clipGain.gain.cancelScheduledValues(ctx.currentTime);
+              if (clipGain.gain.setTargetAtTime) clipGain.gain.setTargetAtTime(v, ctx.currentTime, 0.006);
+              else clipGain.gain.value = v;
+            } catch (e) { clipGain.gain.value = v; }
+          },
+          apply() {},
+        };
+        voiceChains.set(el, chain);
+      } catch (e) { return null; }
+    }
+    return chain;
   }
 
   function ensureGainChain(el) {
