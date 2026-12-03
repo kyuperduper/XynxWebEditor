@@ -9,7 +9,24 @@
    ============================================================ */
 'use strict';
 
-/* v41: 클립 삭제 후 플레이헤드 제자리 유지(새 총 길이 이하로만 클램프).
+/* v42: 재생 성능·소리·폴더 열기·드래그 정렬.
+     · js/ui.js — 프리뷰 캔버스를 출력 해상도(1080×1920)가 아니라 화면에 보이는 크기(×DPR, 최대 540)로 그린다
+       (영상 소스 drawImage 한 장 10ms+ → 1/10 이하). 화면 크기는 style 로 따로 잡아 프리뷰가 작아지지 않는다.
+       재생 중 매 프레임 play 아이콘 innerHTML·시간·클립 칩을 다시 쓰지 않는다(바뀐 것만).
+       클립 삭제 뒤 플레이헤드는 앞 클립의 끝(첫 클립이면 0초).
+     · js/player.js — 프로젝트의 모든 클립 <video> 를 매 프레임 훑어 pause 하던 것을 플레이어가 붙잡은
+       요소(_live)만으로 줄였다(클립 수만큼 디코더가 쌓이던 원인). 음소거 플래그는 '의도'만 따르고
+       페이드는 volume 으로만 — 프리롤로 muted 가 켜진 요소가 경계에서 확실히 풀린다. play() 거부를
+       기록해 두고 다음 제스처에서 다시 시도한다.
+     · js/media.js — retain(keep, protect): 재생 창 밖 슬롯 <video> 를 걷어 디코더 수를 묶는다.
+     · js/state.js — timeline() 결과를 클립 서명으로 재사용(프레임당 여러 번 만들던 배열·객체 제거),
+       clipEnd(project, clip) 추가(삭제 후 헤드 이동 규칙).
+     · js/timeline.js · css/style.css — 길게 눌러(380ms) 드래그 정렬: 끌고 있는 클립은 길이와 무관한
+       짧은 썸네일 카드, 클립 사이에는 실시간 세로 삽입 바 + "n번째로" 안내(터치·마우스 공통).
+       정렬 중에는 타임라인을 다시 그리지 않는다. V1 클립 블록에 data-track 추가(다른 트랙 드래그 판정).
+     · js/ui-import.js · index.html — 폴더 통째로 열기(showDirectoryPicker)·project.json + 영상 함께 열기·
+       폴더 드래그&드롭: 같은 폴더 원본을 파일 이름으로 자동 매칭해 누락 미디어를 즉시 연결.
+   v41: 클립 삭제 후 플레이헤드 제자리 유지(새 총 길이 이하로만 클램프).
    v40: iOS PWA 상태바 불투명 검정 — apple-mobile-web-app-status-bar-style 을 black-translucent 에서 black 으로.
      · index.html — 상태바 뒤로 본문이 비쳐 반투명 흐림이 보이던 것을 없애고, 상태바는 불투명 검정(흰 글씨),
        웹 콘텐츠는 상태바 아래에서 시작한다. 안전영역 padding(env(safe-area-inset-*), --sat/--sab/--sal/--sar)과
@@ -154,7 +171,7 @@
    v10 (2026-12-01): 모바일 390px 가로 넘침 수정 · 정적 호스팅 /health 404 제거
    (js/engine-config.js 추가) — 설치된 사용자도 바로 받도록 캐시 이름을 올린다.
    v9 (2026-11-30): iOS 홈 화면 PWA 전체화면 — 상단바 safe-area·100dvh 셸. */
-const CACHE_NAME = 'xynx-studio-shell-v41';
+const CACHE_NAME = 'xynx-studio-shell-v42';
 /* 이 제품이 소유한 캐시 접두사 — 같은 오리진의 다른 앱 캐시는 건드리지 않는다 */
 const CACHE_PREFIX = 'xynx-';
 

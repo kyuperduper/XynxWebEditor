@@ -850,8 +850,18 @@
   /* ---------------------------------------------------------------- 타임라인 */
   /* 클립을 순서대로 배치한다. 전환이 있으면 앞 클립 꼬리와 다음 클립 머리가
      전환 길이만큼 겹친다 (FFmpeg xfade 와 같은 규칙). */
+  /* timeline() 은 재생 루프에서 프레임마다 여러 번(플레이어 동기화·프리롤·전송 표시·그리기) 불린다.
+     클립 수가 많은 2분+ 프로젝트에서는 매번 아이템 객체를 새로 만들며 GC 압력을 키웠으므로,
+     타이밍에 영향을 주는 필드만 해시한 서명으로 결과를 재사용한다 (같은 서명 = 같은 배치).
+     돌려주는 items 는 읽기 전용으로 다룬다 — 배치를 바꾸려면 클립 필드를 고친 뒤 다시 부른다. */
+  let timelineCache = { project: null, sig: null, value: null };
+
   function timeline(project) {
     const clips = (project && project.clips) || [];
+    const sig = seamlessSignature(clips);
+    if (timelineCache.project === project && timelineCache.sig === sig && timelineCache.value) {
+      return timelineCache.value;
+    }
     const items = [];
     let total = 0;
     for (let i = 0; i < clips.length; i++) {
@@ -863,7 +873,8 @@
       items.push({ index: i, clip, dur, tdIn, outStart, outEnd });
       total = outEnd;
     }
-    return { items, total };
+    timelineCache = { project, sig, value: { items, total } };
+    return timelineCache.value;
   }
 
   /* 프로젝트 종료 시각 — 화면에 보이는 모든 것이 끝나는 마지막 시각.
@@ -942,6 +953,17 @@
   function clipStart(project, clipId) {
     const it = timeline(project).items.find(x => x.clip.id === clipId);
     return it ? it.outStart : 0;
+  }
+
+  /* 클립 하나가 타임라인에서 끝나는 시각 (전환 겹침까지 반영한 결과 시각).
+     플레이헤드 이동 규칙(클립 삭제 후 앞 클립 끝으로)이 이 값을 쓴다. */
+  function clipEnd(project, clip) {
+    if (!clip) return 0;
+    const tl = timeline(project);
+    for (const it of tl.items) {
+      if (it.clip === clip || (it.clip && it.clip.id && it.clip.id === clip.id)) return it.outEnd;
+    }
+    return clipStart(project, clip.id) + clipDuration(clip);
   }
 
   /* ---------------------------------------------------------------- 자막 */
@@ -1478,7 +1500,7 @@
     normalizeClip, clipDuration, normalizeTransition, transitionDuration, transitionLabel,
     SEAMLESS_EPS, seamlessJoin, seamlessChains, seamlessInfo, seamlessHeadId, seamlessEdge,
     normalizeVisual, normalizeChroma, normalizeKeyframes, normalizeSpeedCurve, keyframeAt, splitClipKeyframes,
-    timeline, duration, mapOutputTime, clipStart,
+    timeline, duration, mapOutputTime, clipStart, clipEnd,
     normalizeSubtitle, fitSubtitles, prepareSubtitles, activeSubtitles, hasContent,
     normalizePip, preparePips, activePips, pipEnd,
     normalizeSfx, prepareSfx, activeSfx,

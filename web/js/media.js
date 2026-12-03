@@ -178,6 +178,30 @@
       return el;
     }
 
+    /* 지금 필요 없는 슬롯 <video> 를 걷어낸다 — 긴 프로젝트에서 클립마다 디코더가 쌓여
+       메모리·CPU 를 잡아먹던 것을 막는다(재생 창 주변 몇 개만 남긴다).
+       keep: 남길 슬롯 키 Set('clip:<id>' / 'pip:<id>') · protect: 절대 건드리면 안 되는 요소 Set */
+    retain(keep, protect) {
+      if (!keep) return 0;
+      let freed = 0;
+      for (const item of this.items.values()) {
+        if (!item.surfaces || !item.surfaces.size) continue;
+        const keepSet = new Set();
+        for (const key of item.surfaces.keys()) if (keep.has(key)) keepSet.add(key);
+        if (keepSet.size === item.surfaces.size) continue;
+        for (const [key, el] of Array.from(item.surfaces.entries())) {
+          if (keepSet.has(key)) continue;
+          if (protect && protect.has(el)) { keepSet.add(key); continue; }
+          try { el.pause(); } catch (e) { /* ignore */ }
+          try { el.removeAttribute('src'); el.load(); } catch (e) { /* ignore */ }
+          try { el.remove(); } catch (e) { /* ignore */ }
+          item.surfaces.delete(key);
+          freed += 1;
+        }
+      }
+      return freed;
+    }
+
     /* 슬롯 요소 정리 (미디어를 닫거나 클립이 사라졌을 때) */
     releaseSurfaces(id, keep) {
       const item = this.get(id);

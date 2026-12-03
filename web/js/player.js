@@ -58,6 +58,15 @@
       this._raf = null;
       this._last = 0;
       this._bound = new WeakSet();
+      /* 지금 이 플레이어가 붙잡고 있는 <video> — 활성·전환·프리롤·레이어·PIP 만.
+         (예전에는 매 프레임 프로젝트의 모든 클립 요소를 훑어 pause 했는데, 그것이
+          클립마다 <video> 를 만들어 2분+ 프로젝트에서 디코더를 수십 개 띄웠다) */
+      this._live = new Set();
+      this._used = new Set();
+      this._gainCtx = { master: 1, trackGain: 1 };
+      this._lastClipIndex = -1;
+      this.onClipIndex = null;      /* 활성 V1 클립이 바뀔 때 ui 가 붙잡는 콜백(요소 정리) */
+      this.playBlocked = '';        /* 마지막 play() 거부 사유(자동재생 정책 등) */
       this._loop = this._loop.bind(this);
     }
 
@@ -65,6 +74,8 @@
     setSfx(ctrl) { this.sfx = ctrl || null; }
     setMixer(ctrl) { this.mixer = ctrl || null; }
     setPipSource(fn) { this.getPipSource = fn || this.getSource; }
+    /* 지금 플레이어가 붙잡고 있는 요소들 — 미디어 라이브러리가 슬롯을 정리할 때 보호한다 */
+    liveElements() { return this._live; }
 
     duration() { return S.duration(this.getProject()); }
     currentTime() { return this.t; }
@@ -144,9 +155,10 @@
       if (S.seamlessInfo) S.seamlessInfo(p);
       const master = p.audio.muted ? 0 : clamp(p.audio.volume, 0, 1);
       const out = new Map();
-      if (!map || !map.clip) return out;
+      if (!map || !map.clip) { this._gainCtx = { master, trackGain: 1 }; return out; }
       const v1 = S.tracksOf ? S.tracksOf(p, 'video').find(tr => tr.legacy === 'clips') : null;
       const trackGain = (S.videoTrackGain && v1) ? S.videoTrackGain(p, v1) : 1;
+      this._gainCtx = { master, trackGain };
       const fadeA = fadeFactor(map.clip, map.local) * trackGain;
       const baseA = map.clip.muted ? 0 : clamp(map.clip.volume, 0, 1);
       if (map.transition && map.transition.type !== 'none') {
@@ -169,7 +181,9 @@
       const playing = this.playing;
       const gains = this.gains(map);
 
-      const used = new Set();
+      const used = this._used;
+      used.clear();
+      const ctx = this._gainCtx || { master: 1, trackGain: 1 };
       let freezeEl = null;
       if (map.clip && map.clip.mediaId) {
         const el = this.getSource(map.clip);
@@ -187,53 +201,40 @@
       if (map.clip && map.clip.mediaId && map.clip.kind !== 'image') {
         const el = this.getSource(map.clip);
         const g = gains.has(clipKey(map.clip)) ? gains.get(clipKey(map.clip)) : 0;
-        if (map.clip.kind === 'freeze') this._applyFreeze(el, map.clip, g);
-        else this._apply(el, map.clip, this._sourceAt(map.clip, map.srcTime), playing, g, scrubbing);
+        const hear = this._audible(map.clip, ctx.trackGain);
+        if (map.clip.kind === 'freeze') this._applyFreeze(el, map.clip, g, hear);
+        else this._apply(el, map.clip, this._sourceAt(map.clip, map.srcTime), playing, g, scrubbing, hear);
       }
       /* 들어오는 클립 (전환) */
       if (nextEl && map.transition) {
         const nc = map.transition.nextClip;
         const g = gains.has(clipKey(nc)) ? gains.get(clipKey(nc)) : 0;
-        if (nc.kind === 'freeze') this._applyFreeze(nextEl, nc, g);
-        else this._apply(nextEl, nc, this._sourceAt(nc, map.transition.nextSrcTime), playing, g, scrubbing);
+        const hear = this._audible(nc, ctx.trackGain);
+        if (nc.kind === 'freeze') this._applyFreeze(nextEl, nc, g, hear);
+        else this._apply(nextEl, nc, this._sourceAt(nc, map.transition.nextSrcTime), playing, g, scrubbing, hear);
       }
       /* 다음 V1 클립 프리롤 — 비연속 경계에서 <video> 를 갈아타기 전에 시점·속도를 맞춰 둔다 */
       this._prerollNext(p, map, playing, used);
 
       /* 자유 비디오 트랙(V2, V3…) — 활성 레이어만 재생하고 나머지는 멈춘다 */
       const layers = S.videoLayers ? S.videoLayers(p, this.t) : [];
-      const layerEls = new Set();
       for (const layer of layers) {
         const item = layer.item;
         if (!item || !item.mediaId) continue;
         const el = this.getSource(item);
         if (!el) continue;
-        if (item.kind !== 'image') layerEls.add(el);
         used.add(el);
         const trackGain = S.videoTrackGain ? S.videoTrackGain(p, layer.track) : 1;
-        const g = clamp(item.volume, 0, 1) * fadeFactor(item, layer.local) * trackGain * (item.muted ? 0 : 1)
+        const hear = this._audible(item, trackGain);
+        const g = clamp(item.volume, 0, 1) * fadeFactor(item, layer.local) * trackGain
           * (p.audio.muted ? 0 : clamp(p.audio.volume, 0, 1));
-        if (item.kind === 'freeze') this._applyFreeze(el, item, g);
-        else this._apply(el, item, this._sourceAt(item, item.start + layer.local * (item.speed || 1)), playing, g, scrubbing);
+        if (item.kind === 'freeze') this._applyFreeze(el, item, g, hear);
+        else this._apply(el, item, this._sourceAt(item, item.start + layer.local * (item.speed || 1)), playing, g, scrubbing, hear);
       }
 
-      /* 안 쓰는 요소는 멈춘다 */
-      const allVideos = (p.clips || []).slice();
-      for (const track of (S.tracksOf ? S.tracksOf(p, 'video') : [])) {
-        if (track.legacy === 'clips') continue;
-        for (const item of S.trackItems(p, track)) allVideos.push(item);
-      }
-      for (const clip of allVideos) {
-        if (clip.kind === 'image') continue;
-        const el = this.getSource(clip);
-        if (!el || used.has(el)) continue;
-        try {
-          el.volume = 0;
-          el.muted = true;
-          if (!el.paused) el.pause();
-        } catch (e) { /* ignore */ }
-      }
-      void freezeEl; void layerEls; void layers;
+      /* 붙잡고 있던 요소 중 이번 프레임에 쓰지 않는 것만 멈춘다 (없는 요소는 건드리지 않는다) */
+      this._stopStale(used);
+      void freezeEl;
 
       /* PIP 영상 오버레이 */
       const pips = S.activePips ? S.activePips(p, this.t) : [];
@@ -242,6 +243,7 @@
         const el = this.getPipSource(pip);
         if (!el) continue;
         this._bind(el);
+        used.add(el);
         el.volume = 0;
         el.muted = true;
         el.playbackRate = 1;
@@ -250,7 +252,7 @@
           try { el.currentTime = at; } catch (e) { /* ignore */ }
         }
         if (playing) {
-          if (el.paused) { const pr = el.play(); if (pr && pr.catch) pr.catch(() => {}); }
+          if (el.paused) this._play(el);
         } else if (!el.paused) el.pause();
       }
 
@@ -260,15 +262,96 @@
       }
       if (this.mixer) this.mixer.sync(p, this.t, playing);
       if (this.sfx) this.sfx.sync(p, this.t, playing);
+      /* 활성 V1 클립이 바뀌었다 — ui 가 쓰지 않는 슬롯 <video> 를 정리할 수 있게 알린다 */
+      if (map.index !== this._lastClipIndex) {
+        this._lastClipIndex = map.index;
+        if (this.onClipIndex) { try { this.onClipIndex(map); } catch (e) { /* ignore */ } }
+      }
       return map;
     }
 
+    /* 지금 소리 상태를 한 번에 읽는다 — 기기별 '소리가 안 난다' 를 확인·회귀 테스트하기 위한 창구.
+       audible 의 의미: 그 클립이 사용자 의도상 들려야 하는데, 실제 요소가 playing·unmuted·volume>0 인가. */
+    audioState() {
+      const p = this._project();
+      const map = this.map(this.t);
+      const ctx = this._gainCtx || { master: 1, trackGain: 1 };
+      const clips = [];
+      const el = map.clip ? this.getSource(map.clip) : null;
+      if (map.clip && el) {
+        const gain = clamp(map.clip.volume, 0, 1) * (p.audio.muted ? 0 : clamp(p.audio.volume, 0, 1)) * ctx.trackGain;
+        clips.push({
+          id: map.clip.id, local: map.local,
+          want: this._audible(map.clip, ctx.trackGain),
+          muted: !!el.muted, volume: Number(el.volume), paused: !!el.paused,
+          readyState: el.readyState, gain: Number(gain.toFixed(3)),
+        });
+      }
+      return {
+        playing: this.playing, t: this.t,
+        master: { muted: !!p.audio.muted, volume: Number(p.audio.volume) },
+        clips,
+        live: this._live.size,
+        playBlocked: this.playBlocked || '',
+        context: (SE.sfx && SE.sfx.sharedContext) ? (SE.sfx.sharedContext() || {}).state || 'none' : 'none',
+      };
+    }
+
+    /* <video>/<audio> 재생 시작 — 브라우저가 거부하면 조용히 넘기지 않고 기록해 둔다.
+       모바일의 자동재생 정책은 사용자 제스처 없이 소리 있는 재생을 막는다. 다음 제스처에서
+       다시 시도하도록 playBlocked 를 남기고, 성공하면 지운다. */
+    _play(el) {
+      if (!el) return;
+      let pr = null;
+      try { pr = el.play(); } catch (e) { this.playBlocked = (e && e.name) || 'blocked'; return; }
+      this.playBlocked = '';
+      if (pr && pr.catch) {
+        pr.catch((err) => { this.playBlocked = (err && err.name) || 'blocked'; });
+      }
+    }
+
+    /* 이 클립이 사용자 의도상 소리를 내야 하는가 — 페이드(volume 0)와 구분한다.
+       muted 플래그는 '변이 아니라 의도'를 따른다: 클립 음소거·전체 음소거·트랙 음소거·볼륨 0 일 때만 true.
+       경계 직전 프리롤로 muted 가 켜둔 요소를 경계에서 확실히 풀어 주기 위해서다(모바일 브라우저의
+       늦은 unmute 로 소리가 남아 있던 문제를 없앤다) — 페이드는 volume 으로만 한다. */
+    _audible(clip, trackGain) {
+      if (!clip || clip.muted) return false;
+      const p = this._project();
+      if (p.audio.muted) return false;
+      if (clamp(p.audio.volume, 0, 1) <= 0.001) return false;
+      if (clamp(clip.volume, 0, 1) <= 0.001) return false;
+      if (trackGain !== undefined && !(trackGain > 0.0001)) return false;
+      return true;
+    }
+
+    /* 요소 볼륨·음소거를 한 곳에서 맞춘다 (프레임마다 같은 값을 다시 쓰지 않는다) */
+    _setGain(el, gain, hear) {
+      const g = hear ? clamp(gain, 0, 1) : 0;
+      if (Math.abs((el.volume === undefined ? 0 : el.volume) - g) > 0.0005) el.volume = g;
+      const mute = !hear;
+      if (el.muted !== mute) el.muted = mute;
+      return g;
+    }
+
+    /* 이번 프레임에 쓰지 않는, 붙잡고 있던 요소만 멈춘다 */
+    _stopStale(used) {
+      for (const el of this._live) {
+        if (used.has(el)) continue;
+        this._live.delete(el);
+        try {
+          el.volume = 0;
+          el.muted = true;
+          if (!el.paused) el.pause();
+        } catch (e) { /* ignore */ }
+      }
+    }
+
     /* 프리즈 프레임: 원본의 한 프레임에 멈춘다 */
-    _applyFreeze(el, clip, gain) {
+    _applyFreeze(el, clip, gain, hear) {
       if (!el) return;
       this._bind(el);
-      el.volume = clamp(gain, 0, 1);
-      el.muted = clamp(gain, 0, 1) <= 0.001;
+      this._live.add(el);
+      this._setGain(el, gain, hear === undefined ? clamp(gain, 0, 1) > 0.001 : hear);
       const at = clamp(clip.freezeAt || clip.start || 0, 0, Math.max(0, (el.duration || clip.sourceDuration || 0) - 0.03));
       if (Math.abs((el.currentTime || 0) - at) > 0.02) {
         try { el.currentTime = at; } catch (e) { /* ignore */ }
@@ -302,6 +385,7 @@
       const el = this.getSource(nc);
       if (!el || el === cur) return;                 /* 연속 컷 체인: 같은 <video> 를 이어 쓴다 */
       used.add(el);                                  /* 아래 일괄 pause 에서 살려 둔다 */
+      this._live.add(el);
       this._bind(el);
       const speed = Math.abs(nc.speed || 1);
       const rate = clamp(speed * Math.abs(this.shuttleRate || 1), 0.25, 4);
@@ -330,23 +414,22 @@
         if (warm && playing) {
           el.volume = 0;
           el.muted = true;
-          const pr = el.play();
-          if (pr && pr.catch) pr.catch(() => {});
+          this._play(el);
         }
       }
     }
 
-    _apply(el, clip, srcTime, playing, gain, scrubbing) {
+    _apply(el, clip, srcTime, playing, gain, scrubbing, hear) {
       if (!el) return;
       this._bind(el);
+      this._live.add(el);
       const revShuttle = playing && this.shuttleRate < 0;
       const rate = clamp((clip.speed || 1) * Math.abs(this.shuttleRate || 1), 0.25, 4);
       if (Math.abs((el.playbackRate || 1) - rate) > 0.005) {
         try { el.playbackRate = rate; } catch (e) { /* ignore */ }
       }
-      const g = revShuttle ? 0 : clamp(gain, 0, 1);
-      el.volume = g;
-      el.muted = g <= 0.001;
+      const canHear = hear === undefined ? clamp(gain, 0, 1) > 0.001 : hear;
+      this._setGain(el, revShuttle ? 0 : gain, canHear && !revShuttle);
       /* 음성 변조 · 노이즈 감소 (WebAudio 필터) */
       if ((clip.voice && clip.voice !== 'none') || clip.denoise) {
         try { SE.audio.voiceApply(el, clip.voice, clip.denoise); } catch (e) { /* ignore */ }
@@ -360,7 +443,7 @@
         try { el.currentTime = at; } catch (e) { /* seek 불가 */ }
       }
       if (playing && !revShuttle) {
-        if (el.paused) { const p = el.play(); if (p && p.catch) p.catch(() => {}); }
+        if (el.paused) this._play(el);
       } else if (!el.paused) {
         el.pause();
       }

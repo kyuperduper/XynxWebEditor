@@ -198,6 +198,30 @@
     }
   }
 
+  /* 재생 중에 살려 둘 슬롯 <video> 키 — 활성 클립 주변(±SURFACE_WINDOW)과 레이어·PIP.
+     긴 타임라인에서 클립 하나가 <video>(디코더) 하나를 계속 쥐고 있으면 모바일에서 메모리·CPU 가
+     버티지 못한다. 플레이어가 활성 클립을 옮길 때마다 이 목록 밖의 슬롯을 걷어낸다. */
+  const SURFACE_WINDOW = 2;
+  function surfaceKeepKeys(project, at) {
+    const keep = new Set();
+    const tl = S.timeline(project);
+    const t = typeof at === 'number' ? at : (app.player ? app.player.currentTime() : 0);
+    const map = S.mapOutputTime(project, t);
+    const idx = map.index || 0;
+    const headOf = (c) => 'clip:' + (S.seamlessHeadId ? S.seamlessHeadId(project, c) : (c.id || c.mediaId || ''));
+    for (let i = Math.max(0, idx - SURFACE_WINDOW); i <= Math.min(tl.items.length - 1, idx + SURFACE_WINDOW); i++) {
+      const c = tl.items[i] && tl.items[i].clip;
+      if (c) keep.add(headOf(c));
+    }
+    /* 레이어는 수가 적고 프리롤이 없어 미리 열어 둔다 (닿는 순간 바로 그린다) */
+    for (const track of S.tracksOf(project, 'video')) {
+      if (track.legacy === 'clips') continue;
+      for (const it of S.trackItems(project, track)) keep.add(headOf(it));
+    }
+    for (const pip of project.pips || []) if (pip && pip.id) keep.add('pip:' + pip.id);
+    return keep;
+  }
+
   function selectedAudioItem() {
     if (app.selection.kind !== 'aitem') return null;
     for (const track of S.tracksOf(app.project, 'audio')) {
@@ -620,14 +644,75 @@
   }
 
   /* ---------------------------------------------------------------- 그리기 */
+  const PREVIEW_MIN_W = 240;      /* 너무 작은 백업 버퍼는 글자가 뭉개진다 */
+  const PREVIEW_MAX_W = 540;      /* 고해상도 폰(DPR 3)에서도 프레임 비용을 묶어 둔다 */
+  let previewCtx = null;
+  let previewBackingKey = '';
+
+  /* 프리뷰 캔버스의 화면 크기(px) — 예전 레이아웃(max-width/height + auto)과 같은 결과:
+     .preview-wrap 안에 프로젝트 비율을 지킨 채 꼭 맞게. 캔버스의 픽셀 수와 분리해 둔다
+     (픽셀 수를 줄여도 화면 크기는 그대로 — 프리뷰가 작아지지 않는다). */
+  function previewFit() {
+    const wrap = $('previewWrap');
+    const outW = app.project.output.width || 1080;
+    const outH = app.project.output.height || 1920;
+    const aspect = outW / Math.max(1, outH);
+    const availW = wrap ? wrap.clientWidth : 0;
+    const availH = wrap ? wrap.clientHeight : 0;
+    if (!(availW > 8 && availH > 8)) return { cssW: 0, cssH: 0, aspect };
+    const w = Math.max(1, Math.floor(Math.min(availW, availH * aspect)));
+    const h = Math.max(1, Math.floor(w / aspect));
+    return { cssW: w, cssH: h, aspect };
+  }
+
+  /* 프리뷰 캔버스의 실제 픽셀 수 — 화면에 보이는 크기(×DPR)에 맞춘다.
+     예전에는 항상 출력 해상도(1080×1920)로 그려서, 217×385 로 보이는 프리뷰에 매 프레임
+     200만 픽셀을 채웠다(영상 소스 drawImage 한 장에 10ms+, 60fps 예산의 대부분).
+     보이는 만큼만 그리면 같은 화면을 약 1/10 비용으로 그린다. 내보내기·렌더는
+     별도 캔버스를 출력 해상도로 그대로 쓴다(export.js) — 이 함수는 미리보기만 바꾼다. */
+  function previewBacking(fit) {
+    const outW = app.project.output.width || 1080;
+    const outH = app.project.output.height || 1920;
+    const box = fit || previewFit();
+    if (!(box.cssW > 0)) return [outW, outH];   /* 아직 레이아웃 전 — 출력 해상도로 둔다 */
+    const dpr = Math.min(3, Math.max(1, global.devicePixelRatio || 1));
+    const shown = Math.round(box.cssW * dpr);
+    /* 출력 해상도를 넘지 않게(더 선명해도 의미 없다) · 최소 폭은 지키고 최대 비용은 묶는다 */
+    const w = Math.min(outW, PREVIEW_MAX_W, Math.max(PREVIEW_MIN_W, shown));
+    const h = Math.max(2, Math.round(w * outH / Math.max(1, outW)));
+    return [w, h];
+  }
+
   function syncCanvas() {
     const canvas = $('preview');
-    const w = app.project.output.width || 1080;
-    const h = app.project.output.height || 1920;
-    if (canvas.width !== w) canvas.width = w;
-    if (canvas.height !== h) canvas.height = h;
+    if (!canvas) return;
+    const fit = previewFit();
+    if (fit.cssW > 0) {
+      const cw = fit.cssW + 'px';
+      const chh = fit.cssH + 'px';
+      if (canvas.style.width !== cw) canvas.style.width = cw;
+      if (canvas.style.height !== chh) canvas.style.height = chh;
+    } else if (canvas.style.width) {
+      canvas.style.width = '';
+      canvas.style.height = '';
+    }
+    const size = previewBacking(fit);
+    const key = size[0] + 'x' + size[1];
+    if (previewBackingKey !== key) {
+      previewBackingKey = key;
+      if (canvas.width !== size[0]) canvas.width = size[0];
+      if (canvas.height !== size[1]) canvas.height = size[1];
+      previewCtx = null;      /* 크기가 바뀌면 컨텍스트 상태도 새로 잡는다 */
+    }
     canvas.setAttribute('aria-label', `${app.project.aspect || '사용자 지정'} 미리보기`);
     syncAspectChips();
+  }
+
+  /* 화면 크기·패널 열림으로 프리뷰 상자가 달라졌을 때 — 캔버스 픽셀 수만 따라 맞춘다 */
+  function syncPreviewSize() {
+    const before = previewBackingKey;
+    syncCanvas();
+    if (before !== previewBackingKey) drawPreview();
   }
 
   function syncAspectChips() {
@@ -648,7 +733,7 @@
   function drawPreview() {
     const canvas = $('preview');
     if (!canvas) return;
-    const ctx = canvas.getContext('2d', { alpha: false });
+    const ctx = previewCtx || (previewCtx = canvas.getContext('2d', { alpha: false }));
     const t = app.player ? app.player.currentTime() : 0;
     /* 미디어가 없으면 안전영역 점선·상단 UI 안내를 그리지 않는다 — 빈 캔버스를 깔끔하게 */
     const guides = !!($('safeZone') && $('safeZone').checked)
@@ -761,21 +846,36 @@
     if (drop) drop.hidden = S.hasContent(app.project);
   }
 
+  /* 재생 중에는 프레임마다 불린다 — 바뀐 글자·아이콘만 DOM 에 쓴다.
+     (예전에는 매 프레임 재생 아이콘 SVG 를 innerHTML 로 다시 만들고 시간·클립 칩을
+      무조건 다시 썼다. 2분+ 프로젝트에서 프레임마다 스타일 계산을 유발했다) */
+  const transportCache = { time: '', total: '', chip: '', playing: null };
+
+  function setText(id, text, key) {
+    if (transportCache[key] === text) return;
+    const node = $(id);
+    if (node) node.textContent = text;
+    transportCache[key] = text;
+  }
+
   function updateTransport() {
     if (!app.player) return;
     const t = app.player.currentTime();
     const total = S.duration(app.project);
-    $('timeCur').textContent = S.fmtTime(t, true);
-    $('timeTotal').textContent = S.fmtTime(total, true);
-    if ($('dockTotal')) $('dockTotal').textContent = S.fmtTime(total, true);
+    setText('timeCur', S.fmtTime(t, true), 'time');
+    setText('timeTotal', S.fmtTime(total, true), 'total');
+    if ($('dockTotal')) setText('dockTotal', S.fmtTime(total, true), 'total');
     const tl = S.timeline(app.project);
     const idx = (S.mapOutputTime(app.project, Math.min(t, Math.max(0, total - 0.001))).index || 0) + 1;
-    $('clipChip').textContent = `클립 ${tl.items.length ? Math.min(idx, tl.items.length) : 0}/${tl.items.length}`;
+    setText('clipChip', `클립 ${tl.items.length ? Math.min(idx, tl.items.length) : 0}/${tl.items.length}`, 'chip');
     const playing = app.player.playing;
     const playBtn = $('btnPlay');
-    playBtn.innerHTML = SE.icons.icon(playing ? 'pause' : 'play', 'play-ico', 15);
-    playBtn.setAttribute('aria-label', playing ? '일시정지' : '재생');
-    playBtn.setAttribute('aria-pressed', playing ? 'true' : 'false');
+    if (playBtn && transportCache.playing !== playing) {
+      transportCache.playing = playing;
+      playBtn.innerHTML = SE.icons.icon(playing ? 'pause' : 'play', 'play-ico', 15);
+      playBtn.setAttribute('aria-label', playing ? '일시정지' : '재생');
+      playBtn.setAttribute('aria-pressed', playing ? 'true' : 'false');
+    }
     if (app.timeline) app.timeline.updatePlayhead();
     refreshKeyframeBtn();
   }
@@ -865,6 +965,8 @@
       updateTransport: () => updateTransport(),
       refreshToolbar: () => refreshToolbar(),
       timelineRender: () => { if (app.timeline) app.timeline.render(); },
+      applyProject: (project) => applyProject(project),
+      readProject: (file) => X.readProjectFile(file),
       afterRelink: () => {
         S.prepareSubtitles(app.project);
         app.player.sync(true);
@@ -874,6 +976,22 @@
       },
     })
     : null;
+
+  /* 드래그&드롭 한 길 — 폴더·project.json 이면 폴더 흐름, 아니면 종전처럼 바로 타임라인에 */
+  function handleDropped(dataTransfer) {
+    if (!dataTransfer) return;
+    if (importUi && importUi.dropEntries) {
+      const entries = importUi.dropEntries(dataTransfer);
+      if (entries.some(en => en && en.isDirectory)) { importUi.openDroppedEntries(entries); return; }
+    }
+    const files = Array.from((dataTransfer && dataTransfer.files) || []);
+    if (!files.length) return;
+    if (importUi && files.some(f => importUi.isJsonFile && importUi.isJsonFile(f))) {
+      importUi.openFilesAsProject(files);
+      return;
+    }
+    addFiles(files);
+  }
 
   function openMediaImport(opts) {
     if (!importUi) { $('fileMedia').click(); return; }
@@ -1384,15 +1502,17 @@
     if (sel.kind === 'clip') {
       const i = app.project.clips.findIndex(c => c.id === sel.id);
       if (i < 0) return false;
-      const beforeTime = app.player.currentTime();
       SE.history.before('클립 삭제');
       app.project.clips.splice(i, 1);
       const last = app.project.clips[app.project.clips.length - 1];
       if (last) last.transition = { type: 'none', duration: S.DEFAULT_TRANSITION.duration };
       app.selection = { kind: null, id: null };
-      /* 클립 삭제 시 플레이헤드는 제자리를 유지하되, 새 총 길이보다 뒤로만 넘어가지 않게 클램프 */
-      const newDur = S.duration(app.project);
-      app.player.seek(Math.min(beforeTime, newDur));
+      /* 컷하고 지운 자리로 플레이헤드 — 사용자가 정한 규칙:
+         ① 지운 클립이 첫 클립(i===0)이었으면 0초
+         ② 아니면 바로 앞 클립(i-1)의 끝 — 이어서 그 자리에서 컷하기 좋다
+         ③ 남는 클립이 없으면 0초 (②는 클립이 있을 때만) */
+      if (!app.project.clips.length || i === 0) app.player.seek(0);
+      else app.player.seek(S.clipEnd(app.project, app.project.clips[i - 1]));
       S.prepareSubtitles(app.project);
       commit();
       toast('클립을 삭제했습니다. (원본 파일은 기기에 남아 있습니다)');
@@ -4195,8 +4315,9 @@
     wrap.addEventListener('drop', (e) => {
       e.preventDefault();
       $('dropHint').classList.remove('drag');
-      /* 끌어다 놓은 파일도 그 자리에서 바로 타임라인에 — 순서를 다시 물지 않는다 */
-      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) addFiles(e.dataTransfer.files);
+      /* 끌어다 놓은 파일도 그 자리에서 바로 타임라인에 — 순서를 다시 물지 않는다.
+         폴더나 project.json 이 섞여 있으면 '폴더 열기' 흐름으로 원본까지 자동 연결한다. */
+      handleDropped(e.dataTransfer);
     });    $('dropHint').addEventListener('click', () => openMediaImport());
     if ($('btnMediaClose')) $('btnMediaClose').addEventListener('click', () => closeMediaImport());
     if ($('mediaImport')) {
@@ -4204,6 +4325,22 @@
     }
     /* 가져오기 화면(샘플·누락 원본 재연결) 바인딩은 ui-import.js 가 맡는다 */
     if (importUi) importUi.bindStatic();
+
+    /* 화면 어디에든 폴더·project.json 을 끌어다 놓으면 폴더 흐름으로 (미리보기 밖 드롭 포함) */
+    document.addEventListener('dragover', (e) => {
+      if (!e.dataTransfer) return;
+      if (Array.from(e.dataTransfer.types || []).indexOf('Files') < 0) return;
+      e.preventDefault();
+    });
+    document.addEventListener('drop', (e) => {
+      if (!e.dataTransfer) return;
+      if (Array.from(e.dataTransfer.types || []).indexOf('Files') < 0) return;
+      if (e.target && e.target.closest && e.target.closest('input,textarea,[contenteditable="true"]')) return;
+      const pv = $('previewWrap');
+      if (pv && e.target && pv.contains(e.target)) return;   /* 미리보기 드롭은 위 핸들러가 처리 */
+      e.preventDefault();
+      handleDropped(e.dataTransfer);
+    });
   }
   /* 테스트·재초기화용 — 다음 bindPreview() 호출이 다시 리스너를 붙이게 한다 */
   bindPreview.reset = () => { bindPreview._bound = false; };
@@ -4858,6 +4995,11 @@
     app.player.setSfx(app.sfx);
     app.player.setMixer(app.mixer);
     app.player.setPipSource(getPipSource);
+    /* 활성 클립이 바뀔 때만 — 재생 창 주변 슬롯만 남기고 나머지 <video> 를 걷어낸다 */
+    app.player.onClipIndex = () => {
+      if (!SE.library || !SE.library.retain) return;
+      try { SE.library.retain(surfaceKeepKeys(app.project), app.player.liveElements()); } catch (e) { /* ignore */ }
+    };
 
     SE.history.bind(() => app.project, applyProject, () => { refreshUndo(); });
 
@@ -5003,6 +5145,14 @@
       closeMediaImport();
       if (f) openProjectFile(f);
     });
+    /* project.json + 영상들을 한꺼 번에 골랐을 때 — 파일 이름으로 자동 연결 */
+    if ($('fileFolder')) {
+      $('fileFolder').addEventListener('change', (e) => {
+        const files = Array.from((e.target && e.target.files) || []);
+        e.target.value = '';
+        if (files.length && importUi) importUi.openFilesAsProject(files);
+      });
+    }
 
     $('sheetClose').addEventListener('click', closeSheet);
     $('sheetBackdrop').addEventListener('click', closeSheet);
@@ -5108,12 +5258,28 @@
     });
 
     if (global.ResizeObserver) {
-      new ResizeObserver(() => { drawPreview(); }).observe($('previewWrap'));
+      new ResizeObserver(() => { syncPreviewSize(); drawPreview(); }).observe($('previewWrap'));
     }
-    global.addEventListener('resize', () => { drawPreview(); updateTransport(); });
+    global.addEventListener('resize', () => { syncPreviewSize(); drawPreview(); updateTransport(); });
     global.addEventListener('pagehide', flushSave);
     global.addEventListener('beforeunload', flushSave);
     document.addEventListener('visibilitychange', () => { if (document.hidden) flushSave(); });
+
+    /* 첫 손가락·키 입력에서 오디오 컨텍스트를 깨운다 — 음성 변조·노이즈 감소로 WebAudio 경로를
+       쓰는 클립은 컨텍스트가 suspended 면 소리가 나지 않는다(모바일 자동재생 정책). */
+    const kickAudio = () => {
+      try {
+        const c = SE.sfx && SE.sfx.sharedContext ? SE.sfx.sharedContext() : null;
+        if (c && c.state === 'suspended' && c.resume) c.resume();
+      } catch (e) { /* ignore */ }
+      /* 자동재생 정책으로 막혔던 재생을 제스처가 생긴 지금 다시 시도한다 */
+      if (app.player && app.player.playing && app.player.playBlocked) {
+        try { app.player.sync(false); } catch (e) { /* ignore */ }
+      }
+    };
+    document.addEventListener('pointerdown', kickAudio, true);
+    document.addEventListener('keydown', kickAudio, true);
+
 
     const qEngine = X.applyEngineQueryParam();
     const fresh = takeNewQueryParam();
@@ -5171,6 +5337,10 @@
     mediaSaveFailed, openStorageSheet: () => openSheet('storage'), openCaptionList, refreshSaveChip,
     /* 캡컷식 순서 지정 대기열 대신 — 고르면 바로 타임라인 */
     importFiles, startSample: () => (importUi ? importUi.startSample() : 0), openRelink: (refs) => openRelinkSheet(refs), missingMedia,
+    /* 폴더·JSON+영상 자동 연결 (테스트·진단용) */
+    openFilesAsProject: (files) => (importUi ? importUi.openFilesAsProject(files) : null),
+    openFolder: () => (importUi ? importUi.openFolder() : null),
+    handleDropped,
     select, selectedClip, activeClip, updateTransport,
     /* 분할 직후 맥락 '삭제' 버튼 상태 — 테스트·진단용 */
     showSplitDelete, splitDeleteVisible: () => { const b = $('btnSplitDelete'); return !!(b && !b.hidden); },

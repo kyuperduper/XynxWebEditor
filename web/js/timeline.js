@@ -27,6 +27,7 @@
   const rulerH = () => (mobileRows ? RULER_H_M : RULER_H);
 
   const STEP_CANDIDATES = [0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300];
+  const LONG_PRESS_MS = 380;   /* 손가락으로 클립을 길게 누르면 순서 바꾸기 드래그로 넘어간다 */
 
   function el(tag, cls, html) {
     const n = document.createElement(tag);
@@ -62,6 +63,7 @@
       this.toolRazorBtn = document.getElementById('btnToolRazor');
       this.fitBtn = document.getElementById('btnZoomFit');
       this._drag = null;
+      this._reorderTouchBlock = null;   /* 길게 눌러 순서를 바꾸는 동안 손가락 스크롤을 막는 리스너 */
       this._raf = 0;
       this._pinch = null;
       this._scrub = false;
@@ -448,6 +450,9 @@
           this.opts.select(null, null);
           return;
         }
+        /* 비디오 클립은 길게 누르면(V1 클립) 또는 선택된 상태에서 바로 끌면 순서 바꾸기.
+           길게 누르는 동안 움직이지 않았으면 종전처럼 톡 = 선택이다. */
+        if (kind === 'clip') { this._armLongPress(e, block, id, trackId); return; }
         this._armTapSelect(e, kind === 'bgm' ? 'bgm' : kind, kind === 'bgm' ? 'bgm' : id);
         return;
       }
@@ -637,6 +642,163 @@
       SE.history.begin(names[drag.kind] || '편집');
     }
 
+    /* 손가락으로 길게 누르기 — 380ms 동안 거의 움직이지 않으면 클립 순서 바꾸기 드래그를 연다.
+       그 전에 밀기 시작하면 종전처럼 타임라인 가로 스크롤에 양보한다(아무 일도 하지 않는다). */
+    _armLongPress(e, block, id, trackId) {
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const pid = e.pointerId;
+      let done = false;
+      const cleanup = () => {
+        global.clearTimeout(timer);
+        document.removeEventListener('pointermove', onMove);
+        document.removeEventListener('pointerup', onUp);
+        document.removeEventListener('pointercancel', onUp);
+      };
+      const activate = () => {
+        if (done) return;
+        done = true;
+        cleanup();
+        const p = this.opts.getProject();
+        const clip = (p.clips || []).find(c => c.id === id);
+        if (!clip) return;
+        const track = trackId ? S.trackById(p, trackId) : null;
+        if (track && track.locked) {
+          if (this.opts.toast) this.opts.toast(`${track.name} 트랙은 잠겨 있습니다 — 헤더의 자물쇠를 먼저 풀어 주세요.`, '', 2200);
+          return;
+        }
+        block.classList.add('reorder-hint');
+        this._blockTouchScroll();
+        SE.history.begin('클립 순서');
+        const d = {
+          kind: 'clip', id, mode: 'move', block, trackId, longPress: true,
+          startX, startY, pps: this.pps, moved: false,
+          orig: { start: clip.start, end: clip.end },
+        };
+        this._drag = d;
+        this._paintReorder(d, startX, startY);
+        try { if (global.navigator && global.navigator.vibrate) global.navigator.vibrate(12); } catch (err) { /* 무진동 기기 */ }
+      };
+      const timer = global.setTimeout(activate, LONG_PRESS_MS);
+      const onMove = (ev) => {
+        if (ev.pointerId !== pid) return;
+        if (Math.abs(ev.clientX - startX) > 8 || Math.abs(ev.clientY - startY) > 8) { done = true; cleanup(); }
+      };
+      const onUp = (ev) => {
+        if (ev && ev.pointerId !== undefined && ev.pointerId !== pid) return;
+        done = true;
+        cleanup();
+        if (this._drag) return;      /* 길게 누르기가 발동됐으면 _onUp 이 마무리한다 */
+        /* 짧은 톡 = 선택 (종전 동작) */
+        this.opts.select('clip', id);
+        this.render();
+        this.updatePlayhead();
+        if (this.opts.onSelect) this.opts.onSelect();
+      };
+      document.addEventListener('pointermove', onMove);
+      document.addEventListener('pointerup', onUp);
+      document.addEventListener('pointercancel', onUp);
+    }
+
+    /* 순서 바꾸기 중에는 손가락이 타임라인을 스크롤하지 못하게 한다 (길게 눌러 잡은 뒤에 붙이므로
+       이 시점에는 아직 스크롤이 시작되지 않았다 — preventDefault 가 먹는다) */
+    _blockTouchScroll() {
+      if (this._reorderTouchBlock) return;
+      this._reorderTouchBlock = (ev) => {
+        if (!this._drag || !this._drag.longPress) return;
+        if (ev.cancelable) ev.preventDefault();
+      };
+      document.addEventListener('touchmove', this._reorderTouchBlock, { passive: false });
+    }
+
+    _unblockTouchScroll() {
+      if (!this._reorderTouchBlock) return;
+      document.removeEventListener('touchmove', this._reorderTouchBlock);
+      this._reorderTouchBlock = null;
+    }
+
+    /* V1 클립 레인 요소 (삽입 바를 그릴 ) */
+    _v1Lane() {
+      const p = this.opts.getProject();
+      const v1 = S.tracksOf(p, 'video').find(tr => tr.legacy === 'clips');
+      return (v1 && this.laneEls.get(v1.id)) || null;
+    }
+
+    /* 끌고 있는 클립의 짧은 썸네일 카드 + 놓일 자리 삽입 바.
+       원래 길이가 60초짜리 긴 클립이어도 카드는 같은 크기로 손가락을 따라온다. */
+    _ensureGhost(d) {
+      if (d.ghost) return d.ghost;
+      const p = this.opts.getProject();
+      const idx = (p.clips || []).findIndex(c => c.id === d.id);
+      const clip = idx >= 0 ? p.clips[idx] : null;
+      if (!clip) return null;
+      const item = (SE.library && SE.library.get) ? SE.library.get(clip.mediaId) : null;
+      const thumb = item ? (item.thumb || item.strip || '') : '';
+      const name = clip.name || (clip.kind === 'image' ? '사진' : (clip.kind === 'freeze' ? '프리즈' : '영상'));
+      const layer = document.createElement('div');
+      layer.className = 'tl-drag-layer';
+      const ghost = document.createElement('div');
+      ghost.className = 'tl-ghost';
+      ghost.dataset.clipId = clip.id;
+      ghost.innerHTML = `<span class="g-num">${idx + 1}</span>`
+        + `<span class="g-thumb"${thumb ? ` style="background-image:url('${thumb}')"` : ''}></span>`
+        + `<span class="g-meta"><b class="g-name">${esc(name)}</b><em class="g-dur">${S.clipDuration(clip).toFixed(1)}s</em></span>`;
+      const bar = document.createElement('div');
+      bar.className = 'tl-drop-bar';
+      bar.hidden = true;
+      const lab = document.createElement('div');
+      lab.className = 'tl-drop-lab';
+      lab.hidden = true;
+      layer.appendChild(ghost);
+      layer.appendChild(bar);
+      layer.appendChild(lab);
+      global.document.body.appendChild(layer);
+      d.ghost = ghost; d.bar = bar; d.lab = lab; d.layer = layer;
+      if (d.block) d.block.classList.add('dragging');
+      return ghost;
+    }
+
+    /* 순서 바꾸기 드래그의 실시간 그림 — 카드 위치 · 삽입 바 · "n번째로" 라벨 */
+    _paintReorder(d, clientX, clientY) {
+      if (!this._ensureGhost(d)) return;
+      d.ghost.style.left = clientX.toFixed(1) + 'px';
+      /* 카드는 손가락(포인터) 위쪽에 띄워 삽입 바를 가리지 않는다 */
+      d.ghost.style.top = Math.max(22, clientY - 62).toFixed(1) + 'px';
+      d.pointerY = clientY;
+      const to = d.targetIndex === undefined ? this._reorderTarget(d, clientX) : d.targetIndex;
+      const p = this.opts.getProject();
+      const tl = S.timeline(p);
+      const lane = this._v1Lane();
+      if (!lane) { d.bar.hidden = true; d.lab.hidden = true; return; }
+      const others = tl.items.filter(it => it.clip.id !== d.id);
+      const boundary = to < others.length ? others[to].outStart
+        : (others.length ? others[others.length - 1].outEnd : 0);
+      const contentRect = this.content.getBoundingClientRect();
+      const laneRect = lane.getBoundingClientRect();
+      const x = contentRect.left + boundary * this.pps;
+      d.bar.hidden = false;
+      d.bar.style.left = (x - 2).toFixed(1) + 'px';
+      d.bar.style.top = (laneRect.top - 1).toFixed(1) + 'px';
+      d.bar.style.height = Math.max(12, laneRect.height + 2).toFixed(1) + 'px';
+      d.lab.hidden = false;
+      d.lab.textContent = `${to + 1}번째로`;
+      /* 라벨은 삽입 바 오른쪽에 — 카드·바를 가리지 않는다 */
+      const labX = x + 9;
+      d.lab.style.left = clamp(labX, laneRect.left + 4, Math.max(laneRect.left + 4, laneRect.right - 64)).toFixed(1) + 'px';
+      d.lab.style.top = (laneRect.top + 12).toFixed(1) + 'px';
+    }
+
+    _endReorder(d) {
+      this._unblockTouchScroll();
+      if (!d) return;
+      if (d.layer && d.layer.remove) d.layer.remove();
+      if (d.block) {
+        d.block.classList.remove('dragging');
+        d.block.classList.remove('reorder-hint');
+      }
+      d.ghost = null; d.bar = null; d.lab = null; d.layer = null;
+    }
+
     /* 드래그 위치의 트랙 (같은 타입만) */
     _trackAtPoint(clientX, clientY, kind) {
       let node = null;
@@ -672,6 +834,26 @@
       const dy = e.clientY - d.startY;
       if (!d.moved && Math.abs(dx) < 3 && Math.abs(dy) < 6) return;
       d.moved = true;
+      /* 클립 순서 바꾸기 — 프로젝트를 아직 건드리지 않고 카드·삽입 바만 움직인다.
+         (매 이동마다 타임라인 전체를 다시 그리던 것을 없애 긴 프로젝트에서도 부드럽다)
+         단, 다른 트랙(V2·V3) 위로 끌면 종전처럼 레인을 강조하고 삽입 바는 감춘다. */
+      if (d.kind === 'clip' && d.mode === 'move') {
+        const target = this._trackAtPoint(e.clientX, e.clientY, d.kind);
+        /* d.trackId 가 비어 있는 옛 블록(트랙 표시 없는 V1 클립)은 같은 트랙으로 본다 */
+        d.dropTrackId = (target && d.trackId && target.id !== d.trackId) ? target.id : '';
+        if (d.dropTrackId) {
+          this._paintDropTarget(d.dropTrackId);
+          if (d.bar) d.bar.hidden = true;
+          if (d.lab) d.lab.hidden = true;
+          if (d.ghost) d.ghost.style.opacity = '.55';
+          return;
+        }
+        this._paintDropTarget('');
+        if (d.ghost) d.ghost.style.opacity = '';
+        d.targetIndex = this._reorderTarget(d, e.clientX);
+        this._paintReorder(d, e.clientX, e.clientY);
+        return;
+      }
       const dt = dx / d.pps;
       const p = this.opts.getProject();
 
@@ -810,9 +992,15 @@
       this._paintDropTarget('');
       if (!d) return;
       this._drag = null;
+      this._endReorder(d);
       if (!d.moved) {
         SE.history.abort();
-        if ((d.kind === 'clip' || d.kind === 'layer') && d.mode === 'move') this.opts.select(d.kind, d.id);
+        if ((d.kind === 'clip' || d.kind === 'layer') && d.mode === 'move') {
+          this.opts.select(d.kind, d.id);
+          this.render();
+          this.updatePlayhead();
+          if (this.opts.onSelect) this.opts.onSelect();
+        }
         return;
       }
       const p = this.opts.getProject();
@@ -829,27 +1017,31 @@
       this.opts.commit();
     }
 
-    /* 드래그 중 클립이 놓일 자리(인덱스) */
+    /* 드래그 중 클립이 놓일 자리(인덱스) — '지운 뒤 배열' 기준.
+       포인터가 지나간 클립 수 = 삽입 위치. 삽입 바가 보여 주는 자리와 정확히 같다. */
     _reorderTarget(d, clientX) {
       const p = this.opts.getProject();
       const tl = S.timeline(p);
       const rect = this.content.getBoundingClientRect();
       const x = clientX - rect.left;
-      let idx = tl.items.length - 1;
+      let to = 0;
       for (const it of tl.items) {
+        if (it.clip.id === d.id) continue;
         const mid = (it.outStart + it.dur / 2) * this.pps;
-        if (x < mid) { idx = it.index; break; }
+        if (x < mid) break;
+        to += 1;
       }
-      return idx;
+      return to;
     }
 
     _moveClipTo(id, targetIndex) {
       const p = this.opts.getProject();
       const from = (p.clips || []).findIndex(c => c.id === id);
       if (from < 0) return;
-      const to = clamp(targetIndex, 0, p.clips.length - 1);
-      if (from === to) return;
       const [clip] = p.clips.splice(from, 1);
+      /* targetIndex 는 '지운 뒤 배열' 기준 삽입 위치 (0 ~ length) — 맨 끝으로도 놓을 수 있다 */
+      const to = clamp(targetIndex, 0, p.clips.length);
+      if (from === to) { p.clips.splice(from, 0, clip); this.render(); this.updatePlayhead(); return; }
       p.clips.splice(to, 0, clip);
       const last = p.clips[p.clips.length - 1];
       if (last) last.transition = { type: 'none', duration: S.DEFAULT_TRANSITION.duration };
@@ -1047,7 +1239,7 @@
         + `<span>${esc(empty.text)}</span></div>`;
     }
 
-    _clipBlockHtml(project, it, i, sel, count) {
+    _clipBlockHtml(project, track, it, i, sel, count) {
       const item = SE.library.get(it.clip.mediaId);
       const x = it.outStart * this.pps;
       const w = Math.max(16, it.dur * this.pps);
@@ -1077,6 +1269,7 @@
             aria-label="페이드 아웃 ${fo > 0 ? '끄기' : '0.8초'}" aria-pressed="${fo > 0 ? 'true' : 'false'}">◑</button>`
         : '';
       return `<div class="clip-block${isSel ? ' sel' : ''}" data-block="clip" data-id="${esc(it.clip.id)}" data-i="${i}"
+          data-track="${esc(track ? track.id : '')}"
           style="left:${x.toFixed(1)}px;width:${w.toFixed(1)}px" title="${esc(name)} · ${it.dur.toFixed(2)}초${missing}">
           <div class="clip-strip" style="${strip}"></div>
           <span class="clip-kind">${SE.icons.icon(it.clip.kind === 'image' ? 'image' : 'film', '', 11)}</span>
@@ -1399,7 +1592,7 @@
         heads += this._trackHead(track);
         let body = '';
         if (track.type === 'video' && track.legacy === 'clips') {
-          tl.items.forEach((it, i) => { body += this._clipBlockHtml(p, it, i, sel, tl.items.length); });
+          tl.items.forEach((it, i) => { body += this._clipBlockHtml(p, track, it, i, sel, tl.items.length); });
           tl.items.forEach((it, i) => {
             if (i >= tl.items.length - 1) return;
             const tr = it.clip.transition || S.DEFAULT_TRANSITION;

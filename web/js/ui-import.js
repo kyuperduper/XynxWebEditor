@@ -28,6 +28,9 @@
       const layer = $('mediaImport');
       if (!layer) { $('fileMedia').click(); return; }
       layer.hidden = false;
+      /* 폴더 선택은 PC Chrome·Edge·Safari 15.4+ 만 — 없는 기기에서는 카드를 숨긴다 */
+      const folderBtn = $('miFolder');
+      if (folderBtn) folderBtn.hidden = typeof global.showDirectoryPicker !== 'function';
       const go = layer.querySelector('.mi-card');
       if (go && !isTouchUi()) { try { go.focus({ preventScroll: true }); } catch (e) { /* ignore */ } }
     }
@@ -259,8 +262,17 @@
       $('sheetBody').innerHTML = `
         <div class="sheet-note">이 프로젝트가 쓰는 원본 <b>${refs.length}개</b>가 이 기기에 없습니다.
           파일을 고르면 <b>V1·V2·PIP·A2·BGM 의 같은 원본 참조가 한 번에</b> 연결됩니다.</div>
+        <div class="section relink-folder">
+          <button class="btn block" id="relinkFolder" type="button" ${relink.busy ? 'disabled' : ''}>
+            <b>폴더에서 자동 연결</b>
+          </button>
+          <p class="hint">project.json 과 영상이 <b>같은 폴더</b>에 있으면, 폴더를 고르거나 폴더를 이 화면으로
+            끌어다 놓는 것만으로 파일 이름을 찾아 전부 연결합니다.</p>
+        </div>
         <div class="relink-list">${rows}</div>
         <p class="hint">원본을 찾지 못해도 편집·자막·내보내기 설정은 그대로 남아 있습니다. 나중에 다시 연결할 수 있습니다.</p>`;
+      if ($('relinkFolder')) $('relinkFolder').addEventListener('click', () => { openFolder(); });
+      bindRelinkDrop();
       $('sheetBody').querySelectorAll('[data-relink]').forEach((btn) => {
         btn.addEventListener('click', () => { pickRelinkTarget(btn.dataset.relink); });
       });
@@ -336,10 +348,223 @@
       }
     }
 
+    /* ---------------------------------------------------------------- 폴더에서 프로젝트 + 원본 자동 연결
+       모바일에서 저장한 project.json 을 PC 로 가지고 와 열 때, 같은 폴더의 영상·사진·오디오를
+       파일명으로 자동 매칭해 즉시 연결한다. 길은 세 가지:
+         ① 폴더 선택(showDirectoryPicker) — project.json 을 찾아 열고 같은 폴더 원본을 연결
+         ② 폴더를 화면으로 끌어다 놓기
+         ③ project.json + 영상들을 한꺼번에 고르거나 끌어다 놓기
+       매칭은 파일명(대소문자·유니코드 정규화)이 우선이고, 같은 이름이 여럿이면 종류(확장자)가 맞는 것. */
+    const VIDEO_EXT = ['mp4', 'mov', 'm4v', 'webm', 'mkv', 'avi'];
+    const IMAGE_EXT = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'avif', 'heic', 'heif'];
+    const AUDIO_EXT = ['mp3', 'wav', 'm4a', 'aac', 'ogg', 'flac', 'opus', 'weba'];
+
+    function fileName(file) { return String((file && file.name) || '').split(/[\\/]/).pop(); }
+    function isJsonFile(file) {
+      const n = String((file && file.name) || '').toLowerCase();
+      return n.endsWith('.json') || (file && file.type === 'application/json');
+    }
+    function normName(name) { return String(name || '').normalize('NFC').trim().toLowerCase(); }
+    function extKind(name) {
+      const m = /\.([a-z0-9]+)$/i.exec(String(name || ''));
+      const e = m ? m[1].toLowerCase() : '';
+      if (VIDEO_EXT.includes(e)) return 'video';
+      if (IMAGE_EXT.includes(e)) return 'image';
+      if (AUDIO_EXT.includes(e)) return 'audio';
+      return '';
+    }
+
+    /* 폴더/선택 목록 속 프로젝트 JSON — 이름이 project…json 인 것을 우선한다 */
+    function pickProjectJson(files) {
+      const jsons = (files || []).filter(isJsonFile);
+      if (!jsons.length) return null;
+      return jsons.find(f => /project.*\.json$/i.test(fileName(f))) || jsons[0];
+    }
+
+    /* 누락 원본 ↔ 후보 파일 매칭. 이미 쓴 파일은 다시 쓰지 않는다. */
+    function matchRefs(refs, files) {
+      const pool = (files || []).filter(f => f && !isJsonFile(f));
+      const used = new Set();
+      const pairs = [];
+      const unmatched = [];
+      for (const ref of refs || []) {
+        const want = normName(ref.name);
+        if (!want) { unmatched.push(ref); continue; }
+        let hit = pool.find(f => !used.has(f) && normName(fileName(f)) === want
+          && (!ref.kind || extKind(fileName(f)) === ref.kind));
+        if (!hit) hit = pool.find(f => !used.has(f) && normName(fileName(f)) === want);
+        if (!hit) { unmatched.push(ref); continue; }
+        used.add(hit);
+        pairs.push({ ref, file: hit });
+      }
+      return { pairs, unmatched };
+    }
+
+    /* 여러 원본을 한 번에 연결 — 프로젝트의 mediaId 그대로 등록하므로 모든 참조가 함께 산다 */
+    async function attachMany(refs, files, label) {
+      const { pairs, unmatched } = matchRefs(refs, files);
+      if (!pairs.length) return { ok: 0, total: 0, unmatched: unmatched };
+      const job = SE.importProgress.begin({ total: pairs.length, label: label || '같은 폴더의 원본 연결' });
+      let ok = 0;
+      try {
+        for (const { ref, file } of pairs) {
+          try {
+            const item = await ctx.openMedia(file, job, { id: ref.id });
+            if (item && !item.error) ok += 1;
+          } catch (e) { /* 다음 파일 */ }
+        }
+      } finally {
+        job.finish();
+      }
+      if (ok) {
+        relink.refs = relink.refs.filter(r => !pairs.some(p => p.ref.id === r.id));
+        if (ctx.afterRelink) ctx.afterRelink();
+      }
+      return { ok, total: pairs.length, unmatched };
+    }
+
+    function closeOpenLayers() {
+      const layer = $('mediaImport');
+      if (layer) layer.hidden = true;
+      if (ctx.closeSheet) ctx.closeSheet();
+    }
+
+    /* 파일 묶음 → 프로젝트 열기(+ 원본 자동 연결). project.json 이 없으면 지금 프로젝트의 누락 원본만 찾는다. */
+    async function openFilesAsProject(files) {
+      const all = Array.from(files || []).filter(Boolean);
+      if (!all.length) { toast('폴더에서 파일을 찾지 못했습니다.', 'err', 4200); return { opened: 0, attached: 0, missing: 0 }; }
+      const json = pickProjectJson(all);
+      const media = all.filter(f => !isJsonFile(f));
+      if (!json) {
+        const refs = missingRefs();
+        if (!refs.length) {
+          toast('이 폴더에 project.json 이 없습니다 — project.json 과 영상을 같은 폴더에 두고 다시 시도해 주세요.', 'err', 6000);
+          return { opened: 0, attached: 0, missing: 0 };
+        }
+        const r = await attachMany(refs, media, '폴더에서 원본 찾기');
+        if (r.ok) {
+          closeOpenLayers();
+          toast(`같은 폴더에서 원본 ${r.ok}개를 자동으로 연결했습니다.`
+            + (r.unmatched.length ? ` 남은 ${r.unmatched.length}개는 파일을 직접 골라 주세요.` : ''), 'ok', 5600);
+          if (r.unmatched.length) openRelink(r.unmatched);
+        } else {
+          toast('이 폴더에서 프로젝트가 쓰는 파일 이름을 찾지 못했습니다 — project.json 과 같은 이름의 원본이 같은 폴더에 있는지 확인해 주세요.', 'err', 6500);
+        }
+        return { opened: 0, attached: r.ok, missing: r.unmatched.length };
+      }
+      let project = null;
+      try {
+        project = await (ctx.readProject ? ctx.readProject(json) : SE.exporters.readProjectFile(json));
+      } catch (err) {
+        toast('project.json 을 열지 못했습니다: ' + ((err && err.message) || err), 'err', 5600);
+        return { opened: 0, attached: 0, missing: 0 };
+      }
+      closeOpenLayers();
+      if (SE.history && SE.history.before) SE.history.before('프로젝트 열기');
+      if (ctx.applyProject) ctx.applyProject(project);
+      const refs = missingRefs();
+      let attached = 0;
+      let unmatched = refs;
+      if (refs.length && media.length) {
+        const r = await attachMany(refs, media, '같은 폴더의 원본 연결');
+        attached = r.ok;
+        unmatched = r.unmatched;
+      }
+      if (!refs.length) {
+        toast(`「${fileName(json)}」 프로젝트를 열었습니다 — 같은 폴더의 원본도 모두 연결되어 있습니다.`, 'ok', 5200);
+      } else if (!unmatched.length) {
+        toast(`프로젝트를 열고 같은 폴더에서 원본 ${attached}개를 자동으로 연결했습니다.`, 'ok', 5400);
+      } else {
+        toast(`프로젝트를 열었습니다. 원본 ${attached}개 자동 연결 · ${unmatched.length}개는 이 폴더에서 찾지 못했습니다.`, '', 6200);
+        if (ctx.openSheet) reportMissing(unmatched);
+      }
+      return { opened: 1, attached, missing: unmatched.length };
+    }
+
+    function reportMissing(refs) {
+      if (!refs || !refs.length) return;
+      openRelink(refs);
+    }
+
+    /* 디렉터리 핸들 → 파일 목록 (중첩 폴더 4단계까지) */
+    async function collectDir(dir, out, depth) {
+      if (!dir || depth > 4) return;
+      try {
+        for await (const entry of dir.entries()) {
+          const handle = Array.isArray(entry) ? entry[1] : entry;
+          if (!handle) continue;
+          if (handle.kind === 'file') {
+            try { out.push(await handle.getFile()); } catch (e) { /* 건너뛰기 */ }
+          } else if (handle.kind === 'directory') {
+            await collectDir(handle, out, depth + 1);
+          }
+        }
+      } catch (e) { /* 읽지 못한 폴더는 건너뛴다 */ }
+    }
+
+    /* ① 폴더 선택 — PC Chrome·Edge·Safari 15.4+ */
+    async function openFolder() {
+      const picker = global.showDirectoryPicker;
+      if (typeof picker !== 'function') {
+        toast('이 브라우저는 폴더 선택을 지원하지 않습니다 — 폴더를 화면으로 끌어다 놓거나, project.json 과 영상을 한꺼번에 골라 주세요.', 'err', 6500);
+        return { opened: 0 };
+      }
+      let dir = null;
+      try {
+        dir = await picker({ id: 'xynx-project', mode: 'read' });
+      } catch (err) {
+        if (err && err.name === 'AbortError') return { opened: 0 };
+        toast('폴더를 열지 못했습니다: ' + ((err && err.message) || err), 'err', 5200);
+        return { opened: 0 };
+      }
+      const files = [];
+      await collectDir(dir, files, 0);
+      return openFilesAsProject(files);
+    }
+
+    /* ②③ 끌어다 놓기 — 폴더 항목(webkitGetAsEntry)을 재귀로 펼친다 */
+    function dropEntries(dataTransfer) {
+      const items = dataTransfer && dataTransfer.items ? Array.from(dataTransfer.items) : [];
+      const out = [];
+      for (const it of items) {
+        const entry = it.webkitGetAsEntry ? it.webkitGetAsEntry() : null;
+        if (entry) out.push(entry);
+      }
+      return out;
+    }
+
+    function readEntry(entry, out, depth) {
+      return new Promise((resolve) => {
+        if (!entry || depth > 4) return resolve();
+        if (entry.isFile) {
+          entry.file(f => { out.push(f); resolve(); }, () => resolve());
+          return;
+        }
+        if (!entry.isDirectory || !entry.createReader) return resolve();
+        const reader = entry.createReader();
+        const readBatch = () => {
+          reader.readEntries(async (batch) => {
+            if (!batch || !batch.length) return resolve();
+            for (const e of batch) await readEntry(e, out, depth + 1);
+            readBatch();
+          }, () => resolve());
+        };
+        readBatch();
+      });
+    }
+
+    async function openDroppedEntries(entries) {
+      const files = [];
+      for (const entry of entries || []) await readEntry(entry, files, 0);
+      return openFilesAsProject(files);
+    }
+
     /* 정적 요소 바인딩 — ui.init() 에서 한 번 */
     function bindStatic() {
       const sample = $('miSample');
       if (sample) sample.addEventListener('click', () => { startSample(); });
+      const folderBtn = $('miFolder');
+      if (folderBtn) folderBtn.addEventListener('click', () => { openFolder(); });
       const fileRelink = $('fileRelink');
       if (fileRelink) {
         fileRelink.addEventListener('change', () => {
@@ -349,11 +574,38 @@
       }
     }
 
+    /* 누락 원본 시트로 폴더를 끌어다 놓아도 자동 연결한다 */
+    function bindRelinkDrop() {
+      const body = $('sheetBody');
+      if (!body || !body.addEventListener) return;
+      if (!body.dataset) body.dataset = {};
+      if (body.dataset.relinkDrop === '1') return;
+      body.dataset.relinkDrop = '1';
+      body.addEventListener('dragover', (ev) => {
+        if (!ev.dataTransfer) return;
+        ev.preventDefault();
+        body.classList.add('drop-hot');
+      });
+      body.addEventListener('dragleave', () => body.classList.remove('drop-hot'));
+      body.addEventListener('drop', (ev) => {
+        if (!ev.dataTransfer) return;
+        ev.preventDefault();
+        body.classList.remove('drop-hot');
+        const entries = dropEntries(ev.dataTransfer);
+        if (entries.some(en => en && en.isDirectory)) { openDroppedEntries(entries); return; }
+        const files = Array.from(ev.dataTransfer.files || []);
+        if (files.length) openFilesAsProject(files);
+      });
+    }
+
     return {
       open: openMediaImport, close: closeMediaImport, isOpen: mediaImportOpen,
       importFiles, insertOpened, bindStatic,
       startSample, openRelink, renderRelink, attachRelink, missingRefs, pickRelinkTarget,
       requiredSourceUse,
+      /* 폴더/JSON+영상 자동 연결 */
+      openFolder, openFilesAsProject, openDroppedEntries, dropEntries, matchRefs,
+      isJsonFile, pickProjectJson,
       relinkState: () => ({ refs: relink.refs.slice(), busy: relink.busy }),
       samples: SAMPLE_FILES,
     };

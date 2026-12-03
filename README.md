@@ -254,6 +254,19 @@ tailscale serve --bg --https=9443 http://127.0.0.1:19443
 | **안전** | 생성은 사용자가 누를 때만 · **Suno 크레딧 사용** 고지 · 토큰은 엔진 `~/.xynx/suno-auth.json`(0600) 또는 Pages 암호화 쿠키에만 · 비밀번호는 편집기가 보지 않음 |
 | **코드** | `web/js/suno.js` · `local/suno_mcp.py` · `local/server.py` `/suno/*` · `server.js` 프록시 · `functions/suno/[[path]].js` |
 
+### 재생 성능 · 소리 · 폴더 열기 · 드래그 정렬 (v42)
+| 항목 | 내용 |
+|---|---|
+| **프리뷰 렌더** | 캔버스를 출력 해상도(1080×1920)가 아니라 **화면에 보이는 크기×(DPR, 최대 540px)** 로 그립니다. 영상 한 장 `drawImage` 비용이 10ms+ → 1ms 안쪽(화면 크기는 그대로, 내보내기·렌더는 출력 해상도 유지) |
+| **2분+ 프로젝트** | 매 프레임 프로젝트의 모든 클립 `<video>` 를 훑어 pause 하던 루프를 없애고, 플레이어가 붙잡은 요소(활성·전환·프리롤·레이어·PIP)만 다룹니다. 재생 창 밖 슬롯은 `library.retain()` 이 걷어 **디코더 수를 묶습니다** (150초·25클립에서 `<video>` 2개) |
+| **타임라인 계산** | `timeline()` 결과를 클립 서명으로 재사용 — 프레임마다 배열·객체를 새로 만들지 않습니다 |
+| **재생 표시** | 재생 중 매 프레임 재생 아이콘 SVG·시간·클립 칩을 다시 쓰지 않고 **바뀐 것만** DOM 에 씁니다 |
+| **소리** | 음소거 플래그는 **의도**(클립/전체/트랙 음소거·볼륨 0)만 따르고 페이드는 volume 으로만 합니다 — 프리롤로 `muted` 가 켜진 요소가 경계에서 확실히 켜집니다. 첫 손가락·키 입력에서 WebAudio 컨텍스트를 깨우고, `play()` 가 자동재생 정책에 막히면 기록해 두었다가 다음 제스처에서 다시 시작합니다. 진단용 `player.audioState()` |
+| **폴더 열기** | 미디어 불러오기의 **폴더 통째로 열기**(`showDirectoryPicker`) · **project.json + 영상 함께 열기** · 폴더/JSON **드래그&드롭**. 같은 폴더 원본을 파일 이름(대소문자·유니코드 정규화)으로 찾아 `mediaId` 그대로 연결 → V1·V2·PIP·A2·BGM 참조가 한 번에 살아납니다 |
+| **누락 원본 시트** | **폴더에서 자동 연결** 버튼 + 같은 시트로 폴더를 끌어다 놓기 |
+| **클립 삭제 후 헤드** | 지운 클립이 첫 클립이면 **0초**, 아니면 **바로 앞 클립의 끝**(`S.clipEnd`)으로 — 같은 자리에서 이어서 컷하기 좋습니다 |
+| **길게 눌러 정렬** | 클립을 **380ms 길게 누르면**(터치)·바로 끌면(마우스) 순서 바꾸기. 끌고 있는 클립은 길이와 무관하게 **짧은 썸네일 카드**(썸네일+이름+길이+번호)로 손가락을 따르고, 클립 사이에는 **세로 삽입 바 + "n번째로" 안내**가 실시간으로 뜹니다. 정렬 중에는 타임라인을 다시 그리지 않습니다 |
+
 ### 내보내기
 | 경로 | 방식 | 결과 |
 |---|---|---|
@@ -510,7 +523,7 @@ shorts-editor/
 ```bash
 cd shorts-editor
 
-# 한 번에 — Node 단위·회귀 테스트(287 체크) / Python 스위트(브라우저·엔진 포함)
+# 한 번에 — Node 단위·회귀 테스트(295 체크) / Python 스위트(브라우저·엔진 포함)
 npm test                            # node --test (모든 *.test.js · 서버 기동·Undo·SW 캐시 포함)
 npm run test:py                     # Cloudflare Function → SW 리다이렉트 → Suno MCP → 렌더 → MCP → iOS PWA → E2E → 2차 브라우저
 
@@ -549,6 +562,8 @@ node --test tests/pwa-notify.test.js      # PWA 완료 알림 — 권한 허용/
 node --test server.test.js          # 서버 기동 · 정적 자산 · /suno 하위 경로 프록시 · /health (3 체크)
 node --test tests/python-cmd.test.js     # Python 탐색 — PYTHON 우선·Windows(python·py -3)·OS 별 후보 순서 (9 체크)
 node --test tests/storage-save.test.js   # 저장 상태·용량 초과·두 탭 충돌·동시 저장 원자성 (8 체크)
+node --test tests/folder-open.test.js   # 폴더에서 프로젝트 열기 — 파일명 매칭·자동 연결·clipEnd·timeline 캐시 (8 체크)
+python3 tests/editor_v42_check.py --shot  # v42 — 프리뷰 해상도·150초/60초 재생 60fps·소리 상태·폴더 열기·길게 눌러 정렬 (57 체크)
 node --test tests/ui-import-relink.test.js  # 누락 원본 다시 연결 — 종류 불일치 차단·짧은 원본 경고·accept (8 체크)
 node --test tests/history.test.js   # 편집 기록 — 첫 편집·첫 드래그·AI 배치 Undo 1회, Undo 뒤 Redo 무효 (10 체크)
 node --test tests/sw.test.js        # 서비스 워커 — 캐시 정리 범위(xynx- 만)·프리캐시 목록·API 예외 (6 체크)

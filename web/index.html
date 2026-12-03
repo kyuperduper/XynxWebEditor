@@ -342,6 +342,16 @@
         <span class="mi-text"><b>파일 앱 · 로컬 폴더에서 찾기</b><em>영상 · 사진 · HEIC · BGM 오디오 파일</em></span>
         <svg class="ico mi-go" width="14" height="14" aria-hidden="true" focusable="false"><use href="#i-chevron-right"/></svg>
       </label>
+      <button class="mi-card mi-accent" id="miFolder" type="button">
+        <span class="mi-ico"><svg class="ico" width="19" height="19" aria-hidden="true" focusable="false"><use href="#i-folder"/></svg></span>
+        <span class="mi-text"><b>폴더 통째로 열기</b><em>project.json 과 영상이 든 폴더 하나면 바로 — 원본을 자동으로 연결합니다</em></span>
+        <svg class="ico mi-go" width="14" height="14" aria-hidden="true" focusable="false"><use href="#i-chevron-right"/></svg>
+      </button>
+      <label class="mi-card" for="fileFolder" id="miFolderFiles">
+        <span class="mi-ico"><svg class="ico" width="19" height="19" aria-hidden="true" focusable="false"><use href="#i-download"/></svg></span>
+        <span class="mi-text"><b>project.json + 영상 함께 열기</b><em>둘을 한꺼번에 골라도 파일 이름으로 자동 연결합니다</em></span>
+        <svg class="ico mi-go" width="14" height="14" aria-hidden="true" focusable="false"><use href="#i-chevron-right"/></svg>
+      </label>
       <label class="mi-card" for="fileProject" id="miProject">
         <span class="mi-ico"><svg class="ico" width="19" height="19" aria-hidden="true" focusable="false"><use href="#i-download"/></svg></span>
         <span class="mi-text"><b>프로젝트 이어서 열기</b><em>저장해 둔 project.json 파일</em></span>
@@ -490,6 +500,7 @@
 <input type="file" id="fileTrackMedia" accept="video/*,image/*,.mp4,.mov,.webm,.mkv,.m4v,.png,.jpg,.jpeg,.webp" multiple hidden>
 <input type="file" id="fileAudioTrack" accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg,.flac" multiple hidden>
 <input type="file" id="fileProject" accept="application/json,.json" hidden>
+<input type="file" id="fileFolder" accept="application/json,.json,video/*,image/*,audio/*,.mp4,.mov,.webm,.mkv,.m4v,.png,.jpg,.jpeg,.webp,.heic,.heif,.mp3,.wav,.m4a,.aac,.ogg" multiple hidden>
 <input type="file" id="fileRelink" accept="video/*,image/*,audio/*,.mp4,.mov,.webm,.m4v,.png,.jpg,.jpeg,.webp,.heic,.heif,.mp3,.wav,.m4a,.aac" hidden>
 
 <script src="js/engine-config.js"></script>

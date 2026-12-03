@@ -8,7 +8,7 @@
      · 데스크톱(>820px)은 반대로 V/C 만 보인다
   2. 하단 '분할' 을 누르면 바로 오른쪽에 '삭제'(#btnSplitDelete)가 나타난다
      · 그 버튼으로 삭제하면 클립이 줄고 다시 숨는다 · 다른 편집 명령·선택 해제에서도 숨는다
-  3. 선택 클립 삭제 후 플레이헤드가 당겨진 다음 클립 시작점으로 (마지막이면 프로젝트 끝, 빈 타임라인이면 0)
+  3. 선택 클립 삭제 후 플레이헤드가 앞 클립의 끝으로 (지운 클립이 첫 클립이면 0초, 빈 타임라인이면 0초)
   4. PIP 추가 → 삭제 → 즉시 새로고침(reload) 해도 삭제된 PIP 가 되살아나지 않는다 (즉시 저장)
   5. 일반 토스트는 쌓이지 않고 한 슬롯에서 제자리 교체 (노드 1개 · 글자·타이머 갱신)
   6. 상단 그라데이션/흐림 제거 — html·body·.topbar 모두 --bg(#090b10) 단색,
@@ -248,8 +248,8 @@ def main() -> int:
               f"shown={shown} afterCmd={hidden_by_cmd}")
         check("선택을 풀면 '삭제' 숨김", not hidden_by_clear, str(hidden_by_clear))
 
-        # ── 3. 삭제 후 헤드 제자리 유지 ───────────────────────────────
-        print("\n[선택 클립 삭제 → 플레이헤드 제자리 유지]")
+        # ── 3. 클립 삭제 후 헤드 위치 (사용자 규칙) ─────────────────────
+        print("\n[클립 삭제 → 앞 클립의 끝(첫 클립이면 0초)으로]")
         m.evaluate("""() => {
           const S = window.SE.state;
           const p = S.fromJSON({
@@ -265,30 +265,40 @@ def main() -> int:
             subtitles: [], pips: [], sfx: [],
           });
           SE.ui.applyProject(p);
-          window.__shorts.player.seek(2.5);
+          window.__shorts.player.seek(5.0);
         }""")
         m.wait_for_timeout(400)
         r = m.evaluate("""() => {
+          const app = window.__shorts, S = window.SE.state;
+          /* 두 번째 클립(2~4초) 삭제 → 앞 클립(0~2초)의 끝 = 2.0초 */
+          const expect = S.clipEnd(app.project, app.project.clips[0]);
+          SE.ui.select('clip', app.project.clips[1].id);
+          SE.ui.deleteSelection();
+          return {t: +app.player.currentTime().toFixed(3), expect: +expect.toFixed(3),
+                  clips: app.project.clips.length};
+        }""")
+        check("중간 클립 삭제 → 앞 클립의 끝(2.0s)으로", abs(r["t"] - r["expect"]) < 0.06 and abs(r["expect"] - 2.0) < 0.01,
+              f"t={r['t']} 기대={r['expect']} clips={r['clips']}")
+        r = m.evaluate("""() => {
           const app = window.__shorts;
-          const id = app.project.clips[0].id;              /* 첫 클립 삭제해도 2.5s 제자리 유지 */
-          SE.ui.select('clip', id);
+          /* 첫 클립 삭제 → 0초 */
+          SE.ui.select('clip', app.project.clips[0].id);
           SE.ui.deleteSelection();
           return {t: +app.player.currentTime().toFixed(3), clips: app.project.clips.length};
         }""")
-        check("첫 클립 삭제 → 플레이헤드 제자리(2.5s) 유지", abs(r["t"] - 2.5) < 0.06,
-              f"t={r['t']} clips={r['clips']}")
-        m.evaluate("() => { window.__shorts.player.seek(5.5); }")
-        m.wait_for_timeout(150)
+        check("첫 클립 삭제 → 0초", abs(r["t"]) < 0.02 and r["clips"] == 2, f"t={r['t']} clips={r['clips']}")
         r = m.evaluate("""() => {
-          const app = window.__shorts;
+          const app = window.__shorts, S = window.SE.state;
+          /* 마지막 클립 삭제 → 앞(마지막으로 남는) 클립의 끝 */
+          const expect = S.clipEnd(app.project, app.project.clips[app.project.clips.length - 2]);
           SE.ui.select('clip', app.project.clips[app.project.clips.length - 1].id);
           SE.ui.deleteSelection();
-          const S = window.SE.state;
-          return {t: +app.player.currentTime().toFixed(3), dur: +S.duration(app.project).toFixed(3),
+          return {t: +app.player.currentTime().toFixed(3), expect: +expect.toFixed(3),
                   clips: app.project.clips.length};
         }""")
-        check("마지막 클립 삭제 → 새 총 길이로 클램프", abs(r["t"] - r["dur"]) < 0.06,
-              f"t={r['t']} dur={r['dur']} clips={r['clips']}")
+        check("마지막 클립 삭제 → 남은 앞 클립의 끝(2.0s)",
+              abs(r["t"] - r["expect"]) < 0.06 and abs(r["expect"] - 2.0) < 0.01,
+              f"t={r['t']} 기대={r['expect']} clips={r['clips']}")
         r = m.evaluate("""() => {
           const app = window.__shorts;
           while (app.project.clips.length) { SE.ui.select('clip', app.project.clips[0].id); SE.ui.deleteSelection(); }
