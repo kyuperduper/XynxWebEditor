@@ -70,13 +70,19 @@
   }
 
   /* 같은 키의 토스트는 새 노드를 쌓지 않고 한 자리에서 글자·타이머만 갱신한다.
-     (줌 % 처럼 연속 입력으로 계속 바뀌는 안내가 화면을 가득 채우지 않도록) */
-  const keyedToasts = new Map();   /* key → { el, hideTimer, removeTimer } */
+     (줌 % 처럼 연속 입력으로 계속 바뀌는 안내가 화면을 가득 채우지 않도록)
+     키 없는 일반 토스트도 같은 규칙으로 **단일 슬롯**('')을 함께 쓴다 —
+     연달아 뜬 안내가 위아래로 쌓이지 않고 한 자리에서 교체된다.
+     예외: 오류(kind='err')는 자기 자리('err')를 가진다 — 뒤에 뜨는 성공 안내가
+     방금 난 오류를 덮어 버리면 무엇이 잘못됐는지 사용자가 볼 수 없다. */
+  const keyedToasts = new Map();   /* key('' = 일반 · 'err' = 오류) → { el, hideTimer, removeTimer } */
 
   function toast(message, kind, ms, opts) {
     const wrap = $('toastWrap');
     if (!wrap) return null;
-    const key = opts && typeof opts === 'object' ? String(opts.key || '') : '';
+    const givenKey = opts && typeof opts === 'object' ? String(opts.key || '') : '';
+    /* 오류는 자기 자리 — 성공 안내가 덮지 않는다 */
+    const key = givenKey || (kind === 'err' ? 'err' : '');
     const life = ms || 3200;
     const paint = (el) => {
       el.className = 'toast' + (kind ? ' ' + kind : '');
@@ -90,12 +96,13 @@
         slot.el.style.transition = 'opacity .25s';
         slot.removeTimer = setTimeout(() => {
           slot.el.remove();
-          if (slot.key) keyedToasts.delete(slot.key);
+          if (keyedToasts.get(slot.key) === slot) keyedToasts.delete(slot.key);
         }, 260);
       }, life);
     };
 
-    if (key) {
+    /* 키가 없으면 '' 슬롯 — 일반 토스트도 한 자리에서 교체된다 */
+    {
       const live = keyedToasts.get(key);
       if (live && live.el && live.el.isConnected) {
         clearTimeout(live.hideTimer);
@@ -111,7 +118,7 @@
     wrap.appendChild(el);
     const slot = { key, el, hideTimer: 0, removeTimer: 0 };
     schedule(slot);
-    if (key) keyedToasts.set(key, slot);
+    keyedToasts.set(key, slot);
     return el;
   }
 
@@ -215,9 +222,20 @@
   }
   function select(kind, id) {
     app.selection = { kind: kind || null, id: id || null };
+    if (!kind) showSplitDelete(false);   /* 선택을 풀면 맥락 '삭제'도 거둔다 */
     requestDraw();
     refreshToolbar();
     if (app.timeline) app.timeline.render();
+  }
+
+  /* ---------- 분할 직후 맥락 '삭제' 버튼 ----------
+     분할을 누르면 하단 툴바의 '분할' 오른쪽에 '삭제'가 나타난다(한 손으로 분할→삭제).
+     삭제 실행·선택 해제·다른 편집 명령·실행취소/다시실행이면 다시 숨긴다. */
+  function showSplitDelete(on) {
+    const btn = $('btnSplitDelete');
+    if (!btn) return;
+    btn.hidden = !on;
+    if (on) btn.disabled = !app.selection.kind;
   }
 
   /* ---------------------------------------------------------------- 저장 */
@@ -915,7 +933,7 @@
     try {
       item = opts.restoreId
         ? await SE.library.restore(opts.restoreId, { report })
-        : await SE.library.add(file, { id: opts.id, persist: opts.persist, report });
+        : await SE.library.add(file, { id: opts.id, persist: opts.persist, report, meta: opts.meta });
     } catch (err) {
       handle.fail(err && err.message ? err.message : String(err));
       throw err;
@@ -1020,6 +1038,9 @@
     app.project.clips.splice(idx + 1, 0, second);
     app.selection = { kind: 'clip', id: second.id };
     commit();
+    /* 분할 직후 바로 지울 수 있게 "분할" 오른쪽에 "삭제"를 드러낸다 */
+    showSplitDelete(true);
+    flushSave();   /* 확정 편집 — 디바운스를 기다리지 않고 바로 저장 */
     toast('클립을 분할했습니다.', 'ok', 1600);
     return true;
   }
@@ -1259,8 +1280,8 @@
         if (app.timeline && app.timeline.tool === 'razor') { app.timeline.setTool('select', true); return; }
         return;
       case 'toggleHelp': toggleShortcutsModal(); return;
-      case 'undo': SE.history.undo(); toast('실행취소 (Ctrl+Z)', '', 1100); return;
-      case 'redo': SE.history.redo(); toast('다시실행 (Ctrl+Shift+Z)', '', 1100); return;
+      case 'undo': doUndo('실행취소 (Ctrl+Z)'); return;
+      case 'redo': doRedo('다시실행 (Ctrl+Shift+Z)'); return;
       case 'togglePlay':
         app.player.toggle();
         if (app.player.playing) app.player.sync(false);
@@ -1310,10 +1331,15 @@
   }
 
   function deleteSelection() {
+    showSplitDelete(false);   /* 맥락 삭제는 한 번 쓰고 거둔다 */
     const sel = app.selection;
     const deleted = deleteSelectionInner(sel);
     /* 삭제한 클립·레이어·PIP 의 <video> 슬롯을 곧바로 멈추고 걷어낸다 */
-    if (deleted) pruneSurfaces(app.project);
+    if (deleted) {
+      pruneSurfaces(app.project);
+      /* PIP 등 삭제가 새로고침으로 되살아나지 않게 디바운스를 건너뛰고 즉시 저장 */
+      flushSave();
+    }
     return deleted;
   }
 
@@ -1350,7 +1376,11 @@
       const last = app.project.clips[app.project.clips.length - 1];
       if (last) last.transition = { type: 'none', duration: S.DEFAULT_TRANSITION.duration };
       app.selection = { kind: null, id: null };
+      /* 삭제한 자리로 클립이 당겨지므로 플레이헤드도 그 시작점으로 —
+         같은 위치에서 이어서 자르는 흐름이 끊기지 않는다. 마지막 클립을 지웠으면 끝으로. */
       if (!app.project.clips.length) app.player.seek(0);
+      else if (i < app.project.clips.length) app.player.seek(S.clipStart(app.project, app.project.clips[i]));
+      else app.player.seek(S.duration(app.project));
       S.prepareSubtitles(app.project);
       commit();
       toast('클립을 삭제했습니다. (원본 파일은 기기에 남아 있습니다)');
@@ -3716,14 +3746,14 @@
     const set = (cmd, disabled) => {
       const b = document.querySelector(`.ctx-btn[data-cmd="${cmd}"]`);
       if (b) b.disabled = !!disabled;
-    };
-    set('media', false);
+    };    set('media', false);
     set('split', !hasClips);
     set('speed', !(clip || activeClip()));
     set('subtitle', !hasClips);
     set('audio', false);
     set('ratio', false);
-    set('delete', !app.selection.kind);
+    /* 맨 끝 '삭제' 는 id 로 콕 집는다 — 분할 직후 '삭제'(#btnSplitDelete)와 같은 data-cmd 를 쓴다 */
+    if ($('btnCtxDelete')) $('btnCtxDelete').disabled = !app.selection.kind;
     set('filter', !(clip || activeClip()));
     set('left', !clip || i <= 0);
     set('right', !clip || i < 0 || i >= app.project.clips.length - 1);
@@ -3754,9 +3784,28 @@
     const h = SE.history;
     if ($('btnUndo')) $('btnUndo').disabled = !h.canUndo();
     if ($('btnRedo')) $('btnRedo').disabled = !h.canRedo();
+    /* 모바일 타임라인 헤더의 Undo/Redo (상단바 버튼과 같은 상태) */
+    if ($('btnTlUndo')) $('btnTlUndo').disabled = !h.canUndo();
+    if ($('btnTlRedo')) $('btnTlRedo').disabled = !h.canRedo();
+  }
+
+  /* 실행취소/다시실행 공통 — 되돌린 결과를 곧바로 기기에 저장한다 */
+  function doUndo(label) {
+    const ok = SE.history.undo();
+    showSplitDelete(false);
+    if (ok) { toast(label || '실행취소', '', 1400); flushSave(); }
+    return ok;
+  }
+  function doRedo(label) {
+    const ok = SE.history.redo();
+    showSplitDelete(false);
+    if (ok) { toast(label || '다시실행', '', 1400); flushSave(); }
+    return ok;
   }
 
   function runCommand(cmd) {
+    /* 다른 편집 명령을 고르면 분할 직후의 맥락 '삭제'는 거둔다 */
+    if (cmd !== 'delete') showSplitDelete(false);
     switch (cmd) {
       case 'media': openMediaImport(); break;
       case 'split': splitAtPlayhead(); break;
@@ -4162,6 +4211,8 @@
     if (busy) {
       if ($('btnUndo')) $('btnUndo').disabled = true;
       if ($('btnRedo')) $('btnRedo').disabled = true;
+      if ($('btnTlUndo')) $('btnTlUndo').disabled = true;
+      if ($('btnTlRedo')) $('btnTlRedo').disabled = true;
     }
     document.querySelectorAll('.ctx-btn').forEach(b => { b.disabled = busy || b.disabled; });
     if (!busy) { refreshToolbar(); refreshUndo(); }
@@ -4579,6 +4630,7 @@
   /* ---------------------------------------------------------------- 프로젝트 열기/복원 */
   function applyProject(project) {
     app.project = project;
+    showSplitDelete(false);   /* 문서가 통째로 바뀌면 맥락 삭제도 거둔다 */
     if (S.syncTracks) S.syncTracks(project);
     pruneSurfaces(project);
     if (app.selection.kind === 'layer' && !findLayer(app.selection.id)) app.selection = { kind: null, id: null };
@@ -4675,14 +4727,16 @@
     }
     if (app.project.bgm.mediaId && app.project.bgm.mediaId !== 'bgm') ids.add(app.project.bgm.mediaId);
     if (ids.size) {
-      const job = SE.importProgress.begin({ total: ids.size, label: '저장된 작업 복원 중' });
+      /* delayMs — 400ms 안에 끝나는 복원이면 진행 바를 띄우지 않는다(새로 열 때 깜박임 방지).
+         썸네일·필름스트립·파형은 IndexedDB 메타데이터 캐시에서 그대로 재사용한다. */
+      const job = SE.importProgress.begin({ total: ids.size, label: '저장된 작업 복원 중', delayMs: 400 });
       try {
         for (const id of ids) {
           if (SE.library.get(id)) continue;
           try {
             const rec = await SE.storage.loadMedia(id);
             if (!rec || !rec.file) continue;
-            const it = await openMedia(rec.file, job, { id, persist: false });
+            const it = await openMedia(rec.file, job, { id, persist: false, meta: rec.meta || null });
             if (it) out.media += 1;
           } catch (e) { /* ignore */ }
         }
@@ -4771,8 +4825,11 @@
 
   /* ---------------------------------------------------------------- 초기화 */
   function init() {
-    $('btnUndo').addEventListener('click', () => { if (SE.history.undo()) toast('실행취소', '', 1400); });
-    $('btnRedo').addEventListener('click', () => { if (SE.history.redo()) toast('다시실행', '', 1400); });
+    $('btnUndo').addEventListener('click', () => doUndo());
+    $('btnRedo').addEventListener('click', () => doRedo());
+    /* 모바일 타임라인 헤더의 Undo/Redo — 상단바 버튼과 같은 동작·토스트·저장 */
+    if ($('btnTlUndo')) $('btnTlUndo').addEventListener('click', () => doUndo());
+    if ($('btnTlRedo')) $('btnTlRedo').addEventListener('click', () => doRedo());
 
     document.querySelectorAll('[data-aspect]').forEach(btn => {
       btn.addEventListener('click', () => setAspect(btn.dataset.aspect));
@@ -5103,6 +5160,8 @@
     /* 캡컷식 순서 지정 대기열 대신 — 고르면 바로 타임라인 */
     importFiles, startSample: () => (importUi ? importUi.startSample() : 0), openRelink: (refs) => openRelinkSheet(refs), missingMedia,
     select, selectedClip, activeClip, updateTransport,
+    /* 분할 직후 맥락 '삭제' 버튼 상태 — 테스트·진단용 */
+    showSplitDelete, splitDeleteVisible: () => { const b = $('btnSplitDelete'); return !!(b && !b.hidden); },
     /* 프리뷰 포인터 상태 — 테스트·진단용 (손가락 수·핀치 여부·진행 중인 제스처) */
     bindPreview,
     previewGestureState: () => ({

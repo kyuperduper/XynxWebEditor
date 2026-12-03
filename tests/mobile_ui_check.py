@@ -104,7 +104,8 @@ PROBE = """() => {
             w: +b.width.toFixed(1), left: +b.left.toFixed(1), right: +b.right.toFixed(1)}; };
   const bar = document.getElementById('contextBar');
   const sc = document.getElementById('ctxScroll');
-  const btns = [...document.querySelectorAll('.ctx-btn')].map(b => b.getBoundingClientRect());
+  const btns = [...document.querySelectorAll('.ctx-btn')].filter(b => !b.hidden)
+    .map(b => b.getBoundingClientRect());   /* 분할 직후에만 보이는 맥락 '삭제'(#btnSplitDelete)는 숨김 상태에선 세지 않는다 */
   const cs = getComputedStyle(bar);
   const svg = document.querySelector('.ctx-btn svg').getBoundingClientRect();
   const tbtn = document.querySelector('.tbtn') && document.querySelector('.tbtn').getBoundingClientRect();

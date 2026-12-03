@@ -178,7 +178,8 @@ def main() -> int:
                          h: +r.height.toFixed(1), w: +r.width.toFixed(1),
                          z: cs.zIndex, pos: cs.position };
             }""")
-            check("상단바 배경이 불투명 rgb(13, 16, 23)", bar["bg"] == "rgb(13, 16, 23)", bar["bg"])
+            # v38 — 상단바·html·body·theme-color 를 --bg(#090b10) 한 색으로 통일 (그라데이션·흐림 제거)
+            check("상단바 배경이 불투명 rgb(9, 11, 16) — --bg 단색", bar["bg"] == "rgb(9, 11, 16)", bar["bg"])
             check("상단바에 backdrop-filter 가 없다", bar["filter"] in ("none", ""), str(bar["filter"]))
             check("상단바가 화면 폭을 꽉 채운다", bar["w"] >= 1279, str(bar["w"]))
             check("상단바가 다른 레이어에 가리지 않는다 (position/z-index)",
@@ -601,7 +602,7 @@ def main() -> int:
                 const cs = getComputedStyle(el);
                 return { bg: cs.backgroundColor, filter: cs.backdropFilter || cs.webkitBackdropFilter };
             }""")
-            check("모바일 — 상단바도 불투명 솔리드", mbar["bg"] == "rgb(13, 16, 23)" and mbar["filter"] in ("none", ""),
+            check("모바일 — 상단바도 불투명 솔리드", mbar["bg"] == "rgb(9, 11, 16)" and mbar["filter"] in ("none", ""),
                   str(mbar))
             mtop = m.evaluate(CANVAS_TOP)
             check("모바일 — 빈 캔버스에 안전영역 프레임이 없다", mtop["bright"] <= 3, str(mtop))

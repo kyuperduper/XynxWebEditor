@@ -307,8 +307,10 @@ def main() -> int:
                   ov["sw"] <= ov["iw"] + 1 and ov["sh"] <= ov["ih"] + 1, str(ov))
             check("100dvh 사용", ov["dvh"] in ("900px", "900.0px") or abs(float(ov["dvh"].replace("px", "")) - 900) < 2, ov["dvh"])
             check("빈 편집기 안내 표시", page.locator("#dropHint").is_visible())
-            check("컨텍스트 툴바 11개", page.locator(".ctx-btn").count() == 11,
-                  str(page.locator(".ctx-btn").count()))
+            # v38 — 분할 직후에만 나타나는 맥락 '삭제'(#btnSplitDelete)는 hidden 이라 세지 않는다
+            check("컨텍스트 툴바 11개 (+ 분할 직후 보이는 삭제 1개)",
+                  page.locator(".ctx-btn:visible").count() == 11,
+                  str(page.locator(".ctx-btn:visible").count()))
             shot(page, "01-에디터-초기화면.png")
 
             # ---------------------------------------------------------- 2
@@ -780,7 +782,7 @@ def main() -> int:
             check("모바일 넘침 없음", ov["sw"] <= ov["iw"] + 1 and ov["sh"] <= ov["ih"] + 1, str(ov))
             geo = page.evaluate("""() => {
               const r = (id) => document.getElementById(id).getBoundingClientRect().toJSON();
-              return {top: r('stage'), dock: r('dock'), ctx: r('contextBar'), tbl: r('tlContent'), toolbar: document.querySelectorAll('.ctx-btn').length};
+              return {top: r('stage'), dock: r('dock'), ctx: r('contextBar'), tbl: r('tlContent'), toolbar: document.querySelectorAll('.ctx-btn:not([hidden])').length};
             }""")
             check("모바일 툴바 11개", geo["toolbar"] == 11)
             check("모바일: 툴바가 화면 안", geo["ctx"]["bottom"] <= 844.5, str(geo["ctx"]["bottom"]))
@@ -871,7 +873,7 @@ def main() -> int:
             # 블록 선택 → 삭제 → 다시 추가
             page.evaluate("SE.ui.select('sfx', window.__shorts.project.sfx[0].id)")
             page.wait_for_timeout(200)
-            page.click('[data-cmd="delete"]')
+            page.click('#btnCtxDelete')   # 맨 끝 '삭제' — 분할 직후의 맥락 삭제(#btnSplitDelete)와 구분
             page.wait_for_timeout(350)
             check("효과음 블록 삭제", page.evaluate("window.__shorts.project.sfx.length") == 0)
             page.evaluate("SE.ui.addSfx('pop', 1.0)")

@@ -130,6 +130,16 @@
           <svg class="ico" width="12" height="12" aria-hidden="true" focusable="false"><use href="#i-cut"/></svg><span>C</span>
         </button>
       </div>
+      <!-- 모바일(≤820px) 전용 — 자르기·선택 도구 자리에 실행취소/다시실행을 둔다.
+           키보드 없이도 한 손으로 되돌릴 수 있게 (데스크톱에서는 숨김) -->
+      <div class="tl-hist" role="group" aria-label="실행취소·다시실행">
+        <button id="btnTlUndo" class="tl-tool" type="button" title="실행취소 (Ctrl+Z)" aria-label="실행취소" disabled>
+          <svg class="ico" width="12" height="12" aria-hidden="true" focusable="false"><use href="#i-undo"/></svg><span>Undo</span>
+        </button>
+        <button id="btnTlRedo" class="tl-tool" type="button" title="다시실행 (Ctrl+Shift+Z)" aria-label="다시실행" disabled>
+          <svg class="ico" width="12" height="12" aria-hidden="true" focusable="false"><use href="#i-redo"/></svg><span>Redo</span>
+        </button>
+      </div>
       <span class="spacer"></span>
       <button id="btnSnap" class="snap-btn on" type="button" aria-pressed="true" title="자석 스냅 켜짐 (S) — 눌러서 끄기">
         <svg class="ico" width="13" height="13" aria-hidden="true" focusable="false"><use href="#i-magnet"/></svg><span>자석</span>
@@ -190,6 +200,10 @@
     <button class="ctx-btn" type="button" data-cmd="split" aria-label="플레이헤드에서 분할">
       <i><svg class="ico" width="20" height="20" aria-hidden="true" focusable="false"><use href="#i-cut"/></svg></i><span>분할</span>
     </button>
+    <!-- 분할을 누른 직후에만 나타나는 맥락 삭제 — 분할한 자리의 클립을 바로 지운다 -->
+    <button id="btnSplitDelete" class="ctx-btn danger" type="button" data-cmd="delete" aria-label="분할한 클립 삭제" title="방금 분할한 위치의 클립을 삭제" hidden>
+      <i><svg class="ico" width="20" height="20" aria-hidden="true" focusable="false"><use href="#i-trash"/></svg></i><span>삭제</span>
+    </button>
     <button class="ctx-btn" type="button" data-cmd="speed" aria-label="속도">
       <i><svg class="ico" width="20" height="20" aria-hidden="true" focusable="false"><use href="#i-speed"/></svg></i><span>속도</span>
     </button>
@@ -214,7 +228,7 @@
     <button class="ctx-btn" type="button" data-cmd="ratio" aria-label="화면 비율">
       <i><svg class="ico" width="20" height="20" aria-hidden="true" focusable="false"><use href="#i-ratio"/></svg></i><span>비율</span>
     </button>
-    <button class="ctx-btn danger" type="button" data-cmd="delete" aria-label="선택 항목 삭제">
+    <button id="btnCtxDelete" class="ctx-btn danger" type="button" data-cmd="delete" aria-label="선택 항목 삭제">
       <i><svg class="ico" width="20" height="20" aria-hidden="true" focusable="false"><use href="#i-trash"/></svg></i><span>삭제</span>
     </button>
     </div>

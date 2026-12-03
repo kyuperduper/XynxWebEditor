@@ -4,6 +4,8 @@
    파일을 읽고 썸네일·필름스트립·파형을 만드는 동안 단계와 %를 보여준다.
 
    · SE.importProgress.begin({ total, label })          → job
+     · SE.importProgress.begin({ total, label, delayMs }) → delayMs 안에 끝나면 바를 아예 띄우지 않는다
+       (새로 열 때의 미디어 복원처럼 "빨리 끝나는 일"이 깜박이는 400ms 바를 만들지 않게)
    · job.file({ name, size, kind })                     → handle
    · handle.stage('read'|'thumb'|'wave'|'save', pct, detail)
    · job.finish()  ← 호출부의 try/finally 에서 반드시 부른다.
@@ -118,8 +120,24 @@
       this.timer = null;
       this.handle = null;
       this.startedAt = now();
+      /* delayMs — 이 시간 안에 끝나는 작업이면 진행 바를 아예 띄우지 않는다 */
+      this.delayMs = Math.max(0, Number(opts.delayMs) || 0);
+      this.showTimer = null;
+      this.shown = false;
+      this.shownAt = 0;
       active = this;
 
+      if (this.delayMs > 0) {
+        this.showTimer = global.setTimeout(() => { this.showTimer = null; this._show(); }, this.delayMs);
+      } else {
+        this._show();
+      }
+    }
+
+    _show() {
+      if (this.finished) return;
+      this.shown = true;
+      this.shownAt = now();
       const bar = $('importBar');
       if (bar) {
         bar.hidden = false;
@@ -138,13 +156,16 @@
       this.kind = info.kind || '';
       const handle = new FileHandle(this, info);
       this.handle = handle;
-      const bar = $('importBar');
-      if (bar) {
-        bar.hidden = false;
-        bar.dataset.state = 'active';
-        bar.setAttribute('aria-busy', 'true');
+      /* 지연 표시 중(아직 숨김)이면 바를 띄우지 않고 글자만 갱신해 둔다 */
+      if (this.shown) {
+        const bar = $('importBar');
+        if (bar) {
+          bar.hidden = false;
+          bar.dataset.state = 'active';
+          bar.setAttribute('aria-busy', 'true');
+          setHTML('importBarState', icon('spinner', 12));
+        }
       }
-      setHTML('importBarState', icon('spinner', 12));
       this._paint({
         name: info.name || '', size: info.size, kind: this.kind, pct: 0,
         stage: stageLabel('read', null, this.kind),
@@ -182,7 +203,13 @@
     finish() {
       if (this.finished) return;
       this.finished = true;
-      const wait = Math.max(0, MIN_SHOW - (now() - this.startedAt));
+      if (this.showTimer) { global.clearTimeout(this.showTimer); this.showTimer = null; }
+      /* delayMs 안에 끝났다 — 바를 한 번도 띄우지 않는다(깜박임 없음) */
+      if (!this.shown) {
+        if (active === this) active = null;
+        return;
+      }
+      const wait = Math.max(0, MIN_SHOW - (now() - this.shownAt));
       const bar = $('importBar');
       if (bar && !bar.hidden) {
         bar.setAttribute('aria-busy', 'false');
@@ -208,12 +235,14 @@
         bar.removeAttribute('title');
       }
       if (this.timer) { global.clearTimeout(this.timer); this.timer = null; }
+      if (this.showTimer) { global.clearTimeout(this.showTimer); this.showTimer = null; }
       if (active === this) active = null;
     }
 
     /* 새 작업이 시작되면 이전 작업의 대기 타이머만 끊는다(바는 새 작업이 다시 그린다) */
     _drop() {
       if (this.timer) { global.clearTimeout(this.timer); this.timer = null; }
+      if (this.showTimer) { global.clearTimeout(this.showTimer); this.showTimer = null; }
       this.finished = true;
       this.handle = null;
     }

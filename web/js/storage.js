@@ -284,18 +284,23 @@
   }
 
   /* ---------------------------------------------------------------- 미디어 */
-  /* key 는 mediaId ('m_xxx') 또는 BGM 관례 키 'bgm'. */
-  async function saveMedia(id, file) {
+  /* key 는 mediaId ('m_xxx') 또는 BGM 관례 키 'bgm'.
+     meta 를 넘기면 메타데이터(duration·width·height·thumb·strip·peaks)를 같은 레코드에 함께 저장한다 —
+     새로고침 복원 때 다시 디코딩·프레임 캑처·파형 분석을 하지 않고 그대로 재사용한다. */
+  async function saveMedia(id, file, meta) {
     if (!id || !file) return false;
     try {
-      await idbPut(STORE_MEDIA, id, {
+      const rec = {
         id,
         name: file.name || (id === BGM_ID ? 'bgm.mp3' : 'clip.mp4'),
         type: file.type || '',
         size: file.size || 0,
         blob: file,
         savedAt: Date.now(),
-      });
+      };
+      const m = sanitizeMediaMeta(meta);
+      if (m) rec.meta = m;
+      await idbPut(STORE_MEDIA, id, rec);
       notifiedQuota = false;
       return true;
     } catch (err) {
@@ -303,6 +308,40 @@
       try { await idbDelete(STORE_MEDIA, id); } catch (e) { /* ignore */ }
       return false;
     }
+  }
+
+  /* 메타데이터만 갱신 — 예전 저장본(meta 없음)을 한 번 복원한 뒤 채워 둔다 */
+  async function saveMediaMeta(id, meta) {
+    if (!id) return false;
+    const m = sanitizeMediaMeta(meta);
+    if (!m) return false;
+    try {
+      const rec = await idbGet(STORE_MEDIA, id);
+      if (!rec || !rec.blob) return false;
+      rec.meta = m;
+      rec.metaSavedAt = Date.now();
+      await idbPut(STORE_MEDIA, id, rec);
+      return true;
+    } catch (e) { return false; }
+  }
+
+  /* 저장하는 메타데이터는 값만 — 숫자·문자열·파형(Float32Array)만 */
+  function sanitizeMediaMeta(meta) {
+    if (!meta || typeof meta !== 'object') return null;
+    const n = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+    const out = {
+      duration: n(meta.duration),
+      width: n(meta.width),
+      height: n(meta.height),
+      hasAudio: !!meta.hasAudio,
+      thumb: typeof meta.thumb === 'string' ? meta.thumb : '',
+      strip: typeof meta.strip === 'string' ? meta.strip : '',
+      peaks: (meta.peaks && typeof meta.peaks.length === 'number' && meta.peaks.length)
+        ? meta.peaks : null,
+    };
+    /* 아무것도 없는 빈 메타는 저장하지 않는다 */
+    if (!out.thumb && !out.strip && !out.peaks && !out.duration && !out.width && !out.height) return null;
+    return out;
   }
 
   async function loadMedia(id) {
@@ -318,7 +357,8 @@
         file = blob;
         try { Object.defineProperty(file, 'name', { value: rec.name || 'media' }); } catch (e2) { /* ignore */ }
       }
-      return { id, file, name: rec.name || 'media', type: rec.type || '', size: rec.size || blob.size || 0, savedAt: rec.savedAt || 0 };
+      return { id, file, name: rec.name || 'media', type: rec.type || '', size: rec.size || blob.size || 0,
+               savedAt: rec.savedAt || 0, meta: rec.meta || null };
     } catch (err) {
       reportError(err, '미디어 복원');
       return null;
@@ -1048,7 +1088,7 @@
     ready, isAvailable: () => !dbFailed,
     saveEngineUrl, loadEngineUrl, clearEngineUrl,
     saveEngineConfig, loadEngineConfig, clearEngineConfig, readEngineConfig,
-    saveMedia, loadMedia, deleteMedia, listMedia, pruneMedia, pruneUnusedMedia: pruneMedia,
+    saveMedia, saveMediaMeta, loadMedia, deleteMedia, listMedia, pruneMedia, pruneUnusedMedia: pruneMedia,
     referencedMediaIds, collectMediaRefs, missingMediaRefs, loadLegacyVideo,
     /* 저장 상태 · 쓰기 세대 */
     SESSION_WRITER, saveStatus: saveStatusInfo, onSaveStatus, revOf, markClean,

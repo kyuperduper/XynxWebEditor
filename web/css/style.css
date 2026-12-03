@@ -61,13 +61,13 @@
 
 /* ── 뷰포트 꽉 채우기 (iOS Safari · 홈 화면 PWA) ─────────────────
    · html 은 화면 전체 높이를 차지하고, 상태바·홈 인디케이터 뒤까지 배경을 깐다
-     (background:#11141b → 상단바와 같은 톤. 노치 자리에 검은 띠가 끊겨 보이지 않게)
+     (background:var(--bg) → 상단바·상태바와 한 색. 노치 자리에 검은 띠가 끊겨 보이지 않게)
    · body 는 --app-h(JS 가 실제 보이는 높이로 채운다 · 없으면 dvh) 로 한 화면을 정확히 차지한다.
      dvh 를 모르는 옛 Safari 는 -webkit-fill-available 로 폴백해 standalone 에서 빈 공간이 생기지 않게 한다
    · overscroll-behavior:none — PWA 안에서 화면을 밀어 검은 여백이 드러나지 않게 */
 html{
   height:100%;
-  background:#0d1017;
+  background:var(--bg);
   overscroll-behavior:none;
   -webkit-text-size-adjust:100%;
 }
@@ -79,9 +79,9 @@ html{
 }
 body{
   margin:0;height:var(--app-h, 100dvh);max-height:var(--app-h, 100dvh);overflow:hidden;
-  background:
-    radial-gradient(760px 320px at 50% -14%, rgba(76,141,255,.055), transparent 72%),
-    var(--bg);
+  /* 상단에 은은한 블루 그라데이션을 깔면 아이폰 상태바·노치 자리와 만나 뿌옇게 번져 보였다
+     → 배경은 순수 단색(--bg). 경계·그라데이션·흐림 없이 또렷하게 */
+  background:var(--bg);
   color:var(--text);font-family:var(--font);font-size:13px;line-height:1.4;
   display:flex;flex-direction:column;
   -webkit-font-smoothing:antialiased;
@@ -129,8 +129,9 @@ button,.btn,.icon-btn,.ctx-btn,.aspect-chip,.snap-btn,.play-btn,.kf-btn,.fit-btn
   padding:max(8px, var(--sat)) max(10px, var(--sar)) 8px max(10px, var(--sal));
   border-bottom:1px solid var(--line);
   /* 반투명 + backdrop-filter 는 iOS PWA 에서 뒤 배경 그라데이션과 섞여 뿌옇게 보였다
-     → 불투명 솔리드 배경으로 고정 (로고·비율 칩·버튼이 또렷하게) */
-  background:#0d1017;
+     → 불투명 솔리드 배경으로 고정 (로고·비율 칩·버튼이 또렷하게).
+     색은 html·body·theme-color 와 같은 --bg 로 통일 — 상태바·노치와 상단바 사이에 경계가 생기지 않는다 */
+  background:var(--bg);
   position:relative;z-index:2;
 }
 .brand{display:flex;align-items:center;gap:8px;min-width:0;flex:none}
@@ -372,6 +373,10 @@ select{appearance:none;padding-right:26px;
   display:inline-flex;align-items:center;padding:1.5px;gap:1px;
   background:#0c0f15;border:1px solid var(--line);border-radius:7px;
 }
+/* 모바일 전용 실행취소/다시실행 — 데스크톱은 상단바 ↩↪ 를 쓰므로 숨긴다 */
+.tl-hist{display:none;align-items:center;padding:1.5px;gap:1px;
+  background:#0c0f15;border:1px solid var(--line);border-radius:7px}
+.tl-hist .tl-tool:disabled{opacity:.34;cursor:default;background:transparent;color:var(--muted)}
 .tl-tool{
   display:inline-flex;align-items:center;gap:3px;font:inherit;font-size:10px;font-weight:700;
   color:var(--muted);background:transparent;border:1px solid transparent;border-radius:5px;
@@ -1160,12 +1165,19 @@ select{appearance:none;padding-right:26px;
   #btnAddClip{display:none}                      /* 미디어는 하단 툴바에 있다 */
   .dock-head .btn.tiny{height:32px;padding:0 10px;font-size:11.5px;border-radius:8px}
   .dock-head .btn.tiny .ico{width:14px;height:14px}
-  .tl-tools{padding:2px;border-radius:9px}
+  /* V/C 도구 자리를 Undo/Redo 로 바꿔 쓴다 — 자르기는 하단 '분할'·눈금자로도 된다 */
+  .tl-tools{display:none}
+  .tl-hist{display:inline-flex;padding:2px;border-radius:9px}
+  .tl-hist .tl-tool{height:28px;padding:0 9px;font-size:11px;gap:4px;border-radius:7px}
+  .tl-hist .tl-tool .ico{width:14px;height:14px}
+  .tl-hist .tl-tool span{display:inline}
   .tl-tool{height:28px;padding:0 10px;font-size:11px;gap:4px;border-radius:7px}
   .tl-tool .ico{width:14px;height:14px}
   .snap-btn{height:32px;padding:0 10px;font-size:11px;gap:5px;border-radius:10px}
   .snap-btn .ico{width:15px;height:15px}
   .snap-btn span{display:inline}
+  /* Undo/Redo 가 들어온 만큼 줌 슬라이더가 남는 폭을 흡수한다 — 390px 에서도 한 줄 유지 */
+  .dock-head .zoom-wrap{flex:0 1 72px;width:auto;min-width:44px;gap:6px}
   .zoom-wrap{width:72px;gap:6px}
   .zoom-wrap .zoom-ico svg{width:15px;height:15px}
   .zoom-wrap input[type=range]{height:20px}
@@ -1249,6 +1261,9 @@ select{appearance:none;padding-right:26px;
 @media (max-width:380px){
   .snap-btn span{display:none}
   .dock-head .btn.tiny span{display:none}
+  /* 320px 대: 타임라인 Undo/Redo 는 아이콘만 (title·aria-label 유지) — 한 줄 유지 */
+  .tl-hist .tl-tool{padding:0 7px}
+  .tl-hist .tl-tool span{display:none}
   .zoom-wrap{width:54px}
   .ctx-btn{min-width:62px;padding:8px 6px 7px}
   .ctx-btn span{font-size:11px}

@@ -193,7 +193,8 @@
     }
 
     /* 파일을 라이브러리에 연다. persist=true 면 IndexedDB 에도 저장한다.
-       opts.report(stage, pct, detail) 로 읽기·썸네일·파형·저장 단계를 알린다. */
+       opts.report(stage, pct, detail) 로 읽기·썸네일·파형·저장 단계를 알린다.
+       opts.meta(저장된 메타데이터)가 있으면 썸네일·필름스트립·파형을 다시 만들지 않는다. */
     async add(file, opts) {
       opts = opts || {};
       if (!file) throw new Error('파일이 없습니다.');
@@ -207,6 +208,7 @@
 
       const kind = opts.kind || kindOf(file);
       const url = URL.createObjectURL(file);
+      const cached = (opts.meta && typeof opts.meta === 'object') ? opts.meta : null;
       const item = {
         id, kind, file, url,
         name: file.name || (kind === 'image' ? 'image' : kind === 'audio' ? 'bgm' : 'clip'),
@@ -218,9 +220,9 @@
       this.items.set(id, item);
 
       try {
-        if (kind === 'video') await this._prepareVideo(item, emit);
-        else if (kind === 'image') await this._prepareImage(item, emit);
-        else await this._prepareAudio(item, emit);
+        if (kind === 'video') await this._prepareVideo(item, emit, cached);
+        else if (kind === 'image') await this._prepareImage(item, emit, cached);
+        else await this._prepareAudio(item, emit, cached);
       } catch (err) {
         item.error = err.message || String(err);
       }
@@ -229,7 +231,7 @@
         emit('save', 88);
         /* 저장 실패(용량 초과 등)를 숨기지 않는다 — UI 가 미저장 파일명과 JSON 백업을 안내한다 */
         let saved = false;
-        try { saved = await SE.storage.saveMedia(id, file); } catch (e) { saved = false; }
+        try { saved = await SE.storage.saveMedia(id, file, metaOf(item)); } catch (e) { saved = false; }
         item.saved = saved === true;
         item.saveError = item.saved ? '' : String((SE.storage && SE.storage.lastError && SE.storage.lastError()) || '저장 공간 부족');
         emit('save', 100);
@@ -248,7 +250,7 @@
       return item;
     }
 
-    async _prepareVideo(item, emit) {
+    async _prepareVideo(item, emit, cached) {
       const say = emit || function () {};
       const el = global.document.createElement('video');
       el.playsInline = true;
@@ -266,13 +268,24 @@
       item.hasAudio = true;   /* 브라우저는 오디오 유무를 바로 알려주지 않는다: FFmpeg 쪽에서 판단 */
       item.ready = item.width > 0;
       say('read', 16);
+      if (cached && cached.thumb) {
+        /* 저장된 썸네일·필름스트립 재사용 — 프레임 캑처(가장 느린 단계)를 건너뛴다 */
+        if (!item.width && cached.width) item.width = cached.width;
+        if (!item.height && cached.height) item.height = cached.height;
+        if (!item.duration && cached.duration) item.duration = cached.duration;
+        item.thumb = cached.thumb;
+        item.strip = cached.strip || cached.thumb;
+        item.ready = item.width > 0;
+        say('thumb', 84);
+        return;
+      }
       /* 첫 프레임 썸네일 */
       try { item.thumb = await this._grabFrame(el, Math.min(0.1, item.duration * 0.05)); } catch (e) { /* ignore */ }
       say('thumb', 20);
       await this._filmstrip(item, say);
     }
 
-    async _prepareImage(item, emit) {
+    async _prepareImage(item, emit, cached) {
       const say = emit || function () {};
       let img = null;
       say('read', 4);
@@ -294,6 +307,15 @@
       item.hasAudio = false;
       say('read', 32);
       say('thumb', 40);
+      if (cached && cached.thumb) {
+        if (!item.width && cached.width) item.width = cached.width;
+        if (!item.height && cached.height) item.height = cached.height;
+        item.thumb = cached.thumb;
+        item.strip = cached.strip || cached.thumb;
+        item.ready = item.width > 0;
+        say('thumb', 84);
+        return;
+      }
       item.thumb = this._imageThumb(img);
       item.strip = item.thumb;
       item.ready = item.width > 0;
@@ -331,7 +353,7 @@
       noticeHeic(item.name);
     }
 
-    async _prepareAudio(item, emit) {
+    async _prepareAudio(item, emit, cached) {
       const say = emit || function () {};
       const el = global.document.createElement('audio');
       el.preload = 'auto';
@@ -346,6 +368,14 @@
       item.ready = true;
       say('read', 26);
       say('wave', 30);
+      if (cached && cached.peaks) {
+        /* 저장된 파형 재사용 — 오디오 전체 디코딩(가끔 느린 단계)을 건너뛴다 */
+        item.peaks = cached.peaks;
+        if (cached.duration) item.duration = cached.duration;
+        say('wave', 84);
+        this._emit();
+        return;
+      }
       await this._peaks(item, say);
     }
 
@@ -417,13 +447,20 @@
       return canvas.toDataURL('image/jpeg', 0.7);
     }
 
-    /* 저장된 미디어를 라이브러리에 올린다 (새로고침 복원) */
+    /* 저장된 미디어를 라이브러리에 올린다 (새로고침 복원)
+       · 저장된 메타데이터(meta)가 있으면 썸네일·필름스트립·파형을 다시 만들지 않는다
+       · 예전 저장본(meta 없음)은 한 번 만들고 나서 meta 를 채워 둔다 — 다음 복원부터 빠르다 */
     async restore(id, opts) {
       if (!id) return null;
       if (this.items.has(id)) return this.items.get(id);
       const rec = await SE.storage.loadMedia(id);
       if (!rec || !rec.file) return null;
-      return this.add(rec.file, { id, persist: false, report: opts && opts.report });
+      const cached = rec.meta || null;
+      const item = await this.add(rec.file, { id, persist: false, report: opts && opts.report, meta: cached });
+      if (!cached && item && !item.error && SE.storage.saveMediaMeta) {
+        try { await SE.storage.saveMediaMeta(id, metaOf(item)); } catch (e) { /* ignore */ }
+      }
+      return item;
     }
 
     dispose(id) {
@@ -453,6 +490,20 @@
     disposeAll() {
       Array.from(this.items.keys()).forEach(id => this.dispose(id));
     }
+  }
+
+  /* 라이브러리 항목의 저장용 메타데이터 — IndexedDB 미디어 레코드에 함께 넣는다 */
+  function metaOf(item) {
+    if (!item) return null;
+    return {
+      duration: Number(item.duration) || 0,
+      width: Number(item.width) || 0,
+      height: Number(item.height) || 0,
+      hasAudio: !!item.hasAudio,
+      thumb: String(item.thumb || ''),
+      strip: String(item.strip || ''),
+      peaks: (item.peaks && item.peaks.length) ? item.peaks : null,
+    };
   }
 
   /* 오프스크린 재생 요소: display:none 이면 일부 브라우저가 프레임을 그리지 않는다 */

@@ -9,7 +9,17 @@
    ============================================================ */
 'use strict';
 
-/* v37: 미디어를 고르면 타임라인에 바로 들어간다 — 중간 순서 지정 대기열 제거.
+/* v38: 모바일 UI 5종 개선 — 타임라인 헤더 Undo/Redo · 분할 직후 맥락 삭제 · 삭제 후 헤드 이동 ·
+     확정 편집 즉시 저장 · 토스트 제자리 교체. + 상단 그라데이션·흐림 제거(순수 단색 배경).
+     · index.html — .dock-head 에 모바일 전용 #btnTlUndo/#btnTlRedo, 분할 오른쪽에 #btnSplitDelete(hidden),
+       맨 끝 삭제에 #btnCtxDelete.
+     · css/style.css — html·body·.topbar 배경을 --bg 단색으로 통일(radial-gradient 제거),
+       ≤820px 에서 .tl-tools 숨고 .tl-hist 표시, manifest theme_color/background_color 도 --bg 와 같은 #090b10.
+     · js/ui.js — refreshUndo()/setBusy() 가 모바일 Undo/Redo 도 동기화, doUndo()/doRedo() 로 토스트·즉시 저장 통합,
+       splitAtTime() 성공 시 #btnSplitDelete 노출, deleteSelection()·다른 명령·선택 해제 시 숨김,
+       클립 삭제 후 헤드를 당겨진 다음 클립 시작점(마지막이면 끝)으로, deleteSelection()/splitAtTime()/undo/redo
+       뒤 flushSave() 즉시 저장, toast() 는 키 없는 안내도 단일 슬롯에서 제자리 교체.
+   v37: 미디어를 고르면 타임라인에 바로 들어간다 — 중간 순서 지정 대기열 제거.
      · js/ui-import.js — 사진첩·파일 앱·드래그&드롭으로 고른 파일은 로딩이 끝나는 즉시
        고른 순서 그대로 V1 에 붙고 모달이 닫힌다(오디오는 BGM, 빈 클립이 1개면 그 클립에 연결,
        열지 못한 파일은 토스트 후 나머지만 삽입). import-order.js 는 삭제.
@@ -119,13 +129,15 @@
    v13 (2026-12-01): 모바일(아이폰 세로) 캡컷식 UI — 하단 툴바 풀블리드 + 좌우 스와이프(아이콘 24px),
      프리뷰 풀블리드, 재생 44px·트랙 토글 22px, 앱 셸 높이(--app-h) 동기화로 하단 빈 여백 제거.
    v12 (2026-12-01): 코드 리뷰 8건 일괄 수정 — 줌 토스트 · v3 저장/복원 · 숨김 트랙 자막 · V1 이후 길이 · MCP 보호
+   v38 (2026-12-03): 모바일 타임라인 Undo/Redo·분할 직후 삭제·삭제 후 헤드 이동·확정 편집 즉시 저장·
+     토스트 제자리 교체, 상단 그라데이션/흐림 제거(솔리드 단색 배경).
    v37 (2026-12-03): 미디어 선택 → 타임라인 바로 넣기. 중간 순서 지정 대기열(miStage·miInsert)을
      없애고, 사진첩·파일 앱·드래그&드롭으로 고른 파일이 로딩 즉시 고른 순서대로 들어간다.
    v36 (2026-12-03): 터널 엔진 액세스 토큰(렌더 엔진 설정 · X-Xynx-Token) 전송.
    v10 (2026-12-01): 모바일 390px 가로 넘침 수정 · 정적 호스팅 /health 404 제거
    (js/engine-config.js 추가) — 설치된 사용자도 바로 받도록 캐시 이름을 올린다.
    v9 (2026-11-30): iOS 홈 화면 PWA 전체화면 — 상단바 safe-area·100dvh 셸. */
-const CACHE_NAME = 'xynx-studio-shell-v37';
+const CACHE_NAME = 'xynx-studio-shell-v38';
 /* 이 제품이 소유한 캐시 접두사 — 같은 오리진의 다른 앱 캐시는 건드리지 않는다 */
 const CACHE_PREFIX = 'xynx-';
 
