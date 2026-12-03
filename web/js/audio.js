@@ -267,7 +267,7 @@
     }
 
     fade(item, local) {
-      const dur = Math.max(0.05, num(item.duration, 0));
+      const dur = Math.max(0.05, (SE.state && SE.state.audioItemDuration) ? SE.state.audioItemDuration(item) : num(item.duration, 0));
       let g = 1;
       if (num(item.fadeIn, 0) > 0) g = Math.min(g, clamp(local / num(item.fadeIn, 0), 0, 1));
       if (num(item.fadeOut, 0) > 0) g = Math.min(g, clamp((dur - local) / num(item.fadeOut, 0), 0, 1));
@@ -300,16 +300,24 @@
         if (drift > (playing ? 0.28 : 0.06)) {
           try { el.currentTime = target; } catch (e) { /* 메타데이터 전 */ }
         }
-        /* 소리 있는 요소를 곶바로 play() 하면 모바일 자동재생 정책이 막을 수 있다.
+        /* iOS Safari 등은 HTMLMediaElement.volume 이 읽기 전용이라 WebAudio GainNode 로 제어해야 페이드·볼륨이 먹는다 */
+        if (playing && (num(item.fadeIn, 0) > 0 || num(item.fadeOut, 0) > 0 || gain < 0.999)) {
+          try { voiceApply(el, 'none', false); } catch (e) { /* ignore */ }
+        }
+        /* 소리 있는 요소를 곧바로 play() 하면 모바일 자동재생 정책이 막을 수 있다.
            새로 시작할 때는 '무음 → 재생 → 볼륨·언뮤트' 순서로 건다 (플레이어와 같은 규칙). */
         const starting = playing && el.paused && gain > 0.001;
-        el.volume = starting ? 0 : clamp(gain, 0, 1);
+        const appliedGain = starting ? 0 : clamp(gain, 0, 1);
+        try { setElementGain(el, appliedGain); } catch (e) { /* ignore */ }
+        el.volume = appliedGain;
         el.muted = gain <= 0.001 || starting;
         el.playbackRate = 1;
         if (playing) {
           if (el.paused) {
             const pr = el.play();
-            if (starting) { try { el.volume = clamp(gain, 0, 1); el.muted = false; } catch (e) { /* ignore */ } }
+            if (starting) {
+              try { setElementGain(el, clamp(gain, 0, 1)); el.volume = clamp(gain, 0, 1); el.muted = false; } catch (e) { /* ignore */ }
+            }
             if (pr && pr.catch) pr.catch(() => { /* 자동재생 정책 — 다음 프레임에 다시 */ });
           } else if (el.muted && gain > 0.001) {
             try { el.muted = false; } catch (e) { /* ignore */ }
@@ -320,6 +328,7 @@
       }
       for (const [id, el] of this.els) {
         if (used.has(id)) continue;
+        try { setElementGain(el, 0); } catch (e) { /* ignore */ }
         el.muted = true;
         if (!el.paused) { try { el.pause(); } catch (e) { /* ignore */ } }
       }

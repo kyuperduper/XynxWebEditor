@@ -3581,46 +3581,131 @@
     const track = S.tracksOf(app.project, 'audio').find(tr => S.trackItems(app.project, tr).some(it => it.id === item.id));
     const lib = SE.library.get(item.mediaId);
     const len = S.audioItemDuration(item);
+    const total = Math.max(10, S.duration(app.project), item.start + len + 5);
+    const maxDur = item.loop ? Math.max(60, len, total) : Math.max(len, item.sourceDuration || (lib && lib.duration) || 60);
+    const volPct = Math.round((item.volume === undefined ? 0.8 : item.volume) * 100);
+    const fi = S.clamp(S.num(item.fadeIn, 0), 0, 5);
+    const fo = S.clamp(S.num(item.fadeOut, 0), 0, 5);
     $('sheetTitle').textContent = '오디오 클립';
     $('sheetBody').innerHTML = `
-      <div class="sheet-note">${esc(item.name || '오디오')} · ${track ? esc(track.name) : '오디오 트랙'}
-        ${item.sourceKind === 'video' || (lib && lib.kind === 'video') ? ' · 영상에서 분리한 소리 (원본 ' + (item.sourceDuration || 0).toFixed(1) + '초까지 늘릴 수 있음)' : ''}
+      <div class="sheet-note">${esc(item.name || '오디오')} · <b>${track ? esc(track.name) : '오디오 트랙'}</b>
+        ${item.sourceKind === 'video' || (lib && lib.kind === 'video') ? ' · 영상 분리 소리 (원본 ' + (item.sourceDuration || 0).toFixed(1) + '초)' : ''}
         ${lib ? '' : ' · <b style="color:#ff9db5">미디어를 다시 열 수 없습니다</b>'}<br>
-        ${item.start.toFixed(2)}초 ~ ${(item.start + len).toFixed(2)}초 (${len.toFixed(2)}초)
-        ${item.loop ? ' · 반복' : ''}</div>
-      <div class="grid2">
-        <label class="field"><span>시작 (초)</span><input type="number" id="aitemStart" min="0" step="0.1" value="${item.start.toFixed(1)}"></label>
-        <label class="field"><span>길이 (초)</span><input type="number" id="aitemDur" min="0.1" step="0.1" value="${len.toFixed(1)}"></label>
+        ${item.start.toFixed(2)}초 ~ ${(item.start + len).toFixed(2)}초 (길이 ${len.toFixed(2)}초)${item.loop ? ' · 반복' : ''}</div>
+      <div class="sheet-card">
+        <p class="section-title">위치 · 길이</p>
+        <div class="field">
+          <div class="field-head"><label for="aitemStartRange">시작 시간 (초)</label><button class="btn ghost small" id="btnAitemHere" type="button">현재 위치로</button></div>
+          <div class="range-num">
+            <input type="range" id="aitemStartRange" min="0" max="${total.toFixed(1)}" step="0.1" value="${item.start.toFixed(1)}">
+            <input type="number" id="aitemStart" min="0" step="0.1" value="${item.start.toFixed(1)}">
+          </div>
+        </div>
+        <div class="field">
+          <div class="field-head"><label for="aitemDurRange">길이 (초)</label><output id="aitemDurVal">${len.toFixed(1)}초</output></div>
+          <div class="range-num">
+            <input type="range" id="aitemDurRange" min="0.1" max="${maxDur.toFixed(1)}" step="0.1" value="${len.toFixed(1)}">
+            <input type="number" id="aitemDur" min="0.1" step="0.1" value="${len.toFixed(1)}">
+          </div>
+        </div>
       </div>
-      <div class="field">
-        <div class="field-head"><label for="aitemVol">볼륨</label><output id="aitemVolVal">${Math.round((item.volume || 0) * 100)}%</output></div>
-        <input type="range" id="aitemVol" min="0" max="100" step="1" value="${Math.round((item.volume || 0) * 100)}">
+      <div class="sheet-card">
+        <p class="section-title">볼륨 · 페이드</p>
+        <div class="field">
+          <div class="field-head"><label for="aitemVol">볼륨 (%)</label><output id="aitemVolVal">${volPct}%</output></div>
+          <div class="range-num">
+            <input type="range" id="aitemVol" min="0" max="100" step="1" value="${volPct}">
+            <input type="number" id="aitemVolNum" min="0" max="100" step="1" value="${volPct}">
+          </div>
+        </div>
+        <div class="field">
+          <div class="field-head"><label for="aitemFadeInRange">페이드 인 (초)</label><output id="aitemFadeInVal">${fi.toFixed(1)}초</output></div>
+          <div class="range-num">
+            <input type="range" id="aitemFadeInRange" min="0" max="5" step="0.1" value="${fi.toFixed(1)}">
+            <input type="number" id="aitemFadeIn" min="0" max="5" step="0.1" value="${fi.toFixed(1)}">
+          </div>
+        </div>
+        <div class="field">
+          <div class="field-head"><label for="aitemFadeOutRange">페이드 아웃 (초)</label><output id="aitemFadeOutVal">${fo.toFixed(1)}초</output></div>
+          <div class="range-num">
+            <input type="range" id="aitemFadeOutRange" min="0" max="5" step="0.1" value="${fo.toFixed(1)}">
+            <input type="number" id="aitemFadeOut" min="0" max="5" step="0.1" value="${fo.toFixed(1)}">
+          </div>
+        </div>
       </div>
-      <div class="grid2">
-        <label class="field"><span>페이드 인 (초)</span><input type="number" id="aitemFadeIn" min="0" max="5" step="0.1" value="${(item.fadeIn || 0).toFixed(1)}"></label>
-        <label class="field"><span>페이드 아웃 (초)</span><input type="number" id="aitemFadeOut" min="0" max="5" step="0.1" value="${(item.fadeOut || 0).toFixed(1)}"></label>
+      <div class="sheet-card">
+        <label class="switch"><input type="checkbox" id="aitemLoop" ${item.loop ? 'checked' : ''}><span>블록 길이만큼 반복</span></label>
+        <label class="switch" style="margin-top:8px"><input type="checkbox" id="aitemMute" ${item.muted ? 'checked' : ''}><span>이 오디오 클립 음소거</span></label>
       </div>
-      <label class="switch"><input type="checkbox" id="aitemLoop" ${item.loop ? 'checked' : ''}><span>블록 길이만큼 반복</span></label>
-      <label class="switch"><input type="checkbox" id="aitemMute" ${item.muted ? 'checked' : ''}><span>이 오디오 클립 음소거</span></label>
-      <div class="row wrap" style="margin-top:10px">
+      <div class="row between wrap" style="margin-top:10px">
+        <button class="btn ghost small" id="btnAitemGlobalAudio" type="button">전체 오디오·BGM</button>
         <button class="btn ghost small" id="btnAitemDelete" type="button">${SE.icons.icon('trash', '', 13)}<span>삭제</span></button>
       </div>
       <p class="hint">타임라인에서 같은 오디오 트랙끼리 위아래로 끌어 옮길 수 있습니다 (A1 ↔ A2).</p>`;
-    liveRange($('aitemVol'), '오디오 볼륨', (v) => {
-      item.volume = S.clamp(v / 100, 0, 1);
-      $('aitemVolVal').textContent = Math.round(item.volume * 100) + '%';
-      if (app.player) app.player.sync(true);
+    const syncPlayer = () => { if (app.player) app.player.sync(true); };
+    liveRange($('aitemStartRange'), '오디오 시작', (v) => {
+      item.start = S.round(Math.max(0, v), 2);
+      $('aitemStart').value = item.start.toFixed(1);
+      syncPlayer();
     });
     $('aitemStart').addEventListener('change', (e) => {
-      SE.history.before('오디오 시작'); item.start = Math.max(0, S.num(e.target.value, item.start)); commit(); renderAudioItemSheet(item.id);
+      SE.history.before('오디오 시작');
+      item.start = S.round(Math.max(0, S.num(e.target.value, item.start)), 2);
+      commit(); renderAudioItemSheet(item.id);
+    });
+    $('btnAitemHere').addEventListener('click', () => {
+      SE.history.before('오디오 시작');
+      item.start = S.round(Math.max(0, app.player ? app.player.currentTime() : 0), 2);
+      commit(); renderAudioItemSheet(item.id);
+    });
+    liveRange($('aitemDurRange'), '오디오 길이', (v) => {
+      item.duration = S.round(Math.max(0.1, v), 2);
+      $('aitemDur').value = item.duration.toFixed(1);
+      $('aitemDurVal').textContent = item.duration.toFixed(1) + '초';
+      syncPlayer();
     });
     $('aitemDur').addEventListener('change', (e) => {
-      SE.history.before('오디오 길이'); item.duration = Math.max(0.1, S.num(e.target.value, item.duration)); commit(); renderAudioItemSheet(item.id);
+      SE.history.before('오디오 길이');
+      item.duration = S.round(Math.max(0.1, S.num(e.target.value, item.duration)), 2);
+      commit(); renderAudioItemSheet(item.id);
     });
-    $('aitemFadeIn').addEventListener('change', (e) => { SE.history.before('페이드 인'); item.fadeIn = S.clamp(S.num(e.target.value, 0), 0, 5); commit(); });
-    $('aitemFadeOut').addEventListener('change', (e) => { SE.history.before('페이드 아웃'); item.fadeOut = S.clamp(S.num(e.target.value, 0), 0, 5); commit(); });
+    liveRange($('aitemVol'), '오디오 볼륨', (v) => {
+      item.volume = S.clamp(v / 100, 0, 1);
+      const pct = Math.round(item.volume * 100);
+      $('aitemVolVal').textContent = pct + '%';
+      $('aitemVolNum').value = pct;
+      syncPlayer();
+    });
+    $('aitemVolNum').addEventListener('change', (e) => {
+      SE.history.before('오디오 볼륨');
+      item.volume = S.clamp(S.num(e.target.value, 80) / 100, 0, 1);
+      commit(); renderAudioItemSheet(item.id);
+    });
+    liveRange($('aitemFadeInRange'), '페이드 인', (v) => {
+      item.fadeIn = S.round(S.clamp(v, 0, 5), 2);
+      $('aitemFadeIn').value = item.fadeIn.toFixed(1);
+      $('aitemFadeInVal').textContent = item.fadeIn.toFixed(1) + '초';
+      syncPlayer();
+    });
+    $('aitemFadeIn').addEventListener('change', (e) => {
+      SE.history.before('페이드 인');
+      item.fadeIn = S.round(S.clamp(S.num(e.target.value, 0), 0, 5), 2);
+      commit(); renderAudioItemSheet(item.id);
+    });
+    liveRange($('aitemFadeOutRange'), '페이드 아웃', (v) => {
+      item.fadeOut = S.round(S.clamp(v, 0, 5), 2);
+      $('aitemFadeOut').value = item.fadeOut.toFixed(1);
+      $('aitemFadeOutVal').textContent = item.fadeOut.toFixed(1) + '초';
+      syncPlayer();
+    });
+    $('aitemFadeOut').addEventListener('change', (e) => {
+      SE.history.before('페이드 아웃');
+      item.fadeOut = S.round(S.clamp(S.num(e.target.value, 0), 0, 5), 2);
+      commit(); renderAudioItemSheet(item.id);
+    });
     $('aitemLoop').addEventListener('change', (e) => { SE.history.before('오디오 반복'); item.loop = e.target.checked; commit(); });
     $('aitemMute').addEventListener('change', (e) => { SE.history.before('오디오 음소거'); item.muted = e.target.checked; commit(); });
+    $('btnAitemGlobalAudio').addEventListener('click', () => openSheet('audio'));
     $('btnAitemDelete').addEventListener('click', () => { deleteSelection(); closeSheet(); });
   }
 
