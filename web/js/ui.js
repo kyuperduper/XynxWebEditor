@@ -108,6 +108,8 @@
         clearTimeout(live.hideTimer);
         clearTimeout(live.removeTimer);
         paint(live.el);
+        /* 제자리 갱신이지만 최신 안내가 맨 아래(가장 가깝게) 오도록 순서만 올린다 */
+        if (wrap.lastElementChild !== live.el) wrap.appendChild(live.el);
         schedule(live);
         return live.el;
       }
