@@ -919,6 +919,59 @@ def main() -> int:
         check("A2 솔로 → V1 소리가 빠지고 A2(작은 소리)만 들린다", peak_solo < -18 < peak_nosolo,
               f"일반 {peak_nosolo} dB · 솔로 {peak_solo} dB")
 
+    # ------------------------------------------------------------------ 7) 오디오 분리(J·L 컷) — 영상에서 떼어 낸 소리도 FFmpeg 에서 난다
+    print("\n· 오디오 분리 렌더 (V1 음소거 + A2 = 같은 영상 파일에서 떼어 낸 소리)")
+    def detach_case(name, item_muted, v1_muted):
+        proj = {
+            "app": "shorts-editor", "version": 3, "aspect": "9:16",
+            "output": {"width": 540, "height": 960, "fps": 30, "crf": 28, "preset": "veryfast"},
+            "audio": {"volume": 1, "muted": False},
+            "bgm": {"volume": 0, "loop": False, "muted": True, "mediaId": "",
+                    "duration": 0, "trackStart": 0, "trimStart": 0, "trimEnd": 0},
+            "clips": [{"id": "d1", "kind": "video", "mediaId": "m1", "name": "clip_landscape.mp4",
+                       "start": 0, "end": 2, "speed": 1, "volume": 1, "muted": v1_muted,
+                       "crop": {"zoom": 1, "panX": 0, "panY": 0},
+                       "filter": {"preset": "none", "brightness": 0, "contrast": 1, "saturation": 1},
+                       "transition": {"type": "none", "duration": 0}}],
+            "subtitles": [], "pips": [], "sfx": [],
+            "tracks": [
+                {"id": "v1", "type": "video", "name": "V1", "order": 1, "legacy": "clips", "items": []},
+                {"id": "a1", "type": "audio", "name": "A1", "order": 1, "legacy": "bgm", "items": []},
+                {"id": "a2", "type": "audio", "name": "A2", "order": 2, "legacy": None,
+                 "items": [{"id": "det", "kind": "audio", "mediaId": "m1", "name": "clip_landscape.mp4",
+                            "start": 0, "duration": 3, "trimStart": 0, "trimEnd": 3,
+                            "sourceDuration": 6, "sourceKind": "video", "loop": False,
+                            "volume": 1, "muted": item_muted, "fadeIn": 0, "fadeOut": 0, "trackId": "a2"}]},
+                {"id": "sfx", "type": "audio", "name": "SFX", "order": 3, "legacy": "sfx", "items": []},
+            ],
+        }
+        path_json = os.path.join(OUT_DIR, f"render-detach-{name}.json")
+        with open(path_json, "w", encoding="utf-8") as fh:
+            json.dump(proj, fh, ensure_ascii=False)
+        path_out = os.path.join(OUT_DIR, f"render-detach-{name}.mp4")
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "local", "render.py"),
+                            "--clip", CLIP_L, "--project", path_json,
+                            "--track", "m1=" + CLIP_L, "--out", path_out, "--json"],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            check(f"오디오 분리 렌더({name})", False, (r.stdout[-400:] + r.stderr[-400:]).strip())
+            return None, None
+        try:
+            res = json.loads(r.stdout[r.stdout.index("{"):])
+        except Exception:
+            res = {}
+        return audio_peak_db(path_out), res
+
+    peak_det, res_det = detach_case("video-source", False, True)
+    peak_det_off, _ = detach_case("video-source-muted", True, True)
+    if peak_det is not None:
+        check("영상에서 분리한 소리(A2 · mediaId=영상)가 FFmpeg 렌더에서도 난다", peak_det > -20, f"{peak_det} dB")
+        check("분리 오디오 항목을 렌더가 인식한다", (res_det or {}).get("audioItems") == 1,
+              str((res_det or {}).get("audioItems")))
+    if peak_det is not None and peak_det_off is not None:
+        check("분리 오디오를 음소거하면 무음이 된다 (소리 중복·잔음 없음)",
+              peak_det_off < -40 or peak_det_off == -999, f"{peak_det_off} dB")
+
     print(f"\n결과: {len(PASS)} 통과 · {len(FAIL)} 실패 → {out2}")
     if FAIL:
         print("실패 항목:")

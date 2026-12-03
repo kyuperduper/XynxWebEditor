@@ -800,6 +800,8 @@
       seen.add(el);
     }
     const audios = [];
+    /* 자유 오디오 트랙(영상에서 분리한 소리 포함) — 시작이 늦은 블록도 믹스에 들어가도록 요소를 미리 만든다 */
+    if (player.mixer && player.mixer.prepare) { try { player.mixer.prepare(project); } catch (e) { /* ignore */ } }
     for (const track of (S.tracksOf ? S.tracksOf(project, 'audio') : [])) {
       if (track.legacy) continue;
       for (const item of S.trackItems(project, track)) {

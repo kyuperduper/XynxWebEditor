@@ -2896,6 +2896,52 @@
   }
 
   /* ---------- 클립 시트 ---------- */
+  /* ---------------------------------------------------------------- 오디오 분리 (J·L 컷)
+     비디오 클립의 소리만 자유 오디오 트랙(A1·A2…) 블록으로 떼어 낸다.
+     원본 영상은 음소거되고, 떼어 낸 블록은 원본 길이(sourceDuration)까지 양끝을 늘일 수 있다.
+     이후 영상을 더 자르거나 지워도 오디오 블록은 남아 계속 재생·내보내기 된다. */
+  function detachInfoFor(clip) {
+    if (!clip) return { ok: false, note: '분리할 클립을 고르세요.' };
+    const kind = clip.kind || 'video';
+    if (kind === 'image') return { ok: false, note: '사진 클립에는 떼어 낼 소리가 없습니다.' };
+    if (kind === 'freeze') return { ok: false, note: '프리즈 프레임에는 소리가 없습니다.' };
+    if (!clip.mediaId) return { ok: false, note: '원본 미디어가 연결되지 않아 소리를 뗄 수 없습니다.' };
+    if (!SE.library.get(clip.mediaId)) return { ok: false, note: '원본 파일이 이 기기에 없습니다 — 미디어를 다시 연결해 주세요.' };
+    const dup = S.detachedItemFor ? S.detachedItemFor(app.project, clip) : null;
+    if (dup) {
+      const track = S.tracksOf(app.project, 'audio').find(tr => S.trackItems(app.project, tr).some(it => it.id === dup.id));
+      return { ok: true, detached: dup, note: `이미 분리된 소리가 ${track ? track.name : '오디오'} 트랙에 있습니다. 영상은 음소거 상태입니다. 다시 분리하면 소리가 겹칩니다.` };
+    }
+    return { ok: true, note: '이 클립의 소리만 A1·A2 트랙으로 떼어 냅니다. 원본 영상은 음소거되고, 떼어 낸 블록은 원본 길이까지 양끝을 늘일 수 있습니다.' };
+  }
+
+  /* 버튼·시트에서 부르는 실행 — 기록(Undo)·선택·안내까지 맡는다 */
+  function detachClipAudio(clipId) {
+    const clip = (app.project.clips || []).find(c => c.id === clipId) || findLayer(clipId);
+    if (!clip) return null;
+    const info = detachInfoFor(clip);
+    if (!info.ok) { toast(info.note, 'err', 3200); return null; }
+    if (info.detached) toast('이미 분리된 클립입니다 — 소리가 두 번 나지 않게 한 번만 분리합니다.', '', 3000);
+    SE.history.before('오디오 분리');
+    const res = S.detachClipAudio(app.project, clip.id);
+    if (!res.ok) {
+      const msg = {
+        image: '사진 클립에는 소리가 없습니다.',
+        freeze: '프리즈 프레임에는 소리가 없습니다.',
+        'no-media': '원본 미디어가 연결되지 않았습니다.',
+        detached: '이미 분리된 클립입니다.',
+        'no-track': '오디오 트랙을 더 만들 수 없습니다 (최대 12개).',
+      }[res.reason] || '오디오를 분리하지 못했습니다.';
+      toast(msg, 'err', 3200);
+      return null;
+    }
+    app.selection = { kind: 'aitem', id: res.item.id };
+    app.player.seek(Math.max(0, S.num(res.item.start, 0) + 0.02));
+    commit();
+    toast(`${res.track.name} 트랙으로 오디오를 분리했습니다 — 영상은 음소거됐고, 블록 양끝을 끌어 원본 길이까지 늘릴 수 있습니다.`, 'ok', 4400);
+    return res;
+  }
+
   function renderClipSheet(id) {
     const p = app.project;
     const idx = p.clips.findIndex(c => c.id === id);
@@ -2904,6 +2950,7 @@
     if (!c) { closeSheet(); return; }
     const item = SE.library.get(c.mediaId);
     const f = c.filter || S.DEFAULT_FILTER;
+    const detachInfo = detachInfoFor(c);
     $('sheetTitle').textContent = isLayer
       ? `레이어 · ${c.kind === 'image' ? '사진' : '영상'}`
       : `클립 ${idx + 1} · ${c.kind === 'image' ? '사진' : '영상'}`;
@@ -2969,6 +3016,11 @@
           ${S.VOICE_PRESETS.map(v => `<button class="chip-btn${(c.voice || 'none') === v.id ? ' sel' : ''}" data-voice="${v.id}" type="button">${v.label}</button>`).join('')}
         </div>
         <label class="switch" style="margin-top:10px"><input type="checkbox" id="clipDenoise" ${c.denoise ? 'checked' : ''}><span>노이즈 감소 (highpass·afftdn)</span></label>
+        <p class="section-title" style="margin-top:12px">오디오 분리 (J·L 컷)</p>
+        <div class="row wrap">
+          <button class="btn small" id="btnDetachAudio" type="button" ${detachInfo.ok ? '' : 'disabled'}>${SE.icons.icon('music', '', 13)}<span>오디오 분리</span></button>
+        </div>
+        <p class="hint">${esc(detachInfo.note)}</p>
       </div>
 
       <div class="section" id="sec-autocut">
@@ -3238,6 +3290,11 @@
       SE.history.before('음소거');
       c.muted = e.target.checked;
       commit();
+      renderClipSheet(c.id);
+    });
+    if ($('btnDetachAudio')) $('btnDetachAudio').addEventListener('click', () => {
+      const made = detachClipAudio(c.id);
+      if (made) renderClipSheet(c.id);
     });
     $('btnResetCrop').addEventListener('click', () => {
       SE.history.before('화면 맞춤');
@@ -3402,6 +3459,7 @@
     const bgm = p.bgm || S.DEFAULT_BGM;
     const item = bgm.mediaId ? SE.library.get(bgm.mediaId) : null;
     const clip = selectedClip() || activeClip();
+    const detachInfo = clip ? detachInfoFor(clip) : { ok: false, note: '분리할 클립을 고르세요.' };
     $('sheetTitle').textContent = '오디오 · BGM';
     $('sheetBody').innerHTML = `
       ${clip ? `<div class="section">
@@ -3411,6 +3469,10 @@
           <input type="range" id="audioClipVol" min="0" max="100" step="1" value="${Math.round((clip.volume ?? 1) * 100)}">
         </div>
         <label class="switch"><input type="checkbox" id="audioClipMute" ${clip.muted ? 'checked' : ''}><span>이 클립만 음소거</span></label>
+        <div class="row wrap" style="margin-top:10px">
+          <button class="btn small" id="btnDetachAudioSheet" type="button" ${detachInfo.ok ? '' : 'disabled'}>${SE.icons.icon('music', '', 13)}<span>오디오 분리 (J·L 컷)</span></button>
+        </div>
+        <p class="hint">${esc(detachInfo.note)}</p>
       </div>` : ''}
 
       <div class="section">
@@ -3473,6 +3535,10 @@
         SE.history.before('클립 음소거'); clip.muted = e.target.checked; commit();
         if (app.player) app.player.sync(true);
       });
+      if ($('btnDetachAudioSheet')) $('btnDetachAudioSheet').addEventListener('click', () => {
+        const made = detachClipAudio(clip.id);
+        if (made) { renderAudioSheet(); renderClipSheet(clip.id); }
+      });
     }
     liveRange($('masterVol'), '전체 볼륨', (v) => {
       p.audio.volume = S.clamp(v / 100, 0, 1);
@@ -3512,6 +3578,7 @@
     $('sheetTitle').textContent = '오디오 클립';
     $('sheetBody').innerHTML = `
       <div class="sheet-note">${esc(item.name || '오디오')} · ${track ? esc(track.name) : '오디오 트랙'}
+        ${item.sourceKind === 'video' || (lib && lib.kind === 'video') ? ' · 영상에서 분리한 소리 (원본 ' + (item.sourceDuration || 0).toFixed(1) + '초까지 늘릴 수 있음)' : ''}
         ${lib ? '' : ' · <b style="color:#ff9db5">미디어를 다시 열 수 없습니다</b>'}<br>
         ${item.start.toFixed(2)}초 ~ ${(item.start + len).toFixed(2)}초 (${len.toFixed(2)}초)
         ${item.loop ? ' · 반복' : ''}</div>
@@ -5016,10 +5083,17 @@
     app.player.setSfx(app.sfx);
     app.player.setMixer(app.mixer);
     app.player.setPipSource(getPipSource);
-    /* 활성 클립이 바뀔 때만 — 재생 창 주변 슬롯만 남기고 나머지 <video> 를 걷어낸다 */
+    /* 활성 클립이 바뀔 때만 — 재생 창 주변 슬롯만 남기고 나머지 <video> 를 걷어낸다.
+       프리롤로 세워 둔 다음 클립 슬롯과 방금 쓴 1080p 슬롯은 재생 중에 지우지 않는다. */
     app.player.onClipIndex = () => {
       if (!SE.library || !SE.library.retain) return;
-      try { SE.library.retain(surfaceKeepKeys(app.project), app.player.liveElements()); } catch (e) { /* ignore */ }
+      const protect = new Set(app.player.liveElements());
+      if (app.player.prerollElements) {
+        for (const el of app.player.prerollElements()) protect.add(el);
+      }
+      try {
+        SE.library.retain(surfaceKeepKeys(app.project), protect, { playing: !!app.player.playing });
+      } catch (e) { /* ignore */ }
     };
 
     SE.history.bind(() => app.project, applyProject, () => { refreshUndo(); });
@@ -5040,6 +5114,10 @@
       getTime: () => app.player.currentTime(),
       isPlaying: () => app.player.playing,
       seek: (t) => { app.player.seek(t); requestDraw(); updateTransport(); },
+      /* 재생 중 플레이헤드·눈금자를 끌면 먼저 깨끗하게 멈추고(프레임 미리보기), 놓으면 다시 재생한다.
+         재생 루프와 드래그가 동시에 시각을 밀어 서로 싸우던 문제의 수정. */
+      pauseForScrub: () => { app.player.pause(); requestDraw(); updateTransport(); },
+      resumeAfterScrub: () => { if (!app.player.playing) app.player.play(); requestDraw(); updateTransport(); },
       toggleFade: (id, which) => toggleFade(id, which),
       openTransition: (i) => openTransitionSheet(i),
       openClip: (id) => openClipSheet(id),
@@ -5388,5 +5466,7 @@
     toggleTrack, addTrack, removeTrack, moveItemToTrack, splitItemAtTime,
     openAudioItemSheet, openSunoSheet, insertSunoAudio, findLayer, layerTrackOf, selectedAudioItem,
     beginAddToTrack, addTrackMediaFiles,
+    /* 오디오 분리 (J·L 컷) */
+    detachClipAudio, detachInfoFor,
   };
 })(window);

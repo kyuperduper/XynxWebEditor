@@ -1865,7 +1865,8 @@ def _clip_audio_stage(clip: dict, pfx: str, src_label: str | None) -> tuple[list
     parts.append(atempo_chain(clip["speed"]))
     parts.append("aresample=48000")
     parts.append("aformat=sample_fmts=fltp:channel_layouts=stereo")
-    parts.append(f"volume={clip['volume']:.4f}")
+    # 클립 음소거(오디오 분리 뒤 원본 클립, 수동 음소거) — 프리뷰(player.js _audible)와 같은 규칙으로 0
+    parts.append(f"volume={0.0 if clip.get('muted') else clip['volume']:.4f}")
 
     voice = clip.get("voice") or "none"
     if voice == "high":

@@ -5,8 +5,8 @@
       인접 클립만 하나의 연속 컷 체인이 된다 (image·freeze·reverse·다른 원본·시점 불연속·전환 제외)
    2) media.sourceFor(clip, prefix, slotId) — 체인에 속한 클립이 첫 클립의 슬롯(<video> 하나)을 공유한다
    3) player.sync — 연속 컷 경계를 넘을 때 <video> 를 갈아타지 않는다(pause·재-seek 없음, rate 만 전환)
-   4) player.sync — 비연속 경계는 1초 전부터 다음 <video> 를 프리롤(rate·시작 시점)하고,
-      0.12초 전부터 muted play() 로 데운다. 일괄 pause 루프가 그것을 멈추지 않는다.
+   4) player.sync — 비연속 경계는 3초 전에 슬롯(<video>)을 준비하고 1.6초 전에 시작 시점으로 시크,
+      0.18초 전부터 muted play() 로 데운다. 일괄 pause 루프가 그것을 멈추지 않는다.
    5) fadeFactor — 클립 시작/끝 10ms 마이크로 페이드, 연속 컷 체인 내부 경계에서는 감쇠 생략
 
    실행: node --test tests/seamless-cut.test.js
@@ -265,7 +265,7 @@ test('3) 실제 재생 루프 시뮬레이션 — 커팅 경계를 지나도 pau
 });
 
 /* ---------------------------------------------------------------- 4) 프리롤 */
-test('4) 비연속 경계 — 1초 전부터 다음 <video> 를 프리롤하고 일괄 pause 가 멈추지 않는다', () => {
+test('4) 비연속 경계 — 3초 전 슬롯 준비·1.6초 전 시크·0.18초 전 워밍, 일괄 pause 가 멈추지 않는다', () => {
   const p = projectWith([
     { id: 'P1', kind: 'video', mediaId: 'm1', start: 0, end: 2, speed: 1 },
     { id: 'P2', kind: 'video', mediaId: 'm1', start: 5, end: 7, speed: 0.5 },
@@ -275,11 +275,12 @@ test('4) 비연속 경계 — 1초 전부터 다음 <video> 를 프리롤하고 
   const next = SE.media.sourceFor(p.clips[1], 'clip', S.seamlessHeadId(p, p.clips[1]));
   assert.notEqual(next, SE.media.sourceFor(p.clips[0], 'clip', S.seamlessHeadId(p, p.clips[0])));
 
-  /* 아직 1초 넘게 남았을 때는 손대지 않는다 (일괄 pause 루프만 지나간다) */
-  player.t = 0.5;
+  /* 아직 1.6초 넘게 남았을 때는 시크하지 않는다 (슬롯만 만들어 메타데이터를 받는 단계) */
+  player.t = 0.2;
   player.sync(false);
-  assert.equal(next.calls.seeks.length, 0, '프리롤 전에는 seek 하지 않는다');
-  assert.equal(next.playbackRate, 1);
+  assert.equal(next.calls.seeks.length, 0, '프리롤 시크 전에는 건드리지 않는다');
+  assert.equal(next.calls.play, 0, '시크 전에는 재생하지 않는다');
+  assert.equal(next.muted, true, '경계 전에는 소리를 내지 않는다');
 
   /* 남은 0.5초 — 시작 시점·속도를 미리 맞춘다 */
   player.t = 1.5;
@@ -295,9 +296,9 @@ test('4) 비연속 경계 — 1초 전부터 다음 <video> 를 프리롤하고 
   player.t = 1.95;
   player.sync(false);
   const warmSeek = next.calls.seeks[next.calls.seeks.length - 1];
-  assert.ok(Math.abs(warmSeek - (5 - 0.5 * 0.05)) < 0.001,
-    '경계 도달 순간 시작 시점에 닿도록 그만큼 앞에서 굴린다: ' + warmSeek);
-  assert.equal(next.calls.seeks.length, 2, '프리롤 seek 은 한 번만');
+  assert.ok(Math.abs(next.currentTime - (5 - 0.5 * 0.05)) <= 0.03,
+    '경계 도달 순간 시작 시점에 닿도록 그만큼 앞에서 굴린다: ' + next.currentTime + ' (마지막 seek ' + warmSeek + ')');
+  assert.ok(next.calls.seeks.length <= 2, '프리롤 seek 은 한 번만 (오차가 작으면 다시 시크하지 않는다)');
   assert.equal(next.calls.play, 1, '경계 직전 워밍업 play()');
   assert.equal(next.paused, false);
   assert.equal(next.muted, true, '워밍업 중에는 소리를 내지 않는다');
@@ -305,7 +306,7 @@ test('4) 비연속 경계 — 1초 전부터 다음 <video> 를 프리롤하고 
 
   /* 워밍업 중 같은 프레임이 반복되어도 다시 seek·play 하지 않는다 */
   player.sync(false);
-  assert.equal(next.calls.seeks.length, 2);
+  assert.ok(next.calls.seeks.length <= 2, '같은 프레임이 반복되어도 더 시크하지 않는다');
   assert.equal(next.calls.play, 1);
 
   /* 워밍업 도중 재생을 멈추면 붙잡아 둔다 (소리 없이 계속 디코딩하지 않게) */

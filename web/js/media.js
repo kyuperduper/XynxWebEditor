@@ -171,6 +171,7 @@
       el.crossOrigin = 'anonymous';
       el.muted = true;
       el.dataset.xynxSlot = key;
+      this.touch(el);
       elsHost(el);
       el.src = item.url;
       try { el.load(); } catch (e) { /* ignore */ }
@@ -178,11 +179,22 @@
       return el;
     }
 
+    /* 지금 쓰고 있는 슬롯을 표시한다 — 정리(retain)가 방금 만든·재생 중인 1080p 슬롯을
+       걷어내면 같은 원본을 다시 열고 시크하는 비용(경계 버벅임)이 생긴다. */
+    touch(el) {
+      if (el && el.dataset) el.dataset.xynxHot = String(Date.now());
+    }
+
     /* 지금 필요 없는 슬롯 <video> 를 걷어낸다 — 긴 프로젝트에서 클립마다 디코더가 쌓여
        메모리·CPU 를 잡아먹던 것을 막는다(재생 창 주변 몇 개만 남긴다).
-       keep: 남길 슬롯 키 Set('clip:<id>' / 'pip:<id>') · protect: 절대 건드리면 안 되는 요소 Set */
-    retain(keep, protect) {
+       keep: 남길 슬롯 키 Set('clip:<id>' / 'pip:<id>') · protect: 절대 건드리면 안 되는 요소 Set
+       opts: { playing } — 재생 중에는 방금 만든(또는 방금 쓴) 슬롯을 걷어내지 않는다.
+         프리롤로 세운 1080p 슬롯이 지워지면 경계에서 처음부터 다시 읽어야 해 버벅인다. */
+    retain(keep, protect, opts) {
       if (!keep) return 0;
+      const playing = !!(opts && opts.playing);
+      const now = Date.now();
+      const hotMs = 8000;
       let freed = 0;
       for (const item of this.items.values()) {
         if (!item.surfaces || !item.surfaces.size) continue;
@@ -192,6 +204,10 @@
         for (const [key, el] of Array.from(item.surfaces.entries())) {
           if (keepSet.has(key)) continue;
           if (protect && protect.has(el)) { keepSet.add(key); continue; }
+          if (playing && el.dataset && now - Number(el.dataset.xynxHot || 0) < hotMs) {
+            keepSet.add(key);
+            continue;
+          }
           try { el.pause(); } catch (e) { /* ignore */ }
           try { el.removeAttribute('src'); el.load(); } catch (e) { /* ignore */ }
           try { el.remove(); } catch (e) { /* ignore */ }

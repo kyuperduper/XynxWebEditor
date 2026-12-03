@@ -221,24 +221,44 @@
 
   /* ---------------------------------------------------------------- 자유 오디오 트랙 */
   /* A2, A3… 트랙의 오디오 아이템을 재생한다. BGM(A1)은 BgmController 가 맡는다.
-     같은 mediaId 는 오디오 요소 하나를 함께 쓰고, 아이템마다 시작·트림·볼륨·반복을 계산한다. */
+     같은 mediaId 는 오디오 요소 하나를 함께 쓴다 — 아이템마다 시작·트림·볼륨·반복을 계산한다.
+     비디오 파일에서 분리한 오디오(오디오 분리 / J·L 컷)는 그 원본이 video 이므로 <video> 요소로 연다
+     (<audio> 로 mp4 를 열지 못하는 브라우저가 있다). 그림은 싱싱 않고 소리만 쓴다. */
   class TrackMixer {
     constructor() {
-      this.els = new Map();   /* mediaId → HTMLAudioElement */
+      this.els = new Map();   /* mediaId → HTMLAudioElement | HTMLVideoElement */
       this.project = null;
     }
 
-    _el(mediaId) {
+    _el(mediaId, preferVideo) {
       let el = this.els.get(mediaId);
       if (el) return el;
       if (!global.document) return null;
-      el = global.document.createElement('audio');
+      const item = SE.library && SE.library.get ? SE.library.get(mediaId) : null;
+      const asVideo = !!(preferVideo || (item && item.kind === 'video'));
+      el = global.document.createElement(asVideo ? 'video' : 'audio');
       el.preload = 'auto';
       el.loop = false;
-      el.style.cssText = 'position:fixed;left:-4px;top:-4px;width:1px;height:1px;opacity:0;pointer-events:none;z-index:-1';
+      if (asVideo) el.playsInline = true;
+      el.style.cssText = 'position:fixed;left:-4px;top:-4px;width:1px;height:1px;opacity:0.001;pointer-events:none;z-index:-1';
       global.document.body.appendChild(el);
       this.els.set(mediaId, el);
       return el;
+    }
+
+    /* 내보내기 전에 모든 오디오 아이템의 요소를 미리 만들어 둔다 — 0초에 걸리지 않은 아이템도
+       MediaRecorder 믹스에 들어가게(예전에는 재생 중 만들어진 요소만 섞둔). */
+    prepare(project) {
+      const p = project || this.project;
+      if (!p || !SE.state || !SE.state.tracksOf) return 0;
+      let n = 0;
+      for (const track of SE.state.tracksOf(p, 'audio')) {
+        if (track.legacy) continue;
+        for (const item of SE.state.trackItems(p, track)) {
+          if (item && item.mediaId && this._el(item.mediaId, item.sourceKind === 'video')) n += 1;
+        }
+      }
+      return n;
     }
 
     urlFor(mediaId) {
@@ -261,7 +281,7 @@
       const used = new Set();
       for (const entry of active) {
         const item = entry.item;
-        const el = this._el(item.mediaId);
+        const el = this._el(item.mediaId, item.sourceKind === 'video');
         if (!el) continue;
         used.add(item.mediaId);
         const url = this.urlFor(item.mediaId);
@@ -273,9 +293,6 @@
         }
         const audible = SE.state.trackAudible ? SE.state.trackAudible(project, entry.track) : true;
         const gain = master * clamp(num(item.volume, 0.8), 0, 1) * this.fade(item, entry.local) * (item.muted ? 0 : 1) * (audible ? 1 : 0);
-        el.volume = clamp(gain, 0, 1);
-        el.muted = el.volume <= 0.001;
-        el.playbackRate = 1;
         const at = SE.state.audioItemSourceAt(item, entry.local);
         const dur = Number.isFinite(el.duration) ? el.duration : 0;
         const target = dur > 0 ? Math.min(at, Math.max(0, dur - 0.03)) : at;
@@ -283,8 +300,20 @@
         if (drift > (playing ? 0.28 : 0.06)) {
           try { el.currentTime = target; } catch (e) { /* 메타데이터 전 */ }
         }
+        /* 소리 있는 요소를 곶바로 play() 하면 모바일 자동재생 정책이 막을 수 있다.
+           새로 시작할 때는 '무음 → 재생 → 볼륨·언뮤트' 순서로 건다 (플레이어와 같은 규칙). */
+        const starting = playing && el.paused && gain > 0.001;
+        el.volume = starting ? 0 : clamp(gain, 0, 1);
+        el.muted = gain <= 0.001 || starting;
+        el.playbackRate = 1;
         if (playing) {
-          if (el.paused) { const pr = el.play(); if (pr && pr.catch) pr.catch(() => {}); }
+          if (el.paused) {
+            const pr = el.play();
+            if (starting) { try { el.volume = clamp(gain, 0, 1); el.muted = false; } catch (e) { /* ignore */ } }
+            if (pr && pr.catch) pr.catch(() => { /* 자동재생 정책 — 다음 프레임에 다시 */ });
+          } else if (el.muted && gain > 0.001) {
+            try { el.muted = false; } catch (e) { /* ignore */ }
+          }
         } else if (!el.paused) {
           el.pause();
         }
@@ -322,10 +351,24 @@
     const out = ctx.createGain(); out.gain.value = 1;
     const osc = ctx.createOscillator(); osc.type = 'sine'; osc.frequency.value = 45;
     const depth = ctx.createGain(); depth.gain.value = 0;
-    src.connect(hp); hp.connect(ls); ls.connect(pk); pk.connect(lp); lp.connect(out); out.connect(ctx.destination);
+    /* 마지막 단 — 클립 볼륨·페이드·음소거는 이 GainNode 가 확실하게 쥔다.
+       WebAudio 로 라우팅된 요소는 브라우저에 따라 요소 volume·muted 가 그래프에 반영되지 않는다. */
+    const clipGain = ctx.createGain(); clipGain.gain.value = 1;
+    src.connect(hp); hp.connect(ls); ls.connect(pk); pk.connect(lp); lp.connect(out);
+    out.connect(clipGain); clipGain.connect(ctx.destination);
     osc.connect(depth); depth.connect(out.gain);
     try { osc.start(); } catch (e) { /* ignore */ }
     return {
+      ctx, clipGain,
+      setGain(g) {
+        const v = clamp(g, 0, 1);
+        try {
+          /* 갑자기 바뀌는 볼륨은 티끄를 낸다 → 6ms 로 짧게 이어 준다 */
+          if (clipGain.gain.cancelScheduledValues) clipGain.gain.cancelScheduledValues(ctx.currentTime);
+          if (clipGain.gain.setTargetAtTime) clipGain.gain.setTargetAtTime(v, ctx.currentTime, 0.006);
+          else clipGain.gain.value = v;
+        } catch (e) { clipGain.gain.value = v; }
+      },
       apply(voice, denoise) {
         const v = voice || 'none';
         hp.frequency.value = 30;
@@ -460,8 +503,22 @@
     };
   }
 
+  /* WebAudio 그래프를 타는 요소의 출력 GainNode 를 맞춘다 (음성 변조·노이즈 감소 클립).
+     그래프가 없는 요소는 아무 일도 하지 않는다 — 요소 volume·muted 가 그대로 쓰인다. */
+  function setElementGain(el, g) {
+    const chain = el ? voiceChains.get(el) : null;
+    if (chain && chain.setGain) chain.setGain(g);
+    return !!(chain && chain.setGain);
+  }
+
+  /* WebAudio 로 라우팅된 요소가 붙잡은 AudioContext 상태 — suspended 면 소리가 나지 않는다 */
+  function elementContextState(el) {
+    const chain = el ? voiceChains.get(el) : null;
+    return chain && chain.ctx ? chain.ctx.state : 'none';
+  }
+
   SE.audio = {
     audioContext, encodeWav, decodeFile, extractRangeToWav, computePeaks,
-    BgmController, TrackMixer, createExportMix, voiceApply,
+    BgmController, TrackMixer, createExportMix, voiceApply, setElementGain, elementContextState,
   };
 })(window);

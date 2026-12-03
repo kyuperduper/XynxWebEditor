@@ -22,8 +22,15 @@
      나는 '틱/팝' 을 막는다. 단, 연속 컷 체인 내부 경계(같은 <video> 를 이어 쓰는 곳)는
      소리가 끊기지 않게 감쇠를 생략한다. */
   const MICRO_FADE = 0.01;
-  const PREROLL_WINDOW = 1.0;   /* 다음 클립을 미리 준비하기 시작하는 남은 재생 시간 */
-  const PREROLL_WARM = 0.12;    /* 이만큼 남으면 muted 로 미리 재생해 디코딩·오디오 스타트를 데운다 */
+  /* 다음 클립 준비(프리롤) 단계 — 경계에 닿기 전에 슬롯을 만들고(3초)·시크하고(1.6초)·
+     소리 없이 굴려(0.18초) 두어, 1080p 키프레임 디코딩이 경계에서 터지지 않게 한다.
+     같은 원본의 비연속 구간(중간 컷 삭제 뒤 [0..4s] → [9..15s])도 다른 슬롯 <video> 라
+     활성 클립과 동시에 준비할 수 있다. */
+  const PREROLL_WINDOW = 3.0;   /* 다음 클립 슬롯을 준비하기 시작하는 남은 재생 시간 */
+  const PREROLL_SEEK = 1.6;     /* 이만큼 남으면 다음 클립을 실제 시작 시점으로 시크한다 */
+  const PREROLL_WARM = 0.18;    /* 이만큼 남으면 muted 로 미리 재생해 디코딩·오디오 스타트를 데운다 */
+  const UNMUTE_GUARD = 0.6;     /* 경계에서 언뮤트가 늦게 먹는 기기를 위해 다시 걸어 보는 시간(초) */
+  const nowMs = () => (global.performance && global.performance.now) ? global.performance.now() : Date.now();
 
   /* 페이드 인/아웃 계수 (로컬 시간 기준) */
   function fadeFactor(clip, local) {
@@ -67,6 +74,9 @@
       this._lastClipIndex = -1;
       this.onClipIndex = null;      /* 활성 V1 클립이 바뀔 때 ui 가 붙잡는 콜백(요소 정리) */
       this.playBlocked = '';        /* 마지막 play() 거부 사유(자동재생 정책 등) */
+      this._preroll = null;         /* 다음 클립 준비 상태 — { key, clipId, el, seeked, ready, warm, remaining } */
+      this._unmute = new Map();     /* 경계에서 언뮤트한 요소 → 다시 확인할 시각 (기기별 늦은 언뮤트 대비) */
+      this._resyncFor = '';         /* 클립이 막 시작될 때 프리롤 오차를 한 번만 바로잡기 위한 키 */
       this._loop = this._loop.bind(this);
     }
 
@@ -76,6 +86,26 @@
     setPipSource(fn) { this.getPipSource = fn || this.getSource; }
     /* 지금 플레이어가 붙잡고 있는 요소들 — 미디어 라이브러리가 슬롯을 정리할 때 보호한다 */
     liveElements() { return this._live; }
+
+    /* 프리롤(다음 클립)로 붙잡고 있는 요소 — 재생 중 슬롯 정리에서 반드시 살아남아야 한다 */
+    prerollElements() {
+      const out = new Set();
+      if (this._preroll && this._preroll.el) out.add(this._preroll.el);
+      return out;
+    }
+
+    /* 프리롤 준비 상태 — 경계 전에 다음 클립이 디코딩 완료(readyState>=2)인지 확인·회귀 테스트용 */
+    prerollState() {
+      const pr = this._preroll;
+      if (!pr) return null;
+      const el = pr.el;
+      return {
+        clipId: pr.clipId, seeked: !!pr.seeked, warm: !!pr.warm, ready: !!(el && el.readyState >= 2),
+        readyState: el ? el.readyState : -1, paused: el ? !!el.paused : null,
+        at: el ? Number((el.currentTime || 0).toFixed(3)) : -1,
+        remaining: Number((pr.remaining || 0).toFixed(3)),
+      };
+    }
 
     duration() { return S.duration(this.getProject()); }
     currentTime() { return this.t; }
@@ -130,6 +160,8 @@
       this.playing = false;
       this.shuttleRate = 1;
       this._stopLoop();
+      this._unmute.clear();
+      this._prerollClear();
       this.sync(true);
       if (this.bgm) this.bgm.pause();
       if (this.mixer) this.mixer.pause();
@@ -196,6 +228,9 @@
         nextEl = this.getSource(map.transition.nextClip);
         if (nextEl) used.add(nextEl);
       }
+
+      /* 이번 프레임 활성 클립의 요소 — 프리롤 정리가 이것을 멈추면 안 된다 */
+      this._activeEl = (map.clip && map.clip.mediaId && map.clip.kind !== 'image') ? this.getSource(map.clip) : null;
 
       /* 활성 클립 */
       if (map.clip && map.clip.mediaId && map.clip.kind !== 'image') {
@@ -292,6 +327,8 @@
         master: { muted: !!p.audio.muted, volume: Number(p.audio.volume) },
         clips,
         live: this._live.size,
+        preroll: this.prerollState(),
+        unmutePending: this._unmute.size,
         playBlocked: this.playBlocked || '',
         context: (SE.sfx && SE.sfx.sharedContext) ? (SE.sfx.sharedContext() || {}).state || 'none' : 'none',
       };
@@ -299,14 +336,23 @@
 
     /* <video>/<audio> 재생 시작 — 브라우저가 거부하면 조용히 넘기지 않고 기록해 둔다.
        모바일의 자동재생 정책은 사용자 제스처 없이 소리 있는 재생을 막는다. 다음 제스처에서
-       다시 시도하도록 playBlocked 를 남기고, 성공하면 지운다. */
+       다시 시도하도록 playBlocked 를 남기고, 성공하면 지운다.
+       AbortError 는 seek·pause 가 play() 를 끊은 것일 뿐 정책 차단이 아니므로 기록하지 않는다
+       (짧은 간격으로 재생·이동을 반복해도 '차단됨' 상태로 남지 않게). */
     _play(el) {
       if (!el) return;
       let pr = null;
-      try { pr = el.play(); } catch (e) { this.playBlocked = (e && e.name) || 'blocked'; return; }
+      try { pr = el.play(); } catch (e) {
+        const name = (e && e.name) || 'blocked';
+        if (name !== 'AbortError') this.playBlocked = name;
+        return;
+      }
       this.playBlocked = '';
       if (pr && pr.catch) {
-        pr.catch((err) => { this.playBlocked = (err && err.name) || 'blocked'; });
+        pr.catch((err) => {
+          const name = (err && err.name) || 'blocked';
+          if (name !== 'AbortError') this.playBlocked = name;
+        });
       }
     }
 
@@ -324,13 +370,63 @@
       return true;
     }
 
-    /* 요소 볼륨·음소거를 한 곳에서 맞춘다 (프레임마다 같은 값을 다시 쓰지 않는다) */
+    /* 요소 볼륨·음소거를 한 곳에서 맞춘다 (같은 값을 프레임마다 다시 쓰지 않는다).
+       · 볼륨을 먼저 쓴다 — 재생 중 요소의 volume 변경은 어느 브라우저에서도 막히지 않는다
+       · 소리가 나야 하는데 요소가 muted 로 시작됐다면(프리롤 워밍) 여기서 확실히 폴다
+       · 폴기가 늦게 먹는 기기(안드로이드 크롬·iOS 사파리)를 위해
+         잠시 동안 매 프레임 다시 걸어 본다(_checkUnmute)
+       · WebAudio 그래프(음성 변조·노이즈 감소)를 타는 요소는 GainNode 가 출력을 쥐므로 같은 값을 건넨다 */
     _setGain(el, gain, hear) {
       const g = hear ? clamp(gain, 0, 1) : 0;
-      if (Math.abs((el.volume === undefined ? 0 : el.volume) - g) > 0.0005) el.volume = g;
-      const mute = !hear;
-      if (el.muted !== mute) el.muted = mute;
+      if (Math.abs((el.volume === undefined ? 1 : el.volume) - g) > 0.0005) {
+        try { el.volume = g; } catch (e) { /* ignore */ }
+      }
+      if (hear) {
+        if (el.muted) {
+          try { el.muted = false; } catch (e) { /* ignore */ }
+          this._armUnmute(el);
+        }
+      } else if (!el.muted) {
+        try { el.muted = true; } catch (e) { /* ignore */ }
+        this._unmute.delete(el);
+      }
+      if (SE.audio && SE.audio.setElementGain) {
+        try { SE.audio.setElementGain(el, g); } catch (e) { /* ignore */ }
+      }
       return g;
+    }
+
+    /* 경계에서 폴어 준 요소를 잠시 지켜본다 — 언뮤트가 늦게 먹는 기기 대비 */
+    _armUnmute(el) {
+      if (!el) return;
+      this._unmute.set(el, { until: nowMs() + UNMUTE_GUARD * 1000, kicked: false });
+    }
+
+    /* 소리가 나야 하는 활성 요소가 정말 소리를 내고 있는지 몇 프레임 동안 확인한다.
+       ① 멈춰 있으면 다시 재생을 건다 (무음 재생은 정책에 막히지 않는다)
+       ② 아직 muted 면 다시 폴다
+       ③ 그래도 멈춰 있으면 현재 위치를 다시 써서 오디오 파이프라인을 새로 깨운다
+          — '멈췄다 다시 틀어야 소리가 나던' 상황을 저절로 되푼다 */
+    _checkUnmute(el, gain) {
+      const rec = this._unmute.get(el);
+      if (!rec) return;
+      const now = nowMs();
+      const want = clamp(gain, 0, 1);
+      if (el.muted) { try { el.muted = false; } catch (e) { /* ignore */ } }
+      if (Math.abs((el.volume || 0) - want) > 0.0005) { try { el.volume = want; } catch (e) { /* ignore */ } }
+      if (el.paused) {
+        this._play(el);
+        if (!rec.kicked && now > rec.until) {
+          rec.kicked = true;
+          const at = el.currentTime;
+          try { el.currentTime = at; } catch (e) { /* ignore */ }
+          this._play(el);
+        }
+      } else if (now > rec.until) {
+        this._unmute.delete(el);
+        return;
+      }
+      if (now > rec.until + 1500) this._unmute.delete(el);
     }
 
     /* 이번 프레임에 쓰지 않는, 붙잡고 있던 요소만 멈춘다 */
@@ -338,6 +434,7 @@
       for (const el of this._live) {
         if (used.has(el)) continue;
         this._live.delete(el);
+        this._unmute.delete(el);
         try {
           el.volume = 0;
           el.muted = true;
@@ -366,57 +463,104 @@
       return clamp(rev, clip.start || 0, clip.end || rev);
     }
 
-    /* 다음 V1 클립 프리롤 (Pre-seek & Warmup).
-       현재 클립이 끝나기 1초 전부터, 전환 없이 뒤따르는 다음 비디오 클립의 <video> 에
-       재생 속도와 시작 시점을 미리 맞춰 디코딩 대기(readyState>=2) 상태로 두고,
-       0.12초 전부터는 muted 로 미리 play() 해 경계 순간의 화면·소리 지연(튕김)을 없앤다.
-       일시정지·스크러빙 중에는 play() 하지 않고 seek 만 한다.
+    /* 다음 V1 클립 프리롤 (Pre-seek & Warmup) — 세 단계로 나누어 준비한다.
+       ① 남은 3초: 다음 클립의 슬롯 <video> 를 만들고(같은 원본의 다른 구간도 별도 슬롯) 붙잡는다
+       ② 남은 1.6초: 시작 시점으로 시크해 디코딩을 끝내 둔다 (readyState>=2)
+       ③ 남은 0.18초: muted 로 미리 play() 해 프레임·오디오 스타트를 데운다
+       이러게 하면 1080p 키프레임 디코딩이 컷 경계에서 터지지 않아 버벅임이 사라진다.
+       일시정지·스크러빙 중에는 play() 하지 않고 시작 시점에 세워 둔다.
        같은 <video> 를 이어 쓰는 연속 컷 체인은 준비할 것이 없다. */
     _prerollNext(p, map, playing, used) {
-      if (!map || !map.clip || map.transition) return;
+      if (!map || !map.clip || map.transition) { this._prerollClear(); return; }
       const remaining = S.clipDuration(map.clip) - (map.local || 0);
-      if (remaining > PREROLL_WINDOW) return;
+      if (remaining > PREROLL_WINDOW) { this._prerollClear(); return; }
       const items = S.timeline(p).items;
       const nextItem = items[map.index + 1];
       const nc = nextItem && nextItem.clip;
-      if (!nc || nc.kind === 'image' || nc.kind === 'freeze') return;
-      if (nextItem.tdIn > 0) return;                 /* 전환 경계는 두 요소를 동시에 돌린다 */
+      if (!nc || nc.kind === 'image' || nc.kind === 'freeze') { this._prerollClear(); return; }
+      if (nextItem.tdIn > 0) { this._prerollClear(); return; }   /* 전환 경계는 두 요소를 동시에 돌린다 */
       const cur = this.getSource(map.clip);
       const el = this.getSource(nc);
-      if (!el || el === cur) return;                 /* 연속 컷 체인: 같은 <video> 를 이어 쓴다 */
+      if (!el || el === cur) { this._prerollClear(); return; }   /* 연속 컷 체인: 같은 <video> 를 이어 쓴다 */
       used.add(el);                                  /* 아래 일괄 pause 에서 살려 둔다 */
       this._live.add(el);
       this._bind(el);
+      if (SE.library && SE.library.touch) { try { SE.library.touch(el); } catch (e) { /* ignore */ } }
+
       const speed = Math.abs(nc.speed || 1);
       const rate = clamp(speed * Math.abs(this.shuttleRate || 1), 0.25, 4);
       if (Math.abs((el.playbackRate || 1) - rate) > 0.005) {
         try { el.playbackRate = rate; } catch (e) { /* ignore */ }
       }
       const startAt = nc.reverse ? (nc.end || 0) : (nc.start || 0);
-      const warm = playing && !nc.reverse && (this.shuttleRate || 1) > 0 && remaining <= PREROLL_WARM;
-      let at = startAt;
-      if (warm) {
+      const key = clipKey(nc) + '|' + startAt.toFixed(3);
+      if (!this._preroll || this._preroll.key !== key || this._preroll.el !== el) {
+        this._preroll = { key, clipId: clipKey(nc), el, seeked: false, ready: false, warm: false, remaining };
+      }
+      const pr = this._preroll;
+      pr.remaining = remaining;
+      const maxAt = Math.max(0, (el.duration || nc.sourceDuration || startAt) - 0.02);
+      const target = clamp(startAt, 0, maxAt);
+
+      /* ② 이른 시크 — 남은 1.6초부터 한 번만 (반복 시크는 디코더를 다시 세우므로 오히려 느려진다) */
+      if (remaining <= PREROLL_SEEK && !pr.seeked && el.readyState >= 1 && (el.duration > 0 || nc.sourceDuration > 0)) {
+        if (!Number.isFinite(el.currentTime) || Math.abs((el.currentTime || 0) - target) > 0.03) {
+          try { el.currentTime = target; } catch (e) { /* ignore */ }
+        }
+        pr.seeked = true;
+        pr.pending = false;
+      } else if (remaining <= PREROLL_SEEK && !pr.seeked && !pr.pending && el.addEventListener) {
+        /* 아직 메타데이터를 받는 중(새 슬롷) — 재생하지 않은 채로 기다리면 sync 가 다시 오지 않으므로
+           로드가 끝나는 순간 한 번만 시작 시점으로 시크해 둔다. */
+        pr.pending = true;
+        const onMeta = () => {
+          if (this._preroll !== pr) return;
+          pr.pending = false;
+          if (pr.seeked) return;
+          const at = clamp(target, 0, Math.max(0, (el.duration || target) - 0.02));
+          try { el.currentTime = at; } catch (e) { /* ignore */ }
+          pr.seeked = true;
+          if (this._preroll === pr) pr.ready = el.readyState >= 2;
+          if (this.playing) { try { this.sync(false); } catch (e) { /* ignore */ } }
+        };
+        try { el.addEventListener('loadedmetadata', onMeta, { once: true }); } catch (e) { /* ignore */ }
+        try { el.addEventListener('canplay', onMeta, { once: true }); } catch (e) { /* ignore */ }
+      }
+      if (el.readyState >= 2) pr.ready = true;
+
+      /* 일시정지·역재생·역방향 셔틀은 굴리지 않고 시작 지점에 세워 둔다 */
+      if (!playing || nc.reverse || (this.shuttleRate || 1) <= 0) {
+        if (!el.paused) { try { el.pause(); } catch (e) { /* ignore */ } }
+        pr.warm = false;
+        return;
+      }
+
+      /* ③ 워밍 — 디코딩이 끝난(readyState>=2) 요소만 굴린다 */
+      if (!pr.warm && pr.ready && remaining <= PREROLL_WARM) {
         /* 워밍업 동안 요소는 speed×남은시간 만큼 앞으로 나아간다 → 그만큼 앞에서 굴려
            경계 도달 순간에 정확히 시작 시점에 닿게 한다 (클립 앞부분이 건너뛰지 않게). */
-        at = startAt - speed * Math.max(0, remaining);
-      }
-      const maxAt = Math.max(0, (el.duration || nc.sourceDuration || startAt) - 0.02);
-      at = clamp(at, 0, maxAt);
-      /* 워밍업 중에 재생을 멈췄다면 붙잡아 둔다 (소리 없이 계속 디코딩하지 않게) */
-      if (!playing && !el.paused) {
-        try { el.pause(); } catch (e) { /* ignore */ }
-      }
-      if (el.paused) {
-        const limit = warm ? 0.02 : (nc.reverse ? 0.06 : 0.25);
-        if (!Number.isFinite(el.currentTime) || Math.abs((el.currentTime || 0) - at) > limit) {
-          try { el.currentTime = at; } catch (e) { /* ignore */ }
+        const from = clamp(target - speed * Math.max(0, remaining), 0, maxAt);
+        if (Math.abs((el.currentTime || 0) - from) > 0.03) {
+          try { el.currentTime = from; } catch (e) { /* ignore */ }
         }
-        if (warm && playing) {
-          el.volume = 0;
-          el.muted = true;
-          this._play(el);
-        }
+        el.volume = 0;
+        el.muted = true;
+        pr.warm = true;
+        this._play(el);
+      } else if (pr.warm && el.paused) {
+        this._play(el);
       }
+    }
+
+    /* 프리롤을 그만 둔다 — 굴러가던 요소는 소리 없이 멈춰 둔다.
+       단, 그 요소가 지금 활성 클립이 된 경우(경계를 막 넘었을 때)는 건드리지 않는다 */
+    _prerollClear() {
+      const pr = this._preroll;
+      if (!pr) return;
+      this._preroll = null;
+      const el = pr.el;
+      if (!el || el === this._activeEl) return;
+      if (pr.warm && !el.paused) { try { el.pause(); } catch (e) { /* ignore */ } }
     }
 
     _apply(el, clip, srcTime, playing, gain, scrubbing, hear) {
@@ -439,11 +583,33 @@
       const drift = Math.abs((el.currentTime || 0) - at);
       /* 역재생·역방향 셔틀은 매 프레임 뒤로 가므로 더 자주 맞춰 준다 */
       const limit = (clip.reverse || revShuttle) ? (playing ? 0.05 : 0.04) : (playing ? (scrubbing ? 0.06 : 0.22) : 0.04);
-      if (drift > limit) {
+      /* 클립이 막 시작된 첫 프레임은 더 촘촘하게(0.05초) 맞춤다 — 프리롤 워밍이 조금 늦었어도
+         컷 직후에 앞 프레임이 비치지 않는다. 이 보정은 클립당 한 번만 한다. */
+      const key = clipKey(clip) + '|' + Number(clip.start || 0).toFixed(3);
+      let thr = limit;
+      if (playing && !scrubbing && this._resyncFor !== key && el.readyState >= 2 && drift <= 0.6) {
+        this._resyncFor = key;
+        thr = Math.min(limit, 0.05);
+      }
+      if (drift > thr) {
         try { el.currentTime = at; } catch (e) { /* seek 불가 */ }
       }
       if (playing && !revShuttle) {
-        if (el.paused) this._play(el);
+        if (el.paused) {
+          /* 재생 시작은 항상 '무음'으로 건다 — 음소거 재생은 자동재생 정책에 막히지 않고,
+             재생이 시작된 뒤의 언뮤트는 기기에서 확실히 먹는다.
+             (소리 있는 요소를 곶바로 play() 하면 모바일에서 거부·지연되어 침묵하던 문제) */
+          if (canHear) {
+            const g0 = el.volume;
+            try { el.muted = true; el.volume = 0; } catch (e) { /* ignore */ }
+            this._play(el);
+            try { el.muted = false; el.volume = g0; } catch (e) { /* ignore */ }
+            this._armUnmute(el);
+          } else {
+            this._play(el);
+          }
+        }
+        if (canHear) this._checkUnmute(el, gain);
       } else if (!el.paused) {
         el.pause();
       }
@@ -504,7 +670,7 @@
       this._raf = global.requestAnimationFrame(this._loop);
     }
 
-    destroy() { this._stopLoop(); this.playing = false; }
+    destroy() { this._stopLoop(); this.playing = false; this._unmute.clear(); this._preroll = null; }
   }
 
   SE.Player = Player;

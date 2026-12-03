@@ -784,6 +784,7 @@
       trimStart: round(trimStart, 3),
       trimEnd: round(trimEnd, 3),
       sourceDuration: round(srcDur, 3),
+      sourceKind: a.sourceKind === 'video' ? 'video' : String(a.sourceKind || ''),
       loop: !!a.loop && duration > onePass + 0.05,
       volume: round(clamp(num(a.volume, 0.8), 0, 1), 3),
       muted: !!a.muted,
@@ -804,6 +805,103 @@
     const l = Math.max(0, num(local, 0));
     if (item && item.loop) return from + (l % len);
     return from + Math.min(l, len);
+  }
+
+  /* ================================================================ 오디오 분리 (J·L 컷)
+     비디오 클립의 소리만 떼어 내 자유 오디오 트랙(A1·A2…) 블록으로 만든다.
+       · 떼어 낸 블록은 원본 영상 전체 길이(sourceDuration)까지 양끝을 늘일 수 있다 → 영상보다 긴 J 컷
+       · 원본 클립은 음소거된다 (소리가 두 번 나지 않게)
+       · 이후 비디오를 커팅·삭제해도 오디오 블록은 트랙에 그대로 남아 재생·렌더된다 */
+  function audioTrackList(project) {
+    return tracksOf(project, 'audio').filter(t => t && !t.legacy);
+  }
+
+  /* 클립이 타임라인에서 시작하는 시각 (V1 클립은 전환 겹침 반영, 레이어는 tlStart) */
+  function clipTimelineStart(project, clip) {
+    if (!clip) return 0;
+    const inV1 = ((project && project.clips) || []).indexOf(clip) >= 0
+      || ((project && project.clips) || []).some(c => c && c.id === clip.id);
+    if (inV1) return clipStart(project, clip.id);
+    return Math.max(0, num(clip.tlStart, 0));
+  }
+
+  function findLayerItem(project, id) {
+    for (const track of tracksOf(project, 'video')) {
+      if (track.legacy === 'clips') continue;
+      const hit = trackItems(project, track).find(it => it && it.id === id);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  /* 이 클립의 소리가 이미 분리되어 있는가 (같은 원본·같은 구간의 오디오 아이템) */
+  function detachedItemFor(project, clip) {
+    if (!project || !clip || !clip.mediaId) return null;
+    const at = clipTimelineStart(project, clip);
+    for (const track of audioTrackList(project)) {
+      for (const item of trackItems(project, track)) {
+        if (!item || item.mediaId !== clip.mediaId) continue;
+        if (Math.abs(num(item.start, 0) - at) > 0.06) continue;
+        if (Math.abs(num(item.trimStart, 0) - num(clip.start, 0)) > 0.06) continue;
+        return item;
+      }
+    }
+    return null;
+  }
+
+  /* 그 시각에 비어 있는 오디오 레인(A1·A2…). 없으면 새 트랙을 만든다 */
+  function freeAudioTrack(project, at, len) {
+    for (const track of audioTrackList(project)) {
+      if (track.locked) continue;
+      const busy = trackItems(project, track).some(it => {
+        const s = num(it.start, 0);
+        const e = s + audioItemDuration(it);
+        return at < e - 0.001 && at + len > s + 0.001;
+      });
+      if (!busy) return track;
+    }
+    return addTrack(project, 'audio');
+  }
+
+  /* clipId 의 소리를 오디오 트랙으로 분리한다. opts.allowDuplicate 면 이미 분리된 경우에도 또 만든다. */
+  function detachClipAudio(project, clipId, opts) {
+    const options = opts || {};
+    if (!project || !clipId) return { ok: false, reason: 'missing' };
+    const clip = (project.clips || []).find(c => c && c.id === clipId) || findLayerItem(project, clipId);
+    if (!clip) return { ok: false, reason: 'missing' };
+    const kind = clip.kind || 'video';
+    if (kind === 'image') return { ok: false, reason: 'image', clip };
+    if (kind === 'freeze') return { ok: false, reason: 'freeze', clip };
+    if (!clip.mediaId) return { ok: false, reason: 'no-media', clip };
+    const already = detachedItemFor(project, clip);
+    if (already && !options.allowDuplicate) return { ok: false, reason: 'detached', clip, item: already };
+
+    const lib = (SE.library && SE.library.get) ? SE.library.get(clip.mediaId) : null;
+    const srcDur = Math.max(num(clip.sourceDuration, 0), lib ? num(lib.duration, 0) : 0, num(clip.end, 0));
+    const len = Math.max(0.05, clipDuration(clip));
+    const at = round(clipTimelineStart(project, clip), 3);
+    const track = freeAudioTrack(project, at, len);
+    if (!track) return { ok: false, reason: 'no-track', clip };
+    const trackId = track.id;
+    const aitem = normalizeAudioItem({
+      mediaId: clip.mediaId,
+      name: clip.name || (lib && lib.name) || '',
+      sourceKind: 'video',
+      start: at, duration: len,
+      trimStart: num(clip.start, 0), trimEnd: num(clip.end, len),
+      sourceDuration: srcDur, loop: false,
+      volume: num(clip.volume, 1), muted: false,
+      fadeIn: num(clip.fadeIn, 0), fadeOut: num(clip.fadeOut, 0),
+      trackId,
+    });
+    const live = trackById(project, trackId);
+    if (!live) return { ok: false, reason: 'no-track', clip };
+    if (!Array.isArray(live.items)) live.items = [];
+    live.items.push(aitem);
+    const before = { muted: !!clip.muted, volume: num(clip.volume, 1) };
+    clip.muted = true;
+    syncTracks(project);
+    return { ok: true, item: aitem, track: live, clip, previous: before };
   }
 
   function activeAudioItems(project, t) {
@@ -1281,6 +1379,8 @@
       start: round(num(a.start, 0), 3), duration: round(audioItemDuration(a), 3),
       trimStart: num(a.trimStart, 0), trimEnd: num(a.trimEnd, 0),
       sourceDuration: num(a.sourceDuration, 0),
+      /* 영상에서 분리한 소리(J·L 컷) — 원본이 video 임을 저장해 다시 열 때도 <video> 로 연다 */
+      sourceKind: a.sourceKind === 'video' ? 'video' : '',
       loop: !!a.loop, volume: num(a.volume, 0.8), muted: !!a.muted,
       fadeIn: num(a.fadeIn, 0), fadeOut: num(a.fadeOut, 0),
       trackId: a.trackId || '',
@@ -1510,6 +1610,7 @@
     createTrack, syncTracks, trackById, trackItems, tracksOf, addTrack, removeTrack,
     normalizeLayerItem, layerEnd, videoLayers,
     normalizeAudioItem, audioItemDuration, audioItemSourceAt, activeAudioItems,
+    detachedItemFor, detachClipAudio, freeAudioTrack, clipTimelineStart, findLayerItem, audioTrackList,
     soloActive, trackAudible, videoTrackGain, allSubtitles, distributeTracks,
     bgmItemJSON, audioItemJSON, layerJSON, clipJSON, subtitleJSON, serializeTrack,
     clamp, num, round, uid, fmtTime,

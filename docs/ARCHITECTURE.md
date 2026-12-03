@@ -99,6 +99,10 @@
 - `subtitles.x/y` 는 0~1 정규화 좌표이며 **블록 중심**입니다. `position(top/middle/bottom)` 은
   v1 호환용으로만 읽고 y(0.16/0.5/0.82)로 변환합니다.
 - 사진 클립은 `start=0`, `end` 가 표시 길이(0.2~60초)입니다.
+- **오디오 분리(J·L 컷)**: `state.detachClipAudio(project, clipId)` 가 클립의 `start/end` 를
+  `trimStart/trimEnd` 로 옮긴 자유 오디오 아이템(`aitem`)을 빈 A 레인(A1·A2…)에 만들고
+  원본 클립을 `muted=true` 로 둡니다. `sourceDuration` 은 원본 영상 전체 길이라 블록을 영상보다
+  길게 늘일 수 있고, 영상을 잘라도 블록은 남습니다(`sourceKind:'video'` → `<video>` 요소로 재생).
 
 ### v1 → v2 마이그레이션
 `fromJSON()` 은 `clips` 가 없고 `segments` 가 있으면 **같은 원본을 쓰는 클립 배열**로 바꿉니다.
@@ -127,9 +131,17 @@ total       = outEnd[last]
   모두 같은 시계를 쓰므로 클립 종류와 무관하게 결과 타임라인이 일정합니다.
 - **요소 동기화**: 활성 클립(과 전환 중 다음 클립)의 `<video>` 에 `playbackRate=clip.speed`,
   기대 시각과 0.22초(재생)/0.04초(정지) 이상 벌어지면 `currentTime` 보정.
+  클립이 막 바뀐 첫 프레임만 0.05초까지 맞추고, 그 보정은 클립당 한 번입니다(반복 시크 금지).
   화면에 없는 클립은 `pause()` 하고 `volume=0`.
+- **프리롤 (v44)**: 전환 없는 다음 V1 클립은 남은 3초에 슬롯 `<video>` 를 잡고(`elementFor`),
+  1.6초에 시작 시점으로 시크하며(`readyState>=2`), 0.18초에 `muted` 로 굴려 데웁니다.
+  같은 원본을 쓰는 비연속 구간(중간 컷 삭제)도 클립마다 별도 슬롯이라 동시에 준비됩니다.
+  준비 상태는 `player.prerollState()`, 보호 목록은 `player.prerollElements()`.
 - **소리**: `gains(map)` 이 `masterVolume × clip.volume` 을 계산하고, 전환 중에는
   `(1−progress)`/`progress` 로 크로스페이드합니다. 내보내기(WebAudio)도 같은 함수를 씁니다.
+  재생 시작은 항상 `muted` 로 걸고(자동재생 정책) 재생이 시작된 뒤 폴니다 — 언뮤트가 늦는
+  기기는 0.6초 동안 다시 걸고, 그래도 멈춰 있으면 `currentTime` 을 다시 써서 오디오를 깨웁니다.
+  음성 변조·노이즈 감소로 WebAudio 그래프를 타는 요소는 `clipGain` GainNode 가 출력을 쥡니다.
 - **BGM**: `trackStart` 이전은 정지, `trimStart~trimEnd` 구간을 `loop` 여부에 따라 반복/종료.
 - 끝에 도달하면 `loop` 가 아니면 정지합니다.
 

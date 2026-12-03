@@ -68,6 +68,8 @@
       this._pinch = null;
       this._scrub = false;
       this._scrubDrag = false;      /* 스크럽(플레이헤드 드래그) 중인가 — 이 때만 핀치 줌을 막는다 */
+      this._scrubPid = null;        /* 스크럽 중인 포인터 id — 같은 포인터가 또 눌리면 남은 스크럽을 정리한다 */
+      this._resumeAfterScrub = false; /* 재생 중 드래그여서 먼저 멈췄다면 손을 띄울 때 다시 재생한다 */
       this._scrubTapCancel = null;  /* 톡 스크럽 대기 중에 핀치가 시작되면 톡을 취소한다 */
       this._scrubReset = null;      /* 블러·백그라운드로 pointerup 을 놓쳤을 때 스크럽 상태를 푼다 */
       /* 중앙 고정 플레이헤드(모바일) — 스크롤 ↔ 시간 동기화 상태 */
@@ -189,7 +191,15 @@
         this._userScrollUntil = 0;
         /* 앱이 백그라운드로 가면 pointerup 을 못 받을 수 있다 — 스크럽 상태가 굳지 않게 푼다 */
         if (this._scrubTapCancel) { const c = this._scrubTapCancel; this._scrubTapCancel = null; c(); }
-        if (this._scrubReset) { const f = this._scrubReset; this._scrubReset = null; f({ type: 'blur' }); }
+        if (this._scrubReset) {
+          const f = this._scrubReset; this._scrubReset = null;
+          f({ type: 'blur' });
+        }
+        /* 재생 중 드래그로 멈춘 상태라면 다시 재생한다 */
+        if (this._resumeAfterScrub) {
+          this._resumeAfterScrub = false;
+          try { if (this.opts.resumeAfterScrub) this.opts.resumeAfterScrub(); } catch (err) { /* ignore */ }
+        }
       });
       this.scroll.addEventListener('pointermove', (e) => {
         if (this._scrubDrag || this._drag) return;
@@ -947,7 +957,12 @@
           item.trimStart = S.round(clamp(d.orig.trimStart + shift, 0, d.orig.trimEnd - 0.05), 3);
           item.duration = S.round(Math.max(0.05, d.orig.duration - shift), 3);
         } else {
-          item.duration = S.round(Math.max(0.05, d.orig.duration + dt), 3);
+          /* 오른쪽 핸들 — 원본에 남은 길이까지만 늘린다(영상에서 분리한 소리도 원본 전체 길이까지).
+             늘린 만큼 trimEnd 도 따라가도록 두지만, 원본이 모자라는 부분을 소리 없이 끌지 않는다. */
+          const srcDur = S.num(item.sourceDuration, 0);
+          const maxDur = item.loop ? d.orig.duration + 3600
+            : (srcDur > 0 ? Math.max(0.05, srcDur - d.orig.trimStart) : d.orig.duration + 600);
+          item.duration = S.round(clamp(d.orig.duration + dt, 0.05, maxDur), 3);
           item.trimEnd = S.round(clamp(d.orig.trimEnd + dt, item.trimStart + 0.05, item.sourceDuration || (item.trimStart + item.duration + 1)), 3);
         }
       } else if (d.kind === 'sfx') {
@@ -1058,7 +1073,17 @@
          손을 뗄 때 아주 가까운(≤5px) 경계에만 얇게 붙이고, 마우스는 종전처럼 스냅한다 */
     _startScrub(e, opts) {
       const o = opts || {};
-      if (this._scrub) return;          /* 이미 스크럽 중 — 두 번째 손가락은 이 스크럽에 합류시키지 않는다 */
+      /* 이미 스크럽 중일 때 같은 포인터가 pointerup 없이 다시 눌렸다 (아주 짧은 간격 2연속 조작).
+         남아 있던 스크럽을 정리하고 새로 시작한다 — 아니면 그 포인터는 영영 무시된다. */
+      if (this._scrub) {
+        if (this._scrubPid != null && this._scrubPid === e.pointerId && this._scrubReset) {
+          const reset = this._scrubReset;
+          this._scrubReset = null;
+          try { reset({ type: 'pointercancel' }); } catch (err) { /* ignore */ }
+        } else {
+          return;         /* 두 번째 손가락은 이 스크럽에 합류시키지 않는다 */
+        }
+      }
       const touch = e.pointerType === 'touch';
       /* drag: 눈금자·플레이헤드 손잡이에서 시작한 드래그 — 손가락도 플레이헤드가 따라온다.
          (그 밖의 빈 레인은 톡으로만 스크럽하고, 스와이프는 타임라인 가로 스크롤에 양보한다) */
@@ -1078,6 +1103,14 @@
       this._scrub = true;
       this._scrubDrag = drag;
       this._scrubTapCancel = null;
+      this._scrubPid = pid != null ? pid : null;
+      this._resumeAfterScrub = false;
+      /* 재생 중에 플레이헤드·눈금자를 끌면 먼저 깨끗하게 멈춘다 — 재생 루프가 드래그 위치를
+         다시 밀어 버리면 미리보기 프레임이 멈춘 화면·끊긴 소리로 보인다(그리고 경계에서 색색 깨진다).
+         손을 띄울 때 다시 재생해서, 사용자가 누른 적 없는 동작을 만들지 않는다. */
+      if (drag && this.opts.isPlaying && this.opts.isPlaying() && this.opts.pauseForScrub) {
+        try { this.opts.pauseForScrub(); this._resumeAfterScrub = true; } catch (err) { /* ignore */ }
+      }
       if (drag) {
         this._pointers.clear();
         this._pinch = null;
@@ -1116,6 +1149,7 @@
         this._scrub = false;
         this._scrubDrag = false;
         this._scrubTapCancel = null;
+        this._scrubPid = null;
         if (this._scrubReset === up) this._scrubReset = null;
         if (pending) { cancelAnimationFrame(pending); pending = 0; }
         document.removeEventListener('pointermove', move);
@@ -1123,6 +1157,12 @@
         document.removeEventListener('pointercancel', up);
         const cancelled = !!(ev && ev.type === 'pointercancel');
         const x = (!cancelled && ev && typeof ev.clientX === 'number') ? ev.clientX : null;
+        const resume = this._resumeAfterScrub;
+        this._resumeAfterScrub = false;
+        const resumeNow = () => {
+          if (!resume) return;
+          try { if (this.opts.resumeAfterScrub) this.opts.resumeAfterScrub(); } catch (err) { /* ignore */ }
+        };
 
         /* 빈 레인 톡 스크럽 (손가락, 움직이지 않음) — 예전처럼 그 자리로 이동 */
         if (!drag) {
@@ -1136,7 +1176,6 @@
           this._hideSnapLine();
           return;
         }
-
         /* 마지막 위치 확정 — 손가락 드래그는 아주 가까운 경계에만 얇게 자석으로 붙인다 */
         let t = x !== null ? this.timeAt(x)
           : (lastT !== null ? lastT : (this.opts.getTime ? this.opts.getTime() : 0));
@@ -1147,6 +1186,7 @@
         this._hideSnapLine();
         this.opts.seek(t);
         paint(t);
+        resumeNow();
       };
       document.addEventListener('pointermove', move);
       document.addEventListener('pointerup', up);
@@ -1158,6 +1198,7 @@
         this._scrubTapCancel = () => {
           this._scrub = false;
           this._scrubDrag = false;
+          this._scrubPid = null;
           document.removeEventListener('pointermove', move);
           document.removeEventListener('pointerup', up);
           document.removeEventListener('pointercancel', up);
