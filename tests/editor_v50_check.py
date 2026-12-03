@@ -15,7 +15,7 @@
   7. 콘솔 오류 0
 
 사용:
-  python3 tests/editor_v50_check.py [--shot]
+  python3 tests/editor_v50_check.py [--shot] [--base https://kyuperduper.github.io/XynxWebEditor/web/]
 필요: playwright(python) + chromium
 환경변수: XYNX_CHROME · XYNX_CHROME_ARGS
 """
@@ -134,16 +134,20 @@ TOASTS = "() => [...document.querySelectorAll('#toastWrap .toast')].map(e => e.t
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--shot", action="store_true", help="screenshots/50~51 저장")
+    ap.add_argument("--base", default="", help="배포된 주소로 검사 (예: https://kyuperduper.github.io/XynxWebEditor/web/)")
     args = ap.parse_args()
 
     from playwright.sync_api import sync_playwright
 
-    port = free_port()
-    handler = lambda *a, **kw: http.server.SimpleHTTPRequestHandler(*a, directory=WEB, **kw)  # noqa: E731
-    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
-    httpd.daemon_threads = True
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    base = f"http://127.0.0.1:{port}/"
+    if args.base:
+        base = args.base if args.base.endswith("/") else args.base + "/"
+    else:
+        port = free_port()
+        handler = lambda *a, **kw: http.server.SimpleHTTPRequestHandler(*a, directory=WEB, **kw)  # noqa: E731
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
+        httpd.daemon_threads = True
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{port}/"
 
     errors: list[str] = []
     with sync_playwright() as pw:
