@@ -550,11 +550,12 @@
           this.opts.splitItemAtTime('aitem', id, cutT);
           return;
         }
+        const wasSelected = block.classList.contains('sel');
         this.opts.select('aitem', id);
         if (this.opts.onSelect) this.opts.onSelect();
         const mode = handle ? (handle.dataset.h === 'l' ? 'trim-l' : 'trim-r') : 'move';
         this._beginDrag(e, {
-          kind, id, mode, block, trackId,
+          kind, id, mode, block, trackId, wasSelected,
           orig: { start: item.start, duration: item.duration, trimStart: item.trimStart, trimEnd: item.trimEnd },
         });
         return;
@@ -1192,6 +1193,10 @@
       this._endReorder(d);
       if (!d.moved) {
         SE.history.abort();
+        if (d.kind === 'aitem' && d.mode === 'move' && d.wasSelected && this.opts.openAudioItem) {
+          this.opts.openAudioItem(d.id);
+          return;
+        }
         if ((d.kind === 'clip' || d.kind === 'layer') && d.mode === 'move') {
           this.opts.select(d.kind, d.id);
           this.render();

@@ -2501,7 +2501,11 @@
     requestDraw();
     openSheet('sub', sub.id, focus);
   }
-  function openAudioSheet() { openSheet('audio'); }
+  function openAudioSheet() {
+    const ai = selectedAudioItem();
+    if (ai) { openAudioItemSheet(ai.id); return; }
+    openSheet('audio');
+  }
   /* Suno 로 만든 곡을 BGM(A1) 또는 자유 오디오 트랙(A2)에 넣는다 */
   function openSunoSheet(target) {
     if (!SE.suno) return;
