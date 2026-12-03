@@ -20,6 +20,8 @@
   /* AudioBuffer 로 소리를 내면 원본 전체를 32bit float 로 풀어 들고 있게 된다
      (48kHz 스테레오 기준 1분 ≈ 23MB). 아주 긴 파일은 메모리를 지키려고 요소 경로로 둔다. */
   const MAX_BUFFER_SEC = 240;
+  /* 동시에 들고 있을 클립 AudioBuffer 수 — iPhone 메모리를 지키기 위해 오래된 원본부터 버린다 */
+  const MAX_BUFFER_CACHE = 4;
 
   /* 사용자 제스처 안에서 부른다 — iOS 는 제스처 밖의 resume() 을 무시한다.
      재생 시작·스크럽·재생/정지 버튼에서 한 번씩 깨워 두면 이후 자동 재생이 정상 동작한다. */
@@ -809,7 +811,11 @@
       const gen = this.gen;
       const job = decodeFile(file).then((buf) => {
         if (gen !== this.gen) return null;
-        if (buf && buf.length && buf.duration <= MAX_BUFFER_SEC) { this.buffers.set(id, buf); return buf; }
+        if (buf && buf.length && buf.duration <= MAX_BUFFER_SEC) {
+          this.buffers.set(id, buf);
+          this._trim(id);
+          return buf;
+        }
         this.failed.add(id);
         return null;
       }).catch(() => {
@@ -821,6 +827,17 @@
       });
       this.pending.set(id, job);
       return job;
+    }
+
+    /* 캐시 상한 — 지금 울리는 보이스와 방금 디코딩한 원본은 남긴다 */
+    _trim(keepId) {
+      if (this.buffers.size <= MAX_BUFFER_CACHE) return;
+      const voiced = new Set(Array.from(this.voices.values()).map((v) => v && v.mediaId));
+      for (const id of Array.from(this.buffers.keys())) {
+        if (this.buffers.size <= MAX_BUFFER_CACHE) break;
+        if (id === keepId || voiced.has(id)) continue;
+        this.buffers.delete(id);
+      }
     }
 
     _stop(key) {
