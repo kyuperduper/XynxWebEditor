@@ -8,6 +8,7 @@ env(safe-area-inset-top/bottom/left/right) 를 실제 값으로 만들어 검사
  같은 값으로 덮어써 동일한 레이아웃을 만든다 — 앱 CSS 가 그 변수를 safe-area 폴백으로 쓴다.)
 
   · 상단 .topbar 가 상태바(노치) 높이만큼 안쪽에서 시작하고, 배경은 화면 맨 위까지 깔린다
+  · index.html 의 apple-mobile-web-app-status-bar-style 은 black (불투명 검정 — v40 부터)
   · html/body 가 화면 전체 높이를 채운다(위아래 빈 여백 없음)
   · 하단 .context-bar 가 화면 바닥까지 이어지고 홈 인디케이터를 padding 으로 품는다
   · 가로 모드에서 노치 좌우(47px)를 비켜난다
@@ -22,6 +23,7 @@ from __future__ import annotations
 import argparse
 import http.server
 import os
+import re
 import socket
 import sys
 import threading
@@ -83,10 +85,29 @@ PROBE_LANDSCAPE = """() => {
 }"""
 
 
+def check_pwa_meta() -> None:
+    """index.html 의 iOS PWA 메타 — 상태바는 불투명 검정(black, v40).
+
+    black-translucent 면 웹 콘텐츠가 상태바 뒤로 올라가 반투명 흐림이 보인다.
+    black 은 상태바를 불투명 검정으로 그리므로 흐림이 없고, 콘텐츠는 상태바 아래에서 시작한다.
+    """
+    print("\n[index.html iOS PWA 메타]")
+    with open(os.path.join(WEB, "index.html"), encoding="utf-8") as f:
+        html = f.read()
+    m = re.search(r'<meta\s+name="apple-mobile-web-app-status-bar-style"\s+content="([^"]*)"', html)
+    check("상태바 스타일이 black", bool(m) and m.group(1) == "black",
+          m.group(1) if m else "meta 없음")
+    check("black-translucent 잔여 없음", "black-translucent" not in html)
+    check("apple-mobile-web-app-capable=yes",
+          bool(re.search(r'<meta\s+name="apple-mobile-web-app-capable"\s+content="yes"', html)))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--shot", action="store_true", help="문서용 스크린샷도 갱신")
     args = ap.parse_args()
+
+    check_pwa_meta()
 
     port = free_port()
     handler = lambda *a, **kw: http.server.SimpleHTTPRequestHandler(*a, directory=WEB, **kw)  # noqa: E731

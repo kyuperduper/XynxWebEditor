@@ -5,7 +5,7 @@
 | 계층 | 선택 | 이유 |
 |---|---|---|
 | 웹 UI | **HTML5 + CSS3 + Vanilla JS (ES2019)** | 빌드·번들러·CDN 의존 없이 GitHub Pages 에 그대로 배포. 오프라인/로컬 파일로도 동작 |
-| 레이아웃 | **flex + `100dvh` + safe-area** | 모바일 브라우저 주소창 변화에도 한 화면 유지, 페이지 스크롤 없음. 홈 화면 PWA(iOS `black-translucent`)에서는 `env(safe-area-inset-*)` 로 상태바·노치·홈 인디케이터를 비켜나고, `dvh` 를 모르는 Safari 는 `-webkit-fill-available` 로 폴백 |
+| 레이아웃 | **flex + `100dvh` + safe-area** | 모바일 브라우저 주소창 변화에도 한 화면 유지, 페이지 스크롤 없음. 홈 화면 PWA(iOS `black` — 상태바 불투명 검정, v40 에서 `black-translucent` 에서 변경)에서는 내용이 상태바 아래에서 시작하고, 노치·홈 인디케이터는 `env(safe-area-inset-*)` 로 비켜나며, `dvh` 를 모르는 Safari 는 `-webkit-fill-available` 로 폴백 |
 | 프리뷰 | **Canvas 2D API + `ctx.filter`** | 1080×1920 프레임을 결정론적으로 그리기, 색감 필터까지 캔버스에서 |
 | 재생 | **HTMLMediaElement + requestAnimationFrame 마스터 클록** | 사진 클립·전환·BGM 을 같은 시계로. 클립별 `playbackRate` |
 | 타임라인 | **DOM 절대배치 + Pointer Events** | 블록·핸들·파형 Canvas 를 직접 조작, 프레임워크 없이 |

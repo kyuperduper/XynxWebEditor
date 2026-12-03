@@ -9,7 +9,12 @@
    ============================================================ */
 'use strict';
 
-/* v39: 클립 경계 프레임 홀드 · 분할 키프레임 재정렬.
+/* v40: iOS PWA 상태바 불투명 검정 — apple-mobile-web-app-status-bar-style 을 black-translucent 에서 black 으로.
+     · index.html — 상태바 뒤로 본문이 비쳐 반투명 흐림이 보이던 것을 없애고, 상태바는 불투명 검정(흰 글씨),
+       웹 콘텐츠는 상태바 아래에서 시작한다. 안전영역 padding(env(safe-area-inset-*), --sat/--sab/--sal/--sar)과
+       .topbar 레이아웃은 그대로라 데스크톱·모바일 브라우저·가로 모드 배치는 이전과 같다.
+     · docs/TECH_STACK.md — 레이아웃 설명을 black 에 맞게 갱신.
+   v39: 클립 경계 프레임 홀드 · 분할 키프레임 재정렬.
      · js/render-core.js — 다음 클립의 <video> 가 seeking 이거나 readyState<2 인 동안 미완성 프레임/플레이스홀더
        대신 직전에 정상(readyState>=2 && !seeking) 그린 프레임을 오프스크린 홀드 캔버스에서 유지해 그린다.
        프로젝트가 비었거나(!map.clip) 해상도/비율이 바뀌면 홀드를 버린다. 전환(fade/dissolve/wipe) 구간에서도
@@ -137,6 +142,7 @@
    v13 (2026-12-01): 모바일(아이폰 세로) 캡컷식 UI — 하단 툴바 풀블리드 + 좌우 스와이프(아이콘 24px),
      프리뷰 풀블리드, 재생 44px·트랙 토글 22px, 앱 셸 높이(--app-h) 동기화로 하단 빈 여백 제거.
    v12 (2026-12-01): 코드 리뷰 8건 일괄 수정 — 줌 토스트 · v3 저장/복원 · 숨김 트랙 자막 · V1 이후 길이 · MCP 보호
+   v40 (2026-12-03): iOS PWA 상태바 불투명 검정(black-translucent → black) — 상태바 흐림 제거.
    v39 (2026-12-03): 클립 경계 프레임 홀드(seeking·readyState<2 동안 직전 유효 프레임 유지) ·
      분할 시 키프레임 재정렬(경계에서 확대·위치·불투명도 유지).
    v38 (2026-12-03): 모바일 타임라인 Undo/Redo·분할 직후 삭제·삭제 후 헤드 이동·확정 편집 즉시 저장·
@@ -147,7 +153,7 @@
    v10 (2026-12-01): 모바일 390px 가로 넘침 수정 · 정적 호스팅 /health 404 제거
    (js/engine-config.js 추가) — 설치된 사용자도 바로 받도록 캐시 이름을 올린다.
    v9 (2026-11-30): iOS 홈 화면 PWA 전체화면 — 상단바 safe-area·100dvh 셸. */
-const CACHE_NAME = 'xynx-studio-shell-v39';
+const CACHE_NAME = 'xynx-studio-shell-v40';
 /* 이 제품이 소유한 캐시 접두사 — 같은 오리진의 다른 앱 캐시는 건드리지 않는다 */
 const CACHE_PREFIX = 'xynx-';
 
