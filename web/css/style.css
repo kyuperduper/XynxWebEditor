@@ -598,6 +598,11 @@ select{appearance:none;padding-right:26px;
 .audio-block:hover{border-color:rgba(94,220,176,.55)}
 .audio-block.sel{border-color:#8ff0cb;box-shadow:0 0 0 1px rgba(143,240,203,.45)}
 .audio-block canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+.audio-block .fade-slope{position:absolute;top:0;bottom:0;height:100%;pointer-events:none;z-index:2}
+.audio-block .fade-slope.in{left:0}
+.audio-block .fade-slope.out{right:0}
+.audio-block .fade-slope polygon{fill:rgba(9,11,16,.58)}
+.audio-block .fade-slope line{stroke:rgba(255,255,255,.82);stroke-width:2.5;vector-effect:non-scaling-stroke}
 .audio-block .lbl{
   position:absolute;left:5px;top:1px;display:inline-flex;align-items:center;gap:3px;
   font-size:8.5px;color:#d3f5e8;text-shadow:0 1px 2px rgba(0,0,0,.85);pointer-events:none;

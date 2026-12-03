@@ -3685,6 +3685,7 @@
       item.fadeIn = S.round(S.clamp(v, 0, 5), 2);
       $('aitemFadeIn').value = item.fadeIn.toFixed(1);
       $('aitemFadeInVal').textContent = item.fadeIn.toFixed(1) + '초';
+      if (app.timeline) app.timeline.render();
       syncPlayer();
     });
     $('aitemFadeIn').addEventListener('change', (e) => {
@@ -3696,6 +3697,7 @@
       item.fadeOut = S.round(S.clamp(v, 0, 5), 2);
       $('aitemFadeOut').value = item.fadeOut.toFixed(1);
       $('aitemFadeOutVal').textContent = item.fadeOut.toFixed(1) + '초';
+      if (app.timeline) app.timeline.render();
       syncPlayer();
     });
     $('aitemFadeOut').addEventListener('change', (e) => {

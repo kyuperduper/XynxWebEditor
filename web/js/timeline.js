@@ -1562,9 +1562,21 @@
       const dur = S.audioItemDuration(item);
       const w = Math.max(16, dur * this.pps);
       const isSel = sel.kind === 'aitem' && sel.id === item.id;
+      const fi = Math.min(dur, Math.max(0, Number(item.fadeIn) || 0));
+      const fo = Math.min(dur, Math.max(0, Number(item.fadeOut) || 0));
+      const fiW = Math.min(w, fi * this.pps);
+      const foW = Math.min(w, fo * this.pps);
+      const fadeInSvg = fiW > 1
+        ? `<svg class="fade-slope in" style="width:${fiW.toFixed(1)}px" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><polygon points="0,0 100,0 0,100"/><line x1="0" y1="100" x2="100" y2="0"/></svg>`
+        : '';
+      const fadeOutSvg = foW > 1
+        ? `<svg class="fade-slope out" style="width:${foW.toFixed(1)}px" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><polygon points="0,0 100,0 100,100"/><line x1="0" y1="0" x2="100" y2="100"/></svg>`
+        : '';
+      const fadeTitle = (fi > 0 || fo > 0) ? ` · 페이드 ${fi > 0 ? '인 ' + fi.toFixed(1) + 's' : ''}${fi > 0 && fo > 0 ? '/' : ''}${fo > 0 ? '아웃 ' + fo.toFixed(1) + 's' : ''}` : '';
       return `<div class="audio-block aitem-block${isSel ? ' sel' : ''}" data-block="aitem" data-id="${esc(item.id)}" data-track="${esc(track.id)}"
-          style="left:${x.toFixed(1)}px;width:${w.toFixed(1)}px" title="${esc(item.name || '오디오')} · ${dur.toFixed(2)}초">
+          style="left:${x.toFixed(1)}px;width:${w.toFixed(1)}px" title="${esc(item.name || '오디오')} · ${dur.toFixed(2)}초${fadeTitle}">
           <canvas data-trim-start="${item.trimStart}" data-trim-end="${item.trimEnd}"></canvas>
+          ${fadeInSvg}${fadeOutSvg}
           <span class="lbl">${SE.icons.icon('music', '', 9)} ${esc(item.name || track.name)}${item.loop ? ' ' + SE.icons.icon('repeat', '', 9) : ''}</span>
           <div class="h l" data-h="l"></div><div class="h r" data-h="r"></div>
         </div>`;

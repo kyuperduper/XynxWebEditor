@@ -302,7 +302,7 @@
         }
         /* iOS Safari 등은 HTMLMediaElement.volume 이 읽기 전용이라 WebAudio GainNode 로 제어해야 페이드·볼륨이 먹는다 */
         if (playing && (num(item.fadeIn, 0) > 0 || num(item.fadeOut, 0) > 0 || gain < 0.999)) {
-          try { voiceApply(el, 'none', false); } catch (e) { /* ignore */ }
+          ensureGainChain(el);
         }
         /* 소리 있는 요소를 곧바로 play() 하면 모바일 자동재생 정책이 막을 수 있다.
            새로 시작할 때는 '무음 → 재생 → 볼륨·언뮤트' 순서로 건다 (플레이어와 같은 규칙). */
@@ -407,6 +407,19 @@
     };
   }
 
+  function ensureGainChain(el) {
+    if (!el) return null;
+    let chain = voiceChains.get(el);
+    if (!chain) {
+      const ctx = (SE.sfx && SE.sfx.sharedContext) ? SE.sfx.sharedContext() : null;
+      if (!ctx) return null;
+      if (ctx.state === 'suspended') { try { ctx.resume(); } catch (e) { /* ignore */ } }
+      try { chain = buildVoiceChain(ctx, el); } catch (e) { return null; }
+      voiceChains.set(el, chain);
+    }
+    return chain;
+  }
+
   function voiceApply(el, voice, denoise) {
     if (!el) return;
     if (!voice || voice === 'none') {
@@ -416,14 +429,8 @@
         return;
       }
     }
-    let chain = voiceChains.get(el);
-    if (!chain) {
-      const ctx = (SE.sfx && SE.sfx.sharedContext) ? SE.sfx.sharedContext() : null;
-      if (!ctx) return;
-      try { chain = buildVoiceChain(ctx, el); } catch (e) { return; }
-      voiceChains.set(el, chain);
-    }
-    chain.apply(voice || 'none', !!denoise);
+    const chain = ensureGainChain(el);
+    if (chain) chain.apply(voice || 'none', !!denoise);
   }
 
   /* ---------------------------------------------------------------- 내보내기 믹싱 */
@@ -528,6 +535,6 @@
 
   SE.audio = {
     audioContext, encodeWav, decodeFile, extractRangeToWav, computePeaks,
-    BgmController, TrackMixer, createExportMix, voiceApply, setElementGain, elementContextState,
+    BgmController, TrackMixer, createExportMix, voiceApply, ensureGainChain, setElementGain, elementContextState,
   };
 })(window);
