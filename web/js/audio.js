@@ -3,7 +3,11 @@
    1) WAV 인코더 · 구간 추출 (WebAudio decodeAudioData)
    2) 파형 peaks 계산 (타임라인 오디오 트랙)
    3) BgmController — BGM 트랙(이동·트림·반복) 재생
-   4) 내보내기용 WebAudio 믹싱 (클립 여러 개 + BGM)
+   4) TrackMixer — 분리 오디오 트랙(A2…) 재생
+   5) 내보내기용 WebAudio 믹싱 (클립 여러 개 + BGM)
+
+   ※ V1·V2 비디오 클립의 소리는 여기서 디코딩하지 않는다 — <video> 요소가 직접 낸다.
+     비디오 파일을 통째로 decodeAudioData 하면 iOS 에서 메모리·CPU 가 폭주해 영상까지 버벅인다(v52).
    원본과 BGM 은 이 브라우저 안에서만 처리되고 어디로도 업로드되지 않는다.
    ============================================================ */
 (function (global) {
@@ -20,8 +24,6 @@
   /* AudioBuffer 로 소리를 내면 원본 전체를 32bit float 로 풀어 들고 있게 된다
      (48kHz 스테레오 기준 1분 ≈ 23MB). 아주 긴 파일은 메모리를 지키려고 요소 경로로 둔다. */
   const MAX_BUFFER_SEC = 240;
-  /* 동시에 들고 있을 클립 AudioBuffer 수 — iPhone 메모리를 지키기 위해 오래된 원본부터 버린다 */
-  const MAX_BUFFER_CACHE = 4;
 
   /* 사용자 제스처 안에서 부른다 — iOS 는 제스처 밖의 resume() 을 무시한다.
      재생 시작·스크럽·재생/정지 버튼에서 한 번씩 깨워 두면 이후 자동 재생이 정상 동작한다. */
@@ -282,7 +284,9 @@
       try { v.gain.disconnect(); } catch (e) { /* ignore */ }
     }
 
-    /* 버퍼 재생 — target.time(파일 안 위치)·볼륨·반복을 GainNode 와 loopStart/End 로 맞춘다 */
+    /* 버퍼 재생 — target.time(파일 안 위치)·볼륨·반복을 GainNode 와 loopStart/End 로 맞춘다.
+       재생 중에는 gain 이 0 이어도(볼륨을 0 에서 올리는 구간) 보이스를 끊지 않는다 —
+       GainNode 값만 0 으로 두고 올라오게 해야 소리가 다시 시작하며 끊기지 않는다. */
     _syncBuffer(ctx, target, playing, gain, bgm) {
       const buf = this.buffer;
       if (!buf) return false;
@@ -303,7 +307,8 @@
       if (v) {
         let played = v.offset + (now - v.startedAt);
         if (v.loop) played = trimStart + mod(played - trimStart, len);
-        if (!playing || Math.abs(played - want) > 0.25) {
+        /* 0.6초 넘게 벌어졌을 때만 다시 건다 — 잦은 stop/start 가 들리는 끊김을 만든다 */
+        if (!playing || Math.abs(played - want) > 0.6) {
           this._stopVoice();
           v = null;
         }
@@ -369,10 +374,8 @@
           if (!this.el.paused) { try { this.el.pause(); } catch (e) { /* ignore */ } }
           return;
         }
-        /* 디코딩 중 — 볼륨 1 로 터지지 않게 요소를 세워 두고 기다린다 */
-        try { this.el.muted = true; this.el.volume = 0; } catch (e) { /* ignore */ }
-        if (!this.el.paused) { try { this.el.pause(); } catch (e) { /* ignore */ } }
-        return;
+        /* 아직 디코딩 중 — 버퍼가 준비될 때까지 <audio> 요소로 먼저 재생한다.
+           요소를 세워 두면 그 사이 BGM 이 통째로 무음이 된다(페이드인 곡에서 특히). */
       }
 
       /* 요소 경로 (내보내기·디코딩 실패·볼륨 1) */
@@ -409,7 +412,8 @@
      요소 볼륨으로 페이드를 만들 수 없고, <video> 에 createMediaElementSource 를 걸면 버벅이거나
      무음이 된다. WAV 로 인코딩해 <audio src="blob:"> 로 트는 것도 iOS 에서 불안정하다.
      그래서 원본 파일의 오디오를 decodeFile 로 한 번만 디코딩해 AudioBuffer 로 들고 있다가
-     AudioBufferSourceNode → GainNode → destination 으로 직접 재생하며 페이드·볼륨을 건다. */
+     AudioBufferSourceNode → GainNode → destination 으로 직접 재생하며 페이드·볼륨을 건다.
+     디코딩이 끝나기 전에는 요소로 먼저 재생해 두고(무음으로 기다리지 않는다), 끝난 뒤에만 요소를 세운다. */
   class TrackMixer {
     constructor() {
       this.els = new Map();   /* mediaId → HTMLAudioElement | HTMLVideoElement */
@@ -541,8 +545,12 @@
       const now = Number(ctx.currentTime) || 0;
       let cur = this.bufSources.get(item.id);
       if (cur && (cur.mediaId !== item.mediaId || Math.abs((cur.rate || 1) - rate) > 0.001)) { this._stopBuffer(item.id); cur = null; }
+      /* 소리를 내야 하는 상태인가 — 페이드 인 시작(gain 0)과 음소거를 구분한다.
+         페이드 인 시작에도 보이스를 걸어 두어야 GainNode 가 0 에서 올라오며 소리가 이어진다. */
+      const intent = !item.muted && audible && master > 0.0001 && clamp(num(item.volume, 0.8), 0, 1) > 0.0001;
       if (cur) {
-        /* 지금 흘러야 할 위치와 실제 재생 위치의 차이 — 크게 벌어졌으면 다시 건다 */
+        /* 지금 흘러야 할 위치와 실제 재생 위치의 차이 — 크게 벌어졌으면 다시 건다.
+           재생 중 임계치 0.6초 — 0.1~0.3초 수준의 잔차로 stop/start 를 반복하면 소리가 끊긴다. */
         const mod = (v, m) => ((v % m) + m) % m;
         let played = cur.offset + (now - cur.startedAt) * (cur.rate || 1);
         let target = want;
@@ -552,12 +560,12 @@
           target = cur.loopStart + mod(target - cur.loopStart, len);
         }
         const drift = played - target;
-        if (!this._playing || Math.abs(drift) > (this._playing ? 0.28 : 0.06)) {
+        if (!this._playing || Math.abs(drift) > (this._playing ? 0.6 : 0.06)) {
           this._stopBuffer(item.id);
           cur = null;
         }
       }
-      if (!cur && this._playing && gain > 0.0001) {
+      if (!cur && this._playing && (gain > 0.0001 || intent)) {
         try {
           const src = ctx.createBufferSource();
           src.buffer = buf;
@@ -688,10 +696,11 @@
               this._silenceElement(item.mediaId);
               continue;
             }
-          } else if (this._decodeBuffer(item)) {
-            /* 디코딩 중 — 페이드가 걸린 소리가 볼륨 1 로 터지지 않게 요소는 세워 두고 기다린다 */
-            this._silenceElement(item.mediaId);
-            continue;
+          } else {
+            /* 디코딩 중 — 요소를 끄지 말고 <video>/<audio> 로 먼저 재생한다.
+               디코딩이 끝나 audioBuffers 에 들어오고 _syncBuffer 가 성공한 뒤에만 요소를 세운다
+               (예전에는 디코딩하는 동안 요소를 세워 두어 그 사이 소리가 통째로 비었다). */
+            this._decodeBuffer(item);
           }
         }
         const url = this.urlFor(item.mediaId);
@@ -762,171 +771,6 @@
     stopAll() { this.pause(); }
 
     element(mediaId) { return this.els.get(mediaId) || null; }
-  }
-
-  /* ---------------------------------------------------------------- V1·V2 클립 소리용 버퍼 재생 */
-  /* 비디오 클립의 소리를 원본 AudioBuffer 로 직접 낸다 — iOS Safari 의 <video>.volume 읽기 전용을 피해
-     페이드 인/아웃과 볼륨을 GainNode 로 만든다. <video> 는 화면만 그리게 muted 로 두고,
-     오클루전으로 화면 요소를 멈춰 놓았을 때도 소리는 이 경로가 계속 낸다.
-     내보내기(setBufferPath(false))에서는 기존 요소 경로로 돌아간다(요소를 탭해 섞는다). */
-  class ClipAudioRouter {
-    constructor() {
-      this.buffers = new Map();    /* mediaId → AudioBuffer */
-      this.pending = new Map();    /* mediaId → 진행 중인 디코딩 Promise */
-      this.failed = new Set();     /* 디코딩 실패· 너무 긴 원본 — 요소 경로 유지 */
-      this.voices = new Map();     /* key → { src, gain, mediaId, startedAt, offset, rate } */
-      this.gen = 0;
-      this.enabled = true;
-    }
-
-    /* 지금 버퍼로 낼 수 있는 상태인가 (AudioContext running) */
-    canBuffer() { return !!this._ctx(); }
-    hasFailed(mediaId) { return this.failed.has(String(mediaId || '')); }
-    bufferFor(mediaId) { return this.buffers.get(String(mediaId || '')) || null; }
-    voiceKeys() { return Array.from(this.voices.keys()); }
-
-    _ctx() {
-      if (!this.enabled) return null;
-      if (!SE.sfx || typeof SE.sfx.sharedContext !== 'function') return null;
-      let ctx = null;
-      try { ctx = SE.sfx.sharedContext(); } catch (e) { ctx = null; }
-      if (!ctx || ctx.state !== 'running') return null;
-      return ctx;
-    }
-
-    _fileFor(mediaId) {
-      const lib = SE.library && SE.library.get ? SE.library.get(mediaId) : null;
-      if (!lib) return null;
-      if (lib.file) return lib.file;
-      if (lib.url) return { name: lib.name || 'media', arrayBuffer: () => global.fetch(lib.url).then((r) => r.arrayBuffer()) };
-      return null;
-    }
-
-    _decode(mediaId) {
-      const id = String(mediaId || '');
-      if (!id || this.buffers.has(id) || this.failed.has(id)) return null;
-      if (this.pending.has(id)) return this.pending.get(id);
-      const file = this._fileFor(id);
-      if (!file) { this.failed.add(id); return null; }
-      const gen = this.gen;
-      const job = decodeFile(file).then((buf) => {
-        if (gen !== this.gen) return null;
-        if (buf && buf.length && buf.duration <= MAX_BUFFER_SEC) {
-          this.buffers.set(id, buf);
-          this._trim(id);
-          return buf;
-        }
-        this.failed.add(id);
-        return null;
-      }).catch(() => {
-        if (gen === this.gen) this.failed.add(id);
-        return null;
-      }).then((buf) => {
-        this.pending.delete(id);
-        return buf;
-      });
-      this.pending.set(id, job);
-      return job;
-    }
-
-    /* 캐시 상한 — 지금 울리는 보이스와 방금 디코딩한 원본은 남긴다 */
-    _trim(keepId) {
-      if (this.buffers.size <= MAX_BUFFER_CACHE) return;
-      const voiced = new Set(Array.from(this.voices.values()).map((v) => v && v.mediaId));
-      for (const id of Array.from(this.buffers.keys())) {
-        if (this.buffers.size <= MAX_BUFFER_CACHE) break;
-        if (id === keepId || voiced.has(id)) continue;
-        this.buffers.delete(id);
-      }
-    }
-
-    _stop(key) {
-      const cur = this.voices.get(String(key));
-      if (!cur) return;
-      this.voices.delete(String(key));
-      try { cur.src.stop(); } catch (e) { /* 이미 끝났다 */ }
-      try { cur.src.disconnect(); } catch (e) { /* ignore */ }
-      try { cur.gain.disconnect(); } catch (e) { /* ignore */ }
-    }
-
-    stopAll() {
-      for (const key of Array.from(this.voices.keys())) this._stop(key);
-    }
-
-    setBufferPath(on) {
-      this.enabled = on !== false;
-      if (!this.enabled) this.stopAll();
-      return this.enabled;
-    }
-
-    clearAudioBufferCache(mediaId) {
-      this.gen += 1;
-      const drop = (id) => {
-        for (const [key, cur] of Array.from(this.voices.entries())) {
-          if (cur && cur.mediaId === id) this._stop(key);
-        }
-        this.buffers.delete(id);
-        this.failed.delete(id);
-        this.pending.delete(id);
-      };
-      if (mediaId) { drop(String(mediaId)); return 1; }
-      const ids = new Set([...this.buffers.keys(), ...this.failed, ...this.pending.keys()]);
-      for (const id of ids) drop(id);
-      return ids.size;
-    }
-
-    /* 이번 프레임에 들어야 하는 클립들 — entries: [{ key, clip, srcTime, gain, rate }]
-       key 는 클립마다 고유(클립 id) · srcTime 은 원본 파일 안 위치(초) · rate 는 speed
-       돌려주는 값: 지금 버퍼로 울리는 보이스 수 */
-    sync(entries, playing) {
-      const list = entries || [];
-      const ctx = this._ctx();
-      if (!ctx) { this.stopAll(); return 0; }
-      const now = Number(ctx.currentTime) || 0;
-      const keep = new Set();
-      for (const e of list) {
-        const clip = e && e.clip;
-        const id = String((clip && clip.mediaId) || '');
-        if (!id) continue;
-        const key = String(e.key || clip.id || id);
-        keep.add(key);
-        const buf = this.buffers.get(id);
-        if (!buf) { this._decode(id); continue; }            /* 디코딩 중 — 이번 프레임은 조용히 */
-        if (!playing || !(e.gain > 0.0001)) { this._stop(key); continue; }
-        const rate = clamp(num(e.rate, 1) || 1, 0.25, 4);
-        const want = clamp(num(e.srcTime, 0), 0, Math.max(0, (Number(buf.duration) || 0) - 0.01));
-        let cur = this.voices.get(key);
-        if (cur && (cur.mediaId !== id || Math.abs((cur.rate || 1) - rate) > 0.001)) { this._stop(key); cur = null; }
-        if (cur) {
-          const played = cur.offset + (now - cur.startedAt) * (cur.rate || 1);
-          if (Math.abs(played - want) > 0.25) { this._stop(key); cur = null; }
-        }
-        if (!cur) {
-          try {
-            const src = ctx.createBufferSource();
-            src.buffer = buf;
-            if (src.playbackRate) src.playbackRate.value = rate;
-            const gain = ctx.createGain();
-            gain.gain.value = clamp(e.gain, 0, 1);
-            src.connect(gain);
-            gain.connect(ctx.destination);
-            const when = now + 0.01;
-            src.start(when, want);
-            cur = { src, gain, mediaId: id, startedAt: when, offset: want, rate };
-            this.voices.set(key, cur);
-          } catch (err) { cur = null; }
-        }
-        if (cur) {
-          try {
-            const g = cur.gain.gain;
-            if (g.setTargetAtTime) g.setTargetAtTime(clamp(e.gain, 0, 1), now, 0.008);
-            else g.value = clamp(e.gain, 0, 1);
-          } catch (err) { /* ignore */ }
-        }
-      }
-      for (const key of Array.from(this.voices.keys())) if (!keep.has(key)) this._stop(key);
-      return this.voices.size;
-    }
   }
 
   /* ---------------------------------------------------------------- 음성 변조 */
@@ -1150,6 +994,6 @@
   SE.audio = {
     audioContext, encodeWav, decodeFile, extractRangeToWav, computePeaks, ensureRunning,
     MAX_BUFFER_SEC,
-    BgmController, TrackMixer, ClipAudioRouter, createExportMix, voiceApply, ensureGainChain, setElementGain, elementContextState,
+    BgmController, TrackMixer, createExportMix, voiceApply, ensureGainChain, setElementGain, elementContextState,
   };
 })(window);

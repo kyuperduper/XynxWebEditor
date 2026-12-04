@@ -191,6 +191,8 @@ def main() -> int:
           buffers: window.__shorts.mixer.audioBuffers.size,
           sources: window.__shorts.mixer.bufSources.size,
           els: window.__shorts.mixer.els.size,
+          elPaused: (() => { const e = window.__shorts.mixer.element(window.__shorts.project.clips[0].mediaId); return e ? e.paused : null; })(),
+          elMuted: (() => { const e = window.__shorts.mixer.element(window.__shorts.project.clips[0].mediaId); return e ? e.muted : null; })(),
           failed: [...window.__shorts.mixer.bufferFailed],
         })""")
         page.evaluate("() => window.__shorts.player.pause()")
@@ -198,7 +200,8 @@ def main() -> int:
         check("AudioContext 가 running", audio["ctx"] == "running", str(audio))
         check("원본 오디오를 AudioBuffer 로 캐시했다", audio["buffers"] == 1, str(audio))
         check("BufferSource 로 재생 중", audio["sources"] == 1, str(audio))
-        check("<video> 요소를 만들지 않았다", audio["els"] == 0, str(audio))
+        check("버퍼가 소리를 내면 요소는 세워 둔다 (v52: 디코딩 중에만 요소로 먼저 재생)",
+              audio["els"] == 0 or (audio["elPaused"] is True and audio["elMuted"] is True), str(audio))
         paused = page.evaluate("() => window.__shorts.mixer.bufSources.size")
         check("일시정지하면 BufferSource 를 멈춘다", paused == 0, f"sources={paused}")
 

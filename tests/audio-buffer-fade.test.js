@@ -13,9 +13,12 @@
    3) 디코딩 실패는 bufferFailed 에 남기고 <video> 폴백을 유지한다
    4) 재생 중 sync — BufferSource 가 페이드 위치(offset)에서 시작하고 GainNode 값이 페이드 곡선을 따른다
    5) 일시정지(!playing) → BufferSource 중지 · AudioContext 가 running 이 아니면 <video> 로 폴백
-   6) 위치가 크게 어긋나면(시크) 이전 소스를 멈추고 새로 건다
+   6) 위치가 크게 어긋나면(시크) 이전 소스를 멈추고 새로 건다 — 재생 중 임계치는 0.6초
    7) clearAudioBufferCache — 버퍼·진행 중·실패 표시를 비우고 늦게 끝난 디코딩은 되살리지 않는다
    8) dropMedia — 원본이 사라지면 요소·버퍼를 함께 걷어낸다
+
+   v52 추가: 디코딩 중에는 요소를 세워 두지 않고 먼저 재생하고(3b), 페이드인 시작 gain 0 에도
+   보이스를 유지하며(4c), 잔차 0.6초 미만으로는 stop/start 하지 않는다(4d) · BGM 도 같다(6b·6c).
 */
 
 const test = require('node:test');
@@ -206,7 +209,7 @@ test('3) 디코딩 실패는 bufferFailed 에 남기고 <video> 폴백을 유지
   assert.equal(el.paused, false, '폴백 요소가 재생된다');
 });
 
-test('3b) 디코딩 중에는 <video> 로 겹쳐 울리지 않고 기다렸다가 버퍼로 재생한다', async () => {
+test('3b) 디코딩 중에는 <video> 요소로 먼저 재생하고, 디코딩이 끝난 뒤에만 요소를 세운다', async () => {
   const { SE } = loadAudio();
   let release = null;
   const gate = new Promise((res) => { release = res; });
@@ -216,17 +219,20 @@ test('3b) 디코딩 중에는 <video> 로 겹쳐 울리지 않고 기다렸다�
   const ctx = makeContext('running');
   SE.sfx = { sharedContext: () => ctx };
 
-  /* 재생 중인데 아직 디코딩 전 — 페이드가 걸린 소리가 볼륨 1 로 터지지 않게 요소를 세워 둔다 */
+  /* 재생 중인데 아직 디코딩 전 — 요소를 세워 두지 않고 <video> 로 먼저 재생한다 (무음 구간 방지) */
   mixer.sync(project, 0.5, true);
-  assert.equal(mixer.els.size, 0, '폴백 <video> 를 만들지 않는다');
-  assert.equal(mixer.bufSources.size, 0, '아직 소리는 없다');
+  const el = mixer.els.get('m1');
+  assert.ok(el && el.tagName === 'VIDEO', '디코딩 중에도 <video> 로 소리를 낸다');
+  assert.equal(el.paused, false, '기다리지 않고 재생');
+  assert.equal(mixer.bufSources.size, 0, '아직 버퍼 소리는 없다');
   assert.equal(mixer.bufferPending.size, 1, '디코딩은 진행 중');
 
   release();
   await mixer.bufferPending.get('m1');
   mixer.sync(project, 0.5, true);
   assert.equal(mixer.bufSources.size, 1, '디코딩이 끝나면 버퍼로 재생한다');
-  assert.equal(mixer.els.size, 0, '<video> 없이 재생');
+  assert.equal(el.paused, true, '그때서야 요소를 세운다');
+  assert.equal(el.muted, true, '요소는 음소거 (이중 재생 방지)');
 });
 
 /* ---------------------------------------------------------------- 4) 재생·페이드 */
@@ -284,6 +290,52 @@ test('4b) 볼륨·음소거도 GainNode 로 반영된다', async () => {
   assert.ok(mixer.bufSources.get(item.id).gain.gain.value < 0.01, '음소거 → gain 0');
 });
 
+/* ---------------------------------------------------------------- 4c) 페이드인 시작 · 드리프트 */
+test('4c) 페이드인 시작(gain 0)에도 보이스를 걸고 GainNode 0 에서 올린다', async () => {
+  const { SE } = loadAudio();
+  withLibrary(SE, makeFile());
+  const { project, item } = detachedProject(SE);
+  const mixer = new SE.audio.TrackMixer();
+  const ctx = makeContext('running');
+  SE.sfx = { sharedContext: () => ctx };
+  await mixer._decodeBuffer(item);
+
+  mixer.sync(project, 0, true);                        /* 페이드 인 첫 지점 — gain 0 */
+  const cur = mixer.bufSources.get(item.id);
+  assert.ok(cur, 'gain 0 이어도 보이스를 건다 (다음 프레임에 다시 거는 끊김 없음)');
+  assert.ok(Math.abs(cur.gain.gain.value) < 0.01, 'GainNode 는 0 에서 시작');
+
+  ctx.currentTime += 0.25;
+  mixer.sync(project, 0.25, true);
+  const same = mixer.bufSources.get(item.id);
+  assert.equal(same.src, cur.src, '같은 소스를 이어 쓴다');
+  assert.ok(same.gain.gain.value > 0.2, '페이드가 자연스럽게 올라온다');
+});
+
+test('4d) 재생 중 위치 잔차 0.25~0.6초로는 다시 걸지 않는다 (임계치 0.6초)', async () => {
+  const { SE } = loadAudio();
+  withLibrary(SE, makeFile());
+  const { project, item } = detachedProject(SE);
+  const mixer = new SE.audio.TrackMixer();
+  const ctx = makeContext('running');
+  SE.sfx = { sharedContext: () => ctx };
+  await mixer._decodeBuffer(item);
+
+  mixer.sync(project, 1, true);
+  const first = mixer.bufSources.get(item.id).src;
+
+  /* ctx 0.5초 흐르는 동안 타임라인은 0.2초만 진행 → 잔차 0.3초 */
+  ctx.currentTime += 0.5;
+  mixer.sync(project, 1.2, true);
+  assert.equal(mixer.bufSources.get(item.id).src, first, '0.3초 잔차로는 stop/start 하지 않는다');
+
+  /* 잔차가 0.6초를 넘으면 다시 건다 */
+  ctx.currentTime += 1.0;
+  mixer.sync(project, 1.2, true);
+  assert.notEqual(mixer.bufSources.get(item.id).src, first, '0.6초를 넘으면 새 위치에서 다시 건다');
+  assert.equal(ctx.sources.length, 2);
+});
+
 /* ---------------------------------------------------------------- 5) 정지·폴백 */
 test('5) 일시정지·정지에서 BufferSource 를 멈추고, AudioContext 가 running 이 아니면 <video> 로 폴백한다', async () => {
   const { SE } = loadAudio();
@@ -330,6 +382,58 @@ test('6) 위치가 크게 어긋나면(시크) 이전 소스를 멈추고 새 �
   assert.equal(ctx.sources.length, 2, '새 소스를 건다');
   const cur = mixer.bufSources.get(item.id);
   assert.ok(Math.abs(cur.src.started.off - 5.0) < 0.001, '새 위치에서 시작');
+});
+
+/* ---------------------------------------------------------------- 6b) BGM */
+test('6b) BGM — 디코딩이 끝나기 전에는 <audio> 요소로 먼저 재생하고, 끝나면 GainNode 로 넘긴다', async () => {
+  const { SE } = loadAudio();
+  let release = null;
+  const gate = new Promise((res) => { release = res; });
+  const slow = makeFile('slow.mp3', { type: 'audio/mpeg', arrayBuffer: async () => { await gate; return new ArrayBuffer(64); } });
+  withLibrary(SE, slow);
+  const bgm = new SE.audio.BgmController();
+  const p = SE.state.createProject();
+  p.bgm = Object.assign({}, p.bgm, { name: 'bgm.mp3', mediaId: 'm1', volume: 0.35, muted: false, trackStart: 0, trimStart: 0, trimEnd: 11, loop: true });
+  bgm.load(slow, 'm1');
+  bgm.apply(p);
+  const ctx = makeContext('running');
+  SE.sfx = { sharedContext: () => ctx };
+
+  bgm.syncTo(1, true);
+  assert.equal(bgm.buffer, null, '아직 디코딩 중');
+  assert.equal(bgm.el.paused, false, '요소로 먼저 재생한다 (무음으로 기다리지 않는다)');
+  assert.equal(bgm.el.muted, false, '요소가 소리를 낸다');
+
+  release();
+  await bgm._decodeBuffer();
+  bgm.syncTo(1, true);
+  assert.ok(bgm.buffer, '디코딩 완료');
+  assert.equal(bgm.voice ? 1 : 0, 1, '버퍼 보이스로 넘어간다');
+  assert.equal(bgm.el.paused, true, '그때서야 요소를 세운다');
+  assert.equal(bgm.el.muted, true);
+});
+
+/* ---------------------------------------------------------------- 6c) BGM 잔차 */
+test('6c) BGM 재생 중 잔차 0.25~0.6초로는 stop/start 하지 않는다', async () => {
+  const { SE } = loadAudio();
+  withLibrary(SE, makeFile('bgm.mp3', { type: 'audio/mpeg' }));
+  const bgm = new SE.audio.BgmController();
+  const p = SE.state.createProject();
+  p.bgm = Object.assign({}, p.bgm, { name: 'bgm.mp3', mediaId: 'm1', volume: 0.35, muted: false, trackStart: 0, trimStart: 0, trimEnd: 11, loop: true });
+  bgm.load(makeFile('bgm.mp3', { type: 'audio/mpeg' }), 'm1');
+  bgm.apply(p);
+  const ctx = makeContext('running');
+  SE.sfx = { sharedContext: () => ctx };
+  await bgm._decodeBuffer();
+
+  bgm.syncTo(1, true);
+  const first = bgm.voice.src;
+  ctx.currentTime += 0.5;
+  bgm.syncTo(1.2, true);                   /* 잔차 0.3초 */
+  assert.equal(bgm.voice.src, first, '0.3초 잔차로 끊지 않는다');
+  ctx.currentTime += 1.0;
+  bgm.syncTo(1.2, true);                   /* 잔차 1.3초 */
+  assert.notEqual(bgm.voice.src, first, '크게 벌어지면 다시 건다');
 });
 
 /* ---------------------------------------------------------------- 7) 캐시 비우기 */

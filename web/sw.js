@@ -9,7 +9,16 @@
    ============================================================ */
 'use strict';
 
-/* v50: 페이드가 걸린 분리 오디오 미리보기 + '이 프로젝트 캐시 비우기 (편집본 유지)'.
+/* v52 (2026-12-04): iPhone 실기에서 페이드 오디오 무음 · 영상/소리 버벅임 수정.
+     · js/player.js — V1·V2 비디오 클립의 ClipAudioRouter(AudioBuffer) 경로 제거. 비디오 파일을
+       통째로 decodeAudioData 하면 iPhone 메모리·CPU 가 폭주하고 0.25초 오차마다 stop/start 하며
+       소리가 끊겼다 → 원래의 <video> 요소 재생 경로로 복귀(볼륨·페이드는 요소 볼륨으로).
+       오클루전 컬링은 유지하되, 가려진 V1·하위 V2 도 소리가 나야 하면(hear) <video> 를 멈추지 않는다.
+     · js/audio.js — TrackMixer·BgmController: 재생 중 gain 이 0(페이드인 시작)이어도 보이스를
+       끊지 않고 GainNode 값만 0 으로 둔다. 분리 오디오·BGM 디코딩 중에는 <audio>/<video> 요소를
+       세우지 않고 먼저 재생하며, 디코딩이 끝나 버퍼 재생이 성공한 뒤에만 요소를 세운다.
+       재생 위치 드리프트 재시작 임계치 0.25 → 0.6초 (잦은 stop/start 끊김 방지).
+   v50: 페이드가 걸린 분리 오디오 미리보기 + '이 프로젝트 캐시 비우기 (편집본 유지)'.
      · js/audio.js — 영상에서 떼어 낸 오디오(sourceKind='video')에 페이드 인/아웃이 걸려 있으면
        원본 파일의 오디오를 decodeFile 로 1회 디코딩해 AudioBuffer 로 캐시하고
        AudioBufferSourceNode → GainNode → destination 으로 직접 재생한다(페이드·볼륨 실시간).
@@ -206,7 +215,7 @@
    v10 (2026-12-01): 모바일 390px 가로 넘침 수정 · 정적 호스팅 /health 404 제거
    (js/engine-config.js 추가) — 설치된 사용자도 바로 받도록 캐시 이름을 올린다.
    v9 (2026-11-30): iOS 홈 화면 PWA 전체화면 — 상단바 safe-area·100dvh 셸. */
-const CACHE_NAME = 'xynx-studio-shell-v51';
+const CACHE_NAME = 'xynx-studio-shell-v52';
 /* 이 제품이 소유한 캐시 접두사 — 같은 오리진의 다른 앱 캐시는 건드리지 않는다 */
 const CACHE_PREFIX = 'xynx-';
 

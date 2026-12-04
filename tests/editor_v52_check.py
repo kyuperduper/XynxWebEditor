@@ -1,23 +1,28 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""v51 검증 — ① 오클루전 컬링(덮는 V2 레이어 뒤의 V1 은 그리지도 디코딩하지도 않는다)
-                  ② 전 트랙 AudioBuffer 오디오 페이드(iOS <video>/<audio>.volume 읽기 전용 회피)
+"""v52 검증 — iPhone 실기에서 나온 ① 페이드 오디오 무음 ② 영상/소리 버벅임 수정 확인
 (Playwright Chromium · 1280×800)
+
+v51 은 V1·V2 비디오 클립의 소리를 ClipAudioRouter(AudioBufferSourceNode)로 냈다. 비디오 파일을
+통째로 decodeAudioData 하면 iPhone 메모리·CPU 가 폭주해 영상까지 버벅이고, 0.25초 오차마다
+stop/start 하며 소리가 끊겼다. v52 는 클립 소리를 <video> 요소 경로로 되돌리고, 오클루전
+컬링은 유지하되 가려진 클립도 소리가 나야 하면(hear) <video> 를 멈추지 않는다.
 
 확인 항목
   1. 실제 영상 + 화면을 꽉 채우는 커버 그림 + BGM(WAV)을 기기에 저장한다
-  2. V1(페이드) + V2 커버 이미지 + V2 비디오 레이어(페이드) + BGM(볼륨 0.35) 편집본을 만든다
-  3. 오클루전: 덮는 레이어가 있으면 V1 <video> 를 pause 하고 drawImage 를 건너뛴다 (미리보기 픽셀은 커버 그림)
-  4. 덮지 않으면(scale 0.3) V1 drawImage 가 다시 돌아온다
-  5. V1 페이드 소리는 AudioBuffer 로 (버퍼 보이스 1 · <video> muted) — 가려져 있어도 소리는 산다
-  6. V2 레이어 페이드 소리도 AudioBuffer (키 l:<id>)
-  7. BGM 볼륨 0.35 도 AudioBuffer — <audio> 는 세워 두고 GainNode 가 볼륨을 쥔다
-  8. 보간 품질 — 재생 중 low · 일시정지 high
-  9. 내보내기 경로(player.setBufferPath(false) + setOcclusionCull(false)) — 요소 경로로 복귀
- 10. 서비스 워커 캐시 xynx-studio-shell-v51 · 콘솔 오류 0
+  2. V1(페이드) + V2 커버 이미지 + V3 비디오 레이어(페이드) + BGM(볼륨 0.35) 편집본을 만든다
+  3. 오클루전: 덮는 레이어가 있으면 V1 drawImage 를 건너뛴다 (미리보기 픽셀은 커버 그림)
+  4. 가려진 V1 이라도 소리가 나면 <video> 는 계속 재생한다 (v52 핵심)
+  5. 가려지고 음소거면 <video> 를 쉬게 한다 (디코더 절약)
+  6. 덮지 않으면(scale 0.3) V1 drawImage 가 다시 돌아온다
+  7. V1 페이드 소리는 <video> 요소 — 디코딩 0회 · ClipAudioRouter 없음 · 페이드가 요소 볼륨에 실린다
+  8. V3 비디오 레이어도 요소 경로 · BGM 볼륨 0.35 만 AudioBuffer
+  9. 보간 품질 — 재생 중 low · 일시정지 high
+ 10. 내보내기 경로(player.setBufferPath(false) + setOcclusionCull(false)) — 버퍼 없이 요소 경로
+ 11. 서비스 워커 캐시 xynx-studio-shell-v52 · 콘솔 오류 0
 
 사용:
-  python3 tests/editor_v51_check.py [--shot] [--base https://kyuperduper.github.io/XynxWebEditor/web/]
+  python3 tests/editor_v52_check.py [--shot] [--base https://kyuperduper.github.io/XynxWebEditor/web/]
 필요: playwright(python) + chromium
 환경변수: XYNX_CHROME · XYNX_CHROME_ARGS
 """
@@ -103,7 +108,7 @@ async (hex) => {
 }
 """
 
-# ── 2초 무음 WAV BGM ─────────────────────────────────────────────
+# ── 2초 사인파 WAV BGM ─────────────────────────────────────────────
 ADD_BGM = r"""
 async () => {
   const sr = 44100, secs = 2, ch = 1;
@@ -134,7 +139,7 @@ BUILD = r"""
   v2.items.push(S.normalizeLayerItem({ id: 'L1', kind: 'image', mediaId: coverId, name: 'cover.png',
     tlStart: 0, start: 0, end: 3, x: 0.5, y: 0.5, scale: 1, width: 1080, height: 1920,
     trackId: v2.id, opacity: 1 }));
-  /* V3 — 작게 얹은 비디오 레이어 (페이드 → AudioBuffer 경로) */
+  /* V3 — 작게 얹은 비디오 레이어 (페이드) */
   const v3 = S.addTrack(p, 'video');
   v3.items.push(S.normalizeLayerItem({ id: 'L2', kind: 'video', mediaId: mid, name: 'sample-2.mp4',
     tlStart: 0, start: 0, end: 3, x: 0.25, y: 0.25, scale: 0.3 * 0.5, width: 1080, height: 1920,
@@ -201,11 +206,16 @@ STATE = r"""
   const pl = window.__shorts.player;
   const a = pl.audioState();
   const bgm = SE.ui.app.bgm;
+  const mixer = window.__shorts.mixer;
+  const v1 = window.__v1el;
   return {
     occluded: a.occluded,
-    clipBuffers: a.clipBuffers,
-    bufferPath: a.bufferPath,
+    clipAudioPath: a.clipAudioPath || null,
     smooth: SE.render.smoothingQuality(),
+    v1El: v1 ? { paused: v1.paused, muted: v1.muted, volume: +Number(v1.volume).toFixed(3),
+                 at: +Number(v1.currentTime || 0).toFixed(2), live: pl.liveElements().has(v1) } : null,
+    clipBuffers: mixer ? { cached: mixer.audioBuffers.size, sources: mixer.bufSources.size } : null,
+    hasRouter: typeof (SE.audio && SE.audio.ClipAudioRouter) !== 'undefined',
     bgm: bgm ? bgm.bufferState() : null,
     bgmEl: bgm && bgm.el ? { paused: bgm.el.paused, muted: bgm.el.muted } : null,
     voiceGain: bgm && bgm.voice ? +bgm.voice.gain.gain.value.toFixed(3) : null,
@@ -233,7 +243,7 @@ DRAW = r"""
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--shot", action="store_true", help="screenshots/52~53 저장")
+    ap.add_argument("--shot", action="store_true", help="screenshots/54~55 저장")
     ap.add_argument("--base", default="", help="배포된 주소로 검사 (예: https://kyuperduper.github.io/XynxWebEditor/web/)")
     args = ap.parse_args()
 
@@ -284,7 +294,7 @@ def main() -> int:
         page.evaluate(INSTALL_SCOPE)
         check("V1 요소를 찾아 표식했다", page.evaluate(TAG_V1) is True)
 
-        # ── 3. 오클루전 ────────────────────────────────────────────
+        # ── 3. 오클루전 (그리기) ───────────────────────────────────
         print("\n[3] 오클루전 — 덮는 레이어가 V1 그리기를 막는다")
         page.evaluate("() => window.__shorts.player.seek(1)")
         page.wait_for_timeout(500)
@@ -297,15 +307,40 @@ def main() -> int:
         check("커버 그림은 그려진다", draw["image"] >= 1, str(draw))
         rgb = page.evaluate(PIXEL)
         check("미리보기 가운데가 커버 색(#12ff34)", rgb[1] > 200 and rgb[0] < 80, str(rgb))
-        v1_paused = page.evaluate("() => window.__v1el.paused")
-        in_live = page.evaluate("() => window.__shorts.player.liveElements().has(window.__v1el)")
-        check("가려진 V1 <video> 는 쉰다", v1_paused is True and in_live is False, f"paused={v1_paused} live={in_live}")
         if args.shot:
             os.makedirs(os.path.join(ROOT, "screenshots"), exist_ok=True)
-            page.screenshot(path=os.path.join(ROOT, "screenshots", "52-occlusion-cover.png"))
+            page.screenshot(path=os.path.join(ROOT, "screenshots", "54-v52-occlusion-cover.png"))
 
-        # ── 4. 덮지 않으면 다시 그린다 ─────────────────────────────
-        print("\n[4] 레이어를 작게 — V1 drawImage 가 돌아온다")
+        # ── 4. 가려진 V1 · 소리 O (v52 핵심) ───────────────────────
+        print("\n[4] 가려진 V1 이라도 소리가 나면 <video> 는 계속 재생 (v52)")
+        # 페이드 인 30% 지점(0.18초 / fadeIn 0.6)에서 볼륨이 요소에 실리는지 — 멈춘 채로 seek
+        page.evaluate("() => window.__shorts.player.seek(0.18)")
+        page.wait_for_timeout(300)
+        fade = page.evaluate(STATE)
+        check("페이드 인 볼륨이 요소에 실린다", 0.2 <= fade["v1El"]["volume"] <= 0.6, f"volume={fade['v1El']['volume']}")
+        page.evaluate("() => { window.__shorts.player.seek(0.3); window.__shorts.player.play(); }")
+        page.wait_for_timeout(500)
+        st2 = page.evaluate(STATE)
+        check("가려진 V1 <video> 가 재생 중이다", st2["v1El"]["paused"] is False, str(st2["v1El"]))
+        check("가려진 V1 <video> 가 디코더를 붙잡고 있다", st2["v1El"]["live"] is True, str(st2["v1El"]))
+        check("V1 은 음소거되지 않았다 (소리 경로)", st2["v1El"]["muted"] is False, str(st2["v1El"]))
+        check("재생 중 보간 품질 low", st2["smooth"] == "low", st2["smooth"])
+
+        # ── 5. 가려진 V1 · 음소거 → 쉼 ─────────────────────────────
+        print("\n[5] 클립을 음소거하면 가려진 V1 <video> 는 쉰다 (디코더 절약)")
+        page.evaluate("() => { window.__shorts.project.clips.find(c => c.id === 'c1').muted = true; }")
+        page.wait_for_timeout(400)
+        st3 = page.evaluate(STATE)
+        check("가려지고 음소거면 <video> 를 멈춘다", st3["v1El"]["paused"] is True and st3["v1El"]["live"] is False, str(st3["v1El"]))
+        page.evaluate("() => { window.__shorts.project.clips.find(c => c.id === 'c1').muted = false; }")
+        page.wait_for_timeout(400)
+        st3b = page.evaluate(STATE)
+        check("다시 소리를 켜면 재생을 되찾는다", st3b["v1El"]["paused"] is False, str(st3b["v1El"]))
+
+        # ── 6. 덮지 않으면 다시 그린다 ─────────────────────────────
+        print("\n[6] 레이어를 작게 — V1 drawImage 가 돌아온다")
+        page.evaluate("() => { window.__shorts.player.pause(); window.__shorts.player.seek(1); }")
+        page.wait_for_timeout(300)
         page.evaluate("""() => {
           const p = window.__shorts.project;
           SE.state.findLayerItem(p, 'L1').scale = 0.3;
@@ -313,9 +348,9 @@ def main() -> int:
         }""")
         page.evaluate("() => window.__resetDraw()")
         draw2 = page.evaluate(DRAW)
-        st2 = page.evaluate(STATE)
+        st4 = page.evaluate(STATE)
         check("V1 이 다시 그려진다", draw2["v1"] >= 1, str(draw2))
-        check("skipV1 해제", st2["occluded"]["v1"] is False, str(st2["occluded"]))
+        check("skipV1 해제", st4["occluded"]["v1"] is False, str(st4["occluded"]))
         page.evaluate("""() => {
           const p = window.__shorts.project;
           SE.state.findLayerItem(p, 'L1').scale = 1;
@@ -323,39 +358,40 @@ def main() -> int:
         }""")
         page.wait_for_timeout(200)
 
-        # ── 5~7. AudioBuffer 재생 ──────────────────────────────────
-        print("\n[5] V1 페이드 · V2 레이어 페이드 — AudioBuffer")
+        # ── 7. 요소 경로 (디코딩 0) ────────────────────────────────
+        print("\n[7] V1 페이드 소리는 <video> 요소 — ClipAudioRouter 없음")
         page.evaluate("() => { window.__shorts.player.seek(0.2); window.__shorts.player.play(); }")
         page.wait_for_timeout(1400)
-        st3 = page.evaluate(STATE)
-        voices = page.evaluate("() => window.__shorts.player.clipAudio.voices.size")
-        keys = page.evaluate("() => [...window.__shorts.player.clipAudio.voices.keys()]")
-        v1_muted = page.evaluate("() => window.__v1el.muted")
-        check("AudioContext running · 버퍼 캐시", st3["bufferPath"] == "on" and (st3["clipBuffers"] or {}).get("cached", 0) >= 1, str(st3["clipBuffers"]))
-        check("V1 소리는 버퍼로 (c:c1)", "c:c1" in keys, str(keys))
-        check("가려진 V1 <video> 는 muted", v1_muted is True, f"muted={v1_muted}")
-        check("V2 비디오 레이어 소리도 버퍼로 (l:L2)", "l:L2" in keys, str(keys))
-        check("재생 중 보간 품질 low", st3["smooth"] == "low", st3["smooth"])
+        st5 = page.evaluate(STATE)
+        check("플레이어가 클립을 AudioBuffer 로 내지 않는다", st5["clipAudioPath"] == "element", str(st5["clipAudioPath"]))
+        check("ClipAudioRouter 클래스가 없다", st5["hasRouter"] is False, str(st5["hasRouter"]))
+        check("믹서가 클립 원본을 디코딩하지 않았다", (st5["clipBuffers"] or {}).get("cached", -1) == 0, str(st5["clipBuffers"]))
+        check("V1 <video> 가 계속 재생 중", st5["v1El"]["paused"] is False, str(st5["v1El"]))
+        check("V3 비디오 레이어도 요소로 소리를 낸다", page.evaluate("""() => {
+          const el = window.__shorts.player.getSource(SE.state.findLayerItem(window.__shorts.project, 'L2'));
+          return !!el && el.paused === false && el.muted === false;
+        }""") is True)
 
-        print("\n[6] BGM 볼륨 0.35 — AudioBuffer")
-        check("BGM 원본을 디코딩했다", bool(st3["bgm"] and st3["bgm"]["hasBuffer"]), str(st3["bgm"]))
-        check("BGM 은 버퍼 보이스로 울린다", bool(st3["bgm"] and st3["bgm"]["voices"] == 1), str(st3["bgm"]))
-        check("BGM <audio> 는 세워 둔다", bool(st3["bgmEl"] and st3["bgmEl"]["paused"] and st3["bgmEl"]["muted"]), str(st3["bgmEl"]))
-        check("BGM GainNode 값 ≈ 0.35", st3["voiceGain"] is not None and abs((st3["voiceGain"] or 0) - 0.35) < 0.02, str(st3["voiceGain"]))
+        # ── 8. BGM 은 AudioBuffer (v50 경로 유지) ──────────────────
+        print("\n[8] BGM 볼륨 0.35 — AudioBuffer 경로 유지")
+        check("BGM 원본을 디코딩했다", bool(st5["bgm"] and st5["bgm"]["hasBuffer"]), str(st5["bgm"]))
+        check("BGM 은 버퍼 보이스로 울린다", bool(st5["bgm"] and st5["bgm"]["voices"] == 1), str(st5["bgm"]))
+        check("BGM <audio> 는 세워 둔다", bool(st5["bgmEl"] and st5["bgmEl"]["paused"] and st5["bgmEl"]["muted"]), str(st5["bgmEl"]))
+        check("BGM GainNode 값 ≈ 0.35", st5["voiceGain"] is not None and abs((st5["voiceGain"] or 0) - 0.35) < 0.02, str(st5["voiceGain"]))
         if args.shot:
-            page.screenshot(path=os.path.join(ROOT, "screenshots", "53-v51-playing.png"))
+            page.screenshot(path=os.path.join(ROOT, "screenshots", "55-v52-playing.png"))
 
-        # ── 7. 일시정지 ────────────────────────────────────────────
-        print("\n[7] 일시정지 — 버퍼 정지 · 보간 high")
+        # ── 9. 일시정지 ────────────────────────────────────────────
+        print("\n[9] 일시정지 — 버퍼 정지 · 요소 정지 · 보간 high")
         page.evaluate("() => window.__shorts.player.pause()")
         page.wait_for_timeout(400)
-        st4 = page.evaluate(STATE)
-        check("일시정지하면 클립 버퍼 보이스 0", (st4["clipBuffers"] or {}).get("voices", -1) == 0, str(st4["clipBuffers"]))
-        check("BGM 버퍼도 멈춘다", bool(st4["bgm"] and st4["bgm"]["voices"] == 0), str(st4["bgm"]))
-        check("일시정지 보간 품질 high", st4["smooth"] == "high", st4["smooth"])
+        st6 = page.evaluate(STATE)
+        check("일시정지하면 V1 <video> 도 멈춘다", st6["v1El"]["paused"] is True, str(st6["v1El"]))
+        check("BGM 버퍼도 멈춘다", bool(st6["bgm"] and st6["bgm"]["voices"] == 0), str(st6["bgm"]))
+        check("일시정지 보간 품질 high", st6["smooth"] == "high", st6["smooth"])
 
-        # ── 8. 내보내기 경로 ───────────────────────────────────────
-        print("\n[8] 내보내기 경로 — 요소로 복귀 (setBufferPath(false) + setOcclusionCull(false))")
+        # ── 10. 내보내기 경로 ──────────────────────────────────────
+        print("\n[10] 내보내기 경로 — 버퍼 끄고 요소 탭 믹싱")
         page.evaluate("""() => {
           const pl = window.__shorts.player;
           pl.setBufferPath(false);
@@ -365,14 +401,12 @@ def main() -> int:
         }""")
         page.wait_for_timeout(1200)
         exp = page.evaluate("""() => ({
-          voices: window.__shorts.player.clipAudio.voices.size,
           bgmVoices: (SE.ui.app.bgm.voice ? 1 : 0),
           v1Paused: window.__v1el.paused,
           v1Muted: window.__v1el.muted,
         })""")
-        check("클립 버퍼 보이스 0 (요소 경로)", exp["voices"] == 0, str(exp))
         check("BGM 버퍼 보이스 0", exp["bgmVoices"] == 0, str(exp))
-        check("V1 <video> 가 다시 소리를 낸다 (내보내기 탭)", exp["v1Paused"] is False and exp["v1Muted"] is False, str(exp))
+        check("V1 <video> 가 소리를 낸다 (내보내기 탭)", exp["v1Paused"] is False and exp["v1Muted"] is False, str(exp))
         page.evaluate("""() => {
           const pl = window.__shorts.player;
           pl.pause();
@@ -382,10 +416,10 @@ def main() -> int:
         }""")
         page.wait_for_timeout(400)
 
-        # ── 9. 서비스 워커 캐시 · 콘솔 ─────────────────────────────
-        print("\n[9] 서비스 워커 · 콘솔 오류")
+        # ── 11. 서비스 워커 캐시 · 콘솔 ────────────────────────────
+        print("\n[11] 서비스 워커 · 콘솔 오류")
         sw = page.evaluate("async () => (await (await fetch('sw.js', { cache: 'no-store' })).text())")
-        check("SW 캐시가 xynx-studio-shell-v51", "xynx-studio-shell-v51" in sw, sw[sw.find('CACHE_NAME'):sw.find('CACHE_NAME') + 60] if 'CACHE_NAME' in sw else 'CACHE_NAME 없음')
+        check("SW 캐시가 xynx-studio-shell-v52", "xynx-studio-shell-v52" in sw, sw[sw.find('CACHE_NAME'):sw.find('CACHE_NAME') + 60] if 'CACHE_NAME' in sw else 'CACHE_NAME 없음')
         noisy = [e for e in errors if "ERR_CONNECTION_REFUSED" not in e and "favicon" not in e.lower() and "manifest" not in e.lower()]
         check("콘솔 오류 0", not noisy, "; ".join(noisy[:3]))
 

@@ -62,7 +62,7 @@
 | `render-core.js` | 순수 그리기. 프리뷰·내보내기 공용. V1 클립이 아직 준비 전(`seeking`·`readyState<2`)이면 직전 유효 프레임(오프스크린 홀드)을 유지. 위 레이어가 화면을 불투명하게 덮으면 아래를 그리지 않는 **오클루전 컬링**(`layerOpaqueCover`·`opaqueCoverIndex`·`occlusionAt`)과 재생 중 보간 품질(`setSmoothing`) | state, segment |
 | `segment.js` | MediaPipe Selfie Segmentation 로더 · 120ms 스로틀 마스크 캐시 · 폴백 상태 | — |
 | `ai.js` | `/auto-captions`·`/remove-bg` 클라이언트, 마스크 준비(ensureMasks), 자막 시각 환산 | state, export |
-| `player.js` | 재생 클록·요소 동기화·볼륨 계산. 덮인 V1/하위 레이어의 `<video>` 는 쉬게 하고(`setOcclusionCull`), V1·V2 페이드는 `ClipAudioRouter` 로 AudioBuffer 재생(`setBufferPath`) | state, render, audio |
+| `player.js` | 재생 클록·요소 동기화·볼륨 계산. 덮인 V1/하위 레이어의 `<video>` 는 소리가 없을 때만 쉬게 하고(`setOcclusionCull`), V1·V2 클립 소리는 `<video>` 요소가 직접 낸다(v52) | state, render, audio |
 | `timeline.js` | 타임라인 DOM, 포인터 제스처(트림/이동/스크럽), 줌 | state, history, library |
 | `export.js` | 엔진 클라이언트(청크 업로드/캐시), 브라우저 녹화, JSON | state, audio, library |
 | `notify.js` | PWA 완료 알림 — `notifyReady()`·`requestNotifyPermission()`·`notifyExportResult()`. 권한·설정·iOS 홈 화면 여부를 판단하고 SW 알림(폴백: 페이지 Notification)을 띄운다 | — (Notification·Service Worker) |
@@ -142,14 +142,21 @@ total       = outEnd[last]
   재생 시작은 항상 `muted` 로 걸고(자동재생 정책) 재생이 시작된 뒤 폴니다 — 언뮤트가 늦는
   기기는 0.6초 동안 다시 걸고, 그래도 멈춰 있으면 `currentTime` 을 다시 써서 오디오를 깨웁니다.
   음성 변조·노이즈 감소로 WebAudio 그래프를 타는 요소는 `clipGain` GainNode 가 출력을 쥡니다.
-- **오클루전 컬링 (v51)**: `render.occlusionAt(project, t, W, H)` 가 가장 위쪽의 **불투명 덮음 레이어**를
-  찾으면 V1·그 아래 레이어를 `used` 에 넣지 않고 `pause` 합니다(디코더 동시 가동 방지).
-  가려진 클립의 소리는 `ClipAudioRouter` 가 계속 냅니다. 내보내기는 요소 오디오를 탭해야 하므로
-  `setOcclusionCull(false)` 로 요소 쉬기를 끕니다.
-- **전 트랙 AudioBuffer (v51)**: V1·V2 클립 중 **페이드가 있거나 볼륨<1** 이거나 화면 요소가
-  가려진 클립은 원본을 디코딩해 `AudioBufferSourceNode → GainNode` 로 소리를 내고 `<video>` 는
-  `muted` 로 화면만 그립니다(iOS 의 volume 읽기 전용 회피). BGM(A1)도 볼륨<1 이면 같은 경로.
-  내보내기·디코딩 실패·긴 원본(>240초)은 요소 경로로 돌아갑니다(`player.setBufferPath(false)`).
+- **오클루전 컬링 (v51·v52)**: `render.occlusionAt(project, t, W, H)` 가 가장 위쪽의 **불투명 덮음 레이어**를
+  찾으면 그 아래 V1·레이어는 `drawImage` 를 건너뜁니다. **소리가 나야 하는 클립(`hear`)은
+  가려져 있어도 `<video>` 를 `used` 에 넣어 계속 재생**하고, 음소거·볼륨 0 인 가려진 레이어만
+  `_stopStale` 이 `pause` 합니다 — 화면에 안 보인다고 요소를 세우면 그 클립 소리까지 끊깁니다(v52).
+  내보내기는 요소 오디오를 탭해야 하므로 `setOcclusionCull(false)` 로 요소 쉬기를 끕니다.
+- **V1·V2 클립 소리 (v52)**: 클립 소리는 **`<video>` 요소가 직접** 냅니다. v51 은 페이드·볼륨<1·가려짐
+  클립을 `ClipAudioRouter` 로 AudioBuffer 재생했지만, **비디오 파일 전체 `decodeAudioData`** 가
+  iPhone 메모리·CPU 를 폭주시켜 영상·소리가 버벅이고 0.25초 오차마다 `stop/start` 로 끊겼습니다.
+  페이드·볼륨은 요소 `volume` 으로 걸고, `speed` 는 `playbackRate` 로 맞춥니다.
+- **분리 오디오·BGM AudioBuffer (v50·v51)**: A2~ 분리 오디오(`sourceKind='video'` + 페이드)와
+  BGM(A1, 볼륨<1)은 원본을 한 번 디코딩해 `AudioBufferSourceNode → GainNode` 로 소리를 냅니다.
+  **디코딩이 끝나기 전에는 요소를 세우지 않고 `<audio>`/`<video>` 로 먼저 재생**하고, `_syncBuffer` 가
+  성공한 뒤에만 요소를 세웁니다(v52). 재생 중 `gain` 0(페이드인 시작)에도 보이스를 유지하고,
+  위치 드리프트 재시작은 **0.6초**를 넘을 때만 합니다. 내보내기·디코딩 실패·긴 원본(>240초)은
+  요소 경로로 돌아갑니다(`player.setBufferPath(false)`).
 - **보간 품질 (v51)**: `drawFrame({playing:true})` 이면 `imageSmoothingQuality='low'`,
   일시정지·스크럽·내보내기(기본)는 `'high'`.
 - **BGM**: `trackStart` 이전은 정지, `trimStart~trimEnd` 구간을 `loop` 여부에 따라 반복/종료.
@@ -401,7 +408,7 @@ web/js/suno.js
 - Pages Function 은 쿠키 `SameSite=Lax` 라 교차 사이트 POST 에 토큰이 실리지 않는다.
 - `server.js` 는 `/suno`, `/suno/*` 를 렌더 가드(같은 오리진·허용 Host)로 프록시한다.
 
-## 14-3. v51 레이어 — 오클루전 컬링 · 전 트랙 AudioBuffer 오디오
+## 14-3. v51·v52 레이어 — 오클루전 컬링 · 클립 요소 재생 · 분리 오디오/BGM AudioBuffer
 
 ### 오클루전 컬링 (`render-core.js`)
 
@@ -426,25 +433,30 @@ layerOpaqueCover(layer, W, H, size) =
 | 쓰는 곳 | 동작 |
 |---|---|
 | `drawFrame` | `opaqueCoverIndex(layers, W, H, sizeOf)` 로 가장 위쪽 덮음 인덱스를 찾아 V1 을 건너뛰고 `resetHold()`, 레이어는 그 인덱스부터만 그린다. `sizeOf` 가 `false`(원본 없음·`readyState<2`)면 덮지 않는 것으로 본다 → 검은 화면 방지 |
-| `player.sync` | `occlusionAt(project, t, W, H)` 의 `skipV1` · `hidden` 집합으로 V1·하위 레이어의 요소를 `used` 에 넣지 않는다 → `_stopStale` 이 `pause` 하고 슬롯도 만들지 않는다. 가려진 동안 프리롤도 멈춘다(`_prerollClear`) |
+| `player.sync` | `occlusionAt(project, t, W, H)` 의 `skipV1` · `hidden` 집합으로 그리기를 건너뛴다. **가려졌어도 `hear`(음소거 아님·볼륨>0·트랙 들림)인 클립은 `used` 에 넣어 계속 재생**하고, 음소거·볼륨 0 인 가려진 요소만 `pause` 한다(v52). 소리가 나는 V1 은 프리롤도 유지한다 |
 | 내보내기 | `player.setOcclusionCull(false)` — 요소 오디오를 탭해야 하므로 V1 `<video>` 는 계속 재생한다. 그리기는 그대로 컬링해 결과는 같다 |
 
 ### 전 트랙 AudioBuffer 오디오 (`audio.js`)
 
 iOS Safari 는 `<video>.volume`·`<audio>.volume` 이 읽기 전용(1.0)이고, `<video>` 에
-`createMediaElementSource` 를 걸면 버벅이거나 무음이 된다. 그래서 **요소는 화면/탭용으로만** 두고
-소리는 `AudioBufferSourceNode → GainNode → destination` 이 낸다.
+`createMediaElementSource` 를 걸면 버벅이거나 무음이 된다. 그래서 **분리 오디오·BGM** 은
+소리를 `AudioBufferSourceNode → GainNode → destination` 이 내고 요소는 화면/탭용으로만 둔다.
+**V1·V2 비디오 클립은 v52 에서 요소 경로로 되돌렸다** — 비디오 파일 전체 디코딩이 iPhone 을
+버벅이게 했다(위 표).
 
 | 소리 | 버퍼 경로 조건 | 클래스 |
 |---|---|---|
-| V1·V2 비디오 클립 | 페이드 인/아웃 > 0 · 클립 볼륨 < 0.999 · 오클루전으로 화면 요소가 멈춤 | `ClipAudioRouter` (`c:<clipId>` / `l:<clipId>`) |
+| V1·V2 비디오 클립 | **버퍼 경로 없음 (v52)** — `<video>` 요소가 직접 낸다 | `Player._apply` |
 | BGM(A1) | 볼륨 < 0.999 (기본 0.35) — `loopStart/loopEnd` 로 트림 구간 반복 | `BgmController` |
 | A2~ 분리 오디오 | `sourceKind==='video'` + 페이드 (v50) | `TrackMixer` |
 
 - 공통: `AudioContext` 가 `running` 일 때만 버퍼 경로를 맡고, 아니면 요소 경로로 폴백한다.
   사용자 제스처(재생·스크럽·키 입력)에서 `SE.audio.ensureRunning()` 이 `resume()` 한다.
-- 재생 위치: 클립은 `srcTime`, BGM 은 `trimStart + elapsed`, 속도는 `playbackRate.value`.
-  0.25초 넘게 어긋나면(missed frame·seek) 소스를 새로 건다.
+- 재생 위치: BGM 은 `trimStart + elapsed`, 분리 오디오는 `audioItemSourceAt`, 속도는 `playbackRate.value`.
+  재생 중 **0.6초** 넘게 어긋나면(missed frame·seek) 소스를 새로 건다(v52, 이전 0.25초).
+- 재생 중 `gain` 이 0(페이드인 시작)이어도 보이스를 끊지 않고 `GainNode` 값만 0 으로 둔다.
+- 디코딩 중에는 요소를 세우지 않고 `<audio>`/`<video>` 로 먼저 재생한다 — 버퍼가 준비되어
+  `_syncBuffer` 가 성공한 뒤에만 `_silenceElement()` 로 요소를 세운다(v52).
 - 원본 전체를 32bit float 로 들고 있으므로 **240초(`MAX_BUFFER_SEC`) 넘는 원본은 요소 경로**로 둔다.
 - 음성 변조·노이즈 감소가 걸린 클립은 요소 그래프의 필터가 필요하므로 **요소 경로를 유지**한다(그 클립의 페이드는 기존 방식).
 - 같은 `mediaId` 를 쓰는 분리 오디오 블록이 겹치면, 요소가 필요한 블록이 하나라도 있을 때
@@ -479,9 +491,12 @@ iOS Safari 는 `<video>.volume`·`<audio>.volume` 이 읽기 전용(1.0)이고, 
 엔진 미연결 안내, 390px 넘침 0 을 확인하고, `tests/test_suno_mcp.py`(모의 Suno 로 OAuth PKCE·SSE·라우트 62 체크),
 `tests/test_cloudflare_functions.py`(Mock Request/Env + V8 로 Pages Function 40 체크)가 따로 검증합니다.
 
-**v51 오클루전·오디오** 는 `node --test tests/occlusion-culling.test.js`(8) · `node --test tests/clip-buffer-fade.test.js`(9) 가
-판정 규칙·최상위 선택·V1 drawImage 스킵·홀드 초기화·보간 품질·V1/V2/BGM 버퍼 경로·오클루전 소리 유지·내보내기 복귀를,
-`tests/editor_v51_check.py`(29) 가 실제 Chromium 에서 커버 픽셀·drawImage 횟수·버퍼 보이스·SW 캐시 v51 을 확인합니다.
+**v52 클립 소리·버퍼 경로** 는 `node --test tests/clip-element-audio.test.js`(8) · `node --test tests/audio-buffer-fade.test.js`(15) 가
+클립이 AudioBuffer 를 만들지 않고 `<video>` 로 재생되는지, 가려져도 소리가 나면 계속 재생 / 음소거면 쉬는지,
+BGM·분리 오디오가 디코딩 중 요소로 먼저 재생되고 0.6초 임계치로만 재시작하는지를,
+`tests/editor_v52_check.py`(34) 가 실제 Chromium 에서 커버 픽셀·drawImage 횟수·가려진 V1 재생·BGM 보이스·SW 캐시 v52 를 확인합니다.
+**v51 오클루전·오디오** 는 `node --test tests/occlusion-culling.test.js`(8) 가
+판정 규칙·최상위 선택·V1 drawImage 스킵·홀드 초기화·보간 품질을 확인합니다.
 
 ## 16. 확장 지점
 
