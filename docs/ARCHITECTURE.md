@@ -454,12 +454,13 @@ iOS Safari 는 `<video>.volume`·`<audio>.volume` 이 읽기 전용(1.0)이고, 
 destination` 이 내고 요소는 화면/탭용으로만 둔다.
 **V1·V2 비디오 클립은 v52 요소 경로로 되돌렸고**(비디오 전체 디코딩이 iPhone 을 버벅이게 했다),
 **일반 오디오 트랙은 v53 에서 버퍼 경로로 넓혔다**(`sourceKind` 제한 제거).
+**v56 은 반대로 디코딩을 걷어냈다** — BGM 은 v50 처럼 요소만 쓰고, 오디오 아이템은 페이드가 걸린 것만 버퍼다.
 
 | 소리 | 버퍼 경로 조건 | 클래스 |
 |---|---|---|
 | V1·V2 비디오 클립 | **버퍼 경로 없음 (v52)** — `<video>` 요소가 직접 낸다 | `Player._apply` |
-| BGM(A1) | 볼륨 < 0.999 (기본 0.35) — `loopStart/loopEnd` 로 트림 구간 반복 | `BgmController` |
-| A2~ 오디오 아이템 | 페이드 인/아웃 또는 볼륨 < 0.999 (v53 — 일반 오디오·분리 오디오 모두) | `TrackMixer._needsBuffer` |
+| BGM(A1) | **없음 (v56)** — 볼륨(기본 0.35)도 `<audio>` 요소로만. 디코딩하지 않는다 | `BgmController` |
+| A2~ 오디오 아이템 | **페이드 인/아웃이 걸린 경우만** (v56 — 볼륨 < 100% 조건은 걷어냄) | `TrackMixer._needsBuffer` |
 
 - 공통: `AudioContext` 가 `running` 일 때만 버퍼 경로를 맡고, 아니면 요소 경로로 폴백한다.
   사용자 제스처(재생·스크럽·키 입력)에서 `SE.audio.ensureRunning()` 이 `resume()` 한다.
@@ -479,6 +480,11 @@ destination` 이 내고 요소는 화면/탭용으로만 둔다.
   페이드 곡선 값 그대로 `play()` 를 걸어 GainNode 경로로 갈아탈 때까지 소리를 유지한다.
 - **저장된 파일이 없는 복원 프로젝트(lib.url 만)** 는 `fetch(url) → arrayBuffer() → decodeAudioData` 로
   버퍼를 들인다(v54 — 이전에는 `lib.file` 이 없으면 곧바로 포기해 페이드 트랙이 요소 경로로 떨어졌다).
+- **v56: BGM 은 디코딩하지 않는다.** v51~v55 는 볼륨이 1 미만이면(iOS `<audio>.volume` 읽기 전용 회피)
+  곡 원본을 통째로 `decodeAudioData` 했고, BGM 기본 볼륨 0.35 · 가져온 오디오 기본 0.8 이라
+  프로젝트를 열 때마다 곡 전체를 32bit float 로 풀어 들여 v50 보다 버벅였다. 이제 BGM 은 `<audio>` 요소
+  하나로만 재생하고 볼륨은 `el.volume` 으로 주며(iOS 에서 1.0 으로 고정될 수 있음), 오디오 아이템도
+  페이드가 없으면 요소로 재생한다. 되돌리지 말 것 — 디코딩은 페이드 아이템에만 쓴다.
 - 원본 전체를 32bit float 로 들고 있으므로 **240초(`MAX_BUFFER_SEC`) 넘는 원본은 요소 경로**로 둔다.
   디코딩해 둔 총 길이는 **360초(`MAX_BUFFER_TOTAL_SEC`)** 까지 — 넘치면 재생 중이 아닌 오래된 버퍼부터
   버린다(LRU, 다음에 다시 디코딩). 일반 오디오 트랙까지 버퍼 경로로 넓힌 v53 에서 iPhone RAM 보호용이다.
@@ -515,6 +521,12 @@ destination` 이 내고 요소는 화면/탭용으로만 둔다.
 엔진 미연결 안내, 390px 넘침 0 을 확인하고, `tests/test_suno_mcp.py`(모의 Suno 로 OAuth PKCE·SSE·라우트 62 체크),
 `tests/test_cloudflare_functions.py`(Mock Request/Env + V8 로 Pages Function 40 체크)가 따로 검증합니다.
 
+**v56 오디오 경량화** 는 `node --test tests/audio-v56-light.test.js`(6) 가 실제로 디코딩이 0회인지
+확인합니다 — BGM 은 프로젝트 열기·재생·볼륨 변경·시크를 거쳐도 `decodeAudioData` 0회·`AudioBufferSourceNode` 0개,
+페이드 없는 오디오 아이템 4개(기본 볼륨 0.8)도 0회(요소 4개로 재생, `createMediaElementSource` 0회),
+페이드가 걸린 아이템 하나만 1회 디코딩, 낮은 볼륨은 요소 값으로 근사, 내보내기 `setBufferPath` 왕복에서
+BGM 요소가 음소거되지 않고 남는지를 봅니다. `tests/editor_v56_check.py`(17) 가 실제 Chromium 에서
+같은 조건을 오디오 디코딩 계수기로 확인하고 v55 의 kickAudio·플레이헤드 회귀도 다시 봅니다.
 **v55 터치 버벅임·플레이헤드 사라짐** 은 `tests/editor_v55_check.py`(24) 가 실제 Chromium 에서
 `AudioContext` 가 `running` 인 상태의 클릭 7회에 **kickAudio 가 부른 `player.sync` 0회**, `suspended` → 제스처로 깨어난 그 입력에서만 1회,
 재생 버튼의 중복 sync 없음(≤2)을 확인하고, 모바일 390×844 트랙 6개에서 중앙 고정 플레이헤드의

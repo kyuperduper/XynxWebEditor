@@ -16,7 +16,7 @@ stop/start 하며 소리가 끊겼다. v52 는 클립 소리를 <video> 요소 �
   5. 가려지고 음소거면 <video> 를 쉬게 한다 (디코더 절약)
   6. 덮지 않으면(scale 0.3) V1 drawImage 가 다시 돌아온다
   7. V1 페이드 소리는 <video> 요소 — 디코딩 0회 · ClipAudioRouter 없음 · 페이드가 요소 볼륨에 실린다
-  8. V3 비디오 레이어도 요소 경로 · BGM 볼륨 0.35 만 AudioBuffer
+  8. V3 비디오 레이어도 요소 경로 · BGM 볼륨 0.35 는 v56 부터 <audio> 요소 재생(버퍼 없음)
   9. 보간 품질 — 재생 중 low · 일시정지 high
  10. 내보내기 경로(player.setBufferPath(false) + setOcclusionCull(false)) — 버퍼 없이 요소 경로
  11. 서비스 워커 캐시 xynx-studio-shell-v52 이상 · 콘솔 오류 0
@@ -373,12 +373,13 @@ def main() -> int:
           return !!el && el.paused === false && el.muted === false;
         }""") is True)
 
-        # ── 8. BGM 은 AudioBuffer (v50 경로 유지) ──────────────────
-        print("\n[8] BGM 볼륨 0.35 — AudioBuffer 경로 유지")
-        check("BGM 원본을 디코딩했다", bool(st5["bgm"] and st5["bgm"]["hasBuffer"]), str(st5["bgm"]))
-        check("BGM 은 버퍼 보이스로 울린다", bool(st5["bgm"] and st5["bgm"]["voices"] == 1), str(st5["bgm"]))
-        check("BGM <audio> 는 세워 둔다", bool(st5["bgmEl"] and st5["bgmEl"]["paused"] and st5["bgmEl"]["muted"]), str(st5["bgmEl"]))
-        check("BGM GainNode 값 ≈ 0.35", st5["voiceGain"] is not None and abs((st5["voiceGain"] or 0) - 0.35) < 0.02, str(st5["voiceGain"]))
+        # ── 8. BGM — v56 은 요소 재생 ──────────────────────────────
+        print("\n[8] BGM 볼륨 0.35 — v56 은 <audio> 요소 재생(디코딩 없음)")
+        check("BGM 은 버퍼를 쓰지 않는다 (bufferState.enabled=false)",
+              bool(st5["bgm"]) and st5["bgm"]["enabled"] is False and st5["bgm"]["hasBuffer"] is False, str(st5["bgm"]))
+        check("BGM 버퍼 보이스 0개", bool(st5["bgm"] and st5["bgm"]["voices"] == 0), str(st5["bgm"]))
+        check("BGM <audio> 가 직접 재생한다 (unmuted)",
+              bool(st5["bgmEl"] and st5["bgmEl"]["paused"] is False and st5["bgmEl"]["muted"] is False), str(st5["bgmEl"]))
         if args.shot:
             page.screenshot(path=os.path.join(ROOT, "screenshots", "55-v52-playing.png"))
 
@@ -388,7 +389,7 @@ def main() -> int:
         page.wait_for_timeout(400)
         st6 = page.evaluate(STATE)
         check("일시정지하면 V1 <video> 도 멈춘다", st6["v1El"]["paused"] is True, str(st6["v1El"]))
-        check("BGM 버퍼도 멈춘다", bool(st6["bgm"] and st6["bgm"]["voices"] == 0), str(st6["bgm"]))
+        check("BGM 요소도 멈춘다", bool(st6["bgmEl"] and st6["bgmEl"]["paused"] is True), str(st6["bgmEl"]))
         check("일시정지 보간 품질 high", st6["smooth"] == "high", st6["smooth"])
 
         # ── 10. 내보내기 경로 ──────────────────────────────────────

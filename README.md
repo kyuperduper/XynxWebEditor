@@ -279,6 +279,18 @@ tailscale serve --bg --https=9443 http://127.0.0.1:19443
 | **오디오 분리 (J·L 컷)** | 클립 시트·오디오 시트의 **오디오 분리** 버튼: 클립의 소리만 A1·A2 블록으로 떼어 내고 원본 영상은 음소거합니다(Undo 1회). 블록은 원본 영상 전체 길이(`sourceDuration`)까지 양끝을 늘일 수 있고, 이후 영상을 더 자르거나 지워도 남아 재생·내보내기 됩니다. 비디오에서 떼어 낸 소리는 `<video>` 요소로 재생하고, FFmpeg 렌더도 `mediaId`=영상 경로로 그대로 믹싱합니다(원본 클립 음소거도 렌더에 반영) |
 | **코드** | `web/js/player.js` · `web/js/media.js` · `web/js/timeline.js` · `web/js/audio.js` · `web/js/state.js`(`detachClipAudio`) · `web/js/ui.js` · `local/render.py` |
 
+### 오디오 디코딩 폭주 → v50 경량 복구 (v56)
+| 항목 | 내용 |
+|---|---|
+| **증상** | v55 로 플레이헤드·터치 버벅임은 잡혔지만 **"v50 만큼 가볍지 않다 — 열자마자·스크럽할 때 여전히 버벅인다"** 는 iPhone 실기 제보 |
+| **원인** | v51~v55 는 iOS `<audio>.volume` 읽기 전용 제약을 피하려고 **볼륨이 1 미만인 오디오를 모두 `decodeAudioData` → `AudioBuffer` 보이스로 재생**했습니다. 그런데 **BGM 기본 볼륨이 0.35, 가져온 오디오의 기본 볼륨이 0.8** 이라, 프로젝트를 열 때마다 **BGM 곡 전체(수 분)와 모든 오디오 아이템을 32bit float 로 풀어 들었습니다**(48kHz 스테레오 1분 ≈ 23MB + 디코딩 CPU). 재생·스크럽·터치 반응이 무거워진 직접 원인 |
+| **수정 ①** | `BgmController` 를 **v50 처럼 `<audio>` 요소 하나로만 재생**하도록 되돌렸습니다 — `decodeAudioData`·`AudioBuffer`·GainNode 보이스 경로 제거. 볼륨은 `el.volume` 으로 줍니다(iOS 는 1.0 으로 고정될 수 있지만 디코딩 없는 가벼운 재생을 택함). `bufferState()` 는 호출부 호환용 `{enabled:false, hasBuffer:false, failed:false, voices:0}` 만 남김 |
+| **수정 ②** | `TrackMixer._needsBuffer` 에서 **`볼륨 < 100%` 조건을 제거** — **`fadeIn > 0 \|\| fadeOut > 0` 인 순수 오디오만** `AudioBuffer + GainNode` 로 재생하고, 나머지(페이드 없는 오디오·낮은 볼륨)는 `<audio>`/`<video>` 요소로 재생하며 볼륨은 요소 값으로 근사합니다 |
+| **유지** | v55 의 장점은 그대로 — 플레이헤드 중앙 고정(`timeline.js`), `kickAudio` 0회 sync(`ui.js`), `DRIFT_PLAY` **0.45초**·**800ms 쿨다운**(`player.js`), V2 덮임 시 프리롤 중단, 계곡 루프 방지. 페이드 아이템은 v50 이후처럼 버퍼+GainNode 로 재생합니다 |
+| **확인** | `node --test`(378 통과) · `tests/audio-v56-light.test.js`(6 — BGM 디코딩 0회·페이드 없는 오디오 4개 디코딩 0회·페이드 아이템만 1회·볼륨 요소 근사·내보내기 왕복) · `tests/editor_v56_check.py`(22 — 실제 Chromium: BGM 볼륨 0.35 재생 시 `decodeAudioData` 0회, 페이드 없는 오디오 4개 0회, 페이드 아이템만 버퍼, 볼륨 요소 근사, 내보내기 왕복, v55 플레이헤드·kickAudio 회귀) · `editor_v55_check.py`(24) · `mobile_ui_check.py`(130) · `editor_v54/v53/v52/v50_check.py` |
+| **캐시** | 서비스 워커 셸 `xynx-studio-shell-v56` — 앱을 새로고침(또는 다시 열기)하면 적용됩니다 |
+| **코드** | `web/js/audio.js`(`BgmController`·`TrackMixer._needsBuffer`) · `tests/audio-*.test.js` · `tests/audio-v56-light.test.js` · `web/sw.js` |
+
 ### 터치마다 sync 버벅임 · 플레이헤드 사라짐 (v55)
 | 항목 | 내용 |
 |---|---|
@@ -600,7 +612,7 @@ shorts-editor/
 ```bash
 cd shorts-editor
 
-# 한 번에 — Node 단위·회귀 테스트(355 체크) / Python 스위트(브라우저·엔진 포함)
+# 한 번에 — Node 단위·회귀 테스트(378 체크) / Python 스위트(브라우저·엔진 포함)
 npm test                            # node --test (모든 *.test.js · 서버 기동·Undo·SW 캐시 포함)
 npm run test:py                     # Cloudflare Function → SW 리다이렉트 → Suno MCP → 렌더 → MCP → iOS PWA → E2E → 2차 브라우저
 
@@ -617,6 +629,8 @@ node --test tests/audio-track-fade.test.js    # v53 일반 오디오 페이드�
 node --test tests/player-resync-v54.test.js   # v55 재시크 임계치 0.45초·요소별 쿨다운 0.8초·_checkUnmute 되감기 없음·V1+V2 겹침 시 속도·시크 줄임 (6 체크)
 node --test tests/player-preroll-cover.test.js # v54 V2 가 화면을 덮으면 다음 V1 클립 프리롤 중단·커버 제거 후 재개 (4 체크)
 node --test tests/audio-url-decode.test.js    # v54 lib.url 만 있어도 fetch→decode·재생 중 드리프트 1.0초·요소 폴백 시작 볼륨 (7 체크)
+node --test tests/audio-v56-light.test.js     # v56 오디오 경량화 — BGM 디코딩 0회·페이드 없는 오디오 디코딩 0회·페이드 아이템만 버퍼·볼륨 요소 근사 (6 체크)
+python3 tests/editor_v56_check.py --shot  # v56 — 실제 Chromium: BGM 0.35 디코딩 0회·페이드 없는 오디오 4개 0회·페이드 아이템만 버퍼·v55 회귀 (22 체크)
 python3 tests/editor_v55_check.py --shot  # v55 — running 상태 클릭 7회에 kickAudio sync 0회·suspend→1회·모바일 중앙 플레이헤드(rect·z·헤더폭·픽셀)·데스크톱→모바일 전환 (24 체크)
 python3 tests/editor_v54_check.py --shot  # v54 — 재시크 0.45초·쿨다운·unmute 되쓰기 0회·덮인 동안 프리롤 0·url 복원 페이드 버퍼·시작 볼륨 (26 체크)
 python3 tests/editor_v53_check.py --shot  # v53 — A2 일반 오디오 페이드가 버퍼 보이스·요소 라우팅 0회·페이드 인 시작 muted 아님 (29 체크)
@@ -1024,7 +1038,7 @@ python3 tests/e2e_web.py                   # Suno 패널 · A1/A2 자동 삽입 
 | **프레임 드롭 / jank** | 한 프레임을 16.7ms(60fps) 안에 못 그려 **덜컥거리는** 현상 | 만화를 **한 장씩 빠뜨리고** 넘기는 느낌 |
 | **키프레임 (Keyframe)** | 시간 위 두 점(예: 0초 확대 1배, 2초 확대 2배)을 찍고 **그 사이를 자동 보간**하는 것 | 지도에 **두 지점만 찍으면** 그 사이 길을 그려 주는 것 |
 | **MediaRecorder vs FFmpeg 렌더** | **브라우저 내보내기**는 화면을 실시간 녹화(빠르지만 길이만큼 걸림), **FFmpeg 렌더**는 편집 내역만 엔진에 보내 고화질로 다시 그림 | **화면 녹화** vs **원본으로 다시 인화**. 후자가 화질이 좋다 |
-| **PWA · 서비스 워커 셸 (SW)** | 홈 화면에 설치되는 웹앱과, 그 앱의 파일을 기기에 캐시해 두는 일꾼. 캐시 이름 `xynx-studio-shell-v54` 이 바뀌면 새 버전이 적용된다 | **비상식량 창고**. 한 번 채워 두면 인터넷 없이도 연다 |
+| **PWA · 서비스 워커 셸 (SW)** | 홈 화면에 설치되는 웹앱과, 그 앱의 파일을 기기에 캐시해 두는 일꾼. 캐시 이름 `xynx-studio-shell-v56` 이 바뀌면 새 버전이 적용된다 | **비상식량 창고**. 한 번 채워 두면 인터넷 없이도 연다 |
 
 ### 이 앱에서는 어디에 있나
 

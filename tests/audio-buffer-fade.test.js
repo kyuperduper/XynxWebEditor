@@ -4,11 +4,13 @@
 
    왜: iOS Safari 는 <video>.volume 이 읽기 전용이고, <video> 에 createMediaElementSource 를 걸면
    버벅이거나 무음이 된다. WAV 로 인코딩해 <audio src="blob:"> 로 트는 것도 iOS 에서 불안정하다.
-   그래서 페이드·볼륨<1 이 걸린 순수 오디오(영상에서 분리한 소리·일반 오디오 파일)만 원본을 한 번 디코딩해
+   그래서 페이드가 걸린 순수 오디오(영상에서 분리한 소리·일반 오디오 파일)만 원본을 한 번 디코딩해
    AudioBufferSourceNode → GainNode → destination 으로 직접 재생한다 (v53 에서 일반 오디오까지 확대).
+   v56: 볼륨 < 100% 조건은 걷어냈다 — 기본 볼륨 0.8 때문에 모든 오디오가 디코딩되던 것을 막고,
+   페이드가 걸린 아이템만 버퍼 경로를 탄다. BGM 은 요소 재생으로 돌아갔다.
 
    확인 항목
-   1) _needsBuffer — 페이드·볼륨<1 이 걸린 순수 오디오(분리 오디오·일반 오디오)에서 true (v53)
+   1) _needsBuffer — 페이드가 걸린 순수 오디오(분리 오디오·일반 오디오)만 true (v56)
    2) 디코딩 캐시 — 같은 mediaId 를 두 번 디코딩하지 않는다 (진행 중 중복 방지)
    3) 디코딩 실패는 bufferFailed 에 남기고 <video> 폴백을 유지한다
    4) 재생 중 sync — BufferSource 가 페이드 위치(offset)에서 시작하고 GainNode 값이 페이드 곡선을 따른다
@@ -20,6 +22,7 @@
    v52 추가: 디코딩 중에는 요소를 세워 두지 않고 먼저 재생하고(3b), 페이드인 시작 gain 0 에도
    보이스를 유지하며(4c), 잔차 0.6초 미만으로는 stop/start 하지 않는다(4d) · BGM 도 같다(6b·6c).
    v53: 일반 오디오 트랙도 _needsBuffer 대상 — tests/audio-track-fade.test.js 가 맡는다.
+   v56: BGM 은 디코딩 경로를 쓰지 않는다 — 6b·6c 를 BGM 요소 재생 회귀로 교체.
 */
 
 const test = require('node:test');
@@ -159,14 +162,14 @@ function withLibrary(SE, file) {
 }
 
 /* ---------------------------------------------------------------- 1) 판단 규칙 */
-test('1) _needsBuffer — 페이드·볼륨<1 이 걸린 순수 오디오면 버퍼 재생을 쓴다 (v53)', () => {
+test('1) _needsBuffer — 페이드가 걸린 순수 오디오면 버퍼 재생을 쓴다 (v56)', () => {
   const { SE } = loadAudio();
   const mixer = new SE.audio.TrackMixer();
   assert.equal(mixer._needsBuffer({ mediaId: 'm1', sourceKind: 'video', kind: 'audio', volume: 1, fadeIn: 0.5 }), true);
   assert.equal(mixer._needsBuffer({ mediaId: 'm1', sourceKind: 'video', kind: 'audio', volume: 1, fadeOut: 2 }), true);
   assert.equal(mixer._needsBuffer({ mediaId: 'm1', sourceKind: 'video', kind: 'audio', volume: 1, fadeIn: 0, fadeOut: 0 }), false, '페이드 없음 + 볼륨 1');
   assert.equal(mixer._needsBuffer({ mediaId: 'm1', sourceKind: 'audio', volume: 1, fadeIn: 1 }), true, 'v53: 일반 오디오도 같은 버퍼 경로');
-  assert.equal(mixer._needsBuffer({ mediaId: 'm1', sourceKind: 'audio', volume: 0.8, fadeIn: 0 }), true, '볼륨 < 100%');
+  assert.equal(mixer._needsBuffer({ mediaId: 'm1', sourceKind: 'audio', volume: 0.8, fadeIn: 0 }), false, 'v56: 볼륨 < 100% 만으로는 버퍼 경로가 아니다');
   assert.equal(mixer._needsBuffer({ mediaId: 'm1', kind: 'video', volume: 1, fadeIn: 1 }), false, 'V1·V2 비디오 클립 본체는 요소 경로');
   assert.equal(mixer._needsBuffer({ mediaId: '', sourceKind: 'video', fadeIn: 1 }), false, '원본 없음');
 });
@@ -273,20 +276,20 @@ test('4) 재생 중 sync — BufferSource 가 페이드 위치에서 시작하�
   assert.ok(Math.abs(go - 0.5) < 0.01, `페이드 아웃 50% → gain 0.5 (실제 ${go})`);
 });
 
-test('4b) 볼륨·음소거도 GainNode 로 반영된다', async () => {
+test('4b) 페이드가 걸린 아이템의 볼륨·음소거도 GainNode 로 반영된다', async () => {
   const { SE } = loadAudio();
   withLibrary(SE, makeFile());
   const { project, item } = detachedProject(SE);
   item.volume = 0.4;
-  item.fadeIn = 0;
-  item.fadeOut = 0;                    /* v53: 볼륨 <1 만으로도 버퍼 경로를 탄다 */
+  item.fadeIn = 1;
+  item.fadeOut = 0;                    /* v56: 버퍼 경로는 페이드가 있어야 한다 */
   const mixer = new SE.audio.TrackMixer();
   const ctx = makeContext('running');
   SE.sfx = { sharedContext: () => ctx };
   await mixer._decodeBuffer(item);
   mixer.sync(project, 2, true);
   const cur = mixer.bufSources.get(item.id);
-  assert.ok(Math.abs(cur.gain.gain.value - 0.4) < 0.02, '아이템 볼륨 0.4');
+  assert.ok(Math.abs(cur.gain.gain.value - 0.4) < 0.02, '아이템 볼륨 0.4 (페이드 인 끝)');
   item.muted = true;
   mixer.sync(project, 2, true);
   assert.ok(mixer.bufSources.get(item.id).gain.gain.value < 0.01, '음소거 → gain 0');
@@ -386,38 +389,10 @@ test('6) 위치가 크게 어긋나면(시크) 이전 소스를 멈추고 새 �
   assert.ok(Math.abs(cur.src.started.off - 5.0) < 0.001, '새 위치에서 시작');
 });
 
-/* ---------------------------------------------------------------- 6b) BGM */
-test('6b) BGM — 디코딩이 끝나기 전에는 <audio> 요소로 먼저 재생하고, 끝나면 GainNode 로 넘긴다', async () => {
+/* ---------------------------------------------------------------- 6b) BGM (v56) */
+test('6b) BGM — v56 은 디코딩 없이 <audio> 요소로만 재생한다 (기본 볼륨 0.35 도 버퍼 안 씀)', async () => {
   const { SE } = loadAudio();
-  let release = null;
-  const gate = new Promise((res) => { release = res; });
-  const slow = makeFile('slow.mp3', { type: 'audio/mpeg', arrayBuffer: async () => { await gate; return new ArrayBuffer(64); } });
-  withLibrary(SE, slow);
-  const bgm = new SE.audio.BgmController();
-  const p = SE.state.createProject();
-  p.bgm = Object.assign({}, p.bgm, { name: 'bgm.mp3', mediaId: 'm1', volume: 0.35, muted: false, trackStart: 0, trimStart: 0, trimEnd: 11, loop: true });
-  bgm.load(slow, 'm1');
-  bgm.apply(p);
-  const ctx = makeContext('running');
-  SE.sfx = { sharedContext: () => ctx };
-
-  bgm.syncTo(1, true);
-  assert.equal(bgm.buffer, null, '아직 디코딩 중');
-  assert.equal(bgm.el.paused, false, '요소로 먼저 재생한다 (무음으로 기다리지 않는다)');
-  assert.equal(bgm.el.muted, false, '요소가 소리를 낸다');
-
-  release();
-  await bgm._decodeBuffer();
-  bgm.syncTo(1, true);
-  assert.ok(bgm.buffer, '디코딩 완료');
-  assert.equal(bgm.voice ? 1 : 0, 1, '버퍼 보이스로 넘어간다');
-  assert.equal(bgm.el.paused, true, '그때서야 요소를 세운다');
-  assert.equal(bgm.el.muted, true);
-});
-
-/* ---------------------------------------------------------------- 6c) BGM 잔차 */
-test('6c) BGM 재생 중 잔차 0.25~0.6초로는 stop/start 하지 않는다', async () => {
-  const { SE } = loadAudio();
+  let decodeCalls = 0;
   withLibrary(SE, makeFile('bgm.mp3', { type: 'audio/mpeg' }));
   const bgm = new SE.audio.BgmController();
   const p = SE.state.createProject();
@@ -425,17 +400,43 @@ test('6c) BGM 재생 중 잔차 0.25~0.6초로는 stop/start 하지 않는다', 
   bgm.load(makeFile('bgm.mp3', { type: 'audio/mpeg' }), 'm1');
   bgm.apply(p);
   const ctx = makeContext('running');
+  const origDecode = ctx.decodeAudioData;
+  ctx.decodeAudioData = async (...a) => { decodeCalls += 1; return origDecode(...a); };
   SE.sfx = { sharedContext: () => ctx };
-  await bgm._decodeBuffer();
 
   bgm.syncTo(1, true);
-  const first = bgm.voice.src;
-  ctx.currentTime += 0.5;
-  bgm.syncTo(1.2, true);                   /* 잔차 0.3초 */
-  assert.equal(bgm.voice.src, first, '0.3초 잔차로 끊지 않는다');
-  ctx.currentTime += 1.0;
-  bgm.syncTo(1.2, true);                   /* 잔차 1.3초 */
-  assert.notEqual(bgm.voice.src, first, '크게 벌어지면 다시 건다');
+  assert.equal(bgm.el.paused, false, '요소로 재생한다');
+  assert.equal(bgm.el.muted, false, '요소가 소리를 낸다');
+  assert.ok(Math.abs(bgm.el.volume - 0.35) < 0.01, `볼륨 0.35 는 요소 값 (실제 ${bgm.el.volume})`);
+  assert.equal(decodeCalls, 0, 'decodeAudioData 0회 — 프로젝트를 열어도 곡 전체를 풀지 않는다');
+  assert.equal(typeof bgm._decodeBuffer, 'undefined', 'v56: BGM 에는 디코딩 경로가 없다');
+  assert.equal(typeof bgm._syncBuffer, 'undefined');
+  assert.equal(typeof bgm._stopVoice, 'undefined');
+  assert.equal(bgm.bufferState().enabled, false, 'bufferState() 호환 형태');
+});
+
+/* ---------------------------------------------------------------- 6c) BGM 위치 */
+test('6c) BGM 요소 재생 — 타임라인 위치를 따른 시크·반복 구간 재생·일시정지', () => {
+  const { SE } = loadAudio();
+  withLibrary(SE, makeFile('bgm.mp3', { type: 'audio/mpeg' }));
+  const bgm = new SE.audio.BgmController();
+  const p = SE.state.createProject();
+  p.bgm = Object.assign({}, p.bgm, { name: 'bgm.mp3', mediaId: 'm1', volume: 0.35, muted: false, trackStart: 0, trimStart: 2, trimEnd: 10, loop: true });
+  bgm.load(makeFile('bgm.mp3', { type: 'audio/mpeg' }), 'm1');
+  bgm.apply(p);
+  const ctx = makeContext('running');
+  SE.sfx = { sharedContext: () => ctx };
+
+  bgm.el.duration = 20;
+  bgm.syncTo(3, true);
+  assert.ok(Math.abs(bgm.el.currentTime - 5) < 0.01, `trimStart 2 + 3초 = 5 (실제 ${bgm.el.currentTime})`);
+  bgm.syncTo(9, true);                        /* len 8 → 9 % 8 = 1 → trimStart 2 + 1 = 3 */
+  assert.ok(Math.abs(bgm.el.currentTime - 3) < 0.01, `반복 구간 안 (실제 ${bgm.el.currentTime})`);
+
+  bgm.syncTo(5, false);
+  assert.equal(bgm.el.paused, true, '일시정지');
+  bgm.syncTo(-1, true);                       /* 시작 전 — 재생하지 않는다 */
+  assert.equal(bgm.el.paused, true);
 });
 
 /* ---------------------------------------------------------------- 7) 캐시 비우기 */

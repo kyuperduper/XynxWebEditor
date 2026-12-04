@@ -15,8 +15,8 @@
    2) 그 버퍼로 버퍼 보이스가 울리고 요소는 세워 둔다
    3) fetch 가 실패하면 bufferFailed 로 기록하고 요소 경로를 유지한다 (예외 없음)
    4) TrackMixer 재생 중 드리프트 — 0.8초는 유지, 1.0초를 넘으면 다시 건다
-   5) BgmController 도 lib.url 만으로 디코딩한다 (loadUrl)
-   6) BgmController 재생 중 드리프트 — 0.8초는 유지, 1.0초를 넘으면 다시 건다
+   5) v56: BGM 은 lib.url 만 있어도 fetch·디코딩 없이 <audio> 요소로만 재생한다
+   6) v56: BGM 재생 중 반복 구간 내 위치 이동은 stop/start 없이 시크로 따라간다
 */
 
 const test = require('node:test');
@@ -200,8 +200,8 @@ test('4) TrackMixer 재생 중 드리프트 — 0.8초는 유지, 1.0초를 넘�
   assert.equal(first.src.stopped, true, '이전 보이스는 정지');
 });
 
-test('5) BgmController 도 url 만으로 디코딩한다 (loadUrl)', async () => {
-  const { SE, fetches } = loadAudio({ decodedSeconds: 8 });
+test('5) v56: BGM 은 lib.url 만 있어도 fetch·디코딩 없이 <audio> 요소로만 재생한다 (loadUrl)', async () => {
+  const { SE, fetches, decodeCalls } = loadAudio({ decodedSeconds: 8 });
   const bgm = new SE.audio.BgmController();
   const p = SE.state.createProject();
   p.bgm = Object.assign({}, p.bgm, {
@@ -212,14 +212,21 @@ test('5) BgmController 도 url 만으로 디코딩한다 (loadUrl)', async () =>
   SE.sfx = { sharedContext: () => ctx };
   bgm.loadUrl('blob:restored-b1', 'bgm.wav', 'b1');
   bgm.apply(p);
-  const buf = await bgm._decodeBuffer();
-  assert.ok(buf, '버퍼를 들였다');
-  assert.ok(fetches.includes('blob:restored-b1'), `원본 URL 을 읽었다 (실제 ${JSON.stringify(fetches)})`);
   bgm.syncTo(1, true);
-  assert.ok(bgm.voice, 'BGM 보이스가 울린다');
+  assert.equal(bgm.el.src, 'blob:restored-b1', 'URL 을 요소에 바로 건다');
+  assert.equal(bgm.el.paused, false, '요소로 재생한다');
+  assert.equal(bgm.el.muted, false, '무음이 아니다');
+  assert.ok(Math.abs(bgm.el.volume - 0.35) < 0.01, '볼륨은 요소 값');
+  assert.deepEqual(fetches, [], 'fetch 하지 않는다 (디코딩 폴백 없음, v56)');
+  assert.equal(decodeCalls(), 0, 'decodeAudioData 0회');
+  const st = bgm.bufferState();
+  assert.equal(st.enabled, false, 'bufferState() 호환 형태 (enabled=false)');
+  assert.equal(st.hasBuffer, false);
+  assert.equal(st.failed, false);
+  assert.equal(st.voices, 0);
 });
 
-test('6) BGM 재생 중 드리프트 — 0.8초는 유지, 1.0초를 넘으면 다시 건다 (v54)', async () => {
+test('6) v56: BGM 재생 중 위치 이동은 stop/start 없이 요소 시크로 따라간다', () => {
   const { SE } = loadAudio({ decodedSeconds: 8 });
   const bgm = new SE.audio.BgmController();
   const p = SE.state.createProject();
@@ -231,18 +238,14 @@ test('6) BGM 재생 중 드리프트 — 0.8초는 유지, 1.0초를 넘으면 �
   SE.sfx = { sharedContext: () => ctx };
   bgm.loadUrl('blob:restored-b1', 'bgm.wav', 'b1');
   bgm.apply(p);
-  await bgm._decodeBuffer();
   bgm.syncTo(1, true);
-  const first = bgm.voice;
-  assert.ok(first);
+  const el = bgm.el;
+  assert.equal(el.paused, false);
 
-  bgm.syncTo(1.8, true);                      /* 0.8초 어긋남 */
-  assert.equal(bgm.voice, first, '0.8초 드리프트로는 유지');
-  assert.equal(first.src.stopped, false);
-
-  bgm.syncTo(3.0, true);                      /* 2.0초 어긋남 */
-  assert.notEqual(bgm.voice, first, '1.0초를 넘으면 다시 건다');
-  assert.equal(first.src.stopped, true);
+  bgm.syncTo(1.8, true);                      /* 0.8초 차 — 요소 시크로 따라간다 */
+  assert.ok(Math.abs(el.currentTime - 1.8) < 0.01, `currentTime 1.8 (실제 ${el.currentTime})`);
+  assert.equal(el.paused, false, '재생을 끊지 않는다');
+  assert.equal(ctx.sources.length, 0, 'AudioBufferSourceNode 를 만들지 않는다');
 });
 
 test('7) 요소 폴백은 재생 시작(starting)에 volume 0 을 먼저 쓰지 않는다 (v54)', async () => {

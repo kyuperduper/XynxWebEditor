@@ -9,15 +9,15 @@
    또 페이드 인 시작(gain 0)에 요소를 muted 로 띄운 뒤 풀던 순서도 iOS 에서 늦게/안 먹혔다.
 
    확인 항목
-   1) _needsBuffer — 일반 오디오·분리 오디오의 페이드/볼륨<1 은 true, V1·V2 클립 본체는 false
+   1) _needsBuffer — 페이드가 걸린 일반 오디오·분리 오디오만 true, 볼륨만 낮은 아이템·V1·V2 클립 본체는 false (v56)
    2) 일반 오디오 + 페이드 → AudioBufferSource + GainNode 로 재생하고 요소를 만들지 않는다
-   3) 기본 볼륨(0.8)만으로도 버퍼 경로 (iOS 요소 볼륨 읽기 전용 회피)
+   3) 기본 볼륨(0.8)만 있고 페이드가 없으면 버퍼 경로를 타지 않는다 — 요소 재생·디코딩 0회 (v56)
    4) 요소 폴백 — 페이드 인 시작에도 muted 를 걸지 않고 volume 만 0 에서 올린다
    5) 요소 폴백 — 의도가 없을 때(음소거)만 muted, createMediaElementSource 는 어느 경로에서도 0회
    6) MAX_BUFFER_SEC(240초) 넘는 원본은 디코딩하지 않고 요소 경로로 둔다
    7) 내보내기(setBufferPath(false))에서도 createMediaElementSource 를 걸지 않는다
    8) 버퍼 총량 상한(360초) — 넘치면 오래된 버퍼부터 버리고, 재생 중인 원본은 남긴다 (iPhone RAM 보호)
-   9) BGM — 볼륨 1 요소 경로는 muted 가 아니고, 볼륨 <1 은 버퍼 보이스 (v50·v52 경로 유지)
+   9) BGM — v56 부터 볼륨과 무관하게 <audio> 요소로만 재생하고 디코딩하지 않는다 (v50 경량 경로 복구)
 */
 
 const test = require('node:test');
@@ -177,7 +177,8 @@ function mediaSet(ids, dur) {
   return out;
 }
 
-/* 아이템 여러 개를 한 오디오 트랙에 (시작 시각만 다르게) */
+/* 아이템 여러 개를 한 오디오 트랙에 (시작 시각만 다르게). v56: 볼륨만 낮으면 버퍼 경로가 아니므로
+   페이드를 걸어 버퍼 경로를 타게 한다 (상한·LRU 는 버퍼를 쓰는 아이템으로 확인해야 한다) */
 function audioTimeline(SE, specs, dur) {
   const S = SE.state;
   const p = S.createProject();
@@ -186,7 +187,7 @@ function audioTimeline(SE, specs, dur) {
     const it = S.normalizeAudioItem({
       id: sp.id, mediaId: sp.mediaId, name: `${sp.mediaId}.wav`,
       start: sp.start, duration: dur, trimStart: 0, trimEnd: dur, sourceDuration: dur,
-      volume: 0.8, muted: false, fadeIn: 0, fadeOut: 0, trackId: track.id,
+      volume: 0.8, muted: false, fadeIn: 1, fadeOut: 0, trackId: track.id,
     });
     track.items.push(it);
     return it;
@@ -207,13 +208,14 @@ function stubDecodeLength(handle, secs) {
 }
 
 /* ---------------------------------------------------------------- 1) 판단 규칙 */
-test('1) _needsBuffer — 페이드·볼륨<1 이 걸린 순수 오디오는 버퍼 재생을 쓴다 (v53)', () => {
+test('1) _needsBuffer — 페이드가 걸린 순수 오디오만 버퍼 재생을 쓴다 (v56)', () => {
   const { SE } = loadAudio();
   const mixer = new SE.audio.TrackMixer();
   assert.equal(mixer._needsBuffer({ mediaId: 'a1', kind: 'audio', volume: 1, fadeIn: 1 }), true, '일반 오디오 + 페이드 인');
   assert.equal(mixer._needsBuffer({ mediaId: 'a1', sourceKind: '', volume: 1, fadeOut: 2 }), true, 'sourceKind 없는 일반 오디오 + 페이드 아웃');
   assert.equal(mixer._needsBuffer({ mediaId: 'm1', sourceKind: 'video', kind: 'audio', volume: 1, fadeIn: 0.5 }), true, '분리 오디오 + 페이드');
-  assert.equal(mixer._needsBuffer({ mediaId: 'a1', kind: 'audio', volume: 0.8, fadeIn: 0, fadeOut: 0 }), true, '볼륨 < 100%');
+  assert.equal(mixer._needsBuffer({ mediaId: 'a1', kind: 'audio', volume: 0.8, fadeIn: 0, fadeOut: 0 }), false, 'v56: 볼륨 < 100% 만으로는 버퍼 경로를 타지 않는다');
+  assert.equal(mixer._needsBuffer({ mediaId: 'a1', kind: 'audio', volume: 0.3, fadeIn: 1, fadeOut: 0 }), true, '낮은 볼륨 + 페이드는 여전히 버퍼');
   assert.equal(mixer._needsBuffer({ mediaId: 'a1', kind: 'audio', volume: 1, fadeIn: 0, fadeOut: 0 }), false, '페이드 없음 + 볼륨 1 → 요소 경로');
   assert.equal(mixer._needsBuffer({ mediaId: 'm1', kind: 'video', volume: 1, fadeIn: 1 }), false, 'V1·V2 비디오 클립 본체는 요소 경로 (v52)');
   assert.equal(mixer._needsBuffer({ mediaId: '', kind: 'audio', fadeIn: 1 }), false, '원본 없음');
@@ -245,21 +247,25 @@ test('2) 일반 오디오 + 페이드 — AudioBufferSource + GainNode 로 재�
 });
 
 /* ---------------------------------------------------------------- 3) 기본 볼륨 0.8 */
-test('3) 기본 볼륨 0.8 만으로도 버퍼 경로 — iOS 요소 볼륨 읽기 전용을 피한다', async () => {
-  const { SE } = loadAudio();
+test('3) 기본 볼륨 0.8 + 페이드 없음 → 버퍼 경로를 타지 않는다 (디코딩 0회, v56)', async () => {
+  const { SE, decodeCalls } = loadAudio();
   withLibrary(SE, makeFile('music.mp3'), 'audio');
   const { project, item } = audioProject(SE, { volume: 0.8, fadeIn: 0, fadeOut: 0 });
   assert.equal(item.volume, 0.8, '가져온 오디오의 기본 볼륨');
   const mixer = new SE.audio.TrackMixer();
   const ctx = makeContext('running');
   SE.sfx = { sharedContext: () => ctx };
-  await mixer._decodeBuffer(item);
 
   mixer.sync(project, 2, true);
-  const cur = mixer.bufSources.get(item.id);
-  assert.ok(cur, '볼륨 0.8 → 버퍼 보이스');
-  assert.ok(Math.abs(cur.gain.gain.value - 0.8) < 0.01, `GainNode 0.8 (실제 ${cur.gain.gain.value})`);
-  assert.equal(mixer.els.size, 0);
+  assert.equal(mixer._needsBuffer(item), false, '페이드가 없으면 버퍼 대상이 아니다');
+  assert.equal(decodeCalls(), 0, 'decodeAudioData 를 부르지 않는다 (v56: 디코딩 폭주 제거)');
+  assert.equal(mixer.bufSources.size, 0, '버퍼 보이스를 만들지 않는다');
+  assert.equal(mixer.audioBuffers.size, 0, '버퍼 캐시도 비어 있다');
+  const el = mixer.els.get('a1');
+  assert.ok(el && el.tagName === 'AUDIO', '<audio> 요소로 재생한다');
+  assert.equal(el.paused, false, '재생 중');
+  assert.equal(el.muted, false, '무음이 아니다');
+  assert.ok(Math.abs(el.volume - 0.8) < 0.01, `볼륨은 요소 값으로 근사 (실제 ${el.volume})`);
   assert.equal(ctx.mediaElementSourceCalls, 0);
 });
 
@@ -420,8 +426,8 @@ test('9) 버퍼 총량 상한 — 재생 중인 보이스의 원본은 버리지
 });
 
 /* ---------------------------------------------------------------- 10) BGM */
-test('10) BGM — 볼륨 1 이면 요소 경로(unmuted), 볼륨 <1 이면 버퍼 보이스', async () => {
-  const { SE } = loadAudio();
+test('10) BGM — v56 부터 볼륨과 무관하게 <audio> 요소로만 재생하고 디코딩하지 않는다', async () => {
+  const { SE, decodeCalls } = loadAudio();
   withLibrary(SE, makeFile('bgm.mp3'), 'audio', 'b1');
   const bgm = new SE.audio.BgmController();
   const p = SE.state.createProject();
@@ -437,15 +443,30 @@ test('10) BGM — 볼륨 1 이면 요소 경로(unmuted), 볼륨 <1 이면 버�
   bgm.syncTo(1, true);                       /* 볼륨 1 → 요소 경로 */
   assert.equal(bgm.el.paused, false, '요소로 재생');
   assert.equal(bgm.el.muted, false, '무음이 아니다');
-  assert.equal(bgm.voice, null, '볼륨 1 은 버퍼를 쓰지 않는다');
+  assert.ok(Math.abs(bgm.el.volume - 1) < 0.01, `요소 볼륨 1 (실제 ${bgm.el.volume})`);
   assert.equal(ctx.mediaElementSourceCalls, 0, 'BGM 요소도 라우팅하지 않는다');
 
+  /* 기본 BGM 볼륨 0.35 — v51~v55 는 여기서 곡 전체를 디코딩했다 */
   p.bgm.volume = 0.35;
   bgm.apply(p);
-  await bgm._decodeBuffer();
   bgm.syncTo(1, true);
-  assert.ok(bgm.voice, '볼륨 <1 은 GainNode 보이스');
-  assert.ok(Math.abs(bgm.voice.gain.gain.value - 0.35) < 0.02, `GainNode 0.35 (실제 ${bgm.voice.gain.gain.value})`);
-  assert.equal(bgm.el.muted, true, '요소는 세워 둔다 (이중 재생 방지)');
-  assert.equal(ctx.mediaElementSourceCalls, 0);
+  assert.equal(bgm.el.paused, false, '볼륨 0.35 여도 요소 재생 그대로');
+  assert.equal(bgm.el.muted, false, '요소가 소리를 낸다');
+  assert.ok(Math.abs(bgm.el.volume - 0.35) < 0.01, `요소 볼륨 0.35 (실제 ${bgm.el.volume})`);
+  assert.equal(decodeCalls(), 0, 'v56: BGM 은 decodeAudioData 를 부르지 않는다');
+  assert.equal(bgm.bufferState().enabled, false, 'bufferState() 는 호환 형태로 남는다');
+  assert.equal(bgm.bufferState().hasBuffer, false);
+  assert.equal(bgm.bufferState().voices, 0);
+
+  /* 내보내기 → 원래대로 (요소 탭이 BGM 소리를 섞는다) */
+  bgm.setBufferPath(false);
+  assert.equal(bgm.el.muted, false, '내보내기에서도 요소가 음소거되지 않는다');
+  assert.ok(Math.abs(bgm.el.volume - 0.35) < 0.01);
+  bgm.setBufferPath(true);
+
+  /* 음소거·재생 정지 */
+  p.bgm.muted = true;
+  bgm.apply(p);
+  bgm.syncTo(1, true);
+  assert.equal(bgm.el.paused, true, '음소거면 요소를 멈춘다');
 });

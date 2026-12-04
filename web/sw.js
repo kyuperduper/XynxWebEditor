@@ -9,7 +9,17 @@
    ============================================================ */
 'use strict';
 
-/* v55 (2026-12-04): iPhone 실기에서 'v54 가 v50 보다 훨씬 버벅이고 플레이헤드가 사라졌다' 수정.
+/* v56 (2026-12-04): iPhone 실기에서 'v55 도 v50 만큼 가볍지 않다(열자마자·스크럽이 버벅)' 수정 — 오디오 경량화.
+     · js/audio.js — BgmController 에서 decodeAudioData·AudioBuffer 보이스 경로를 걷어내고 v50 처럼 <audio>
+       요소 하나로만 재생한다. BGM 기본 볼륨이 0.35 라 v51~v55 는 프로젝트를 열 때마다 곡 전체(수 분)를
+       32bit float 로 디코딩했고 그 CPU·메모리 폭주가 버벅임의 주범이었다. bufferState() 는 호출부 호환
+       형태({enabled:false,…})로만 남긴다.
+     · js/audio.js — TrackMixer._needsBuffer 에서 '볼륨 < 100%' 조건을 제거. 가져온 오디오의 기본 볼륨이
+       0.8 이라 모든 오디오 아이템이 디코딩으로 빠졌다. 이제 **페이드 인/아웃이 걸린 순수 오디오만**
+       AudioBuffer + GainNode 로 재생하고, 나머지는 요소로 재생하며 볼륨은 요소 값으로 근사한다.
+     · 유지: 플레이헤드 중앙 고정·kickAudio 0회 sync(v55), 계곡 루프 방지(DRIFT_PLAY 0.45s·800ms 쿨다운),
+       V2 덮임 시 프리롤 중단, 페이드 아이템의 버퍼 재생(무음 회피).
+   v55 (2026-12-04): iPhone 실기에서 'v54 가 v50 보다 훨씬 버벅이고 플레이헤드가 사라졌다' 수정.
      · js/ui.js — kickAudio 가 AudioContext 를 실제로 깨워야 할 때(suspended·interrupted → running,
        또는 자동재생 차단 playBlocked)만 player.sync·requestDraw 를 한 번 돌린다. v54 는 컨텍스트가
        이미 running 인데도 터치·키 입력마다 sync(false)+requestDraw() 를 걸어 타임라인을 만질 때마다
@@ -255,7 +265,7 @@
    v10 (2026-12-01): 모바일 390px 가로 넘침 수정 · 정적 호스팅 /health 404 제거
    (js/engine-config.js 추가) — 설치된 사용자도 바로 받도록 캐시 이름을 올린다.
    v9 (2026-11-30): iOS 홈 화면 PWA 전체화면 — 상단바 safe-area·100dvh 셸. */
-const CACHE_NAME = 'xynx-studio-shell-v55';
+const CACHE_NAME = 'xynx-studio-shell-v56';
 /* 이 제품이 소유한 캐시 접두사 — 같은 오리진의 다른 앱 캐시는 건드리지 않는다 */
 const CACHE_PREFIX = 'xynx-';
 

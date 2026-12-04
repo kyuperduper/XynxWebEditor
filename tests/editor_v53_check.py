@@ -15,7 +15,7 @@ createMediaElementSource 를 걸었고, iOS Safari 는 <audio src="blob:"> 를 �
   4. <audio> 에 WebAudio 라우팅(createMediaElementSource)을 걸지 않는다 (v53 핵심)
   5. 페이드 곡선이 GainNode 값에 실린다 (시작 부근 < 1 → 중간 1)
   6. 요소 폴백(내보내기 경로) — 페이드 인 시작에도 muted 가 아니고 volume 만 0 에서 올라간다
-  7. 기본 볼륨(0.8)만으로도 버퍼 경로 · 음소거하면 GainNode 0 (보이스는 유지)
+  7. 기본 볼륨(0.8)·페이드 없음은 요소 경로 (v56) · 음소거하면 요소 muted
   8. 서비스 워커 캐시 xynx-studio-shell-v53 이상 · 콘솔 오류 0
 
 사용:
@@ -291,8 +291,8 @@ def main() -> int:
         check("그동안에도 muted 는 아니다", (st4["el"] or {}).get("muted") is False, str(st4["el"]))
         check("요소 경로에서도 createMediaElementSource 0회", st4["mesCalls"] == 0, str(st4["mesTags"]))
 
-        # ── 5. 기본 볼륨 0.8 · 음소거 ──────────────────────────────
-        print("\n[5] 기본 볼륨(0.8) 만으로도 버퍼 경로 · 음소거는 GainNode 0")
+        # ── 5. 기본 볼륨 0.8 · 음소거 (v56: 페이드 없으면 요소 경로) ─────
+        print("\n[5] 기본 볼륨(0.8)·페이드 없음 → 요소 경로(v56) · 음소거는 요소 muted")
         page.evaluate("""() => {
           const pl = window.__shorts.player;
           pl.pause();
@@ -308,8 +308,10 @@ def main() -> int:
         page.evaluate(PLAY, 0.5)
         page.wait_for_timeout(900)
         st5 = page.evaluate(STATE)
-        check("볼륨 0.8 · 페이드 없음도 버퍼 보이스", st5["voices"] == 1, str(st5["buffer"]))
-        check("GainNode ≈ 0.8", st5["voiceGain"] is not None and abs(st5["voiceGain"] - 0.8) < 0.05, str(st5["voiceGain"]))
+        check("볼륨 0.8 · 페이드 없음은 버퍼 보이스를 만들지 않는다 (v56)", st5["voices"] == 0, str(st5["buffer"]))
+        check("그 아이템은 <audio> 요소로 재생 (volume ≈ 0.8)",
+              (st5["el"] or {}).get("paused") is False and abs((st5["el"] or {}).get("volume", -1) - 0.8) < 0.05,
+              str(st5["el"]))
         check("여전히 요소 라우팅 0회", st5["mesCalls"] == 0, str(st5["mesTags"]))
 
         page.evaluate("""() => {
@@ -319,7 +321,7 @@ def main() -> int:
         }""")
         page.wait_for_timeout(500)
         st6 = page.evaluate(STATE)
-        check("음소거하면 GainNode 0 (보이스는 유지)", st6["voiceGain"] is not None and st6["voiceGain"] < 0.02, str(st6["voiceGain"]))
+        check("음소거하면 요소가 muted", (st6["el"] or {}).get("muted") is True, str(st6["el"]))
         page.evaluate("""() => {
           const P = window.__shorts.project;
           const tr = SE.state.tracksOf(P, 'audio').find(t => !t.legacy);

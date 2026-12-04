@@ -162,9 +162,12 @@
 
   /* ---------------------------------------------------------------- BGM */
   /* BGM 은 프로젝트의 트랙 설정(trackStart/trimStart/trimEnd/loop/volume)을 따라간다.
-     iOS Safari 는 <audio>.volume 이 읽기 전용(1.0)이라 볼륨·페이드를 요소로 만들 수 없다.
-     그래서 볼륨이 1 미만이면 원본을 한 번 디코딩해 AudioBufferSourceNode → GainNode 로 소리를 내고
-     <audio> 요소는 세워 둔다. 내보내기(setBufferPath(false))에서는 요소 경로로 돌아간다. */
+     v56: v50 처럼 <audio> 요소 하나로만 재생한다 — 디코딩하지 않는다.
+     v51~v55 는 볼륨이 1 미만이면(iOS <audio>.volume 읽기 전용 회피) 곡 원본을 통째로
+     decodeAudioData 해 AudioBufferSourceNode → GainNode 로 울렸다. BGM 기본 볼륨이 0.35 라서
+     프로젝트를 열 때마다 곡 전체(수 분)를 32bit float 로 풀어 들었고, 그 CPU·메모리 폭주가
+     재생·스크럽·터치 반응을 v50 보다 무겁게 만든 주범이었다. 요소 재생은 디코딩이 없어 가볍다.
+     볼륨은 el.volume 으로 준다(iOS 는 1.0 으로 고정될 수 있지만 끊김 없는 가벼운 재생을 택한다). */
   class BgmController {
     constructor() {
       this.el = global.document ? global.document.createElement('audio') : null;
@@ -175,12 +178,7 @@
       this.mediaId = '';
       this.project = null;
       this.volume = 0.35;
-      this.buffer = null;             /* 원본 AudioBuffer (볼륨 1 미만일 때) */
-      this.bufferPending = null;
-      this.bufferFailed = false;      /* 디코딩 실패 — 요소 경로 유지 */
-      this.bufferGen = 0;             /* 곡이 바뀐 세대 — 늦게 끝난 디코딩을 버린다 */
-      this.voice = null;              /* 지금 울리는 { src, gain, startedAt, offset, loop… } */
-      this.bufferPathEnabled = true;  /* 내보내기(요소 탭) 중에는 끈다 */
+      this.bufferPathEnabled = true;  /* 내보내기(요소 탭) 중에는 끈다 — BGM 은 늘 요소 경로다 */
       if (this.el) {
         this.el.preload = 'auto';
         this.el.loop = false;                 /* 트림 구간 반복은 직접 계산한다 */
@@ -199,8 +197,8 @@
       const b = (project && project.bgm) || {};
       this.volume = b.muted ? 0 : clamp(num(b.volume, 0.35), 0, 1);
       this.name = String(b.name || this.name || '');
-      /* 버퍼 경로일 때는 GainNode 가 출력을 쥐므로 요소 음량은 쓰이지 않는다 */
-      if (this.el && !this.voice) this.el.volume = this.volume;
+      /* apply() 는 player.sync 에서 매 프레임 불린다 — 같은 값을 다시 쓰지 않는다(불필요한 요소 쓰기 방지) */
+      if (this.el && Math.abs((Number(this.el.volume) || 0) - this.volume) > 0.001) this.el.volume = this.volume;
     }
 
     load(file, mediaId) {
@@ -213,7 +211,6 @@
       this.el.src = this.url;
       this.el.load();
       this.duration = 0;
-      this._resetBuffer();
     }
 
     loadUrl(url, name, mediaId) {
@@ -225,11 +222,9 @@
       this.el.src = url;
       this.el.load();
       this.duration = 0;
-      this._resetBuffer();
     }
 
     clear() {
-      this._resetBuffer();
       if (!this.el) return;
       try { this.el.pause(); } catch (e) { /* ignore */ }
       this.el.removeAttribute('src');
@@ -242,126 +237,14 @@
       this.duration = 0;
     }
 
-    /* ---------- 버퍼(WebAudio) 경로 ---------- */
+    /* 플레이어가 내보내기 전후로 부르는 자리 — 이제 BGM 은 늘 요소 경로라 상태만 기억한다.
+       내보내기는 bgm.el 을 요소 탭으로 섞으므로 음소거·볼륨을 요소 그대로 되돌려 둔다. */
     setBufferPath(on) {
       this.bufferPathEnabled = on !== false;
-      if (!this.bufferPathEnabled) {
-        this._stopVoice();
-        /* 내보내기는 요소를 탭해 섞는다 — 음소거로 남으면 무음이 된다 */
-        if (this.el) {
-          try { this.el.muted = false; this.el.volume = this.volume; } catch (e) { /* ignore */ }
-        }
+      if (!this.bufferPathEnabled && this.el) {
+        try { this.el.muted = false; this.el.volume = this.volume; } catch (e) { /* ignore */ }
       }
       return this.bufferPathEnabled;
-    }
-
-    _resetBuffer() {
-      this._stopVoice();
-      this.buffer = null;
-      this.bufferPending = null;
-      this.bufferFailed = false;
-      this.bufferGen += 1;
-    }
-
-    _bufferCtx() {
-      if (!this.bufferPathEnabled) return null;
-      if (!SE.sfx || typeof SE.sfx.sharedContext !== 'function') return null;
-      let ctx = null;
-      try { ctx = SE.sfx.sharedContext(); } catch (e) { ctx = null; }
-      if (!ctx || ctx.state !== 'running') return null;
-      return ctx;
-    }
-
-    _decodeBuffer() {
-      if (this.buffer || this.bufferFailed || this.bufferPending) return this.bufferPending;
-      const url = this.url;
-      if (!url && !this.file) return null;
-      const gen = this.bufferGen;
-      /* 저장된 파일이 없으면(라이브러리 URL 만) 그 URL 을 읽어 디코딩한다 */
-      const file = this.file || urlFile({ url, name: this.name });
-      if (!file) return null;
-      const job = decodeFile(file).then((buf) => {
-        if (gen !== this.bufferGen) return null;      /* 그 사이 다른 곡으로 바뀌었다 */
-        if (buf && buf.length && buf.duration <= MAX_BUFFER_SEC) { this.buffer = buf; return buf; }
-        this.bufferFailed = true;
-        return null;
-      }).catch(() => {
-        if (gen === this.bufferGen) this.bufferFailed = true;
-        return null;
-      }).then((buf) => {
-        if (gen === this.bufferGen) this.bufferPending = null;
-        return buf;
-      });
-      this.bufferPending = job;
-      return job;
-    }
-
-    _stopVoice() {
-      const v = this.voice;
-      if (!v) return;
-      this.voice = null;
-      try { v.src.stop(); } catch (e) { /* 이미 끝났다 */ }
-      try { v.src.disconnect(); } catch (e) { /* ignore */ }
-      try { v.gain.disconnect(); } catch (e) { /* ignore */ }
-    }
-
-    /* 버퍼 재생 — target.time(파일 안 위치)·볼륨·반복을 GainNode 와 loopStart/End 로 맞춘다.
-       재생 중에는 gain 이 0 이어도(볼륨을 0 에서 올리는 구간) 보이스를 끊지 않는다 —
-       GainNode 값만 0 으로 두고 올라오게 해야 소리가 다시 시작하며 끊기지 않는다. */
-    _syncBuffer(ctx, target, playing, gain, bgm) {
-      const buf = this.buffer;
-      if (!buf) return false;
-      const trimStart = Math.max(0, num(bgm.trimStart, 0));
-      const trimEnd = Math.max(trimStart + 0.05, num(bgm.trimEnd, buf.duration || trimStart + 0.05));
-      const len = Math.max(0.05, trimEnd - trimStart);
-      const loop = !!bgm.loop;
-      const now = Number(ctx.currentTime) || 0;
-      const mod = (v, m) => ((v % m) + m) % m;
-      const want = loop ? trimStart + mod(target.time - trimStart, len) : target.time;
-      let v = this.voice;
-      if (v && (v.loop !== loop
-        || Math.abs((v.loopStart || 0) - trimStart) > 0.01
-        || Math.abs((v.loopEnd || 0) - trimEnd) > 0.01)) {
-        this._stopVoice();
-        v = null;
-      }
-      if (v) {
-        let played = v.offset + (now - v.startedAt);
-        if (v.loop) played = trimStart + mod(played - trimStart, len);
-        /* 1.0초 넘게 벌어졌을 때만 다시 건다 — 잦은 stop/start 가 들리는 끊김·되감기를 만든다(v54) */
-        if (!playing || Math.abs(played - want) > DRIFT_RESTART_SEC) {
-          this._stopVoice();
-          v = null;
-        }
-      }
-      if (!v && playing) {
-        try {
-          const src = ctx.createBufferSource();
-          src.buffer = buf;
-          if (loop) {
-            src.loop = true;
-            src.loopStart = trimStart;
-            src.loopEnd = Math.min(trimEnd, Number(buf.duration) || trimEnd);
-          }
-          const node = ctx.createGain();
-          node.gain.value = clamp(gain, 0, 1);
-          src.connect(node);
-          node.connect(ctx.destination);
-          const at = clamp(want, 0, Math.max(0, (Number(buf.duration) || 0) - 0.01));
-          const when = now + 0.01;
-          src.start(when, at);
-          v = { src, gain: node, startedAt: when, offset: at, loop, loopStart: trimStart, loopEnd: trimEnd };
-          this.voice = v;
-        } catch (e) { v = null; }
-      }
-      if (v) {
-        try {
-          const g = v.gain.gain;
-          if (g.setTargetAtTime) g.setTargetAtTime(clamp(gain, 0, 1), now, 0.008);
-          else g.value = clamp(gain, 0, 1);
-        } catch (e) { /* ignore */ }
-      }
-      return true;
     }
 
     /* 타임라인 시각 t 에 맞춰 BGM 위치를 계산한다 */
@@ -385,23 +268,12 @@
       const target = this._target(t, bgm);
       if (target.paused) { this.pause(); return; }
 
-      /* 볼륨이 1 미만이면 iOS 에서 요소로는 만들 수 없다 → 원본 AudioBuffer 재생 */
-      const ctx = (gain < 0.999 && !this.bufferFailed) ? this._bufferCtx() : null;
-      if (ctx) {
-        if (!this.buffer) this._decodeBuffer();
-        if (this.buffer && this._syncBuffer(ctx, target, !!playing, gain, bgm)) {
-          /* 요소는 화면·내보내기용으로만 두고 소리는 버퍼가 낸다 */
-          try { this.el.muted = true; this.el.volume = 0; } catch (e) { /* ignore */ }
-          if (!this.el.paused) { try { this.el.pause(); } catch (e) { /* ignore */ } }
-          return;
-        }
-        /* 아직 디코딩 중 — 버퍼가 준비될 때까지 <audio> 요소로 먼저 재생한다.
-           요소를 세워 두면 그 사이 BGM 이 통째로 무음이 된다(페이드인 곡에서 특히). */
-      }
-
-      /* 요소 경로 (내보내기·디코딩 실패·볼륨 1) */
-      this._stopVoice();
-      try { this.el.muted = false; this.el.volume = clamp(gain, 0, 1); } catch (e) { /* ignore */ }
+      /* 요소 경로 하나 — 볼륨은 el.volume 으로 (iOS 는 1.0 으로 고정될 수 있다).
+         매 프레임 불리므로 같은 값은 다시 쓰지 않는다. */
+      try {
+        if (this.el.muted) this.el.muted = false;
+        if (Math.abs((Number(this.el.volume) || 0) - gain) > 0.001) this.el.volume = gain;
+      } catch (e) { /* ignore */ }
       const dur = this.el.duration > 0 ? this.el.duration : this.duration;
       const at = dur > 0 ? Math.min(target.time, Math.max(0, dur - 0.05)) : target.time;
       if (Math.abs((this.el.currentTime || 0) - at) > 0.25) {
@@ -418,9 +290,9 @@
     }
 
     playFrom(t) { this.syncTo(t, true); }
-    pause() { this._stopVoice(); if (this.el && !this.el.paused) this.el.pause(); }
-    /* 지금 버퍼로 울리고 있는가 — 진단·테스트용 */
-    bufferState() { return { enabled: this.bufferPathEnabled, hasBuffer: !!this.buffer, failed: this.bufferFailed, voices: this.voice ? 1 : 0 }; }
+    pause() { if (this.el && !this.el.paused) this.el.pause(); }
+    /* 진단·테스트용 — v56 부터 BGM 은 버퍼를 쓰지 않는다(요소 재생). 호출부 호환 형태만 남긴다. */
+    bufferState() { return { enabled: false, hasBuffer: false, failed: false, voices: 0 }; }
   }
 
   /* ---------------------------------------------------------------- 자유 오디오 트랙 */
@@ -429,19 +301,20 @@
      비디오 파일에서 분리한 오디오(오디오 분리 / J·L 컷)는 그 원본이 video 이므로 <video> 요소로 연다
      (<audio> 로 mp4 를 열지 못하는 브라우저가 있다). 그림은 싱싱 않고 소리만 쓴다.
 
-     페이드·볼륨이 걸린 순수 오디오(분리 오디오·일반 오디오 파일)는 다른 길을 쓴다 — iOS Safari 는
+     페이드가 걸린 순수 오디오(분리 오디오·일반 오디오 파일)는 다른 길을 쓴다 — iOS Safari 는
      <audio>.volume 도 읽기 전용(1.0)이라 요소 볼륨으로 페이드를 만들 수 없고, <audio src="blob:"> 에
      createMediaElementSource 를 걸면 소리가 통째로 무음이 된다(v53). WAV 로 인코딩해 <audio src="blob:">
      로 트는 것도 iOS 에서 불안정하다. 그래서 원본 파일의 오디오를 decodeFile 로 한 번만 디코딩해
      AudioBuffer 로 들고 있다가 AudioBufferSourceNode → GainNode → destination 으로 직접 재생하며
-     페이드·볼륨을 건다 (v53: sourceKind='video' 제한을 없애 일반 오디오 트랙도 같은 길을 쓴다).
+     페이드를 건다 (v53: sourceKind='video' 제한을 없애 일반 오디오 트랙도 같은 길을 쓴다).
+     v56: 페이드가 없는 아이템은 볼륨이 1 미만이어도 요소로 재생한다 — 디코딩을 크게 줄인다.
      디코딩이 끝나기 전에는 요소로 먼저 재생해 두고(무음으로 기다리지 않는다), 끝난 뒤에만 요소를 세운다. */
   class TrackMixer {
     constructor() {
       this.els = new Map();   /* mediaId → HTMLAudioElement | HTMLVideoElement */
       this.project = null;
       this._playing = false;
-      this.audioBuffers = new Map();   /* mediaId → AudioBuffer (페이드·볼륨이 걸린 순수 오디오) */
+      this.audioBuffers = new Map();   /* mediaId → AudioBuffer (페이드가 걸린 순수 오디오) */
       this.bufferPending = new Map();  /* mediaId → 진행 중인 디코딩 Promise (중복 방지) */
       this.bufferFailed = new Set();   /* 디코딩 실패한 mediaId — <video> 폴백 유지 */
       this.bufSources = new Map();     /* item.id → { src, gain, mediaId, startedAt, offset, loop, loopStart, loopEnd } */
@@ -466,17 +339,16 @@
     }
 
     /* 이 아이템이 '원본 오디오를 디코딩해 WebAudio 로 직접 재생'해야 하는가 —
-       순수 오디오 트랙(일반 오디오 파일·영상에서 분리한 소리)이면서 페이드 인/아웃이나
-       볼륨 < 100% 가 필요한 경우. iOS Safari 는 <audio>.volume 이 읽기 전용(1.0)이라 요소
-       볼륨으로 페이드를 만들 수 없고, <audio src="blob:"> 에 createMediaElementSource 를 걸면
-       소리가 통째로 무음이 된다(v53) — 그런 아이템은 버퍼 + GainNode 가 맡는다.
+       페이드 인/아웃이 걸린 순수 오디오(일반 오디오 파일·영상에서 분리한 소리)만.
+       v56: '볼륨 < 100%' 조건을 걷어냈다. 가져온 오디오의 기본 볼륨이 0.8 이라 볼륨 조건만으로
+       모든 오디오 아이템이 decodeAudioData 로 빠졌고, 프로젝트를 열 때마다 원본 전체를 32bit float 로
+       풀어 들이느라 재생·스크럽이 v50 보다 무거웠다. 페이드가 없으면 요소로 재생하고 볼륨은 요소 값으로 준다
+       (iOS 는 <audio>.volume 이 1.0 으로 고정될 수 있지만, 페이드가 없으면 들리는 차이가 작고 가벼운 쪽을 택한다).
        V1·V2 비디오 클립 본체(kind='video')는 v52 처럼 <video> 요소가 직접 낸다. */
     _needsBuffer(item) {
       if (!item || !item.mediaId) return false;
       if (item.kind && item.kind !== 'audio') return false;
-      const fade = num(item.fadeIn, 0) > 0 || num(item.fadeOut, 0) > 0;
-      const quiet = clamp(num(item.volume, 0.8), 0, 1) < 0.999;
-      return fade || quiet;
+      return num(item.fadeIn, 0) > 0 || num(item.fadeOut, 0) > 0;
     }
 
     /* 공유 AudioContext — running 일 때만 버퍼 재생을 맡는다 (아니면 <video> 로 폴백) */
@@ -755,7 +627,7 @@
       for (const entry of active) {
         const item = entry.item;
         const mediaKey = String(item.mediaId || '');
-        /* 페이드·볼륨이 걸린 순수 오디오 — 원본 AudioBuffer 를 WebAudio 로 직접 재생 (iOS 볼륨 제약 회피) */
+        /* 페이드가 걸린 순수 오디오 — 원본 AudioBuffer 를 WebAudio 로 직접 재생 (iOS 볼륨 제약 회피) */
         if (bctx && this._needsBuffer(item) && !elementIds.has(mediaKey)) {
           if (this.audioBuffers.has(mediaKey)) {
             if (this._syncBuffer(entry, bctx, master)) {
@@ -796,7 +668,7 @@
         }
         /* 요소 경로에는 WebAudio 라우팅(createMediaElementSource)을 걸지 않는다 —
            iOS Safari 에서 <audio src="blob:"> 를 라우팅하면 소리가 통째로 무음이 된다(v53).
-           페이드·볼륨이 필요한 아이템은 위 _needsBuffer 가 버퍼+GainNode 로 맡고, 여기 남는
+           페이드가 필요한 아이템은 위 _needsBuffer 가 버퍼+GainNode 로 맡고, 여기 남는
            요소 경로는 디코딩 전·디코딩 실패·아주 긴 파일·내보내기뿐이다(볼륨은 요소 값으로 근사).
 
            시작 순서: muted 는 의도로만 정한다. 예전에는 gain 이 0 인 페이드 인 시작을 muted 로
@@ -913,7 +785,7 @@
 
   /* v53: createMediaElementSource 로 요소를 WebAudio 에 붙이던 '간단 GainNode' 경로는 없앴다.
      iOS Safari 는 <audio src="blob:"> 를 라우팅하면 소리가 통째로 무음이 되고(페이드 트랙 무음의
-     원인), <video> 는 버벅인다. 페이드·볼륨은 TrackMixer._needsBuffer → AudioBuffer + GainNode 가
+     원인), <video> 는 버벅인다. 페이드는 TrackMixer._needsBuffer → AudioBuffer + GainNode 가
      맡고, 요소 경로에는 그래프를 걸지 않는다. 음성 변조·노이즈 감소(ensureGainChain)만 남는다. */
 
   function ensureGainChain(el) {
