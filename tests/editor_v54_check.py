@@ -9,13 +9,13 @@ _checkUnmute 도 같은 위치를 다시 써서 스스로 되감기를 만들었
 (url 만 남은 복원 프로젝트) 디코딩을 포기해 요소 경로로 떨어졌다.
 
 확인 항목
-  1. 재생 중 재시크 임계치 0.85초 — 0.4초 드리프트로는 시크하지 않고, 1.4초는 맞춘다
-  2. 요소별 재시크 쿨다운 1.5초 — 바로 이어서 또 어긋나도 다시 시크하지 않는다
+  1. 재생 중 재시크 임계치 0.45초(v55) — 0.4초 드리프트로는 시크하지 않고, 1.4초는 맞춘다
+  2. 요소별 재시크 쿨다운 0.8초(v55) — 바로 이어서 또 어긋나도 다시 시크하지 않는다
   3. _checkUnmute 는 currentTime 을 되쓰지 않는다 (play() 재시도만)
   4. V2 가 화면 전체를 덮으면 다음 V1 클립 프리롤을 중단하고, 덮임이 끝나면 다시 준비한다
   5. lib.url 만 있는 오디오(복원 프로젝트)도 fetch → AudioBuffer 로 울린다
   6. 요소 폴백 재생 시작에 volume 0 을 먼저 쓰지 않는다 (페이드 곡선 값으로 시작)
-  7. 서비스 워커 캐시 xynx-studio-shell-v54 · 콘솔 오류 0
+  7. 서비스 워커 캐시 xynx-studio-shell-v54 이상 · 콘솔 오류 0
 
 사용:
   python3 tests/editor_v54_check.py [--shot] [--base https://kyuperduper.github.io/XynxWebEditor/web/]
@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import http.server
 import os
+import re
 import socket
 import sys
 import threading
@@ -228,12 +229,12 @@ RESYNC = r"""
   const s1 = pl.audioState().writes.seeks;
 
   reset();
-  el.currentTime = base - 1.4;          /* 1.4초 뒤처짐 — 임계 0.85 초과 */
+  el.currentTime = base - 1.4;          /* 1.4초 뒤처짐 — 임계 0.45 초과 */
   pl.sync(false);
   const afterBig = el.currentTime;
   const s2 = pl.audioState().writes.seeks;
 
-  el.currentTime = base - 1.4;          /* 바로 또 어긋남 — 쿨다운(1.5초) 중 */
+  el.currentTime = base - 1.4;          /* 바로 또 어긋남 — 쿨다운(0.8초) 중 */
   pl.sync(false);
   const afterAgain = el.currentTime;
   const s3 = pl.audioState().writes.seeks;
@@ -370,7 +371,7 @@ def main() -> int:
         check("일반 오디오(WAV 8초)를 올렸다", bool(audio.get("id")) and not audio.get("error"), str(audio))
 
         # ── 2. 재시크 임계치 · 쿨다운 ──────────────────────────────
-        print("\n[2] 재생 중 재시크 — 0.85초 임계치 · 1.5초 쿨다운")
+        print("\n[2] 재생 중 재시크 — 0.45초 임계치 · 0.8초 쿨다운 (v55)")
         built = page.evaluate(BUILD_CLIPS, [media["id"], cover["id"]])
         page.wait_for_timeout(400)
         page.evaluate("() => SE.ui.closeSheet()")
@@ -379,7 +380,7 @@ def main() -> int:
         rs = page.evaluate(RESYNC)
         raw = rs["seeks"]
         d = [raw[1] - raw[0], raw[2] - raw[1], raw[3] - raw[2]]
-        check("0.4초 드리프트로는 시크하지 않는다 (0.22 → 0.85)", d[0] == 0,
+        check("0.4초 드리프트로는 시크하지 않는다 (0.22 → 0.45)", d[0] == 0,
               f"시크 {d} · 0.4초 어긋남 유지 {rs['afterSmall']} (기준 {rs['base']})")
         check("1.4초 드리프트는 맞춘다", d[1] == 1,
               f"afterBig={rs['afterBig']} 시크 {d}")
@@ -461,7 +462,8 @@ def main() -> int:
         # ── 7. 서비스 워커 캐시 · 콘솔 ────────────────────────────
         print("\n[7] 서비스 워커 · 콘솔 오류")
         sw = page.evaluate("async () => (await (await fetch('sw.js', { cache: 'no-store' })).text())")
-        check("SW 캐시가 xynx-studio-shell-v54", "xynx-studio-shell-v54" in sw,
+        hit = re.search(r"xynx-studio-shell-v(\d+)", sw)   # v54 이후 버전도 같은 검사를 통과시킨다
+        check("SW 캐시가 xynx-studio-shell-v54 이상", bool(hit) and int(hit.group(1)) >= 54,
               sw[sw.find("CACHE_NAME"):sw.find("CACHE_NAME") + 60] if "CACHE_NAME" in sw else "CACHE_NAME 없음")
         noisy = [e for e in errors if "ERR_CONNECTION_REFUSED" not in e and "favicon" not in e.lower() and "manifest" not in e.lower()]
         check("콘솔 오류 0", not noisy, "; ".join(noisy[:3]))

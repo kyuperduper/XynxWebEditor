@@ -9,7 +9,20 @@
    ============================================================ */
 'use strict';
 
-/* v54 (2026-12-04): iPhone 실기에서 '소리가 계곡처럼 되감기며 반복' · 'V1+V2 겹치면 버벅임' ·
+/* v55 (2026-12-04): iPhone 실기에서 'v54 가 v50 보다 훨씬 버벅이고 플레이헤드가 사라졌다' 수정.
+     · js/ui.js — kickAudio 가 AudioContext 를 실제로 깨워야 할 때(suspended·interrupted → running,
+       또는 자동재생 차단 playBlocked)만 player.sync·requestDraw 를 한 번 돌린다. v54 는 컨텍스트가
+       이미 running 인데도 터치·키 입력마다 sync(false)+requestDraw() 를 걸어 타임라인을 만질 때마다
+       무거운 동기화가 끼어들었다(버벅임의 직접 원인). 재생 버튼·스크럽·키보드 재생도 wasSuspended
+       일 때만 resume 뒤 sync 를 한 번 더 건다.
+     · js/player.js — DRIFT_PLAY 0.85 → 0.45초, RESYNC_COOLDOWN_MS 1500 → 800ms. 계곡 루프는
+       쿨다운으로 계속 막고, 클립 경계 직후 싱크 응답은 v50(0.22초)에 가깝게 회복.
+     · js/timeline.js — 데스크톱→모바일(DOM 이동) 전환 때 남아 있던 인라인 style.left 가 CSS 중앙
+       정렬(left:calc(50% …))을 덮어써 플레이헤드가 화면 밖으로 밀려나던 버그 수정. 모드 전환에서
+       인라인 left 를 지우고 헤더 폭(--tl-head-w)을 즉시 다시 잰다(offsetWidth 폴백). 중앙 모드에서
+       인라인 left 가 남아 있으면 updatePlayhead 가 한 번 지우고, 요소가 DOM 에서 떨어졌으면 다시
+       붙인다.
+   v54 (2026-12-04): iPhone 실기에서 '소리가 계곡처럼 되감기며 반복' · 'V1+V2 겹치면 버벅임' ·
      '페이드 트랙 무음' 보완.
      · js/player.js — 재생 중 드리프트 재시크 임계치 0.22 → 0.85초, 요소별(WeakMap) 재시크
        쿨다운 1.5초. iOS 는 <video>.currentTime 을 다시 쓰면 디코더·오디오 파이프라인을 새로
@@ -242,7 +255,7 @@
    v10 (2026-12-01): 모바일 390px 가로 넘침 수정 · 정적 호스팅 /health 404 제거
    (js/engine-config.js 추가) — 설치된 사용자도 바로 받도록 캐시 이름을 올린다.
    v9 (2026-11-30): iOS 홈 화면 PWA 전체화면 — 상단바 safe-area·100dvh 셸. */
-const CACHE_NAME = 'xynx-studio-shell-v54';
+const CACHE_NAME = 'xynx-studio-shell-v55';
 /* 이 제품이 소유한 캐시 접두사 — 같은 오리진의 다른 앱 캐시는 건드리지 않는다 */
 const CACHE_PREFIX = 'xynx-';
 

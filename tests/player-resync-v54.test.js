@@ -9,9 +9,9 @@
    V1·V2 가 겹쳐 두 <video> 가 동시에 디코딩할 때는 시크·속도 재설정 한 번이 두 디코더를 함께
    흔들어 화면이 버벅였다.
 
-   확인 항목
-   1) 재생 중 재시크 임계치 0.85초 — 0.3~0.8초 드리프트로는 시크하지 않는다 (v53 은 0.22초)
-   2) 요소별 재시크 쿨다운 1.5초 — 연달아 시크하지 않는다 (5초 재생에 4회 이하)
+   확인 항목 (v55 수치 — v54 는 0.85초 · 1.5초였다)
+   1) 재생 중 재시크 임계치 0.45초 — 0.2~0.4초 드리프트로는 시크하지 않는다 (v53 은 0.22초)
+   2) 요소별 재시크 쿨다운 0.8초 — 연달아 시크하지 않는다 (5초 재생에 8회 이하)
    3) _checkUnmute 는 currentTime 을 되감지 않고 play() 만 다시 건다
    4) V1+V2 동시 디코딩 중에는 playbackRate 를 0.02 미만 차이로 다시 쓰지 않는다
    5) V1+V2 동시 디코딩 중에는 클립 첫 프레임 촘촘 보정(0.05초) 시크를 건너뛴다
@@ -87,7 +87,7 @@ function makeFile() {
   return { name: 'take.mp4', type: 'video/mp4', size: 2048, arrayBuffer: async () => new ArrayBuffer(64) };
 }
 
-/* performance.now 를 우리가 돌리는 시계로 — 쿨다운(1.5초)을 결정적으로 검증한다 */
+/* performance.now 를 우리가 돌리는 시계로 — 쿨다운(0.8초)을 결정적으로 검증한다 */
 function loadAll(ctx, clock) {
   const doc = {
     body: { appendChild() {} },
@@ -205,7 +205,7 @@ const LIB = {
 };
 
 /* ---------------------------------------------------------------- 1) 임계치 */
-test('1) 재생 중에는 0.85초까지 기다린다 — 0.3~0.8초 드리프트로 시크하지 않는다 (v54)', () => {
+test('1) 재생 중에는 0.45초까지 기다린다 — 0.4초 드리프트로 시크하지 않는다 (v55)', () => {
   freshEnv();
   withLibrary(LIB);
   const p = videoProject2Clips();
@@ -222,17 +222,17 @@ test('1) 재생 중에는 0.85초까지 기다린다 — 0.3~0.8초 드리프트
   player.sync(false);
   assert.equal(player.audioState().writes.seeks, 0, '0.35초 드리프트로는 시크하지 않는다');
 
-  el.currentTime = 0.25;       /* 0.75초 뒤처짐 */
+  el.currentTime = 0.6;        /* 0.4초 뒤처짐 — 새 임계치(0.45) 안쪽 */
   player.sync(false);
-  assert.equal(player.audioState().writes.seeks, 0, '0.75초도 아직 기다린다');
+  assert.equal(player.audioState().writes.seeks, 0, '0.4초도 아직 기다린다');
 
-  el.currentTime = 0.1;        /* 0.9초 — 임계치를 넘었다 */
+  el.currentTime = 0.5;        /* 0.5초 — 임계치를 넘었다 */
   player.sync(false);
-  assert.equal(player.audioState().writes.seeks, 1, '0.85초를 넘으면 한 번 맞춘다');
+  assert.equal(player.audioState().writes.seeks, 1, '0.45초를 넘으면 한 번 맞춘다');
   assert.ok(Math.abs(el.currentTime - 1.0) < 0.01, '맞춘 위치로 이동');
 });
 
-test('2) 요소별 재시크 쿨다운 1.5초 — 재생 5초 동안 시크는 4회 이하다 (v54)', () => {
+test('2) 요소별 재시크 쿨다운 0.8초 — 재생 5초 동안 시크는 8회 이하다 (v55)', () => {
   const { clock } = freshEnv();
   withLibrary(LIB);
   const p = videoProject2Clips();
@@ -254,8 +254,8 @@ test('2) 요소별 재시크 쿨다운 1.5초 — 재생 5초 동안 시크는 4
   }
   const writes = player.audioState().writes.seeks;
   /* v53(0.22초 임계·쿨다운 없음)이면 0.017초/프레임 × 50프레임마다 = 5초에 20회 안팎이었다 */
-  assert.ok(writes >= 2, `한 번은 맞춘다 (실제 ${writes}회)`);
-  assert.ok(writes <= 4, `1.5초 쿨다운으로 4회 이하 (실제 ${writes}회)`);
+  assert.ok(writes >= 3, `한 번은 맞춘다 (실제 ${writes}회)`);
+  assert.ok(writes <= 8, `0.8초 쿨다운으로 8회 이하 (실제 ${writes}회)`);
   assert.equal(el.paused, false, '재생은 계속된다');
 });
 

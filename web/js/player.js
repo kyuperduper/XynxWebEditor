@@ -30,14 +30,17 @@
   const PREROLL_SEEK = 1.6;     /* 이만큼 남으면 다음 클립을 실제 시작 시점으로 시크한다 */
   const PREROLL_WARM = 0.18;    /* 이만큼 남으면 muted 로 미리 재생해 디코딩·오디오 스타트를 데운다 */
   const UNMUTE_GUARD = 0.6;     /* 경계에서 언뮤트가 늦게 먹는 기기를 위해 다시 걸어 보는 시간(초) */
-  /* 재생 중 드리프트 재시크 임계치 (v54) — v53 까지 0.22초였다. iOS 는 <video>.currentTime 을 다시
+  /* 재생 중 드리프트 재시크 임계치 — v53 까지 0.22초였다. iOS 는 <video>.currentTime 을 다시
      쓰면 그 요소의 디코더·오디오 파이프라인을 새로 세우는데, 0.22초 오차마다 그 일이 벌어지면
-     소리가 계곡처럼 되감기며 같은 구간이 반복되는 '에코 루프'가 생겼다.
-     재생 중(스크럽·역재생·역방향 셔틀 아님)에는 0.85초까지 기다렸다가 한 번만 맞춘다. */
-  const DRIFT_PLAY = 0.85;
-  /* 같은 요소를 연달아 시크하지 않는다 — 한 번 시크한 뒤 1.5초 동안은 다시 시크하지 않고
-     재생에 맡긴다(잦은 시크가 오히려 소리를 끊고 되감는다). 요소별 WeakMap 으로 기록한다. */
-  const RESYNC_COOLDOWN_MS = 1500;
+     소리가 계곡처럼 되감기며 같은 구간이 반복되는 '에코 루프'가 생겼다(v54 는 0.85초).
+     v55: 0.85초는 클립 경계 직후 싱크가 한 박자 늦게 맞아 v50(0.22초)보다 둔하게 느껴졌다.
+     재생 중(스크럽·역재생·역방향 셔틀 아님)에는 0.45초까지 기다렸다가 한 번만 맞춘다 —
+     계곡 루프는 요소별 쿨다운과 함께 계속 막히고, 경계 직후 반응은 v50 에 가까워진다. */
+  const DRIFT_PLAY = 0.45;
+  /* 같은 요소를 연달아 시크하지 않는다 — 한 번 시크한 뒤 0.8초 동안은 다시 시크하지 않고
+     재생에 맡긴다(잦은 시크가 오히려 소리를 끊고 되감는다). 요소별 WeakMap 으로 기록한다.
+     v55: 1.5초는 경계에서 한 번 어긋나면 오래 방치되는 느낌이라 0.8초로 줄였다. */
+  const RESYNC_COOLDOWN_MS = 800;
   const nowMs = () => (global.performance && global.performance.now) ? global.performance.now() : Date.now();
 
   /* 페이드 인/아웃 계수 (로컬 시간 기준) */
@@ -661,7 +664,7 @@
       if (!Number.isFinite(el.duration) && el.readyState < 1) return;
       const at = clamp(srcTime, 0, Math.max(0, (el.duration || clip.sourceDuration || srcTime) - 0.02));
       const drift = Math.abs((el.currentTime || 0) - at);
-      /* 재생 중에는 넉넉히(0.85초) 두고 한 번만 맞춘다 — 잦은 시크가 소리를 되감는 에코 루프의 원인(v54).
+      /* 재생 중에는 0.45초까지 기다렸다가 한 번만 맞춘다 — 잦은 시크가 소리를 되감는 에코 루프의 원인(v54).
          역재생·역방향 셔틀은 매 프레임 뒤로 가므로 더 자주 맞춰 준다. */
       const smooth = playing && !scrubbing && !clip.reverse && !revShuttle && (this.shuttleRate || 1) > 0;
       const limit = (clip.reverse || revShuttle) ? (playing ? 0.05 : 0.04) : (playing ? (scrubbing ? 0.06 : DRIFT_PLAY) : 0.04);
@@ -675,7 +678,7 @@
         thr = Math.min(limit, 0.05);
       }
       if (drift > thr) {
-        /* 같은 요소를 1.5초 안에 또 시크하지 않는다 — 재생 중에는 다음 프레임들이 자연히 따라온다.
+        /* 같은 요소를 0.8초 안에 또 시크하지 않는다 — 재생 중에는 다음 프레임들이 자연히 따라온다.
            (느린 조회를 막는 것이 아니라 '연달아 되감기'를 막는 것이라 첫 보정은 그대로 즉시 한다) */
         const last = this._resyncAt.get(el) || 0;
         const now = nowMs();

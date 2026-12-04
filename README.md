@@ -279,6 +279,19 @@ tailscale serve --bg --https=9443 http://127.0.0.1:19443
 | **오디오 분리 (J·L 컷)** | 클립 시트·오디오 시트의 **오디오 분리** 버튼: 클립의 소리만 A1·A2 블록으로 떼어 내고 원본 영상은 음소거합니다(Undo 1회). 블록은 원본 영상 전체 길이(`sourceDuration`)까지 양끝을 늘일 수 있고, 이후 영상을 더 자르거나 지워도 남아 재생·내보내기 됩니다. 비디오에서 떼어 낸 소리는 `<video>` 요소로 재생하고, FFmpeg 렌더도 `mediaId`=영상 경로로 그대로 믹싱합니다(원본 클립 음소거도 렌더에 반영) |
 | **코드** | `web/js/player.js` · `web/js/media.js` · `web/js/timeline.js` · `web/js/audio.js` · `web/js/state.js`(`detachClipAudio`) · `web/js/ui.js` · `local/render.py` |
 
+### 터치마다 sync 버벅임 · 플레이헤드 사라짐 (v55)
+| 항목 | 내용 |
+|---|---|
+| **증상** | v54 를 올린 iPhone 실기에서 **"두 트랙일 때는 좋아졌는데 다른 부분에서는 v50 이 낫다, 지금 엄청 버벅거린다, 그리고 플레이헤드가 사라졌다"** 는 제보 |
+| **원인 ① 버벅임** | v54 의 `kickAudio` 는 `document` 의 `pointerdown`·`keydown`(캡처)마다 불리면서, **`AudioContext` 가 이미 `running` 이어도** `player.sync(false)` 와 `requestDraw()` 를 돌렸습니다. 타임라인을 만지거나 스크롤할 때마다 무거운 동기화(모든 레인·클립·믹서 상태 재계산)와 프리뷰 다시 그리기가 끼어들어 **v50 보다 뚝뚝 끊겼습니다**. 재생 버튼·스크럽도 `resume()` 이 끝나면 무조건 sync 를 한 번 더 걸었습니다 |
+| **수정 ①** | `kickAudio` 는 **실제로 깨워야 할 때만** 일합니다 — `suspended`(iOS 는 `interrupted` 포함) → `running` 으로 깨어났을 때, 또는 자동재생 차단 `playBlocked` 일 때 한 번. 이미 `running` 이면 `null` 을 돌려주고 **아무것도 그리지 않습니다**. 재생 버튼·`resumeAfterScrub`·키보드 재생도 **`wasSuspended` 일 때만** resume 뒤 sync 를 한 번 더 겁니다 |
+| **원인 ② 플레이헤드 사라짐** | 모바일 중앙 고정 플레이헤드는 `.dock-body` 로 옮겨져 `left:calc(50% + var(--tl-head-w)/2)`(CSS)로 중앙에 섭니다. 그런데 데스크톱 모드에서는 `updatePlayhead` 가 **인라인 `style.left = 시간×pps`** 를 적습니다. 폭이 데스크톱 → 모바일로 바뀌어(DOM 이동) 중앙 모드가 되면 **인라인 left 가 CSS 중앙 정렬을 덮어써** 선이 x=720px 처럼 화면 밖에 서고, 사용자에게는 플레이헤드가 **사라진 것**으로 보였습니다(회전·PWA 첫 레이아웃·데스크톱 웹사이트 요청에서 재현) |
+| **수정 ②** | 모드 전환(`_mountCenterHead`)에서 **양방향 모두 인라인 `left` 를 지우고**, 중앙 모드로 들어올 때 **헤더 폭 `--tl-head-w` 를 즉시 다시 잽니다**(`offsetWidth` 폴백 — rect 가 0 인 첫 배치 대비). `updatePlayhead` 는 중앙 모드에서 남아 있는 인라인 left 를 한 번 지우고, 요소가 DOM 에서 떨어졌으면 다시 붙입니다 |
+| **수정 ③ 싱크 균형** | `DRIFT_PLAY` **0.85 → 0.45초**, `RESYNC_COOLDOWN_MS` **1500 → 800ms**. 요소별 쿨다운이 계곡 루프를 계속 막으면서, 클립 경계 직후 싱크 응답은 v50(0.22초)에 가깝게 회복합니다 |
+| **확인** | `node --test tests/player-resync-v54.test.js`(6 — 0.45초 임계·0.8초 쿨다운 기대값 갱신) · `python3 tests/editor_v55_check.py`(24 — running 상태 클릭 7회에 kickAudio sync 0회, suspend→제스처 1회, 모바일 중앙 플레이헤드 rect·visibility·z-index·`--tl-head-w`·실제 픽셀, **1280×800 → 390×844 전환 뒤에도 가운데**) · `tests/mobile_ui_check.py`(130) · `editor_v54_check.py`(26) |
+| **캐시** | 서비스 워커 셸 `xynx-studio-shell-v55` — 앱을 새로고침(또는 다시 열기)하면 적용됩니다 |
+| **코드** | `web/js/ui.js`(`audioAsleep`·`kickAudio`·재생 버튼·`resumeAfterScrub`·`togglePlay`) · `web/js/player.js`(`DRIFT_PLAY`·`RESYNC_COOLDOWN_MS`) · `web/js/timeline.js`(`updatePlayhead`·`_mountCenterHead`·`_syncHeadW`) · `web/sw.js` |
+
 ### 소리 계곡 루프 · V1+V2 겹침 버벅임 · 페이드 트랙 무음 보완 (v54)
 | 항목 | 내용 |
 |---|---|
@@ -601,10 +614,11 @@ node --test tests/occlusion-culling.test.js  # 오클루전 컬링 — 덮는 �
 node --test tests/clip-element-audio.test.js  # v52 클립 소리 = <video> 요소 — 디코딩 0회·가려져도 소리면 계속 재생·음소거면 쉼·내보내기 (8 체크)
 node --test tests/audio-buffer-fade.test.js   # 분리 오디오 AudioBuffer — 디코딩 중 요소 유지·페이드인 gain 0 유지·임계치 0.6초 (15 체크)
 node --test tests/audio-track-fade.test.js    # v53 일반 오디오 페이드도 AudioBuffer — createMediaElementSource 0회·페이드 인 시작 muted 아님·긴 파일 요소 경로·버퍼 총량 상한 (10 체크)
-node --test tests/player-resync-v54.test.js   # v54 재시크 임계치 0.85초·요소별 쿨다운 1.5초·_checkUnmute 되감기 없음·V1+V2 겹침 시 속도·시크 줄임 (6 체크)
+node --test tests/player-resync-v54.test.js   # v55 재시크 임계치 0.45초·요소별 쿨다운 0.8초·_checkUnmute 되감기 없음·V1+V2 겹침 시 속도·시크 줄임 (6 체크)
 node --test tests/player-preroll-cover.test.js # v54 V2 가 화면을 덮으면 다음 V1 클립 프리롤 중단·커버 제거 후 재개 (4 체크)
 node --test tests/audio-url-decode.test.js    # v54 lib.url 만 있어도 fetch→decode·재생 중 드리프트 1.0초·요소 폴백 시작 볼륨 (7 체크)
-python3 tests/editor_v54_check.py --shot  # v54 — 재시크 0.85초·쿨다운·unmute 되쓰기 0회·덮인 동안 프리롤 0·url 복원 페이드 버퍼·시작 볼륨 (26 체크)
+python3 tests/editor_v55_check.py --shot  # v55 — running 상태 클릭 7회에 kickAudio sync 0회·suspend→1회·모바일 중앙 플레이헤드(rect·z·헤더폭·픽셀)·데스크톱→모바일 전환 (24 체크)
+python3 tests/editor_v54_check.py --shot  # v54 — 재시크 0.45초·쿨다운·unmute 되쓰기 0회·덮인 동안 프리롤 0·url 복원 페이드 버퍼·시작 볼륨 (26 체크)
 python3 tests/editor_v53_check.py --shot  # v53 — A2 일반 오디오 페이드가 버퍼 보이스·요소 라우팅 0회·페이드 인 시작 muted 아님 (29 체크)
 python3 tests/editor_v52_check.py --shot  # v52 — 오클루전(픽셀·drawImage)·가려진 V1 소리 유지·클립 요소 경로·BGM 버퍼·내보내기 (34 체크)
 python3 tests/editor_v50_check.py --shot  # v50 — 페이드 분리 오디오 AudioBuffer·'이 프로젝트 캐시 비우기 (편집본 유지)' (27 체크)

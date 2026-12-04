@@ -203,6 +203,13 @@ total       = outEnd[last]
   드롭 위치에 삽입됩니다. 같은 타입 트랙끼리만 이동하고, `locked` 트랙은 `_onDown` 에서 차단합니다.
 - 트랙 상태: `muted`(소리) · `solo`(오디오 격리) · `hidden`(프리뷰/렌더 제외) · `locked`(편집 차단).
 - 오디오 트랙은 peaks 배열을 블록 폭에 맞춰 Canvas 에 그립니다(2× DPR).
+- **모바일 중앙 고정 플레이헤드(`≤820px`)**: `render()` 가 `#playhead` 를 스크롤 컨테이너 밖
+  `.dock-body` 로 옮기고(`_mountCenterHead`), 위치는 순수 CSS `.dock-body > .tl-playhead{left:calc(50% + var(--tl-head-w)/2)}`
+  가 잡습니다. `--tl-head-w` 는 `_syncHeadW()` 가 **실제 트랙 헤더 폭**(`offsetWidth` 폴백)으로 적고
+  render·리사이즈·모드 전환에서만 갱신합니다 — 스크롤·재생 중에는 `style.left` 를 다시 쓰지 않아 떨림이 0px 입니다.
+  **모드 전환에서 인라인 `left` 는 반드시 지웁니다(v55)** — 데스크톱이 적어 둔 `left = 시간×pps` 가 남으면
+  인라인 스타일이 CSS 중앙 정렬을 이겨 선이 화면 밖에 서고, 사용자에게는 플레이헤드가 사라진 것으로 보입니다.
+  타임라인 좌우 패딩은 `_centerPad() = (스크롤창 − 헤더폭)/2` 로 0초·끝도 중앙에 오고, 스크롤(`scrollLeft`)이 곧 시간입니다.
 
 ## 8. 실행 취소 / 다시 실행 (`history.js`)
 
@@ -456,6 +463,9 @@ destination` 이 내고 요소는 화면/탭용으로만 둔다.
 
 - 공통: `AudioContext` 가 `running` 일 때만 버퍼 경로를 맡고, 아니면 요소 경로로 폴백한다.
   사용자 제스처(재생·스크럽·키 입력)에서 `SE.audio.ensureRunning()` 이 `resume()` 한다.
+  **v55: `ui.js` 의 `kickAudio`(document `pointerdown`·`keydown` 캡처) 는 실제로 깨울 때만 일한다** —
+  `suspended`(iOS `interrupted` 포함) → `running` 으로 깨어난 그 입력에서 `player.sync(false)`·`requestDraw()` 를 한 번,
+  이미 `running` 이면 아무것도 하지 않는다. v54 는 매 터치마다 sync·draw 를 돌려 v50 보다 버벅였다.
 - 재생 위치: BGM 은 `trimStart + elapsed`, 분리 오디오는 `audioItemSourceAt`, 속도는 `playbackRate.value`.
   재생 중 **1.0초** 넘게 어긋나면(missed frame·seek) 소스를 새로 건다(v54, v52 는 0.6초, 그 이전 0.25초) —
   0.6초 잔차마다 `stop()/start()` 하면 보이스가 끊겨 소리가 계곡처럼 되감기는 에코가 생겼다.
@@ -505,9 +515,17 @@ destination` 이 내고 요소는 화면/탭용으로만 둔다.
 엔진 미연결 안내, 390px 넘침 0 을 확인하고, `tests/test_suno_mcp.py`(모의 Suno 로 OAuth PKCE·SSE·라우트 62 체크),
 `tests/test_cloudflare_functions.py`(Mock Request/Env + V8 로 Pages Function 40 체크)가 따로 검증합니다.
 
+**v55 터치 버벅임·플레이헤드 사라짐** 은 `tests/editor_v55_check.py`(24) 가 실제 Chromium 에서
+`AudioContext` 가 `running` 인 상태의 클릭 7회에 **kickAudio 가 부른 `player.sync` 0회**, `suspended` → 제스처로 깨어난 그 입력에서만 1회,
+재생 버튼의 중복 sync 없음(≤2)을 확인하고, 모바일 390×844 트랙 6개에서 중앙 고정 플레이헤드의
+`getBoundingClientRect()`(레인 가운데 ±1.5px)·`visibility`·`z-index`·`--tl-head-w`(헤더 실측 폭)와 **실제 화면 픽셀**을 확인합니다.
+**1280×800 → 390×844 전환**(v54 에서 인라인 `style.left` 가 CSS 중앙 정렬을 덮어 선이 화면 밖으로 밀려나던 경로)에서도
+인라인 left 가 지워지고 선이 다시 가운데·화면 안에 오는지, 375px(헤더 98px)·세로 스크롤에서도 유지되는지 확인합니다.
+`node --test tests/player-resync-v54.test.js`(6) 가 재생 중 재시크 임계치 **0.45초**·요소별 쿨다운 **0.8초**
+(재생 5초에 시크 8회 이하)를 확인합니다.
 **v54 소리 되감기·겹침 버벅임** 은 `node --test tests/player-resync-v54.test.js`(6),
 `tests/player-preroll-cover.test.js`(4), `tests/audio-url-decode.test.js`(7) 가
-재생 중 재시크 임계치 0.85초·요소별 쿨다운 1.5초(5초 재생에 시크 4회 이하), `_checkUnmute` 의 `currentTime` 되쓰기 0회,
+재생 중 재시크 임계치(0.45초 — v54 는 0.85초)·요소별 쿨다운(0.8초 — v54 는 1.5초), `_checkUnmute` 의 `currentTime` 되쓰기 0회,
 V1+V2 동시 디코딩에서 `playbackRate`(0.02 미만)·첫 프레임 보정 시크 생략, 덮인 동안 프리롤 중단·커버 제거 후 재개,
 `lib.url` 만 있는 원본의 `fetch` 디코딩과 재생 중 드리프트 1.0초를 확인하고,
 `tests/editor_v54_check.py`(26) 가 실제 Chromium 에서 같은 동작(0.4초 드리프트 유지·1.4초 보정·쿨다운·프리롤 0·url 복원 페이드 버퍼·시작 볼륨)을 확인합니다.

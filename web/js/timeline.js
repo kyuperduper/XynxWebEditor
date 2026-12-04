@@ -1936,7 +1936,11 @@
       if (this._centerOn()) {
         /* 중앙 고정 플레이헤드 — 선 자리는 CSS(.dock-body > .tl-playhead)가 잡고 있으므로
            스크롤·재생 중에 style.left 를 다시 쓰지 않는다(떨림 없음).
-           재생·외부 seek 로 시간이 바뀌면 scrollLeft 만 그 시간으로 맞춘다. */
+           재생·외부 seek 로 시간이 바뀌면 scrollLeft 만 그 시간으로 맞춘다.
+           v55: 데스크톱에서 넘어온 인라인 left(t×pps)가 남아 있으면 CSS 중앙 정렬을 덮어써
+           선이 화면 밖으로 밀려난다 → 이 경우만 한 번 지운다. */
+        if (this.playhead && !this.playhead.isConnected) this._mountCenterHead(true);
+        else if (this.playhead && this.playhead.style.left) this.playhead.style.left = '';
         const busy = this._fromCenterScroll || this._centerSmooth || this._drag
           || this._userScrollUntil > Date.now();
         if (!busy) this._centerScrollTo(t);
@@ -1962,13 +1966,23 @@
       const target = (on && this.dockBody) ? this.dockBody : this.content;
       if (target && ph.parentElement !== target) target.appendChild(ph);
       ph.classList.toggle('center-fixed', !!(on && this.dockBody));
-      if (!on) ph.style.left = '';   /* 데스크톱으로 돌아오면 위치는 updatePlayhead 가 다시 그린다 */
+      /* v55 — 모드가 바뀔 때는 두 방향 모두 인라인 left 를 지운다.
+         데스크톱에서 적힌 left(수백~수천 px)를 달고 .dock-body 로 옮겨오면 인라인 스타일이
+         CSS 의 left:calc(50% …) 를 이겨 선이 화면 밖에 서고, 사용자에게는 '플레이헤드가 사라진'
+         것으로 보였다(데스크톱→모바일 폭 전환·회전·PWA 시작 시 첫 레이아웃에서 재현).
+         데스크톱으로 돌아오면 위치는 updatePlayhead 가 시간으로 다시 그린다. */
+      ph.style.left = '';
+      /* 헤더 폭이 바뀐 직후 바로 맞춘다 — 이전 폭(96px 기본값/데스크톱 폭)으로 그리면
+         선이 레인 중앙에서 몇 px 옆에 서고, 헤더가 넓어지면 헤더 밑으로 들어가 가려질 수 있다 */
+      if (on) this._syncHeadW();
     }
 
-    /* CSS 가 중앙을 계산할 때 쓰는 트랙 헤더 폭 (--tl-head-w) — render·리사이즈에서만 갱신 */
+    /* CSS 가 중앙을 계산할 때 쓰는 트랙 헤더 폭 (--tl-head-w) — render·리사이즈·모드 전환에서만 갱신 */
     _syncHeadW() {
       if (!this.dockBody || !this.heads) return;
-      const w = this.heads.getBoundingClientRect().width;
+      /* offsetWidth 는 sticky·스크롤 위치와 무관한 layout 폭 — rect 가 0(아직 미배치)일 때 대비 */
+      const rect = this.heads.getBoundingClientRect().width;
+      const w = this.heads.offsetWidth || rect;
       if (w > 0) this.dockBody.style.setProperty('--tl-head-w', Math.round(w) + 'px');
     }
   }

@@ -826,6 +826,17 @@
     });
   }
 
+  /* 오디오 컨텍스트 상태 읽기 — 첫 터치에서 깨울지 판단하는 데 쓴다(v55).
+     iOS 는 'suspended' 외에 전화·알림 뒤 'interrupted' 도 돌려준다 — 둘 다 깨워야 한다. */
+  function audioCtx() {
+    try { return (SE.sfx && SE.sfx.sharedContext) ? SE.sfx.sharedContext() : null; }
+    catch (e) { return null; }
+  }
+  function audioAsleep() {
+    const c = audioCtx();
+    return !!c && c.state !== 'running';
+  }
+
   function requestDraw() {
     if (drawPending) return;
     drawPending = true;
@@ -1517,11 +1528,14 @@
       case 'toggleHelp': toggleShortcutsModal(); return;
       case 'undo': doUndo('실행취소 (Ctrl+Z)'); return;
       case 'redo': doRedo('다시실행 (Ctrl+Shift+Z)'); return;
-      case 'togglePlay':
+      case 'togglePlay': {
+        const wasSuspended = audioAsleep();
         app.player.toggle();
         if (app.player.playing) app.player.sync(false);
-        if (app.kickAudio) app.kickAudio();
+        const ready = app.kickAudio ? app.kickAudio() : null;
+        if (wasSuspended && ready && ready.then) ready.then(() => { try { if (app.player.playing) app.player.sync(false); } catch (e) { /* ignore */ } }).catch(() => {});
         return;
+      }
       case 'shuttleReverse': shuttle(-1); return;
       case 'shuttleStop': shuttle(0); return;
       case 'shuttleForward': shuttle(1); return;
@@ -5316,9 +5330,11 @@
          재생 루프와 드래그가 동시에 시각을 밀어 서로 싸우던 문제의 수정. */
       pauseForScrub: () => { app.player.pause(); requestDraw(); updateTransport(); },
       resumeAfterScrub: () => {
+        const wasSuspended = audioAsleep();
         const ready = kickAudio();
         if (!app.player.playing) app.player.play();
-        if (ready && ready.then) ready.then(() => { try { app.player.sync(false); } catch (e) { /* ignore */ } }).catch(() => {});
+        /* 컨텍스트가 이번 제스처로 깨어난 경우에만 한 번 더 — 이미 running 이면 sync 를 겹치지 않는다(v55) */
+        if (wasSuspended && ready && ready.then) ready.then(() => { try { app.player.sync(false); } catch (e) { /* ignore */ } }).catch(() => {});
         requestDraw(); updateTransport();
       },
       toggleFade: (id, which) => toggleFade(id, which),
@@ -5362,12 +5378,14 @@
     });
 
     $('btnPlay').addEventListener('click', () => {
+      const wasSuspended = audioAsleep();
       const ready = kickAudio();
       app.player.toggle();
       if (app.player.playing) {
         app.player.sync(false);
-        /* resume 이 완료되는 즉시 한 번 더 — 버퍼+GainNode 경로로 갈아타게 한다(v54) */
-        if (ready && ready.then) ready.then(() => { if (app.player.playing) app.player.sync(false); }).catch(() => {});
+        /* resume 이 완료되는 즉시 한 번 더 — 버퍼+GainNode 경로로 갈아타게 한다(v54).
+           이번 제스처로 컨텍스트가 깨어난 경우에만 겹쳐 부른다(v55 — 이미 running 이면 한 번으로 충분) */
+        if (wasSuspended && ready && ready.then) ready.then(() => { if (app.player.playing) app.player.sync(false); }).catch(() => {});
       }
     });
     $('btnToStart').addEventListener('click', () => { app.player.seek(0); requestDraw(); });
@@ -5575,35 +5593,36 @@
     /* 첫 손가락·키 입력에서 오디오 컨텍스트를 깨운다 — 음성 변조·노이즈 감소·AudioBuffer 페이드로
        WebAudio 경로를 쓰는 소리는 컨텍스트가 suspended 면 나지 않는다(iOS 자동재생 정책).
        resume() 은 제스처 안에서 불러야 확실히 먹으므로 재생·스크럽 버튼에서도 함께 부른다.
-       v54: resume() 이 끝나 running 이 되면 플레이어를 즉시 한 번 더 sync 한다 — TrackMixer·
-       BgmController 가 그 프레임에 <audio> 요소 경로에서 AudioBuffer + GainNode 경로로 갈아탄다
-       (컨텍스트가 늦게 깨어나 페이드 트랙이 요소 경로로 남아 무음이 되던 구간을 없앤다).
-       반환값은 그 resume Promise 다 — 재생 버튼이 이어받아 쓴다. */
+       v55: 깨울 필요가 없을 때는 아무 일도 하지 않는다. v54 는 컨텍스트가 이미 running 이어도
+       터치·키 입력마다 player.sync(false) + requestDraw() 를 돌려, 타임라인을 만지거나 스크롤할
+       때마다 무거운 동기화·프리뷰 다시 그리기가 끼어들어 v50 보다 뚝뚝 끊겼다.
+       실제로 suspended → running 으로 깨어났을 때(또는 자동재생 차단 playBlocked)만 한 번 sync 한다. */
     const kickAudio = () => {
+      const wasSuspended = audioAsleep();
+      /* 자동재생 정책으로 막혔던 재생을 제스처가 생긴 지금 다시 시도한다 (이때만 sync) */
+      if (app.player && app.player.playing && app.player.playBlocked) {
+        try { app.player.sync(false); } catch (e) { /* ignore */ }
+      }
+      /* 이미 돌고 있으면 깨울 것도, 다시 그릴 것도 없다 — 여기서 끝낸다 */
+      if (!wasSuspended) return null;
       let ready = null;
       try {
         if (SE.audio && SE.audio.ensureRunning) ready = SE.audio.ensureRunning();
         else {
-          const c = SE.sfx && SE.sfx.sharedContext ? SE.sfx.sharedContext() : null;
+          const c = audioCtx();
           if (c && c.state === 'suspended' && c.resume) ready = c.resume();
         }
       } catch (e) { /* ignore */ }
-      const resync = (ctx) => {
-        try {
-          if (!ctx || ctx.state === 'running') {
-            if (app.player) app.player.sync(false);
-            requestDraw();
-          }
-        } catch (e) { /* ignore */ }
+      /* 실제로 running 이 된 뒤 한 번만 — TrackMixer·BgmController 가 그 프레임에
+         <audio> 요소 경로에서 AudioBuffer + GainNode 경로로 갈아탄다(v54) */
+      const resync = () => {
+        const c = audioCtx();
+        if (c && c.state !== 'running') return;
+        try { if (app.player) app.player.sync(false); } catch (e) { /* ignore */ }
+        requestDraw();
       };
-      /* 자동재생 정책으로 막혔던 재생을 제스처가 생긴 지금 다시 시도한다 */
-      if (app.player && app.player.playing && app.player.playBlocked) {
-        try { app.player.sync(false); } catch (e) { /* ignore */ }
-      }
-      if (ready && ready.then) {
-        return ready.then(resync).catch(() => null);
-      }
-      resync(ready);
+      if (ready && ready.then) return ready.then(resync).catch(() => null);
+      resync();
       return ready;
     };
     document.addEventListener('pointerdown', kickAudio, true);
