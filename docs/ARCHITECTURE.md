@@ -465,6 +465,8 @@ destination` 이 내고 요소는 화면/탭용으로만 둔다.
   무음이 되고, 페이드 인 시작을 `muted` 로 띄우던 순서도 unmute 지연으로 무음이 됐다.
   `muted` 는 의도(아이템·트랙·마스터 음소거·볼륨 0)로만 정하고 페이드는 `volume` 으로만 만든다.
 - 원본 전체를 32bit float 로 들고 있으므로 **240초(`MAX_BUFFER_SEC`) 넘는 원본은 요소 경로**로 둔다.
+  디코딩해 둔 총 길이는 **360초(`MAX_BUFFER_TOTAL_SEC`)** 까지 — 넘치면 재생 중이 아닌 오래된 버퍼부터
+  버린다(LRU, 다음에 다시 디코딩). 일반 오디오 트랙까지 버퍼 경로로 넓힌 v53 에서 iPhone RAM 보호용이다.
 - 음성 변조·노이즈 감소가 걸린 클립은 요소 그래프의 필터가 필요하므로 **요소 경로를 유지**한다(그 클립의 페이드는 기존 방식).
 - 같은 `mediaId` 를 쓰는 분리 오디오 블록이 겹치면, 요소가 필요한 블록이 하나라도 있을 때
   그 원본은 **모두 요소 경로**로 통일한다(공용 요소를 세워 한쪽 소리가 죽던 문제).
@@ -498,9 +500,9 @@ destination` 이 내고 요소는 화면/탭용으로만 둔다.
 엔진 미연결 안내, 390px 넘침 0 을 확인하고, `tests/test_suno_mcp.py`(모의 Suno 로 OAuth PKCE·SSE·라우트 62 체크),
 `tests/test_cloudflare_functions.py`(Mock Request/Env + V8 로 Pages Function 40 체크)가 따로 검증합니다.
 
-**v53 일반 오디오 페이드** 는 `node --test tests/audio-track-fade.test.js`(8) 가
+**v53 일반 오디오 페이드** 는 `node --test tests/audio-track-fade.test.js`(10) 가
 `_needsBuffer` 규칙, 버퍼 보이스·GainNode 페이드 곡선, 요소 경로의 `muted` 해제, `createMediaElementSource` 0회,
-긴 원본(>240초) 요소 경로를 확인하고,
+긴 원본(>240초) 요소 경로와 버퍼 총량 상한(LRU)을 확인하고,
 `tests/editor_v53_check.py`(29) 가 실제 Chromium 에서 A2 일반 오디오 페이드가 버퍼 보이스로 울리고
 요소 라우팅이 0회인지, 페이드 인 시작에 `muted` 가 아닌지를 확인합니다.
 **v52 클립 소리·버퍼 경로** 는 `node --test tests/clip-element-audio.test.js`(8) · `node --test tests/audio-buffer-fade.test.js`(15) 가

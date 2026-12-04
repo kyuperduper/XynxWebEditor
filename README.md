@@ -287,8 +287,8 @@ tailscale serve --bg --https=9443 http://127.0.0.1:19443
 | **원인 ②** | 요소 폴백에서 페이드 인 시작(`gain 0`)에 `el.muted = true` 로 재생을 시작한 뒤 풀었습니다. iOS 는 **재생 중 unmute 를 늦게 먹거나 무시**해 페이드 구간이 통째로 무음이 됐습니다 |
 | **수정 ①** | `sourceKind` 제한을 없앴습니다 — **페이드 인/아웃이 있거나 볼륨이 100% 미만인 순수 오디오·분리 오디오 아이템**은 모두 `AudioBufferSourceNode → GainNode` 로 재생합니다(아이템 기본 볼륨이 0.8 이라 오디오 트랙은 사실상 모두 이 경로). V1·V2 비디오 클립 본체는 v52 처럼 `<video>` 요소가 직접 냅니다 |
 | **수정 ②** | 요소 경로의 `ensureSimpleGain`(`createMediaElementSource`) 호출을 **없앴습니다**. `muted` 는 **소리 낼 의도**(아이템·트랙·마스터 음소거, 볼륨 0)로만 정하고 **페이드는 `volume` 으로만** 만듭니다 — 페이드 인 시작에도 unmuted 로 재생하고 볼륨만 0 에서 올립니다(자동재생 정책이 막으면 무음 재생으로 깨운 뒤 다음 프레임에 언뮤트) |
-| **긴 원본** | 4분(240초)을 넘는 원본은 RAM 을 지키려고 디코딩하지 않고 요소 경로로 둡니다 — 페이드는 요소 볼륨으로 근사하며 소리가 비지는 않습니다 |
-| **확인** | `node --test tests/audio-track-fade.test.js`(8) · `python3 tests/editor_v53_check.py`(29 — 실제 Chromium 에서 A2 페이드가 버퍼 보이스로 울리고 `createMediaElementSource` 0회, 페이드 인 시작에 `muted` 아님) |
+| **긴 원본 · RAM** | 4분(240초)을 넘는 원본은 디코딩하지 않고 요소 경로로 둡니다. 디코딩해 둔 오디오의 **총 길이도 6분(360초)으로 제한**해(스테레오 기준 약 130MB), 넘치면 **재생 중이 아닌 오래된 버퍼부터 버립니다** — 여러 곡을 올린 아이폰에서 RAM 이 터지지 않습니다. 페이드는 요소 볼륨으로 근사하며 소리가 비지는 않습니다 |
+| **확인** | `node --test tests/audio-track-fade.test.js`(10) · `python3 tests/editor_v53_check.py`(29 — 실제 Chromium 에서 A2 페이드가 버퍼 보이스로 울리고 `createMediaElementSource` 0회, 페이드 인 시작에 `muted` 아님) |
 | **캐시** | 서비스 워커 셸 `xynx-studio-shell-v53` — 앱을 새로고침(또는 다시 열기)하면 적용됩니다 |
 | **코드** | `web/js/audio.js`(`TrackMixer._needsBuffer`·`sync`·`_decodeBuffer`) · `web/sw.js` |
 
@@ -573,7 +573,7 @@ shorts-editor/
 ```bash
 cd shorts-editor
 
-# 한 번에 — Node 단위·회귀 테스트(353 체크) / Python 스위트(브라우저·엔진 포함)
+# 한 번에 — Node 단위·회귀 테스트(355 체크) / Python 스위트(브라우저·엔진 포함)
 npm test                            # node --test (모든 *.test.js · 서버 기동·Undo·SW 캐시 포함)
 npm run test:py                     # Cloudflare Function → SW 리다이렉트 → Suno MCP → 렌더 → MCP → iOS PWA → E2E → 2차 브라우저
 
@@ -586,7 +586,7 @@ python3 tests/test_cloudflare_functions.py  # Pages Function — Mock Request/En
 node --test tests/occlusion-culling.test.js  # 오클루전 컬링 — 덮는 조건·최상위 선택·V1 drawImage 스킵·홀드 프레임·보간 품질 (8 체크)
 node --test tests/clip-element-audio.test.js  # v52 클립 소리 = <video> 요소 — 디코딩 0회·가려져도 소리면 계속 재생·음소거면 쉼·내보내기 (8 체크)
 node --test tests/audio-buffer-fade.test.js   # 분리 오디오 AudioBuffer — 디코딩 중 요소 유지·페이드인 gain 0 유지·임계치 0.6초 (15 체크)
-node --test tests/audio-track-fade.test.js    # v53 일반 오디오 페이드도 AudioBuffer — createMediaElementSource 0회·페이드 인 시작 muted 아님·긴 파일 요소 경로 (8 체크)
+node --test tests/audio-track-fade.test.js    # v53 일반 오디오 페이드도 AudioBuffer — createMediaElementSource 0회·페이드 인 시작 muted 아님·긴 파일 요소 경로·버퍼 총량 상한 (10 체크)
 python3 tests/editor_v53_check.py --shot  # v53 — A2 일반 오디오 페이드가 버퍼 보이스·요소 라우팅 0회·페이드 인 시작 muted 아님 (29 체크)
 python3 tests/editor_v52_check.py --shot  # v52 — 오클루전(픽셀·drawImage)·가려진 V1 소리 유지·클립 요소 경로·BGM 버퍼·내보내기 (34 체크)
 python3 tests/editor_v50_check.py --shot  # v50 — 페이드 분리 오디오 AudioBuffer·'이 프로젝트 캐시 비우기 (편집본 유지)' (27 체크)

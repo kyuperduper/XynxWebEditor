@@ -24,6 +24,10 @@
   /* AudioBuffer 로 소리를 내면 원본 전체를 32bit float 로 풀어 들고 있게 된다
      (48kHz 스테레오 기준 1분 ≈ 23MB). 아주 긴 파일은 메모리를 지키려고 요소 경로로 둔다. */
   const MAX_BUFFER_SEC = 240;
+  /* 한 프로젝트에서 버퍼로 들고 있을 오디오의 총 길이 상한 (v53) — 48kHz 스테레오 기준 약 6분 ≈ 130MB.
+     일반 오디오 트랙까지 버퍼 경로로 넓히면서 여러 곡을 한꺼번에 들고 있으면 iPhone RAM 이 터진다.
+     넘치면 **재생 중이 아닌 버퍼부터 오래된 것부터 버린다** (그 원본은 다음에 다시 디코딩). */
+  const MAX_BUFFER_TOTAL_SEC = 360;
 
   /* 사용자 제스처 안에서 부른다 — iOS 는 제스처 밖의 resume() 을 무시한다.
      재생 시작·스크럽·재생/정지 버튼에서 한 번씩 깨워 두면 이후 자동 재생이 정상 동작한다. */
@@ -470,6 +474,32 @@
 
     bufferFor(mediaId) { return this.audioBuffers.get(String(mediaId || '')) || null; }
 
+    /* 최근에 쓴 버퍼를 Map 뒤로 옮긴다 — 앞쪽부터가 가장 오래 안 쓴 버퍼다 */
+    _touchBuffer(id) {
+      const buf = this.audioBuffers.get(id);
+      if (!buf) return;
+      this.audioBuffers.delete(id);
+      this.audioBuffers.set(id, buf);
+    }
+
+    /* 디코딩해 둔 오디오의 총 길이가 상한을 넘지 않게 자리를 만든다.
+       재생 중인(보이스가 있는) 원본과 방금 디코딩한 원본은건드리지 않는다 — 소리가 끊긴다. */
+    _makeRoom(needSecs, keepId) {
+      let total = 0;
+      for (const b of this.audioBuffers.values()) total += num(b && b.duration, 0);
+      if (total + needSecs <= MAX_BUFFER_TOTAL_SEC) return true;
+      const busy = new Set();
+      for (const cur of this.bufSources.values()) if (cur && cur.mediaId) busy.add(cur.mediaId);
+      for (const id of Array.from(this.audioBuffers.keys())) {
+        if (total + needSecs <= MAX_BUFFER_TOTAL_SEC) return true;
+        if (id === keepId || busy.has(id)) continue;
+        const buf = this.audioBuffers.get(id);
+        total -= num(buf && buf.duration, 0);
+        this.audioBuffers.delete(id);      /* 다음에 그 원본이 재생되면 다시 디코딩한다 */
+      }
+      return total + needSecs <= MAX_BUFFER_TOTAL_SEC;
+    }
+
     /* 원본 파일의 오디오를 한 번만 디코딩해 둔다 (진행 중이면 같은 Promise, 실패는 기록해 재시도 금지) */
     _decodeBuffer(item) {
       const id = String((item && item.mediaId) || '');
@@ -485,7 +515,11 @@
       const gen = this.bufferGen;
       const job = decodeFile(file).then((buf) => {
         if (gen !== this.bufferGen) return null;      /* 캐시를 비운 뒤 늦게 끝난 결과는 버린다 */
-        if (buf && buf.length && buf.duration <= MAX_BUFFER_SEC) { this.audioBuffers.set(id, buf); return buf; }
+        if (buf && buf.length && buf.duration <= MAX_BUFFER_SEC) {
+          if (!this._makeRoom(num(buf.duration, 0), id)) { this.bufferFailed.add(id); return null; }
+          this.audioBuffers.set(id, buf);
+          return buf;
+        }
         this.bufferFailed.add(id);
         return null;
       }).catch(() => {
@@ -544,6 +578,7 @@
       const item = entry.item;
       const buf = this.audioBuffers.get(String(item.mediaId || ''));
       if (!buf) { this._stopBuffer(item.id); return false; }
+      this._touchBuffer(String(item.mediaId || ''));   /* 지금 쓰는 원본은 LRU 뒤로 */
       const S = SE.state || {};
       const trimStart = num(item.trimStart, 0);
       const itemDur = Math.max(0.05, S.audioItemDuration ? S.audioItemDuration(item) : num(item.duration, 0));

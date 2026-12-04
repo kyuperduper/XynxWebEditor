@@ -16,7 +16,8 @@
    5) 요소 폴백 — 의도가 없을 때(음소거)만 muted, createMediaElementSource 는 어느 경로에서도 0회
    6) MAX_BUFFER_SEC(240초) 넘는 원본은 디코딩하지 않고 요소 경로로 둔다
    7) 내보내기(setBufferPath(false))에서도 createMediaElementSource 를 걸지 않는다
-   8) BGM — 볼륨 1 요소 경로는 muted 가 아니고, 볼륨 <1 은 버퍼 보이스 (v50·v52 경로 유지)
+   8) 버퍼 총량 상한(360초) — 넘치면 오래된 버퍼부터 버리고, 재생 중인 원본은 남긴다 (iPhone RAM 보호)
+   9) BGM — 볼륨 1 요소 경로는 muted 가 아니고, 볼륨 <1 은 버퍼 보이스 (v50·v52 경로 유지)
 */
 
 const test = require('node:test');
@@ -128,7 +129,7 @@ function loadAudio() {
   vm.createContext(sandbox);
   vm.runInContext(STATE_JS, sandbox, { filename: 'state.js' });
   vm.runInContext(AUDIO_JS, sandbox, { filename: 'audio.js' });
-  return { SE: win.SE, decoders, decodeCalls: () => decoders.reduce((n, c) => n + c.decodeCalls, 0) };
+  return { SE: win.SE, sandbox, decoders, decodeCalls: () => decoders.reduce((n, c) => n + c.decodeCalls, 0) };
 }
 
 /* A2 트랙에 올린 일반 오디오 아이템 하나 (sourceKind = '') */
@@ -165,6 +166,44 @@ function withLibrary(SE, file, kind, id) {
     has: (mid) => mid === mediaId,
     list: () => [],
   };
+}
+
+/* 여러 원본을 한 라이브러리에 — 버퍼 총량 상한 테스트용 */
+function mediaSet(ids, dur) {
+  const out = {};
+  for (const id of ids) {
+    out[id] = { id, kind: 'audio', name: `${id}.wav`, url: 'blob:orig', file: makeFile(`${id}.wav`), duration: dur };
+  }
+  return out;
+}
+
+/* 아이템 여러 개를 한 오디오 트랙에 (시작 시각만 다르게) */
+function audioTimeline(SE, specs, dur) {
+  const S = SE.state;
+  const p = S.createProject();
+  const track = S.addTrack(p, 'audio');
+  const items = specs.map((sp) => {
+    const it = S.normalizeAudioItem({
+      id: sp.id, mediaId: sp.mediaId, name: `${sp.mediaId}.wav`,
+      start: sp.start, duration: dur, trimStart: 0, trimEnd: dur, sourceDuration: dur,
+      volume: 0.8, muted: false, fadeIn: 0, fadeOut: 0, trackId: track.id,
+    });
+    track.items.push(it);
+    return it;
+  });
+  S.syncTracks(p);
+  return { project: p, track, items };
+}
+
+/* 디코딩 결과의 길이를 정한다 — decodeFile 이 매번 새 AudioContext 를 만든다 */
+function stubDecodeLength(handle, secs) {
+  handle.sandbox.window.AudioContext = function AudioContextStub() {
+    const ctx = makeContext('running');
+    ctx.decodeAudioData = async () => { ctx.decodeCalls += 1; return makeBuffer(secs, 2); };
+    handle.decoders.push(ctx);
+    return ctx;
+  };
+  return handle;
 }
 
 /* ---------------------------------------------------------------- 1) 판단 규칙 */
@@ -325,8 +364,63 @@ test('7) setBufferPath(false) — 내보내기 요소 경로에서도 createMedi
   assert.equal(ctx.mediaElementSourceCalls, 0);
 });
 
-/* ---------------------------------------------------------------- 8) BGM */
-test('8) BGM — 볼륨 1 이면 요소 경로(unmuted), 볼륨 <1 이면 버퍼 보이스', async () => {
+/* ---------------------------------------------------------------- 9) 버퍼 총량 상한 */
+test('8) 버퍼 총량 상한(360초) — 넘치면 오래된 버퍼부터 버린다 (RAM 보호)', async () => {
+  const handle = loadAudio();
+  const { SE } = handle;
+  stubDecodeLength(handle, 150);
+  const mixer = new SE.audio.TrackMixer();
+  const ctx = makeContext('running');
+  SE.sfx = { sharedContext: () => ctx };
+  const libs = mediaSet(['a1', 'a2', 'a3'], 150);
+  SE.library = { get: (id) => libs[id] || null, has: (id) => !!libs[id], list: () => [] };
+  const { items } = audioTimeline(SE, [
+    { id: 'i1', mediaId: 'a1', start: 0 },
+    { id: 'i2', mediaId: 'a2', start: 300 },
+    { id: 'i3', mediaId: 'a3', start: 600 },
+  ], 150);
+
+  await mixer._decodeBuffer(items[0]);
+  await mixer._decodeBuffer(items[1]);
+  assert.equal(mixer.audioBuffers.size, 2, '150초 둘 = 300초는 상한 안');
+
+  await mixer._decodeBuffer(items[2]);
+  assert.equal(mixer.bufferFor('a3') !== null, true, '세 번째를 들였다');
+  assert.equal(mixer.bufferFor('a1'), null, '가장 오래된 a1 을 버렸다');
+  assert.equal(mixer.bufferFor('a2') !== null, true);
+  const total = Array.from(mixer.audioBuffers.values()).reduce((n, b) => n + b.duration, 0);
+  assert.ok(total <= 360, `총 길이 ${total}초 ≤ 360초`);
+  assert.equal(mixer.bufferFailed.has('a1'), false, '버린 원본은 다음에 다시 디코딩할 수 있다');
+});
+
+test('9) 버퍼 총량 상한 — 재생 중인 보이스의 원본은 버리지 않는다', async () => {
+  const handle = loadAudio();
+  const { SE } = handle;
+  stubDecodeLength(handle, 150);
+  const mixer = new SE.audio.TrackMixer();
+  const ctx = makeContext('running');
+  SE.sfx = { sharedContext: () => ctx };
+  const libs = mediaSet(['a1', 'a2', 'a3'], 150);
+  SE.library = { get: (id) => libs[id] || null, has: (id) => !!libs[id], list: () => [] };
+  const { project, items } = audioTimeline(SE, [
+    { id: 'i1', mediaId: 'a1', start: 0 },
+    { id: 'i2', mediaId: 'a2', start: 300 },
+    { id: 'i3', mediaId: 'a3', start: 600 },
+  ], 150);
+
+  await mixer._decodeBuffer(items[0]);
+  await mixer._decodeBuffer(items[1]);
+  mixer.sync(project, 1, true);                     /* a1 만 재생 중(보이스 있음) */
+  assert.equal(mixer.bufSources.size, 1, 'a1 보이스 하나');
+  await mixer._decodeBuffer(items[2]);
+  assert.equal(mixer.bufferFor('a1') !== null, true, '재생 중인 a1 은 남긴다 (소리가 끊기지 않게)');
+  assert.equal(mixer.bufferFor('a2'), null, '대기 중이던 a2 를 버려 자리를 만들었다');
+  assert.equal(mixer.bufferFor('a3') !== null, true, 'a3 를 들였다');
+  assert.equal(mixer.bufSources.size, 1, '재생 중인 보이스는 그대로');
+});
+
+/* ---------------------------------------------------------------- 10) BGM */
+test('10) BGM — 볼륨 1 이면 요소 경로(unmuted), 볼륨 <1 이면 버퍼 보이스', async () => {
   const { SE } = loadAudio();
   withLibrary(SE, makeFile('bgm.mp3'), 'audio', 'b1');
   const bgm = new SE.audio.BgmController();
