@@ -349,7 +349,7 @@ tailscale serve --bg --https=9443 http://127.0.0.1:19443
 | **오클루전 컬링** | V2 레이어가 **화면 전체를 불투명하게 덮고 있으면**, 그 아래 V1 클립과 하위 레이어는 **그리지도(`drawImage` 생략), `<video>` 를 돌리지도** 않습니다. 덮는 조건은 숨김 아님 · 최종 알파(불투명도×페이드×키프레임) ≥ 0.999 · 기본 블렌드 · 크로마키/누끼/원형·모서리 마스크 없음 · 흔들림/회전 없음 · 크롭 줌 ≥ 1 · 레이어 사각형이 화면을 0.5px 도 남기지 않고 덮음입니다. 가려진 V1 의 **낡은 홀드 프레임은 버려서** 다시 드러날 때 옛 화면이 새지 않습니다 — 길게 겹쳐 놓은 프로젝트에서 **디코더 수와 GPU 그리기 비용이 줄어** 발열·버벅임이 내려갑니다 |
 | **검은 화면 방지** | 덮는 레이어의 원본이 없거나 아직 준비 전(`readyState<2`)이면 **덮는 것으로 치지 않습니다**. 판정은 순수 함수 `render.layerOpaqueCover()`·`render.occlusionAt()` 이 하고, 프리뷰·내보내기·재생 엔진이 같은 판정을 씁니다 |
 | **재생 중 보간 품질** | 재생 중에는 `imageSmoothingQuality='low'`(화면 크기로 줄이는 이중선형), **일시정지·스크럽·내보내기는 `'high'`** — 보는 동안은 부드럽게, 결과물 화질은 그대로 |
-| **전 트랙 오디오 페이드** | iOS Safari 는 `<video>.volume`·`<audio>.volume` 이 **읽기 전용(1.0)** 이라 요소 볼륨으로 페이드를 만들 수 없습니다. v51 은 **V1·V2 비디오 클립, BGM(A1)** 까지 원본을 한 번 디코딩해 `AudioBufferSourceNode → GainNode` 로 소리를 내고 `<video>`/`<audio>` 는 **화면용으로만(muted)** 두었습니다. **v52 에서 V1·V2 비디오 클립은 무거운 디코딩 때문에 요소 경로로 되돌렸고**(위 v52 절), **v53 부터 페이드·볼륨<1 이 걸린 일반 오디오(A2~)까지 버퍼 경로**를 씁니다(분리 오디오·BGM 은 v50 부터) |
+| **전 트랙 오디오 페이드** | iOS Safari 는 `<video>.volume`·`<audio>.volume` 이 **읽기 전용(1.0)** 이라 요소 볼륨으로 페이드를 만들 수 없습니다. v51 은 **V1·V2 비디오 클립, BGM(A1)** 까지 원본을 한 번 디코딩해 `AudioBufferSourceNode → GainNode` 로 소리를 내고 `<video>`/`<audio>` 는 **화면용으로만(muted)** 두었습니다. **v52 에서 V1·V2 비디오 클립은 무거운 디코딩 때문에 요소 경로로 되돌렸고**(위 v52 절), **v53 부터 페이드·볼륨<1 이 걸린 일반 오디오(A2~)까지 버퍼 경로**를 씁니다(분리 오디오·BGM 은 v50 부터). **v56 에서 BGM 은 요소 재생으로 복귀**하고, 일반 오디오도 페이드가 걸린 것만 버퍼를 씁니다 |
 | **가려져도 소리는 산다 (v52에서 방식 변경)** | v51 은 가려진 클립의 소리를 AudioBuffer 가 냈습니다. v52 는 디코딩 없이 **가려진 `<video>` 자체를 계속 재생**해 소리를 살립니다 — 음소거된 가려진 레이어만 쉽니다 |
 | **공용 요소 보호** | 같은 원본(`mediaId`)을 쓰는 분리 오디오 블록이 겹칠 때 한 블록만 페이드여도, 요소가 필요한 다른 블록이 있으면 **공용 `<video>` 를 세우지 않습니다**(한쪽 소리가 함께 죽던 문제). 그 원본은 모든 블록이 요소로 통일됩니다 |
 | **내보내기** | 브라우저 내보내기는 요소의 소리를 그대로 탭해 섞으므로 `player.setBufferPath(false)` + `setOcclusionCull(false)` 로 **버퍼 재생과 요소 쉬기를 잠시 끕니다** — 결과물 오디오가 빠지지 않습니다 |
@@ -1050,7 +1050,7 @@ python3 tests/e2e_web.py                   # Suno 패널 · A1/A2 자동 삽입 
 | 프리롤 | `player.js` `_prerollNext()` · `prerollState()` · 상수 `PREROLL_WINDOW`·`PREROLL_SEEK`·`PREROLL_WARM` |
 | 마이크로 페이드 | `player.js` `fadeFactor()` · `MICRO_FADE` |
 | 크로스페이드 | `render-core.js` `drawTransitionFrame()` · `player.js` `gains()` |
-| AudioBuffer · GainNode | `web/js/audio.js` `BgmController`(A1) · `TrackMixer`(A2~) · `ensureRunning()` — V1·V2 클립은 `<video>` 요소가 직접 낸다(v52) |
+| AudioBuffer · GainNode | `web/js/audio.js` `TrackMixer`(A2~, 페이드가 걸린 아이템만) · `ensureRunning()` — BGM(A1)은 v56 부터 `<audio>` 요소, V1·V2 클립은 `<video>` 요소가 직접 낸다 |
 | muted vs volume | `player.js` `_setGain()` · `_audible()` / `audio.js` `setElementGain()` · `TrackMixer._needsBuffer()` |
 | 마스터 클록 | `player.js` `_loop()` · `play()` · `seek()` |
 | 드리프트 보정 | `player.js` `_apply()` (0.22초 / 0.05초) · `audio.js` `_syncBuffer()` (0.25초) |
