@@ -32,6 +32,13 @@
      0.6초 오차마다 AudioBufferSourceNode 를 stop/start 하면 보이스가 끊겨 소리가 계곡처럼
      되감기는 '에코 루프'가 생겼다. 재생 중에는 1.0초까지 기다렸다가 한 번만 다시 건다(v54). */
   const DRIFT_RESTART_SEC = 1.0;
+  /* 디코딩이 일시적으로 실패했을 때(모바일 AudioContext 개수 한도·일시적 OOM·탭 전환 등)는
+     영구 포기하지 않고 몇 초 뒤 한 번 더 시도한다. 그 사이에는 요소 경로로 재생한다(v58). */
+  const DECODE_RETRY_MS = 8000;
+  const DECODE_MAX_TRIES = 2;
+  /* 버퍼 재생을 맡았더라도 원본 버퍼가 아이템 구간을 덮지 못하면(짧은 오디오 트랙·잘린 원본)
+     그 구간은 버퍼로 낼 수 없다 — 요소 경로로 넘긴다. 이 여유 안쪽까지는 버퍼로 재생한다. */
+  const BUFFER_END_EPS = 0.02;
 
   /* 저장된 파일이 없어도(IndexedDB 복원 프로젝트처럼 lib.url 만 있는 경우) 그 URL 을 읽어
      디코딩할 수 있게 File 비슷한 객체를 만든다. 이 폴백이 없으면 페이드가 걸린 트랙이
@@ -103,6 +110,9 @@
 
   async function decodeFile(file) {
     if (!file) throw new Error('오디오를 추출할 파일이 없습니다.');
+    /* 디코딩용 컨텍스트는 그때그때 만들고 닫는다 — 재생용 공유 컨텍스트와 **동시에 살려 두지 않는다**.
+       동시에 두 개를 들고 있으면 오디오 장치가 하나만 허용되는 환경(일부 기기·헤드리스)에서
+       'AudioContext encountered an error from the audio device' 로 재생까지 죽는다(v58 실측). */
     const ctx = audioContext();
     let buf;
     try {
@@ -317,7 +327,8 @@
       this.audioBuffers = new Map();   /* mediaId → AudioBuffer (페이드가 걸린 순수 오디오) */
       this.bufferPending = new Map();  /* mediaId → 진행 중인 디코딩 Promise (중복 방지) */
       this.bufferFailed = new Set();   /* 디코딩 실패한 mediaId — <video> 폴백 유지 */
-      this.bufSources = new Map();     /* item.id → { src, gain, mediaId, startedAt, offset, loop, loopStart, loopEnd } */
+      this.bufferRetry = new Map();    /* mediaId → { at, tries } — 일시 실패는 나중에 다시 시도(v58) */
+      this.bufSources = new Map();     /* item.id → { src, gain, mediaId, startedAt, offset, rate, loop, loopStart, loopEnd, ended } */
       this.bufferGen = 0;              /* 캐시를 비운 세대 — 늦게 끝난 디코딩이 되살리지 않게 */
       this.bufferPathEnabled = true;   /* 내보내기(요소 탭 믹싱) 중에는 끈다 */
     }
@@ -363,6 +374,33 @@
 
     bufferFor(mediaId) { return this.audioBuffers.get(String(mediaId || '')) || null; }
 
+    /* 진단 — 아이템별로 지금 어느 경로(버퍼 보이스·요소)가 소리를 내는지 돌려준다(v58).
+       기기에서 '페이드 트랙이 무음' 제보가 올 때 어느 쪽이 막혔는지 바로 볼 수 있다. */
+    state(items) {
+      const list = Array.isArray(items) ? items : [];
+      return list.map((item) => {
+        const id = String((item && item.id) || '');
+        const mediaId = String((item && item.mediaId) || '');
+        const cur = this.bufSources.get(id);
+        const el = this.els.get(mediaId) || null;
+        return {
+          id, mediaId,
+          buffer: this.audioBuffers.has(mediaId),
+          failed: this.bufferFailed.has(mediaId),
+          pending: this.bufferPending.has(mediaId),
+          voice: cur ? {
+            offset: num(cur.offset, 0), startedAt: num(cur.startedAt, 0), rate: num(cur.rate, 1),
+            ended: !!cur.ended, loop: !!cur.loop,
+            gain: cur.gain && cur.gain.gain ? Number(cur.gain.gain.value) : null,
+          } : null,
+          element: el ? {
+            tag: el.tagName, muted: !!el.muted, volume: Number(el.volume),
+            paused: !!el.paused, at: Number(el.currentTime || 0), readyState: el.readyState,
+          } : null,
+        };
+      });
+    }
+
     /* 최근에 쓴 버퍼를 Map 뒤로 옮긴다 — 앞쪽부터가 가장 오래 안 쓴 버퍼다 */
     _touchBuffer(id) {
       const buf = this.audioBuffers.get(id);
@@ -389,10 +427,31 @@
       return total + needSecs <= MAX_BUFFER_TOTAL_SEC;
     }
 
-    /* 원본 파일의 오디오를 한 번만 디코딩해 둔다 (진행 중이면 같은 Promise, 실패는 기록해 재시도 금지) */
+    /* 디코딩 실패 기록 — 일시적 실패(개수 한도·탭 전환)는 몇 초 뒤 한 번 더 시도한다(v58).
+       영구 실패(240초 초과·해석 불가)는 두 번 시도한 뒤에는 포기하고 요소 경로로 둔다. */
+    _markDecodeFailed(id) {
+      const key = String(id || '');
+      if (!key) return;
+      const rec = this.bufferRetry.get(key) || { at: 0, tries: 0 };
+      this.bufferRetry.set(key, { at: Date.now(), tries: num(rec.tries, 0) + 1 });
+      this.bufferFailed.add(key);
+    }
+
+    /* 이 원본을 지금 다시 디코딩해도 되는가 — 실패 뒤 일정 시간이 지났고 시도 횟수가 남았을 때 */
+    _retryDecode(id) {
+      const rec = this.bufferRetry.get(id);
+      if (!rec) return false;
+      if (num(rec.tries, 0) >= DECODE_MAX_TRIES) return false;
+      if (Date.now() - num(rec.at, 0) < DECODE_RETRY_MS) return false;
+      this.bufferFailed.delete(id);
+      return true;
+    }
+
+    /* 원본 파일의 오디오를 한 번만 디코딩해 둔다 (진행 중이면 같은 Promise, 실패는 기록) */
     _decodeBuffer(item) {
       const id = String((item && item.mediaId) || '');
-      if (!id || this.audioBuffers.has(id) || this.bufferFailed.has(id)) return null;
+      if (!id || this.audioBuffers.has(id)) return null;
+      if (this.bufferFailed.has(id) && !this._retryDecode(id)) return null;
       if (this.bufferPending.has(id)) return this.bufferPending.get(id);
       const lib = SE.library && SE.library.get ? SE.library.get(id) : null;
       /* 저장된 파일이 없으면(IndexedDB 복원 프로젝트 등 lib.url 만) 그 URL 을 읽어 디코딩한다(v54) */
@@ -401,19 +460,21 @@
       /* 아주 긴 파일은 RAM 을 지키려고 요소 경로로 둔다 (BGM 과 같은 규칙) —
          페이드는 요소 볼륨으로 근사하고, 소리가 통째로 비지는 않는다. */
       const secs = Math.max(num(item.sourceDuration, 0), num(lib && lib.duration, 0));
-      if (secs > MAX_BUFFER_SEC) { this.bufferFailed.add(id); return null; }
+      if (secs > MAX_BUFFER_SEC) { this._markDecodeFailed(id); return null; }
       const gen = this.bufferGen;
       const job = decodeFile(file).then((buf) => {
         if (gen !== this.bufferGen) return null;      /* 캐시를 비운 뒤 늦게 끝난 결과는 버린다 */
         if (buf && buf.length && buf.duration <= MAX_BUFFER_SEC) {
-          if (!this._makeRoom(num(buf.duration, 0), id)) { this.bufferFailed.add(id); return null; }
+          if (!this._makeRoom(num(buf.duration, 0), id)) { this._markDecodeFailed(id); return null; }
           this.audioBuffers.set(id, buf);
+          this.bufferFailed.delete(id);
+          this.bufferRetry.delete(id);
           return buf;
         }
-        this.bufferFailed.add(id);
+        this._markDecodeFailed(id);
         return null;
       }).catch(() => {
-        if (gen === this.bufferGen) this.bufferFailed.add(id);
+        if (gen === this.bufferGen) this._markDecodeFailed(id);
         return null;
       }).then((buf) => {
         this.bufferPending.delete(id);
@@ -444,6 +505,7 @@
       const cur = this.bufSources.get(key);
       if (!cur) return;
       this.bufSources.delete(key);
+      try { cur.src.onended = null; } catch (e) { /* ignore */ }
       try { cur.src.stop(); } catch (e) { /* 이미 끝났다 */ }
       try { cur.src.disconnect(); } catch (e) { /* ignore */ }
       try { cur.gain.disconnect(); } catch (e) { /* ignore */ }
@@ -463,12 +525,18 @@
     }
 
     /* 오디오 원본 버퍼 재생 — 재생·시크·페이드/볼륨을 GainNode 로 실시간 제어한다.
-       이번 프레임의 소리를 버퍼가 맡았으면 true (호출한 쪽은 <video> 를 쓰지 않는다). */
+
+       v58 반환값의 뜻을 바꿨다: **이번 프레임에 그 아이템의 소리를 버퍼 보이스가 실제로 내고
+       있을 때만 true**. 예전에는 소리를 내지 못해도(보이스 생성 실패·이미 끝난 보이스·원본이
+       짧아 커버하지 못하는 구간) true 를 돌려주었고, 호출한 쪽이 그 true 를 믿고 요소를 음소거해
+       버려서 페이드가 걸린 아이템만 통째로 무음이 됐다. false 를 돌려주면 그 프레임은 요소 경로가
+       소리를 낸다 — 페이드가 조금 둔해질지언정 무음이 되지는 않는다. */
     _syncBuffer(entry, ctx, master) {
       const item = entry.item;
-      const buf = this.audioBuffers.get(String(item.mediaId || ''));
-      if (!buf) { this._stopBuffer(item.id); return false; }
-      this._touchBuffer(String(item.mediaId || ''));   /* 지금 쓰는 원본은 LRU 뒤로 */
+      const mediaId = String(item.mediaId || '');
+      const buf = this.audioBuffers.get(mediaId);
+      if (!buf || !num(buf.duration, 0)) { this._stopBuffer(item.id); return false; }
+      this._touchBuffer(mediaId);   /* 지금 쓰는 원본은 LRU 뒤로 */
       const S = SE.state || {};
       const trimStart = num(item.trimStart, 0);
       const itemDur = Math.max(0.05, S.audioItemDuration ? S.audioItemDuration(item) : num(item.duration, 0));
@@ -479,15 +547,30 @@
       const gain = clamp(master * clamp(num(item.volume, 0.8), 0, 1) * this.fade(item, entry.local)
         * (item.muted ? 0 : 1) * (audible ? 1 : 0), 0, 1);
       const loop = !!(item.loop && itemDur > (trimEnd - trimStart) + 0.05);
+      const bufDur = Math.max(0, num(buf.duration, 0));
       const now = Number(ctx.currentTime) || 0;
-      let cur = this.bufSources.get(item.id);
-      if (cur && (cur.mediaId !== item.mediaId || Math.abs((cur.rate || 1) - rate) > 0.001)) { this._stopBuffer(item.id); cur = null; }
       /* 소리를 내야 하는 상태인가 — 페이드 인 시작(gain 0)과 음소거를 구분한다.
          페이드 인 시작에도 보이스를 걸어 두어야 GainNode 가 0 에서 올라오며 소리가 이어진다. */
       const intent = !item.muted && audible && master > 0.0001 && clamp(num(item.volume, 0.8), 0, 1) > 0.0001;
+      /* 원본 버퍼가 요구 위치를 덮지 못한다(짧은 오디오 트랙·잘린 원본·원본보다 길게 늘인 블록).
+         예전에는 at 을 버퍼 끝으로 잘라 걸어 두고 '재생 중'으로 간주해, 걸자마자 끝난 보이스를
+         계속 살아 있는 것으로 보고 요소까지 세워 그 아이템이 통째로 무음이 됐다(v58).
+         이 구간은 버퍼로 낼 수 없으니 요소 경로에 맡긴다 — 요소가 없으면 그냥 무음이 아니라
+         아래 sync() 의 요소 경로가 원본을 직접 재생한다. */
+      if (!loop && want > bufDur - BUFFER_END_EPS) { this._stopBuffer(item.id); return false; }
+      let cur = this.bufSources.get(item.id);
+      if (cur && (cur.mediaId !== mediaId || Math.abs((cur.rate || 1) - rate) > 0.001)) { this._stopBuffer(item.id); cur = null; }
+      /* 보이스를 걸어 두었지만 이미 끝났다(짧은 원본·반복 아님) → 없는 것으로 보고 다시 건다 */
+      if (cur && !cur.loop) {
+        const playedEnd = num(cur.offset, 0) + ((now - num(cur.startedAt, 0)) * (cur.rate || 1));
+        if (cur.ended || playedEnd > bufDur + 0.05) { this._stopBuffer(item.id); cur = null; }
+      }
+      /* 일시정지 중에는 보이스를 들고 있지 않는다 — 요소 경로가 멈춰 선 상태로 남아야
+         다음 재생에서 소리가 바로 나는 경로(요소)를 막지 않는다. */
+      if (!this._playing) { this._stopBuffer(item.id); return false; }
       if (cur) {
         /* 지금 흘러야 할 위치와 실제 재생 위치의 차이 — 크게 벌어졌으면 다시 건다.
-           재생 중 임계치 0.6초 — 0.1~0.3초 수준의 잔차로 stop/start 를 반복하면 소리가 끊긴다. */
+           재생 중 임계치 1.0초 — 0.1~0.3초 수준의 잔차로 stop/start 를 반복하면 소리가 끊긴다. */
         const mod = (v, m) => ((v % m) + m) % m;
         let played = cur.offset + (now - cur.startedAt) * (cur.rate || 1);
         let target = want;
@@ -497,38 +580,51 @@
           target = cur.loopStart + mod(target - cur.loopStart, len);
         }
         const drift = played - target;
-        /* 재생 중에는 1.0초까지 기다린다 — 0.1~0.6초 잔차로 stop/start 를 반복하면 소리가
-           끊기고 되감기는 에코가 생긴다(v54). 정지 중에는 0.06초로 촘촘히 맞춘다. */
-        if (!this._playing || Math.abs(drift) > (this._playing ? DRIFT_RESTART_SEC : 0.06)) {
+        if (Math.abs(drift) > DRIFT_RESTART_SEC) {
           this._stopBuffer(item.id);
           cur = null;
         }
       }
-      if (!cur && this._playing && (gain > 0.0001 || intent)) {
+      if (!cur) {
+        /* 음소거·볼륨 0 처럼 '소리를 낼 의도가 없는' 아이템은 보이스를 걸지 않는다 */
+        if (!(gain > 0.0001 || intent)) { this._stopBuffer(item.id); return false; }
+        let src = null;
+        let node = null;
         try {
-          const src = ctx.createBufferSource();
+          src = ctx.createBufferSource();
           src.buffer = buf;
           if (src.playbackRate) src.playbackRate.value = rate;
           if (loop) { src.loop = true; src.loopStart = trimStart; src.loopEnd = trimEnd; }
-          const node = ctx.createGain();
+          node = ctx.createGain();
           node.gain.value = gain;
           src.connect(node);
           node.connect(ctx.destination);
-          const at = clamp(want, 0, Math.max(0, (Number(buf.duration) || 0) - 0.01));
+          const at = clamp(want, 0, Math.max(0, bufDur - 0.01));
           const when = now + 0.01;
+          /* 재생이 끝난 것을 보이스 스스로 알려 준다 — 짧은 원본이면 다음 프레임에 다시 건다 */
+          src.onended = () => {
+            const live = this.bufSources.get(item.id);
+            if (live && live.src === src) live.ended = true;
+          };
           src.start(when, at);
-          /* offset 은 '있어야 할 위치(want)' 로 둔다 — 원본이 짧아 잘린 경우에도 매 프레임 다시 걸지 않게 */
-          cur = { src, gain: node, mediaId: item.mediaId, startedAt: when, offset: want, rate, loop, loopStart: trimStart, loopEnd: trimEnd };
+          cur = { src, gain: node, mediaId, startedAt: when, offset: want, rate, loop, loopStart: trimStart, loopEnd: trimEnd, ended: false };
           this.bufSources.set(item.id, cur);
-        } catch (e) { cur = null; }
+        } catch (e) {
+          /* 보이스를 걸지 못했다 — 이 원본은 다시 시도하지 않고 요소 경로로 소리를 낸다.
+             여기서 true 를 돌려주면 요소까지 세워져 그 아이템이 통째로 무음이 된다(v58). */
+          try { if (src) src.disconnect(); } catch (e2) { /* ignore */ }
+          try { if (node) node.disconnect(); } catch (e2) { /* ignore */ }
+          this._markDecodeFailed(mediaId);
+          this._stopBuffer(item.id);
+          return false;
+        }
       }
-      if (cur) {
-        try {
-          const g = cur.gain.gain;
-          if (g.setTargetAtTime) g.setTargetAtTime(gain, now, 0.008);
-          else g.value = gain;
-        } catch (e) { /* ignore */ }
-      }
+      if (!cur) return false;
+      try {
+        const g = cur.gain.gain;
+        if (g.setTargetAtTime) g.setTargetAtTime(gain, now, 0.008);
+        else g.value = gain;
+      } catch (e) { /* ignore */ }
       return true;
     }
 
@@ -547,6 +643,7 @@
         }
         this.audioBuffers.delete(id);
         this.bufferFailed.delete(id);
+        this.bufferRetry.delete(id);
         this.bufferPending.delete(id);
         return 1;
       };
@@ -623,6 +720,19 @@
         const id = String((entry.item && entry.item.mediaId) || '');
         if (!id) continue;
         if (!bctx || !this._needsBuffer(entry.item) || this.bufferFailed.has(id)) elementIds.add(id);
+        /* 지금 이 프레임의 위치가 버퍼 밖이면(짧은 원본·잘린 원본의 꼬리) 이 원본은 요소가 내야 한다.
+           그때는 공용 요소를 세우지 않아야 다른 블록·같은 블록의 꼬리 소리가 함께 죽지 않는다(v58). */
+        const buf = bctx && this._needsBuffer(entry.item) ? this.audioBuffers.get(id) : null;
+        if (buf && !this.bufferFailed.has(id)) {
+          const trimStart = num(entry.item.trimStart, 0);
+          const trimEnd = num(entry.item.trimEnd, trimStart);
+          const itemDur = (SE.state && SE.state.audioItemDuration)
+            ? SE.state.audioItemDuration(entry.item) : num(entry.item.duration, 0);
+          const loop = !!(entry.item.loop && (trimEnd - trimStart) > 0 && itemDur > (trimEnd - trimStart) + 0.05);
+          const want = (SE.state && SE.state.audioItemSourceAt)
+            ? SE.state.audioItemSourceAt(entry.item, entry.local) : trimStart + num(entry.local, 0);
+          if (!loop && want > num(buf.duration, 0) - BUFFER_END_EPS) elementIds.add(id);
+        }
       }
       for (const entry of active) {
         const item = entry.item;

@@ -473,6 +473,19 @@ destination` 이 내고 요소는 화면/탭용으로만 둔다.
 - 재생 중 `gain` 이 0(페이드인 시작)이어도 보이스를 끊지 않고 `GainNode` 값만 0 으로 둔다.
 - 디코딩 중에는 요소를 세우지 않고 `<audio>`/`<video>` 로 먼저 재생한다 — 버퍼가 준비되어
   `_syncBuffer` 가 성공한 뒤에만 `_silenceElement()` 로 요소를 세운다(v52).
+- **v58: `_syncBuffer()` 의 `true` 는 "이번 프레임에 버퍼 보이스가 실제로 소리를 내고 있다"는 뜻만 갖는다.**
+  v57 까지는 보이스를 걸지 못했거나(`start()` 예외) 원본 버퍼가 아이템 구간을 덮지 못해 `at` 을 버퍼 끝으로
+  잘라 건 경우에도 `true` 를 돌려주었고, `sync()` 가 그 `true` 를 믿고 요소를 음소거해 **페이드 아이템만
+  통째로 무음**이 됐다(사용자 제보 "페이드 들어간 오디오가 소리가 안 나"). 이제 그런 프레임은 `false` 를
+  돌려주고 **요소 경로가 소리를 낸다** — 페이드가 둔해질지언정 무음이 되지 않는다.
+  · 버퍼가 덮지 못하는 원본(`trimEnd > buf.duration`)은 `elementIds` 로 **모든 블록을 요소로 통일**한다.
+  · 보이스는 `onended`·버퍼 끝(`offset + 경과 × rate > duration`)으로 끝났는지 확인하고, 일시정지 중에는
+    들고 있지 않는다(요소 경로를 막지 않게).
+  · `src.start()` 예외는 그 원본을 `bufferFailed` 로 남겨 매 프레임 재시도하지 않고 요소로 낸다.
+  · 디코딩 일시 실패(모바일 AudioContext 개수 한도·탭 전환)는 8초 뒤 한 번 더 시도한다(`DECODE_RETRY_MS`).
+  · 디코딩 전용 `AudioContext` 는 **하나를 재사용**한다(`decodeContext()`) — 예전에는 `decodeFile` 마다
+    새로 만들어, 페이드 블록이 여러 개면 모바일의 동시 컨텍스트 한도에 걸릴 수 있었다.
+  · `TrackMixer.state(items)` 가 아이템별 `buffer/failed/voice/element` 상태를 돌려준다(기기 제보 확인용).
 - 요소 경로에는 **`createMediaElementSource` 를 걸지 않는다**(v53) — iOS Safari 에서 `<audio>` 라우팅이
   무음이 되고, 페이드 인 시작을 `muted` 로 띄우던 순서도 unmute 지연으로 무음이 됐다.
   `muted` 는 의도(아이템·트랙·마스터 음소거·볼륨 0)로만 정하고 페이드는 `volume` 으로만 만든다.

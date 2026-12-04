@@ -279,6 +279,20 @@ tailscale serve --bg --https=9443 http://127.0.0.1:19443
 | **오디오 분리 (J·L 컷)** | 클립 시트·오디오 시트의 **오디오 분리** 버튼: 클립의 소리만 A1·A2 블록으로 떼어 내고 원본 영상은 음소거합니다(Undo 1회). 블록은 원본 영상 전체 길이(`sourceDuration`)까지 양끝을 늘일 수 있고, 이후 영상을 더 자르거나 지워도 남아 재생·내보내기 됩니다. 비디오에서 떼어 낸 소리는 `<video>` 요소로 재생하고, FFmpeg 렌더도 `mediaId`=영상 경로로 그대로 믹싱합니다(원본 클립 음소거도 렌더에 반영) |
 | **코드** | `web/js/player.js` · `web/js/media.js` · `web/js/timeline.js` · `web/js/audio.js` · `web/js/state.js`(`detachClipAudio`) · `web/js/ui.js` · `local/render.py` |
 
+### 페이드 오디오 무음 — 버퍼가 못 내면 요소가 낸다 (v58)
+| 항목 | 내용 |
+|---|---|
+| **증상** | 사용자 제보 `"페이드 들어간 오디오가 소리가 안 나"` — 페이드가 걸린 오디오 블록만 소리가 통째로 비고, 옆의 페이드 없는 블록은 정상 |
+| **원인 ①** | `TrackMixer._syncBuffer()` 가 **소리를 내지 못했는데도 `true`(내가 맡았다)를 반환**했습니다. `sync()` 는 그 `true` 를 믿고 `_silenceElement()` 로 그 원본의 `<audio>`/`<video>` 를 음소거·정지한 뒤 `continue` 합니다. `AudioBufferSourceNode.start()` 가 예외를 던지면 `catch { cur = null }` 로 보이스 없이 **`return true`** — 보이스도 없고 요소도 음소거되어 **그 아이템만 완전 무음**이 됐습니다 |
+| **원인 ②** | 원본 AudioBuffer 가 아이템 구간을 다 덮지 못할 때(영상에서 분리한 소리가 원본 영상보다 짧은 경우·잘린 원본·메타데이터가 원본보다 긴 파일) `at` 을 **버퍼 끝으로 잘라** 걸고 `offset` 은 '있어야 할 위치' 로 기록했습니다. 걸자마자 끝나는 보이스를 '재생 중'으로 계속 믿고(drift 0) 요소까지 세워 두어 **꼬리·아이템 전체가 무음**이 됐습니다 |
+| **원인 ③** | 보이스가 `onended` 로 끝났는지 확인하지 않았고, 일시정지 중에도 보이스를 들고 있어 다음 재생이 요소 경로를 막았습니다. 디코딩 실패는 `bufferFailed` 에 **영구 기록**되어(모바일 AudioContext 개수 한도·탭 전환 같은 일시 실패도) 다시 시도하지 않았습니다 |
+| **수정 ①** | `_syncBuffer()` 의 반환값을 **"이번 프레임에 그 아이템의 소리를 버퍼 보이스가 실제로 내고 있을 때만 `true`"** 로 좁혔습니다. `start()` 예외 → `bufferFailed` 기록 + `false`, 음소거·볼륨 0 → `false`, 일시정지 → 보이스를 놓고 `false`. `false` 인 프레임은 **요소 경로가 소리를 냅니다** — 페이드가 조금 둔해질지언정 무음이 되지는 않습니다. `_silenceElement()` 는 살아 있는 보이스가 있을 때만 부릅니다 |
+| **수정 ②** | 버퍼가 덮지 못하는 원본은 **처음부터 요소 경로로 통일**합니다(`elementIds`). 같은 원본을 쓰는 다른 블록이 버퍼로 울려 공용 요소를 세워 그 블록 소리까지 죽이는 일도 함께 막았습니다. 보이스의 `onended`·버퍼 끝을 확인해 끝난 보이스를 '재생 중'으로 믿지 않고, 필요하면 다음 프레임에 다시 겁니다 |
+| **수정 ③** | 디코딩 일시 실패는 **8초 뒤 한 번 더**(최대 2회) 시도하고, 성공하면 실패 표시를 지웁니다. 디코딩 전용 `AudioContext` 는 **하나를 돌려 씁니다**(예전에는 디코딩마다 새로 만들어, 페이드 블록이 여러 개면 모바일 AudioContext 한도에 걸릴 수 있었습니다). `TrackMixer.state()` 로 아이템별 경로(버퍼 보이스/요소)를 바로 볼 수 있습니다 |
+| **확인** | `node --test`(386 통과 — 새 `tests/audio-fade-silence.test.js` 8개: start 예외·짧은 버퍼·끝난 보이스·일시정지·요소 계약·재시도·진단·페이드 곡선 회귀) · `tests/editor_v58_check.py`(**실제 Chromium 에서 destination 출력을 AnalyserNode 로 탭해 RMS 실측** — 페이드 곡선 상승/하강, WAV·영상 분리 오디오, 재생 중 페이드 변경·일시정지→재생·시크·분할, 원본보다 긴 구간, `start()` 예외, 디코딩 실패, iOS 처럼 `volume` 쓰기가 무시되는 기기, `AudioContext` suspended 폴백과 복귀, 내보내기 왕복, 콘솔 오류 0) |
+| **캐시** | 서비스 워커 셸 `xynx-studio-shell-v58` |
+| **코드** | `web/js/audio.js`(`_syncBuffer`·`_silenceElement`·`_markDecodeFailed`·`_retryDecode`·`decodeContext`·`state`·`elementIds`) · `web/sw.js` · `tests/audio-fade-silence.test.js` · `tests/editor_v58_check.py` |
+
 ### V2·분리 오디오 작업 손맛 — 여러 파일 배치 · 선택 우선 분할 · 양끝 스냅 (v57)
 | 항목 | 내용 |
 |---|---|
