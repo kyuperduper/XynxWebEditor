@@ -224,10 +224,50 @@
 
   function selectedAudioItem() {
     if (app.selection.kind !== 'aitem') return null;
+    return findAudioItemById(app.selection.id);
+  }
+  /* 자유 오디오 트랙(A1·A2…)의 블록을 id 로 찾는다 — razor·분할이 선택 상태와 무관하게 쓴다 */
+  function findAudioItemById(id) {
+    if (!id) return null;
     for (const track of S.tracksOf(app.project, 'audio')) {
       if (track.legacy) continue;
-      const hit = S.trackItems(app.project, track).find(it => it.id === app.selection.id);
+      const hit = S.trackItems(app.project, track).find(it => it.id === id);
       if (hit) return hit;
+    }
+    return null;
+  }
+  /* 자막을 id 로 — 레거시 S1 배열과 S2 트랙 둘 다 */
+  function findSubItem(id) {
+    if (!id) return null;
+    const legacy = (app.project.subtitles || []).find(s => s.id === id);
+    if (legacy) return legacy;
+    for (const track of S.tracksOf(app.project, 'subtitle')) {
+      if (track.legacy === 'subtitles') continue;
+      const hit = S.trackItems(app.project, track).find(s => s.id === id);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  /* 분할 대상 판단 — 선택한 블록(V2 레이어·분리 오디오·자막)이면 그 종류와 시간 범위.
+     '분할' 버튼이 예전처럼 무조건 V1 을 자르던 것을 막기 위해 splitAtPlayhead 가 먼저 본다. */
+  function selectionSplitTarget() {
+    const sel = app.selection || {};
+    if (sel.kind === 'layer') {
+      const item = findLayer(sel.id);
+      if (!item) return null;
+      const start = S.num(item.tlStart, 0);
+      return { kind: 'layer', id: item.id, start, end: start + S.clipDuration(item), label: '블록' };
+    }
+    if (sel.kind === 'aitem') {
+      const item = findAudioItemById(sel.id);
+      if (!item) return null;
+      const start = S.num(item.start, 0);
+      return { kind: 'aitem', id: item.id, start, end: start + S.audioItemDuration(item), label: '오디오 블록' };
+    }
+    if (sel.kind === 'sub') {
+      const sub = findSubItem(sel.id);
+      if (!sub) return null;
+      return { kind: 'sub', id: sub.id, start: S.num(sub.start, 0), end: S.num(sub.end, 0), label: '자막' };
     }
     return null;
   }
@@ -1061,6 +1101,22 @@
     return bound;
   }
 
+  /* 같은 File 객체가 한 번의 선택으로 두 번 처리되는 것을 막는다.
+     라벨(label for=) 중복 클릭·더블탭·중복 change 이벤트로 같은 선택이 두 번 들어오면
+     클립이 두 벌 생겨 '고르지 않은 클립이 끼어든' 것처럼 보였다 (v57).
+     File 객체 동일성으로 보므로, 사용자가 같은 파일을 다시 고르는 정상 동작은 막지 않는다. */
+  const seenFiles = new WeakSet();
+  function freshFiles(list) {
+    const out = [];
+    for (const f of Array.from(list || [])) {
+      if (!f || typeof f !== 'object') continue;
+      if (seenFiles.has(f)) continue;
+      seenFiles.add(f);
+      out.push(f);
+    }
+    return out;
+  }
+
   /* ---------------------------------------------------------------- 미디어 가져오기 (ui-import.js)
      가져오기 화면·고르면 바로 넣기·누락 원본 다시 연결·샘플 시작은 ui-import.js 로 분리했다.
      여기서는 기존 호출 이름을 그대로 유지하는 얇은 위임만 둔다 (E2E·단축키·드롭 경로 호환). */
@@ -1072,6 +1128,7 @@
       applyBgmItem: (item, opts) => applyBgmItem(item, opts),
       unboundClips: () => unboundClips(),
       bindToUnbound: (item) => bindToUnbound(item),
+      freshFiles: (list) => freshFiles(list),
       commit: () => commit(),
       markDirty: () => markDirty(),
       openSheet: (kind, id, focus) => openSheet(kind, id, focus),
@@ -1093,12 +1150,18 @@
     : null;
 
   /* 드래그&드롭 한 길 — 폴더·project.json 이면 폴더 흐름, 아니면 종전처럼 바로 타임라인에 */
-  function handleDropped(dataTransfer) {
+  function handleDropped(dataTransfer, ev) {
     if (!dataTransfer) return;
+    /* 한 번의 드롭이 두 곳에서 처리되는 것을 막는다 — 미리보기·시트·document 리스너가
+       겹쳐 돌면 같은 영상이 두 번 들어가거나, 원본 연결한 폴더가 클립으로도 들어왔다. */
+    if (ev && ev.__xynxDropHandled) return;
+    if (ev) ev.__xynxDropHandled = true;
     if (importUi && importUi.dropEntries) {
       const entries = importUi.dropEntries(dataTransfer);
       if (entries.some(en => en && en.isDirectory)) { importUi.openDroppedEntries(entries); return; }
     }
+    /* 파일 목록은 여기서 걸러 두지 않는다 — 중복 방지는 실제로 넣는 importFiles 가 한다
+       (여기서 freshFiles 로 표시해 버리면 곧바로 부르는 addFiles 가 '이미 본 파일'로 건너뛴다) */
     const files = Array.from((dataTransfer && dataTransfer.files) || []);
     if (!files.length) return;
     if (importUi && files.some(f => importUi.isJsonFile && importUi.isJsonFile(f))) {
@@ -1292,7 +1355,19 @@
   }
 
   function splitAtPlayhead() {
-    return splitAtTime(app.player.currentTime());
+    const t = app.player.currentTime();
+    /* 선택한 블록이 V2 레이어·분리 오디오·자막이면 **그 블록을 자른다**.
+       예전에는 선택을 보지 않고 늘 V1 을 잘라, V2 를 골라 두고 '자르기'를 누르면 V1 이 잘렸다. */
+    const target = selectionSplitTarget();
+    if (target) {
+      if (t <= target.start + 0.02 || t >= target.end - 0.02) {
+        toast(`선택한 ${target.label}(${target.start.toFixed(2)}~${target.end.toFixed(2)}초)에 플레이헤드가 없습니다`
+          + ' — 자를 곳으로 플레이헤드를 옮겨 주세요. 선택을 풀면 V1 을 자릅니다.', 'err', 3400);
+        return false;
+      }
+      return !!splitItemAtTime(target.kind, target.id, t);
+    }
+    return splitAtTime(t);
   }
 
   function rippleTrimStart() {
@@ -2692,7 +2767,8 @@
   async function addTrackMediaFiles(fileList) {
     const track = S.trackById(app.project, pendingTrack.id);
     if (!track || track.locked) { toast('파일을 놓을 트랙이 없습니다.', 'err', 2400); return 0; }
-    const files = Array.from(fileList || []);
+    /* 같은 선택이 change 이벤트 중복·더블탭으로 두 번 들어오면 여기서 걸러 낸다 (v57) */
+    const files = freshFiles(fileList);
     if (!files.length) return 0;
     const targets = files.filter(f => track.type === 'audio' ? SE.media.kindOf(f) === 'audio' : SE.media.kindOf(f) !== 'audio');
     if (!targets.length) { toast(track.type === 'audio' ? '오디오 파일을 골라 주세요.' : '영상이나 사진을 골라 주세요.', 'err', 2400); return 0; }
@@ -2700,7 +2776,10 @@
     SE.history.before(`${track.name} 트랙에 추가`);
     let added = 0;
     let autoAspect = '';
-    const at = Math.max(0, app.player.currentTime());
+    /* 여러 파일을 고르면 플레이헤드 위치부터 **고른 순서대로 이어 붙인다**.
+       예전에는 시작 위치(at)를 루프 밖에서 한 번만 잡아, 고른 파일이 모두 같은 자리에 겹쳐 쌓였다.
+       파일마다 방금 놓은 블록의 길이만큼 커서를 뒤로 밀어 겹치지 않게 한다. */
+    let cursor = Math.max(0, app.player.currentTime());
     try {
       for (const file of targets) {
         try {
@@ -2709,20 +2788,22 @@
           if (track.type === 'audio') {
             const dur = Math.max(0.2, item.duration || 3);
             const audio = S.normalizeAudioItem({
-              mediaId: item.id, name: item.name, start: at, duration: dur,
+              mediaId: item.id, name: item.name, start: cursor, duration: dur,
               trimStart: 0, trimEnd: dur, sourceDuration: dur,
               loop: false, volume: 0.8, muted: false, trackId: track.id,
             });
             track.items.push(audio);
             app.selection = { kind: 'aitem', id: audio.id };
+            cursor = S.round(audio.start + S.audioItemDuration(audio), 3);
           } else {
             if (!autoAspect) autoAspect = autoAspectForItem(item);
             const clip = makeClip(item);
             const layer = S.normalizeLayerItem({
-              ...S.clipJSON(clip), id: clip.id, tlStart: at, trackId: track.id,
+              ...S.clipJSON(clip), id: clip.id, tlStart: cursor, trackId: track.id,
             });
             track.items.push(layer);
             app.selection = { kind: 'layer', id: layer.id };
+            cursor = S.round(S.num(layer.tlStart, 0) + S.clipDuration(layer), 3);
           }
           added += 1;
         } catch (err) {
@@ -2933,7 +3014,8 @@
     if (kind === 'layer') {
       const track = layerTrackOf(id);
       const item = findLayer(id);
-      if (!item || !track || track.locked) return null;
+      if (!item || !track) return null;
+      if (track.locked) { toast(`${track.name} 트랙은 잠겨 있습니다 — 자물쇠를 먼저 풀어 주세요.`, '', 2400); return null; }
       const local = t - S.num(item.tlStart, 0);
       const dur = S.clipDuration(item);
       if (local < S.CLIP_MIN || dur - local < S.CLIP_MIN) { toast('블록이 너무 짧아 이 위치에서는 나눌 수 없습니다.', 'err'); return null; }
@@ -2951,31 +3033,44 @@
       track.items.push(second);
       app.selection = { kind: 'layer', id: second.id };
       commit();
-      toast('레이어를 분할했습니다.', 'ok', 1500);
+      showSplitDelete(true);
+      flushSave();
+      toast('블록을 분할했습니다.', 'ok', 1500);
       return second;
     }
     if (kind === 'sub') {
-      const sub = (p.subtitles || []).find(s => s.id === id)
-        || S.tracksOf(p, 'subtitle').map(tr => S.trackItems(p, tr)).flat().find(s => s.id === id);
+      const sub = findSubItem(id);
       const track = S.tracksOf(p, 'subtitle').find(tr => S.trackItems(p, tr).some(s => s.id === id));
-      if (!sub || !track || track.locked) return null;
-      if (t <= sub.start + 0.1 || t >= sub.end - 0.1) return null;
+      if (!sub || !track) return null;
+      if (track.locked) { toast(`${track.name} 트랙은 잠겨 있습니다 — 자물쇠를 먼저 풀어 주세요.`, '', 2400); return null; }
+      if (t <= sub.start + 0.1 || t >= sub.end - 0.1) {
+        toast('자막이 너무 짧아 이 위치에서는 나눌 수 없습니다.', 'err');
+        return null;
+      }
       SE.history.before('자막 분할');
       const copy = S.normalizeSubtitle({ ...S.subtitleJSON(sub), id: null, start: t }, p);
       sub.end = S.round(t, 2);
       if (track.legacy === 'subtitles') p.subtitles.push(copy); else track.items.push(copy);
       app.selection = { kind: 'sub', id: copy.id };
       commit();
+      showSplitDelete(true);
+      flushSave();
       toast('자막을 분할했습니다.', 'ok', 1400);
       return copy;
     }
     if (kind === 'aitem') {
-      const item = selectedAudioItem();
-      const track = S.tracksOf(p, 'audio').find(tr => !tr.legacy && S.trackItems(p, tr).some(it => it.id === id));
-      if (!item || !track || track.locked) return null;
+      /* 예전에는 selectedAudioItem() 만 썼다 — razor 처럼 선택을 바꾸지 않고 부르는 길에서는
+         엉뚡한 블록을 자르거나 아예 못 찾았다. id 로 먼저 찾는다. */
+      const item = findAudioItemById(id) || (app.selection.kind === 'aitem' ? selectedAudioItem() : null);
+      const track = S.tracksOf(p, 'audio').find(tr => !tr.legacy && S.trackItems(p, tr).some(it => it.id === item.id));
+      if (!item || !track) return null;
+      if (track.locked) { toast(`${track.name} 트랙은 잠겨 있습니다 — 자물쇠를 먼저 풀어 주세요.`, '', 2400); return null; }
       const local = t - item.start;
       const dur = S.audioItemDuration(item);
-      if (local < 0.1 || dur - local < 0.1) return null;
+      if (local < 0.1 || dur - local < 0.1) {
+        toast('오디오 블록 양끝에서 0.1초 안쪽은 나눌 수 없습니다 — 자를 곳으로 플레이헤드를 옮겨 주세요.', 'err', 2600);
+        return null;
+      }
       SE.history.before('오디오 분할');
       const cutSrc = S.audioItemSourceAt(item, local);
       const second = S.normalizeAudioItem({
@@ -2988,6 +3083,8 @@
       track.items.push(second);
       app.selection = { kind: 'aitem', id: second.id };
       commit();
+      showSplitDelete(true);
+      flushSave();
       toast('오디오를 분할했습니다.', 'ok', 1400);
       return second;
     }
@@ -4179,7 +4276,8 @@
       const b = document.querySelector(`.ctx-btn[data-cmd="${cmd}"]`);
       if (b) b.disabled = !!disabled;
     };    set('media', false);
-    set('split', !hasClips);
+    /* V1 클립이 없어도 선택한 V2·A2·자막 블록이 있으면 자를 수 있다 (v57) */
+    set('split', !hasClips && !selectionSplitTarget());
     set('speed', !(clip || activeClip()));
     set('subtitle', !hasClips);
     set('audio', false);
@@ -4617,7 +4715,7 @@
       $('dropHint').classList.remove('drag');
       /* 끌어다 놓은 파일도 그 자리에서 바로 타임라인에 — 순서를 다시 물지 않는다.
          폴더나 project.json 이 섞여 있으면 '폴더 열기' 흐름으로 원본까지 자동 연결한다. */
-      handleDropped(e.dataTransfer);
+      handleDropped(e.dataTransfer, e);
     });    $('dropHint').addEventListener('click', () => openMediaImport());
     if ($('btnMediaClose')) $('btnMediaClose').addEventListener('click', () => closeMediaImport());
     if ($('mediaImport')) {
@@ -4634,12 +4732,19 @@
     });
     document.addEventListener('drop', (e) => {
       if (!e.dataTransfer) return;
+      if (e.defaultPrevented) return;   /* 미리보기·누락 원본 시트 등이 이미 맡았다 — 두 번 넣지 않는다 */
       if (Array.from(e.dataTransfer.types || []).indexOf('Files') < 0) return;
       if (e.target && e.target.closest && e.target.closest('input,textarea,[contenteditable="true"]')) return;
       const pv = $('previewWrap');
       if (pv && e.target && pv.contains(e.target)) return;   /* 미리보기 드롭은 위 핸들러가 처리 */
+      /* 시트·가져오기 화면 안의 드롭은 그 화면이 맡는다 — 특히 "누락 원본 다시 연결" 시트에
+         폴더를 놓으면 연결만 하고 V1 클립으로 또 들어오면 안 된다 (v57). */
+      for (const box of ['sheetLayer', 'mediaImport']) {
+        const node = $(box);
+        if (node && e.target && node.contains(e.target)) return;
+      }
       e.preventDefault();
-      handleDropped(e.dataTransfer);
+      handleDropped(e.dataTransfer, e);
     });
   }
   /* 테스트·재초기화용 — 다음 bindPreview() 호출이 다시 리스너를 붙이게 한다 */

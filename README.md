@@ -279,6 +279,22 @@ tailscale serve --bg --https=9443 http://127.0.0.1:19443
 | **오디오 분리 (J·L 컷)** | 클립 시트·오디오 시트의 **오디오 분리** 버튼: 클립의 소리만 A1·A2 블록으로 떼어 내고 원본 영상은 음소거합니다(Undo 1회). 블록은 원본 영상 전체 길이(`sourceDuration`)까지 양끝을 늘일 수 있고, 이후 영상을 더 자르거나 지워도 남아 재생·내보내기 됩니다. 비디오에서 떼어 낸 소리는 `<video>` 요소로 재생하고, FFmpeg 렌더도 `mediaId`=영상 경로로 그대로 믹싱합니다(원본 클립 음소거도 렌더에 반영) |
 | **코드** | `web/js/player.js` · `web/js/media.js` · `web/js/timeline.js` · `web/js/audio.js` · `web/js/state.js`(`detachClipAudio`) · `web/js/ui.js` · `local/render.py` |
 
+### V2·분리 오디오 작업 손맛 — 여러 파일 배치 · 선택 우선 분할 · 양끝 스냅 (v57)
+| 항목 | 내용 |
+|---|---|
+| **증상** | V2 트랙에서 직접 쓰다가 보고된 5건 — ① V2 에 여러 파일을 넣으면 **같은 자리에 겹쳐** 쌓임 ② V2 블록을 고르고 **자르기**를 눌렀는데 **V1 이 잘림** ③ **분리한 오디오**는 선택해도 자를 수 없음 ④ 분리 오디오가 **비디오 클립 사이에 스냅되지 않음** ⑤ **고르지 않은 클립**이 끼어들 때가 있음 |
+| **원인 ①** | `addTrackMediaFiles()` 가 시작 위치(`at = player.currentTime()`)를 **파일 루프 밖에서 한 번만** 잡아, 고른 파일 전부가 같은 `tlStart`(`start`)로 들어갔습니다 |
+| **수정 ①** | 파일마다 방금 놓은 블록의 길이(`clipDuration` / `audioItemDuration`)만큼 **커서를 뒤로 밀어** 플레이헤드부터 고른 순서대로 **겹치지 않게** 이어 붙입니다 (영상·오디오 트랙 공통) |
+| **원인 ②③** | 하단 `분할` 버튼(`splitAtPlayhead`)이 `app.selection` 을 보지 않고 늘 V1(`mapOutputTime`)만 잘랐고, `splitItemAtTime('aitem')` 은 id 대신 `selectedAudioItem()` 만 써서 razor 경로와 어긋났습니다 |
+| **수정 ②③** | 선택이 **V2 레이어 · 분리 오디오 · 자막**이면 그 블록을 먼저 자르고, 플레이헤드가 그 블록 밖이면 **V1 을 대신 자르지 않고** `"선택한 블록(0.00~4.00초)에 플레이헤드가 없습니다 — 선택을 풀면 V1 을 자릅니다"` 로 안내합니다. 아이템은 **id 로 찾고**, 분할 뒤 맥락 `삭제` 노출·즉시 저장(`flushSave`)까지 세 종류 모두 갖췄습니다. V1 클립·자막을 골랐을 때의 기존 분할은 그대로 |
+| **원인 ④** | `timeline.js` 분리 오디오 분기에서 `move` 는 **시작점만** `snapTime`, `trim-l`/`trim-r` 은 **스냅 호출이 아예 없었습니다** |
+| **수정 ④** | 이동은 **시작점·오른쪽 끝 중 가까운 경계**(`snapSpan`), 앞/뒤 다듬기는 **그 손잡이 끝**이 V1·V2 클립 경계·플레이헤드·자막·PIP·SFX 에 붙습니다. 스냅 선은 실제로 붙은 지점에 그려지고, **손가락 터치는 반경을 9px→13px** 로 넓혔습니다(`snapPx()`) |
+| **원인 ⑤** | 한 번의 선택이 두 번 처리될 수 있는 길(중복 `change`·더블탭), **누락 원본 시트 안의 드롭이 document 드롭 핸들러에도 걸려 V1 클립으로 또 들어가던 길**, 샘플 버튼 더블탭 |
+| **수정 ⑤** | 같은 `File` 객체는 한 번만 넣고(`freshFiles` WeakSet), 드롭 이벤트는 한 곳에서만 처리하며(`__xynxDropHandled` + `defaultPrevented` + 시트·가져오기 화면 내부 드롭 제외), 샘플 시작은 `sampleBusy` 로 한 번만 — 실제 브라우저에서 **중복 선택 1개 · 시트 드롭 0개 · 미리보기 드롭 1개 · 샘플 3클립** 으로 확인했습니다 |
+| **확인** | `node --test`(378 통과) · `tests/editor_v57_check.py`(37 — 실제 Chromium: V2 순차 배치·겹침 0, V2 선택 분할에 V1 불변, 선택 밖 플레이헤드 안내, A2 분할·razor id 분할, 양끝·좌우 다듬기 스냅과 스냅 선, 모바일 390×844 터치 스냅 13px, V1·자막 분할 회귀, 중복 선택·시트 드롭·미리보기 드롭·샘플 더블탭) · `tests/e2e_web.py`(224) · `ui_flow_check.py`(59) · `mobile_ui_check.py`(130) · `editor_v56_check.py`(22) · `editor_v55_check.py`(24) · `mobile_ui_v38_check.py`(53) · `hold_split_browser.py`(19) · `phase2_browser.py`(48) |
+| **캐시** | 서비스 워커 셸 `xynx-studio-shell-v57` — 앱을 새로고침(또는 다시 열기)하면 적용됩니다 |
+| **코드** | `web/js/ui.js`(`addTrackMediaFiles`·`splitAtPlayhead`·`splitItemAtTime`·`selectionSplitTarget`·`freshFiles`·`handleDropped`) · `web/js/timeline.js`(`snapSpan`·`snapPx`·aitem 이동/다듬기) · `web/js/ui-import.js`(`sampleBusy`·중복 선택 방지) · `web/sw.js` · `tests/editor_v57_check.py` |
+
 ### 오디오 디코딩 폭주 → v50 경량 복구 (v56)
 | 항목 | 내용 |
 |---|---|

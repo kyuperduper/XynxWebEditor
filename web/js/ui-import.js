@@ -54,7 +54,8 @@
                        그 외에는 고른 순서대로 V1 끝에 추가(ctx.insertMediaItems)
          · 열지 못한 파일은 토스트로 알리고, 나머지 성공한 파일은 그대로 들어간다 */
     async function importFiles(files) {
-      const list = Array.from(files || []).filter(Boolean);
+      /* 같은 File 객체가 중복 이벤트로 두 번 들어오면 한 번만 — 고르지 않은 클립이 끼어들지 않게 */
+      const list = typeof ctx.freshFiles === 'function' ? ctx.freshFiles(files) : Array.from(files || []).filter(Boolean);
       if (!list.length) return 0;
       closeMediaImport();
       const job = SE.importProgress.begin({ total: list.length, label: '미디어 가져오는 중' });
@@ -100,7 +101,9 @@
       const visual = good.filter(i => i.kind !== 'audio');
       for (const item of audio) ctx.applyBgmItem(item, {});
       if (visual.length) {
-        /* 프로젝트를 먼저 열고 미디어를 나중에 고른 경우 — 비어 있는 클립 하나에 그대로 연결 */
+        /* 프로젝트를 먼저 열고 미디어를 나중에 고른 경우 — 비어 있는 클립에 그대로 연결한다.
+           (project.json 만 남기고 원본이 없는 상태에서 파일 하나를 고르면 그 원본으로 모든 빈 클립이 산다 —
+           오래된 저장본 복구 흐름이라 동작을 바꾸지 않는다) */
         if (visual.length === 1 && ctx.unboundClips().length) {
           const bound = ctx.bindToUnbound(visual[0]);
           if (!bound) ctx.insertMediaItems(visual);   /* 연결할 빈 클립이 없었으면 새 클립으로 */
@@ -112,12 +115,15 @@
     }
 
     /* ---------------------------------------------------------------- 샘플 3클립으로 바로 시작 */
+    let sampleBusy = false;   /* 더블탭으로 두 번 돌면 샘플이 6개 들어간다 (v57) */
     async function startSample() {
+      if (sampleBusy) return 0;
+      sampleBusy = true;
       const layer = $('mediaImport');
       if (layer) layer.hidden = true;
       if (S.hasVisualMedia && S.hasVisualMedia(app.project) && app.project.clips.length) {
         const ok = global.confirm ? global.confirm('지금 타임라인에 샘플 3클립을 이어 붙일까요?') : true;
-        if (!ok) return 0;
+        if (!ok) { sampleBusy = false; return 0; }
       }
       const job = SE.importProgress.begin({ total: SAMPLE_FILES.length, label: '샘플 클립 준비 중' });
       const items = [];
@@ -129,6 +135,7 @@
           } catch (e) { res = null; }
           if (!res || !res.ok) {
             toast('샘플 클립을 불러오지 못했습니다 — 인터넷 연결을 확인하거나 내 영상을 골라 주세요.', 'err', 5200);
+            sampleBusy = false;
             return 0;
           }
           const blob = await res.blob();
@@ -139,6 +146,7 @@
       } finally {
         job.finish();
       }
+      sampleBusy = false;
       if (!items.length) { toast('샘플 클립을 열지 못했습니다.', 'err'); return 0; }
       ctx.insertMediaItems(items);
       toast(`샘플 ${items.length}클립으로 시작했습니다 — 자막·무음 컷·내보내기를 이어서 해 보세요.`, 'ok', 5200);
@@ -562,7 +570,11 @@
     /* 정적 요소 바인딩 — ui.init() 에서 한 번 */
     function bindStatic() {
       const sample = $('miSample');
-      if (sample) sample.addEventListener('click', () => { startSample(); });
+      if (sample) sample.addEventListener('click', (ev) => {
+        /* 샘플 버튼 탭이 뒤 카드(라벨)로 새지 않게 — 고르지 않은 샘플 클립이 끼어들지 않도록 */
+        if (ev && ev.stopPropagation) ev.stopPropagation();
+        startSample();
+      });
       const folderBtn = $('miFolder');
       if (folderBtn) folderBtn.addEventListener('click', () => { openFolder(); });
       const fileRelink = $('fileRelink');

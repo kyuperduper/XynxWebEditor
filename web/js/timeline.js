@@ -371,7 +371,7 @@
 
     snapTime(t, ignoreId) {
       if (!this.snap) { this._hideSnapLine(); return t; }
-      const thr = SNAP_PX / this.pps;
+      const thr = this.snapPx() / this.pps;
       let best = t;
       let bestD = thr;
       let snapped = false;
@@ -388,6 +388,32 @@
       this._hideSnapLine();
       return t;
     }
+
+    /* 이동 중인 블록의 **양끝**(시작점·오른쪽 끝)을 모두 스냅 후보로 본다.
+       오디오 블록만 시작점만 보면, 앞 클립 끝에 오른쪽 끝을 맞추고 싶을 때 붙지 않는다.
+       두 후보 중 더 가까운 경계를 잡고, 스냅 선은 실제로 붙은 지점에 그린다. */
+    snapSpan(start, dur, ignoreId) {
+      if (!this.snap) { this._hideSnapLine(); return start; }
+      const thr = this.snapPx() / this.pps;
+      const end = start + dur;
+      let bestD = thr;
+      let bestStart = null;
+      let bestLine = 0;
+      for (const c of this._snapPoints(ignoreId)) {
+        const dS = Math.abs(c - start);
+        if (dS <= bestD) { bestD = dS; bestStart = c; bestLine = c; }
+        const dE = Math.abs(c - end);
+        if (dE < bestD) { bestD = dE; bestStart = c - dur; bestLine = c; }
+      }
+      if (bestStart === null) { this._hideSnapLine(); return start; }
+      const total = S.duration(this.opts.getProject());
+      const at = clamp(bestStart, 0, Math.max(0, total));
+      this._showSnapLine(bestLine + (at - bestStart));
+      return at;
+    }
+
+    /* 스냅 반경 — 손가락 터치는 9px 로는 잘 안 붙어 보여 조금 넓힌다 (데스크톱은 그대로) */
+    snapPx() { return mobileRows ? 13 : SNAP_PX; }
 
     _showSnapLine(t) {
       if (!this.snapLine) return;
@@ -1129,22 +1155,30 @@
         const item = this._findAudioItem(p, d.id);
         if (!item) return;
         if (d.mode === 'move') {
-          const at = this.snapTime(Math.max(0, d.orig.start + dt), d.id);
+          /* 시작점만 보던 것을 시작·끝 양끝 스냅으로 — 비디오 클립 사이에 정확히 끼워 넣는다 (v57) */
+          const at = this.snapSpan(Math.max(0, d.orig.start + dt), d.orig.duration, d.id);
           item.start = S.round(Math.max(0, at), 3);
         } else if (d.mode === 'trim-l') {
-          const newStart = clamp(d.orig.start + dt, 0, d.orig.start + d.orig.duration - 0.05);
+          /* 왼쪽 다듬기도 자석에 붙는다 — 예전에는 스냅이 아예 없었다 */
+          const rawStart = clamp(d.orig.start + dt, 0, d.orig.start + d.orig.duration - 0.05);
+          const snapped = this.snapTime(rawStart, d.id);
+          const newStart = clamp(Math.max(0, snapped), 0, d.orig.start + d.orig.duration - 0.05);
           const shift = newStart - d.orig.start;
           item.start = S.round(Math.max(0, newStart), 3);
           item.trimStart = S.round(clamp(d.orig.trimStart + shift, 0, d.orig.trimEnd - 0.05), 3);
           item.duration = S.round(Math.max(0.05, d.orig.duration - shift), 3);
         } else {
           /* 오른쪽 핸들 — 원본에 남은 길이까지만 늘린다(영상에서 분리한 소리도 원본 전체 길이까지).
-             늘린 만큼 trimEnd 도 따라가도록 두지만, 원본이 모자라는 부분을 소리 없이 끌지 않는다. */
+             오른쪽 끝도 앞뒤 클립 경계·플레이헤드에 스냅된다 (v57 — 예전에는 스냅 없음). */
           const srcDur = S.num(item.sourceDuration, 0);
           const maxDur = item.loop ? d.orig.duration + 3600
             : (srcDur > 0 ? Math.max(0.05, srcDur - d.orig.trimStart) : d.orig.duration + 600);
-          item.duration = S.round(clamp(d.orig.duration + dt, 0.05, maxDur), 3);
-          item.trimEnd = S.round(clamp(d.orig.trimEnd + dt, item.trimStart + 0.05, item.sourceDuration || (item.trimStart + item.duration + 1)), 3);
+          const rawDur = clamp(d.orig.duration + dt, 0.05, maxDur);
+          const snappedEnd = this.snapTime(d.orig.start + rawDur, d.id);
+          const dur = clamp(snappedEnd - d.orig.start, 0.05, maxDur);
+          const effDt = dur - d.orig.duration;
+          item.duration = S.round(dur, 3);
+          item.trimEnd = S.round(clamp(d.orig.trimEnd + effDt, item.trimStart + 0.05, item.sourceDuration || (item.trimStart + item.duration + 1)), 3);
         }
       } else if (d.kind === 'sfx') {
         const b = (p.sfx || []).find(x => x.id === d.id);

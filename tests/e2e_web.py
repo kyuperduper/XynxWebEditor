@@ -1613,6 +1613,10 @@ def main() -> int:
             page.set_viewport_size({"width": 1440, "height": 900})
             page.evaluate("() => { const w = document.getElementById('toastWrap'); if (w) w.innerHTML = ''; }")
             page.evaluate("SE.ui.closeSheet()")
+            # v46 부터 '오디오' 버튼은 선택한 오디오 클립이 있으면 그 클립 시트를 연다.
+            # 여기서는 BGM·Suno 가 있는 오디오 시트를 보는 검사라 선택을 먼저 푼다 (v57).
+            page.evaluate("() => SE.ui.select(null, null)")
+            page.wait_for_timeout(150)
             page.click('[data-cmd="audio"]')
             page.wait_for_timeout(500)
             audio_text = page.inner_text("#sheetBody")
