@@ -16,7 +16,7 @@ createMediaElementSource 를 걸었고, iOS Safari 는 <audio src="blob:"> 를 �
   5. 페이드 곡선이 GainNode 값에 실린다 (시작 부근 < 1 → 중간 1)
   6. 요소 폴백(내보내기 경로) — 페이드 인 시작에도 muted 가 아니고 volume 만 0 에서 올라간다
   7. 기본 볼륨(0.8)만으로도 버퍼 경로 · 음소거하면 GainNode 0 (보이스는 유지)
-  8. 서비스 워커 캐시 xynx-studio-shell-v53 · 콘솔 오류 0
+  8. 서비스 워커 캐시 xynx-studio-shell-v53 이상 · 콘솔 오류 0
 
 사용:
   python3 tests/editor_v53_check.py [--shot] [--base https://kyuperduper.github.io/XynxWebEditor/web/]
@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import http.server
 import os
+import re
 import socket
 import sys
 import threading
@@ -337,8 +338,9 @@ def main() -> int:
         # ── 7. 서비스 워커 캐시 · 콘솔 ────────────────────────────
         print("\n[7] 서비스 워커 · 콘솔 오류")
         sw = page.evaluate("async () => (await (await fetch('sw.js', { cache: 'no-store' })).text())")
-        check("SW 캐시가 xynx-studio-shell-v53", "xynx-studio-shell-v53" in sw,
-              sw[sw.find('CACHE_NAME'):sw.find('CACHE_NAME') + 60] if 'CACHE_NAME' in sw else 'CACHE_NAME 없음')
+        hit = re.search(r"xynx-studio-shell-v(\d+)", sw)   # v53 이후 버전도 같은 검사를 통과시킨다
+        check("SW 캐시가 xynx-studio-shell-v53 이상", bool(hit) and int(hit.group(1)) >= 53,
+              (hit.group(0) if hit else "CACHE_NAME 없음"))
         noisy = [e for e in errors if "ERR_CONNECTION_REFUSED" not in e and "favicon" not in e.lower() and "manifest" not in e.lower()]
         check("콘솔 오류 0", not noisy, "; ".join(noisy[:3]))
 

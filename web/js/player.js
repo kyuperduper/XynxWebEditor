@@ -30,6 +30,14 @@
   const PREROLL_SEEK = 1.6;     /* 이만큼 남으면 다음 클립을 실제 시작 시점으로 시크한다 */
   const PREROLL_WARM = 0.18;    /* 이만큼 남으면 muted 로 미리 재생해 디코딩·오디오 스타트를 데운다 */
   const UNMUTE_GUARD = 0.6;     /* 경계에서 언뮤트가 늦게 먹는 기기를 위해 다시 걸어 보는 시간(초) */
+  /* 재생 중 드리프트 재시크 임계치 (v54) — v53 까지 0.22초였다. iOS 는 <video>.currentTime 을 다시
+     쓰면 그 요소의 디코더·오디오 파이프라인을 새로 세우는데, 0.22초 오차마다 그 일이 벌어지면
+     소리가 계곡처럼 되감기며 같은 구간이 반복되는 '에코 루프'가 생겼다.
+     재생 중(스크럽·역재생·역방향 셔틀 아님)에는 0.85초까지 기다렸다가 한 번만 맞춘다. */
+  const DRIFT_PLAY = 0.85;
+  /* 같은 요소를 연달아 시크하지 않는다 — 한 번 시크한 뒤 1.5초 동안은 다시 시크하지 않고
+     재생에 맡긴다(잦은 시크가 오히려 소리를 끊고 되감는다). 요소별 WeakMap 으로 기록한다. */
+  const RESYNC_COOLDOWN_MS = 1500;
   const nowMs = () => (global.performance && global.performance.now) ? global.performance.now() : Date.now();
 
   /* 페이드 인/아웃 계수 (로컬 시간 기준) */
@@ -82,6 +90,9 @@
       this._preroll = null;         /* 다음 클립 준비 상태 — { key, clipId, el, seeked, ready, warm, remaining } */
       this._unmute = new Map();     /* 경계에서 언뮤트한 요소 → 다시 확인할 시각 (기기별 늦은 언뮤트 대비) */
       this._resyncFor = '';         /* 클립이 막 시작될 때 프리롤 오차를 한 번만 바로잡기 위한 키 */
+      this._resyncAt = new WeakMap(); /* 요소별 마지막 재시크 시각 — 연속 시크 쿨다운(v54) */
+      this._writes = { seeks: 0, rates: 0 }; /* 요소에 실제로 쓴 currentTime·playbackRate 수 (진단·회귀 테스트) */
+      this._overlap = false;        /* V1 과 V2 가 동시에 <video> 를 디코딩하는 중인가 (v54) */
       this._loop = this._loop.bind(this);
     }
 
@@ -251,6 +262,20 @@
       const v1Hear = !!(map.clip && this._audible(map.clip, ctx.trackGain));
       /* 가려진 V1 이라도 들려야 하는 클립이면 계속 재생한다 */
       const keepV1 = !v1Covered || v1Hear;
+      /* V2 레이어들이 지금 <video> 를 돌려야 하는지 먼저 센다 — V1 과 겹쳐 두 디코더가 동시에
+         돌면 _apply 가 요소를 덜 건드리게(불필요한 시크·속도 재설정 금지) 하기 위해서다(v54). */
+      const layers = S.videoLayers ? S.videoLayers(p, this.t) : [];
+      let v2Decoding = 0;
+      for (const layer of layers) {
+        const it = layer.item;
+        if (!it || !it.mediaId) continue;
+        if (it.kind !== 'video' && it.kind !== 'freeze') continue;
+        const hear2 = this._audible(it, S.videoTrackGain ? S.videoTrackGain(p, layer.track) : 1);
+        if (coveredItems && coveredItems.has(it) && !hear2) continue;   /* 그리지도 소리도 없는 레이어 */
+        v2Decoding += 1;
+      }
+      const v1Decoding = !!(map.clip && map.clip.mediaId && map.clip.kind === 'video' && keepV1);
+      this._overlap = !!(playing && !scrubbing && v1Decoding && v2Decoding > 0);
       let freezeEl = null;
       if (map.clip && map.clip.mediaId && keepV1) {
         const el = this.getSource(map.clip);
@@ -284,12 +309,13 @@
         else this._apply(nextEl, nc, this._sourceAt(nc, map.transition.nextSrcTime), playing, g, scrubbing, hear);
       }
       /* 다음 V1 클립 프리롤 — 비연속 경계에서 <video> 를 갈아타기 전에 시점·속도를 맞춰 둔다.
-         가려져 있어도 소리가 나는 V1 이면 소리 경계도 매끄러워야 하므로 프리롤을 유지한다. */
-      if (v1Covered && !v1Hear) this._prerollClear();
+         단, V2 가 화면 전체를 불투명하게 덮은 동안은 V1 소리가 살아 있어도 프리롤을 중단한다(v54).
+         이미 V1·V2 두 <video> 가 디코딩 중인데 프리롤 세 번째 요소까지 굴리면 iPhone 하드웨어
+         디코더가 감당하지 못해 화면·소리가 함께 버벅인다. 덮인 V1 은 화면에 보이지도 않는다. */
+      if (v1Covered) this._prerollClear();
       else this._prerollNext(p, map, playing, used);
 
       /* 자유 비디오 트랙(V2, V3…) — 활성 레이어만 재생하고 나머지는 멈춘다 */
-      const layers = S.videoLayers ? S.videoLayers(p, this.t) : [];
       for (const layer of layers) {
         const item = layer.item;
         if (!item || !item.mediaId) continue;
@@ -366,6 +392,8 @@
       }
       return {
         playing: this.playing, t: this.t,
+        overlap: !!this._overlap,
+        writes: { seeks: this._writes.seeks, rates: this._writes.rates },
         master: { muted: !!p.audio.muted, volume: Number(p.audio.volume) },
         clips,
         live: this._live.size,
@@ -465,9 +493,10 @@
       if (el.paused) {
         this._play(el);
         if (!rec.kicked && now > rec.until) {
+          /* v54: currentTime = at 로 되감던 동작을 없앴다. 같은 위치를 다시 쓰면 iOS 가 그 요소의
+             오디오 파이프라인을 새로 세우며 소리가 되감기고(에코 루프), 재생이 잠깐 끊긴다.
+             소리를 깨우는 데는 play() 재시도로 충분하다. */
           rec.kicked = true;
-          const at = el.currentTime;
-          try { el.currentTime = at; } catch (e) { /* ignore */ }
           this._play(el);
         }
       } else if (now > rec.until) {
@@ -617,8 +646,11 @@
       this._live.add(el);
       const revShuttle = playing && this.shuttleRate < 0;
       const rate = clamp((clip.speed || 1) * Math.abs(this.shuttleRate || 1), 0.25, 4);
-      if (Math.abs((el.playbackRate || 1) - rate) > 0.005) {
-        try { el.playbackRate = rate; } catch (e) { /* ignore */ }
+      /* v54: V1·V2 가 겹쳐 동시에 디코딩하는 중에는 playbackRate 를 조금 다르다는 이유로 다시 쓰지
+         않는다 — 재생 중 속도 재설정은 디코더를 다시 세워 프레임을 밀어낸다(0.02 미만 차이는 무시). */
+      const rateEps = this._overlap ? 0.02 : 0.005;
+      if (Math.abs((el.playbackRate || 1) - rate) > rateEps) {
+        try { el.playbackRate = rate; this._writes.rates += 1; } catch (e) { /* ignore */ }
       }
       const canHear = hear === undefined ? clamp(gain, 0, 1) > 0.001 : hear;
       this._setGain(el, revShuttle ? 0 : gain, canHear && !revShuttle);
@@ -629,18 +661,29 @@
       if (!Number.isFinite(el.duration) && el.readyState < 1) return;
       const at = clamp(srcTime, 0, Math.max(0, (el.duration || clip.sourceDuration || srcTime) - 0.02));
       const drift = Math.abs((el.currentTime || 0) - at);
-      /* 역재생·역방향 셔틀은 매 프레임 뒤로 가므로 더 자주 맞춰 준다 */
-      const limit = (clip.reverse || revShuttle) ? (playing ? 0.05 : 0.04) : (playing ? (scrubbing ? 0.06 : 0.22) : 0.04);
+      /* 재생 중에는 넉넉히(0.85초) 두고 한 번만 맞춘다 — 잦은 시크가 소리를 되감는 에코 루프의 원인(v54).
+         역재생·역방향 셔틀은 매 프레임 뒤로 가므로 더 자주 맞춰 준다. */
+      const smooth = playing && !scrubbing && !clip.reverse && !revShuttle && (this.shuttleRate || 1) > 0;
+      const limit = (clip.reverse || revShuttle) ? (playing ? 0.05 : 0.04) : (playing ? (scrubbing ? 0.06 : DRIFT_PLAY) : 0.04);
       /* 클립이 막 시작된 첫 프레임은 더 촘촘하게(0.05초) 맞춤다 — 프리롤 워밍이 조금 늦었어도
-         컷 직후에 앞 프레임이 비치지 않는다. 이 보정은 클립당 한 번만 한다. */
+         컷 직후에 앞 프레임이 비치지 않는다. 이 보정은 클립당 한 번만 하고,
+         V1·V2 동시 디코딩 중에는 건너뛴다(그 시크가 두 디코더를 함께 흔든다). */
       const key = clipKey(clip) + '|' + Number(clip.start || 0).toFixed(3);
       let thr = limit;
-      if (playing && !scrubbing && this._resyncFor !== key && el.readyState >= 2 && drift <= 0.6) {
+      if (playing && !scrubbing && !this._overlap && this._resyncFor !== key && el.readyState >= 2 && drift <= 0.6) {
         this._resyncFor = key;
         thr = Math.min(limit, 0.05);
       }
       if (drift > thr) {
-        try { el.currentTime = at; } catch (e) { /* seek 불가 */ }
+        /* 같은 요소를 1.5초 안에 또 시크하지 않는다 — 재생 중에는 다음 프레임들이 자연히 따라온다.
+           (느린 조회를 막는 것이 아니라 '연달아 되감기'를 막는 것이라 첫 보정은 그대로 즉시 한다) */
+        const last = this._resyncAt.get(el) || 0;
+        const now = nowMs();
+        /* 2초 이상 어긋난 것은 쿨다운과 상관없이 바로 맞춘다 (멈췄다 이어진 경우 등) */
+        if (!smooth || drift > 2 || last === 0 || (now - last) >= RESYNC_COOLDOWN_MS) {
+          this._resyncAt.set(el, now);
+          try { el.currentTime = at; this._writes.seeks += 1; } catch (e) { /* seek 불가 */ }
+        }
       }
       if (playing && !revShuttle) {
         if (el.paused) {

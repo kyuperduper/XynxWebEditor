@@ -279,6 +279,20 @@ tailscale serve --bg --https=9443 http://127.0.0.1:19443
 | **오디오 분리 (J·L 컷)** | 클립 시트·오디오 시트의 **오디오 분리** 버튼: 클립의 소리만 A1·A2 블록으로 떼어 내고 원본 영상은 음소거합니다(Undo 1회). 블록은 원본 영상 전체 길이(`sourceDuration`)까지 양끝을 늘일 수 있고, 이후 영상을 더 자르거나 지워도 남아 재생·내보내기 됩니다. 비디오에서 떼어 낸 소리는 `<video>` 요소로 재생하고, FFmpeg 렌더도 `mediaId`=영상 경로로 그대로 믹싱합니다(원본 클립 음소거도 렌더에 반영) |
 | **코드** | `web/js/player.js` · `web/js/media.js` · `web/js/timeline.js` · `web/js/audio.js` · `web/js/state.js`(`detachClipAudio`) · `web/js/ui.js` · `local/render.py` |
 
+### 소리 계곡 루프 · V1+V2 겹침 버벅임 · 페이드 트랙 무음 보완 (v54)
+| 항목 | 내용 |
+|---|---|
+| **증상** | iPhone 실기 화면 녹화에서 ① 소리가 **계곡처럼 되감기며 같은 구간이 반복**되고 ② **V1·V2 두 비디오 트랙을 겹치면 화면과 소리가 버벅**이며 ③ 페이드가 걸린 트랙이 v53 에서도 **여전히 무음**인 구간이 있었습니다 |
+| **원인 ①** | 재생 중 드리프트 재시크 임계치가 **0.22초**였고, `_checkUnmute` 는 소리를 깨우려고 `el.currentTime = el.currentTime`(같은 위치)을 **다시 썼습니다**. iOS 는 `currentTime` 을 다시 쓰면 그 요소의 디코더·오디오 파이프라인을 새로 세우므로, 잦은 시크가 소리를 되감아 **에코 루프**를 만들었습니다 |
+| **수정 ①** | 재생 중(스크럽·역재생·역방향 셔틀 아님) 임계치를 **0.85초**로 넓히고, **요소별(`WeakMap`) 재시크 쿨다운 1.5초**를 두어 연달아 시크하지 않습니다. 2초 이상 벌어진 것은 쿨다운과 상관없이 즉시 맞춥니다. `_checkUnmute` 는 **`play()` 재시도만** 합니다. 분리 오디오·BGM 보이스 재시작 임계치도 **0.6 → 1.0초**로 넓혔습니다 |
+| **원인 ②** | V2 레이어가 화면 전체를 불투명하게 덮어 V1 이 보이지 않는데도, 경계 3초 전부터 다음 V1 클립의 `<video>` 를 하나 더 만들어 시크·워밍까지 돌렸습니다 — **디코더 3개(V1·V2·프리롤) 동시 가동**으로 iPhone 하드웨어 디코더가 과부하됐습니다 |
+| **수정 ②** | 덮인 동안(`v1Covered`)에는 V1 소리가 살아 있어도 **프리롤을 중단**합니다. V1·V2 동시 디코딩 중에는 `_apply` 가 **`playbackRate`(0.02 미만 차이)·첫 프레임 촘촘 보정 시크**를 다시 걸지 않아 두 디코더를 함께 흔들지 않습니다 |
+| **원인 ③** | 프로젝트를 IndexedDB 에서 다시 열면 라이브러리 항목에 **`url` 만 남습니다**(파일 객체는 새로고침 뒤 사라짐). `TrackMixer._decodeBuffer` 가 `lib.file` 이 없으면 곧바로 포기해 페이드 트랙이 요소 경로로 떨어졌고, 그래서 iOS 에서 무음이 됐습니다. 요소 폴백은 페이드 인 시작에 `volume = 0` 을 **먼저 썼습니다** |
+| **수정 ③** | `lib.file` 이 없으면 **`fetch(lib.url)` → `arrayBuffer()` → `decodeAudioData`** 로 버퍼를 들입니다(BGM 도 같은 폴백). 요소 폴백은 intent 가 있으면 **처음부터 unmuted 로 페이드 곡선 값 그대로** 재생을 걸어 GainNode 경로로 갈아탈 때까지 소리를 유지합니다. `ui.js` 는 재생 시작·스크럽·키 입력에서 `ensureRunning()` 이 끝나는 즉시 **`player.sync(false)` 를 한 번 더** 걸어 버퍼+GainNode 로 지체 없이 갈아타게 합니다 |
+| **확인** | `node --test tests/player-resync-v54.test.js`(6) · `tests/player-preroll-cover.test.js`(4) · `tests/audio-url-decode.test.js`(7) · `python3 tests/editor_v54_check.py`(26 — 실제 Chromium 에서 0.4초 드리프트는 그대로, 1.4초는 보정, 이어진 시크는 쿨다운, 덮인 동안 프리롤 0·커버 제거 후 재개) |
+| **캐시** | 서비스 워커 셸 `xynx-studio-shell-v54` — 앱을 새로고침(또는 다시 열기)하면 적용됩니다 |
+| **코드** | `web/js/player.js`(`_apply`·`_checkUnmute`·`sync`·`_prerollClear`) · `web/js/audio.js`(`TrackMixer`·`BgmController`) · `web/js/ui.js`(`kickAudio`) · `web/sw.js` |
+
 ### 페이드 걸린 오디오 트랙 무음 — 일반 오디오도 AudioBuffer (v53)
 | 항목 | 내용 |
 |---|---|
@@ -289,7 +303,7 @@ tailscale serve --bg --https=9443 http://127.0.0.1:19443
 | **수정 ②** | 요소 경로의 `ensureSimpleGain`(`createMediaElementSource`) 호출을 **없앴습니다**. `muted` 는 **소리 낼 의도**(아이템·트랙·마스터 음소거, 볼륨 0)로만 정하고 **페이드는 `volume` 으로만** 만듭니다 — 페이드 인 시작에도 unmuted 로 재생하고 볼륨만 0 에서 올립니다(자동재생 정책이 막으면 무음 재생으로 깨운 뒤 다음 프레임에 언뮤트) |
 | **긴 원본 · RAM** | 4분(240초)을 넘는 원본은 디코딩하지 않고 요소 경로로 둡니다. 디코딩해 둔 오디오의 **총 길이도 6분(360초)으로 제한**해(스테레오 기준 약 130MB), 넘치면 **재생 중이 아닌 오래된 버퍼부터 버립니다** — 여러 곡을 올린 아이폰에서 RAM 이 터지지 않습니다. 페이드는 요소 볼륨으로 근사하며 소리가 비지는 않습니다 |
 | **확인** | `node --test tests/audio-track-fade.test.js`(10) · `python3 tests/editor_v53_check.py`(29 — 실제 Chromium 에서 A2 페이드가 버퍼 보이스로 울리고 `createMediaElementSource` 0회, 페이드 인 시작에 `muted` 아님) |
-| **캐시** | 서비스 워커 셸 `xynx-studio-shell-v53` — 앱을 새로고침(또는 다시 열기)하면 적용됩니다 |
+| **캐시** | 서비스 워커 셸 `xynx-studio-shell-v53` (지금은 v54) — 앱을 새로고침(또는 다시 열기)하면 적용됩니다 |
 | **코드** | `web/js/audio.js`(`TrackMixer._needsBuffer`·`sync`·`_decodeBuffer`) · `web/sw.js` |
 
 ### 오디오 무음·버벅임 수정 — 클립 소리는 <video> 요소로 (v52)
@@ -587,6 +601,10 @@ node --test tests/occlusion-culling.test.js  # 오클루전 컬링 — 덮는 �
 node --test tests/clip-element-audio.test.js  # v52 클립 소리 = <video> 요소 — 디코딩 0회·가려져도 소리면 계속 재생·음소거면 쉼·내보내기 (8 체크)
 node --test tests/audio-buffer-fade.test.js   # 분리 오디오 AudioBuffer — 디코딩 중 요소 유지·페이드인 gain 0 유지·임계치 0.6초 (15 체크)
 node --test tests/audio-track-fade.test.js    # v53 일반 오디오 페이드도 AudioBuffer — createMediaElementSource 0회·페이드 인 시작 muted 아님·긴 파일 요소 경로·버퍼 총량 상한 (10 체크)
+node --test tests/player-resync-v54.test.js   # v54 재시크 임계치 0.85초·요소별 쿨다운 1.5초·_checkUnmute 되감기 없음·V1+V2 겹침 시 속도·시크 줄임 (6 체크)
+node --test tests/player-preroll-cover.test.js # v54 V2 가 화면을 덮으면 다음 V1 클립 프리롤 중단·커버 제거 후 재개 (4 체크)
+node --test tests/audio-url-decode.test.js    # v54 lib.url 만 있어도 fetch→decode·재생 중 드리프트 1.0초·요소 폴백 시작 볼륨 (7 체크)
+python3 tests/editor_v54_check.py --shot  # v54 — 재시크 0.85초·쿨다운·unmute 되쓰기 0회·덮인 동안 프리롤 0·url 복원 페이드 버퍼·시작 볼륨 (26 체크)
 python3 tests/editor_v53_check.py --shot  # v53 — A2 일반 오디오 페이드가 버퍼 보이스·요소 라우팅 0회·페이드 인 시작 muted 아님 (29 체크)
 python3 tests/editor_v52_check.py --shot  # v52 — 오클루전(픽셀·drawImage)·가려진 V1 소리 유지·클립 요소 경로·BGM 버퍼·내보내기 (34 체크)
 python3 tests/editor_v50_check.py --shot  # v50 — 페이드 분리 오디오 AudioBuffer·'이 프로젝트 캐시 비우기 (편집본 유지)' (27 체크)
@@ -992,7 +1010,7 @@ python3 tests/e2e_web.py                   # Suno 패널 · A1/A2 자동 삽입 
 | **프레임 드롭 / jank** | 한 프레임을 16.7ms(60fps) 안에 못 그려 **덜컥거리는** 현상 | 만화를 **한 장씩 빠뜨리고** 넘기는 느낌 |
 | **키프레임 (Keyframe)** | 시간 위 두 점(예: 0초 확대 1배, 2초 확대 2배)을 찍고 **그 사이를 자동 보간**하는 것 | 지도에 **두 지점만 찍으면** 그 사이 길을 그려 주는 것 |
 | **MediaRecorder vs FFmpeg 렌더** | **브라우저 내보내기**는 화면을 실시간 녹화(빠르지만 길이만큼 걸림), **FFmpeg 렌더**는 편집 내역만 엔진에 보내 고화질로 다시 그림 | **화면 녹화** vs **원본으로 다시 인화**. 후자가 화질이 좋다 |
-| **PWA · 서비스 워커 셸 (SW)** | 홈 화면에 설치되는 웹앱과, 그 앱의 파일을 기기에 캐시해 두는 일꾼. 캐시 이름 `xynx-studio-shell-v52` 이 바뀌면 새 버전이 적용된다 | **비상식량 창고**. 한 번 채워 두면 인터넷 없이도 연다 |
+| **PWA · 서비스 워커 셸 (SW)** | 홈 화면에 설치되는 웹앱과, 그 앱의 파일을 기기에 캐시해 두는 일꾼. 캐시 이름 `xynx-studio-shell-v54` 이 바뀌면 새 버전이 적용된다 | **비상식량 창고**. 한 번 채워 두면 인터넷 없이도 연다 |
 
 ### 이 앱에서는 어디에 있나
 

@@ -436,7 +436,7 @@ layerOpaqueCover(layer, W, H, size) =
 | 쓰는 곳 | 동작 |
 |---|---|
 | `drawFrame` | `opaqueCoverIndex(layers, W, H, sizeOf)` 로 가장 위쪽 덮음 인덱스를 찾아 V1 을 건너뛰고 `resetHold()`, 레이어는 그 인덱스부터만 그린다. `sizeOf` 가 `false`(원본 없음·`readyState<2`)면 덮지 않는 것으로 본다 → 검은 화면 방지 |
-| `player.sync` | `occlusionAt(project, t, W, H)` 의 `skipV1` · `hidden` 집합으로 그리기를 건너뛴다. **가려졌어도 `hear`(음소거 아님·볼륨>0·트랙 들림)인 클립은 `used` 에 넣어 계속 재생**하고, 음소거·볼륨 0 인 가려진 요소만 `pause` 한다(v52). 소리가 나는 V1 은 프리롤도 유지한다 |
+| `player.sync` | `occlusionAt(project, t, W, H)` 의 `skipV1` · `hidden` 집합으로 그리기를 건너뛴다. **가려졌어도 `hear`(음소거 아님·볼륨>0·트랙 들림)인 클립은 `used` 에 넣어 계속 재생**하고, 음소거·볼륨 0 인 가려진 요소만 `pause` 한다(v52). **v54: 덮인 동안(`v1Covered`)에는 소리가 나는 V1 이라도 다음 클립 프리롤(`_prerollNext`)을 중단**한다 — V1·V2·프리롤 세 `<video>` 가 동시에 디코딩하면 iPhone 하드웨어 디코더가 감당하지 못해 화면·소리가 함께 버벅인다 |
 | 내보내기 | `player.setOcclusionCull(false)` — 요소 오디오를 탭해야 하므로 V1 `<video>` 는 계속 재생한다. 그리기는 그대로 컬링해 결과는 같다 |
 
 ### 전 트랙 AudioBuffer 오디오 (`audio.js`)
@@ -457,13 +457,18 @@ destination` 이 내고 요소는 화면/탭용으로만 둔다.
 - 공통: `AudioContext` 가 `running` 일 때만 버퍼 경로를 맡고, 아니면 요소 경로로 폴백한다.
   사용자 제스처(재생·스크럽·키 입력)에서 `SE.audio.ensureRunning()` 이 `resume()` 한다.
 - 재생 위치: BGM 은 `trimStart + elapsed`, 분리 오디오는 `audioItemSourceAt`, 속도는 `playbackRate.value`.
-  재생 중 **0.6초** 넘게 어긋나면(missed frame·seek) 소스를 새로 건다(v52, 이전 0.25초).
+  재생 중 **1.0초** 넘게 어긋나면(missed frame·seek) 소스를 새로 건다(v54, v52 는 0.6초, 그 이전 0.25초) —
+  0.6초 잔차마다 `stop()/start()` 하면 보이스가 끊겨 소리가 계곡처럼 되감기는 에코가 생겼다.
 - 재생 중 `gain` 이 0(페이드인 시작)이어도 보이스를 끊지 않고 `GainNode` 값만 0 으로 둔다.
 - 디코딩 중에는 요소를 세우지 않고 `<audio>`/`<video>` 로 먼저 재생한다 — 버퍼가 준비되어
   `_syncBuffer` 가 성공한 뒤에만 `_silenceElement()` 로 요소를 세운다(v52).
 - 요소 경로에는 **`createMediaElementSource` 를 걸지 않는다**(v53) — iOS Safari 에서 `<audio>` 라우팅이
   무음이 되고, 페이드 인 시작을 `muted` 로 띄우던 순서도 unmute 지연으로 무음이 됐다.
   `muted` 는 의도(아이템·트랙·마스터 음소거·볼륨 0)로만 정하고 페이드는 `volume` 으로만 만든다.
+  **v54: 재생 시작(`starting`)에 `volume = 0` 을 먼저 쓰지 않고**, intent 가 있으면 처음부터 unmuted 로
+  페이드 곡선 값 그대로 `play()` 를 걸어 GainNode 경로로 갈아탈 때까지 소리를 유지한다.
+- **저장된 파일이 없는 복원 프로젝트(lib.url 만)** 는 `fetch(url) → arrayBuffer() → decodeAudioData` 로
+  버퍼를 들인다(v54 — 이전에는 `lib.file` 이 없으면 곧바로 포기해 페이드 트랙이 요소 경로로 떨어졌다).
 - 원본 전체를 32bit float 로 들고 있으므로 **240초(`MAX_BUFFER_SEC`) 넘는 원본은 요소 경로**로 둔다.
   디코딩해 둔 총 길이는 **360초(`MAX_BUFFER_TOTAL_SEC`)** 까지 — 넘치면 재생 중이 아닌 오래된 버퍼부터
   버린다(LRU, 다음에 다시 디코딩). 일반 오디오 트랙까지 버퍼 경로로 넓힌 v53 에서 iPhone RAM 보호용이다.
@@ -500,6 +505,12 @@ destination` 이 내고 요소는 화면/탭용으로만 둔다.
 엔진 미연결 안내, 390px 넘침 0 을 확인하고, `tests/test_suno_mcp.py`(모의 Suno 로 OAuth PKCE·SSE·라우트 62 체크),
 `tests/test_cloudflare_functions.py`(Mock Request/Env + V8 로 Pages Function 40 체크)가 따로 검증합니다.
 
+**v54 소리 되감기·겹침 버벅임** 은 `node --test tests/player-resync-v54.test.js`(6),
+`tests/player-preroll-cover.test.js`(4), `tests/audio-url-decode.test.js`(7) 가
+재생 중 재시크 임계치 0.85초·요소별 쿨다운 1.5초(5초 재생에 시크 4회 이하), `_checkUnmute` 의 `currentTime` 되쓰기 0회,
+V1+V2 동시 디코딩에서 `playbackRate`(0.02 미만)·첫 프레임 보정 시크 생략, 덮인 동안 프리롤 중단·커버 제거 후 재개,
+`lib.url` 만 있는 원본의 `fetch` 디코딩과 재생 중 드리프트 1.0초를 확인하고,
+`tests/editor_v54_check.py`(26) 가 실제 Chromium 에서 같은 동작(0.4초 드리프트 유지·1.4초 보정·쿨다운·프리롤 0·url 복원 페이드 버퍼·시작 볼륨)을 확인합니다.
 **v53 일반 오디오 페이드** 는 `node --test tests/audio-track-fade.test.js`(10) 가
 `_needsBuffer` 규칙, 버퍼 보이스·GainNode 페이드 곡선, 요소 경로의 `muted` 해제, `createMediaElementSource` 0회,
 긴 원본(>240초) 요소 경로와 버퍼 총량 상한(LRU)을 확인하고,

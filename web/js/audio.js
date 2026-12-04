@@ -28,6 +28,25 @@
      일반 오디오 트랙까지 버퍼 경로로 넓히면서 여러 곡을 한꺼번에 들고 있으면 iPhone RAM 이 터진다.
      넘치면 **재생 중이 아닌 버퍼부터 오래된 것부터 버린다** (그 원본은 다음에 다시 디코딩). */
   const MAX_BUFFER_TOTAL_SEC = 360;
+  /* 재생 중 재생 위치 드리프트 재시작 임계치(초) — v53 까지 0.6초였다.
+     0.6초 오차마다 AudioBufferSourceNode 를 stop/start 하면 보이스가 끊겨 소리가 계곡처럼
+     되감기는 '에코 루프'가 생겼다. 재생 중에는 1.0초까지 기다렸다가 한 번만 다시 건다(v54). */
+  const DRIFT_RESTART_SEC = 1.0;
+
+  /* 저장된 파일이 없어도(IndexedDB 복원 프로젝트처럼 lib.url 만 있는 경우) 그 URL 을 읽어
+     디코딩할 수 있게 File 비슷한 객체를 만든다. 이 폴백이 없으면 페이드가 걸린 트랙이
+     버퍼 경로를 못 타고 요소 경로로 떨어져 iOS 에서 무음이 된다(v54). */
+  function urlFile(lib) {
+    const url = lib && lib.url;
+    if (!url || typeof global.fetch !== 'function') return null;
+    return {
+      name: String((lib && lib.name) || 'audio'),
+      arrayBuffer: () => global.fetch(url).then((r) => {
+        if (r && r.ok === false) throw new Error('fetch ' + (r.status || 'error'));
+        return r.arrayBuffer();
+      }),
+    };
+  }
 
   /* 사용자 제스처 안에서 부른다 — iOS 는 제스처 밖의 resume() 을 무시한다.
      재생 시작·스크럽·재생/정지 버튼에서 한 번씩 깨워 두면 이후 자동 재생이 정상 동작한다. */
@@ -259,10 +278,8 @@
       if (!url && !this.file) return null;
       const gen = this.bufferGen;
       /* 저장된 파일이 없으면(라이브러리 URL 만) 그 URL 을 읽어 디코딩한다 */
-      const file = this.file || {
-        name: this.name || 'bgm',
-        arrayBuffer: () => global.fetch(url).then((r) => r.arrayBuffer()),
-      };
+      const file = this.file || urlFile({ url, name: this.name });
+      if (!file) return null;
       const job = decodeFile(file).then((buf) => {
         if (gen !== this.bufferGen) return null;      /* 그 사이 다른 곡으로 바뀌었다 */
         if (buf && buf.length && buf.duration <= MAX_BUFFER_SEC) { this.buffer = buf; return buf; }
@@ -311,8 +328,8 @@
       if (v) {
         let played = v.offset + (now - v.startedAt);
         if (v.loop) played = trimStart + mod(played - trimStart, len);
-        /* 0.6초 넘게 벌어졌을 때만 다시 건다 — 잦은 stop/start 가 들리는 끊김을 만든다 */
-        if (!playing || Math.abs(played - want) > 0.6) {
+        /* 1.0초 넘게 벌어졌을 때만 다시 건다 — 잦은 stop/start 가 들리는 끊김·되감기를 만든다(v54) */
+        if (!playing || Math.abs(played - want) > DRIFT_RESTART_SEC) {
           this._stopVoice();
           v = null;
         }
@@ -506,7 +523,8 @@
       if (!id || this.audioBuffers.has(id) || this.bufferFailed.has(id)) return null;
       if (this.bufferPending.has(id)) return this.bufferPending.get(id);
       const lib = SE.library && SE.library.get ? SE.library.get(id) : null;
-      const file = lib && lib.file;
+      /* 저장된 파일이 없으면(IndexedDB 복원 프로젝트 등 lib.url 만) 그 URL 을 읽어 디코딩한다(v54) */
+      const file = (lib && lib.file) || urlFile(lib);
       if (!file) return null;
       /* 아주 긴 파일은 RAM 을 지키려고 요소 경로로 둔다 (BGM 과 같은 규칙) —
          페이드는 요소 볼륨으로 근사하고, 소리가 통째로 비지는 않는다. */
@@ -607,7 +625,9 @@
           target = cur.loopStart + mod(target - cur.loopStart, len);
         }
         const drift = played - target;
-        if (!this._playing || Math.abs(drift) > (this._playing ? 0.6 : 0.06)) {
+        /* 재생 중에는 1.0초까지 기다린다 — 0.1~0.6초 잔차로 stop/start 를 반복하면 소리가
+           끊기고 되감기는 에코가 생긴다(v54). 정지 중에는 0.06초로 촘촘히 맞춘다. */
+        if (!this._playing || Math.abs(drift) > (this._playing ? DRIFT_RESTART_SEC : 0.06)) {
           this._stopBuffer(item.id);
           cur = null;
         }
@@ -782,18 +802,18 @@
            시작 순서: muted 는 의도로만 정한다. 예전에는 gain 이 0 인 페이드 인 시작을 muted 로
            띄운 뒤 풀었는데, iOS 는 재생 중 unmute 를 늦게 먹거나 무시해 페이드 구간이 통째로
            무음이 됐다. 지금은 의도가 있으면 처음부터 unmuted 로 재생하고 volume 만 0 에서 올린다. */
-        const starting = playing && el.paused && intent;
-        const appliedGain = starting ? 0 : clamp(gain, 0, 1);
-        try { setElementGain(el, appliedGain); } catch (e) { /* ignore */ }
-        el.volume = appliedGain;
+        /* 요소 경로 폴백 — 페이드 인 시작에도 volume 을 0 으로 먼저 쓰지 않는다(v54).
+           intent(소리 낼 의도)가 있으면 처음부터 unmuted 로, 페이드 곡선 값 그대로 재생을 건다.
+           0 을 먼저 쓰고 play() 뒤에 되돌리면 그 되돌림이 늦게/무시되는 기기에서 페이드 구간이
+           통째로 무음이된다 — 버퍼+GainNode 로 갈아탈 때까지 소리를 유지한다. */
+        const g = clamp(gain, 0, 1);
+        try { setElementGain(el, intent ? g : 0); } catch (e) { /* ignore */ }
+        el.volume = intent ? g : 0;
         el.muted = !intent;
-        el.playbackRate = 1;
+        if (Math.abs((el.playbackRate || 1) - 1) > 0.005) el.playbackRate = 1;
         if (playing) {
           if (el.paused) {
             const pr = el.play();
-            if (starting) {
-              try { setElementGain(el, clamp(gain, 0, 1)); el.volume = clamp(gain, 0, 1); el.muted = !intent; } catch (e) { /* ignore */ }
-            }
             if (pr && pr.catch) pr.catch(() => {
               /* 자동재생 정책이 막았다 — 무음 재생으로 깨우고 다음 프레임에 언뮤트한다 */
               try { el.muted = true; el.play(); } catch (e) { /* ignore */ }

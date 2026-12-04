@@ -9,7 +9,23 @@
    ============================================================ */
 'use strict';
 
-/* v53 (2026-12-04): iPhone 실기에서 '페이드가 걸린 트랙은 소리가 여전히 안 난다' 수정.
+/* v54 (2026-12-04): iPhone 실기에서 '소리가 계곡처럼 되감기며 반복' · 'V1+V2 겹치면 버벅임' ·
+     '페이드 트랙 무음' 보완.
+     · js/player.js — 재생 중 드리프트 재시크 임계치 0.22 → 0.85초, 요소별(WeakMap) 재시크
+       쿨다운 1.5초. iOS 는 <video>.currentTime 을 다시 쓰면 디코더·오디오 파이프라인을 새로
+       세우므로 잦은 시크가 소리를 되감아 에코 루프를 만들었다. _checkUnmute 가 currentTime 을
+       같은 값으로 되쓰던 동작도 없앴다(play() 재시도만).
+     · js/player.js — V2 가 화면 전체를 불투명하게 덮은 동안 다음 V1 클립 프리롤을 중단한다.
+       V1 소리가 살아 있어도 프리롤 세 번째 <video> 디코더를 돌리지 않는다(하드웨어 디코더
+       과부하로 화면·소리가 함께 버벅이던 원인). V1·V2 동시 디코딩 중에는 _apply 가
+       playbackRate·currentTime 을 덜 다시 쓴다.
+     · js/audio.js — 재생 중 보이스 재시작 임계치 0.6 → 1.0초 (TrackMixer·BgmController).
+     · js/audio.js — TrackMixer._decodeBuffer 가 lib.file 이 없어도(lib.url 만 있는 복원 프로젝트)
+       fetch(url) → decodeAudioData 로 버퍼를 들인다. 요소 폴백에서는 페이드 인 시작에 volume 0 을
+       먼저 쓰지 않고 intent 가 있으면 처음부터 unmuted 로 페이드 곡선 값으로 재생한다.
+     · js/ui.js — 재생 시작 시 ensureRunning() 이 끝나면 player.sync(false) 를 한 번 더 걸어
+       TrackMixer·BgmController 가 지체 없이 AudioBuffer + GainNode 경로로 갈아타게 한다.
+   v53 (2026-12-04): iPhone 실기에서 '페이드가 걸린 트랙은 소리가 여전히 안 난다' 수정.
      · js/audio.js — TrackMixer._needsBuffer 에서 sourceKind='video' 제한 제거. 일반 오디오 파일(오디오
        트랙 A2~)에 페이드나 볼륨<100% 가 걸려도 AudioBuffer + GainNode 로 재생한다 — iOS Safari 는
        <audio>.volume 이 읽기 전용이라 요소 볼륨으로 페이드를 만들 수 없다.
@@ -226,7 +242,7 @@
    v10 (2026-12-01): 모바일 390px 가로 넘침 수정 · 정적 호스팅 /health 404 제거
    (js/engine-config.js 추가) — 설치된 사용자도 바로 받도록 캐시 이름을 올린다.
    v9 (2026-11-30): iOS 홈 화면 PWA 전체화면 — 상단바 safe-area·100dvh 셸. */
-const CACHE_NAME = 'xynx-studio-shell-v53';
+const CACHE_NAME = 'xynx-studio-shell-v54';
 /* 이 제품이 소유한 캐시 접두사 — 같은 오리진의 다른 앱 캐시는 건드리지 않는다 */
 const CACHE_PREFIX = 'xynx-';
 
