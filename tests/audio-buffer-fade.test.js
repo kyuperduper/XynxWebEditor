@@ -4,11 +4,11 @@
 
    왜: iOS Safari 는 <video>.volume 이 읽기 전용이고, <video> 에 createMediaElementSource 를 걸면
    버벅이거나 무음이 된다. WAV 로 인코딩해 <audio src="blob:"> 로 트는 것도 iOS 에서 불안정하다.
-   그래서 페이드가 걸린 분리 오디오(sourceKind='video')만 원본을 한 번 디코딩해
-   AudioBufferSourceNode → GainNode → destination 으로 직접 재생한다.
+   그래서 페이드·볼륨<1 이 걸린 순수 오디오(영상에서 분리한 소리·일반 오디오 파일)만 원본을 한 번 디코딩해
+   AudioBufferSourceNode → GainNode → destination 으로 직접 재생한다 (v53 에서 일반 오디오까지 확대).
 
    확인 항목
-   1) _needsBuffer — 영상에서 분리한 소리 + 페이드일 때만 true (일반 오디오·페이드 없음은 false)
+   1) _needsBuffer — 페이드·볼륨<1 이 걸린 순수 오디오(분리 오디오·일반 오디오)에서 true (v53)
    2) 디코딩 캐시 — 같은 mediaId 를 두 번 디코딩하지 않는다 (진행 중 중복 방지)
    3) 디코딩 실패는 bufferFailed 에 남기고 <video> 폴백을 유지한다
    4) 재생 중 sync — BufferSource 가 페이드 위치(offset)에서 시작하고 GainNode 값이 페이드 곡선을 따른다
@@ -19,6 +19,7 @@
 
    v52 추가: 디코딩 중에는 요소를 세워 두지 않고 먼저 재생하고(3b), 페이드인 시작 gain 0 에도
    보이스를 유지하며(4c), 잔차 0.6초 미만으로는 stop/start 하지 않는다(4d) · BGM 도 같다(6b·6c).
+   v53: 일반 오디오 트랙도 _needsBuffer 대상 — tests/audio-track-fade.test.js 가 맡는다.
 */
 
 const test = require('node:test');
@@ -158,13 +159,15 @@ function withLibrary(SE, file) {
 }
 
 /* ---------------------------------------------------------------- 1) 판단 규칙 */
-test('1) _needsBuffer — 영상에서 분리한 소리 + 페이드일 때만 버퍼 재생을 쓴다', () => {
+test('1) _needsBuffer — 페이드·볼륨<1 이 걸린 순수 오디오면 버퍼 재생을 쓴다 (v53)', () => {
   const { SE } = loadAudio();
   const mixer = new SE.audio.TrackMixer();
-  assert.equal(mixer._needsBuffer({ mediaId: 'm1', sourceKind: 'video', fadeIn: 0.5 }), true);
-  assert.equal(mixer._needsBuffer({ mediaId: 'm1', sourceKind: 'video', fadeOut: 2 }), true);
-  assert.equal(mixer._needsBuffer({ mediaId: 'm1', sourceKind: 'video', fadeIn: 0, fadeOut: 0 }), false, '페이드 없음');
-  assert.equal(mixer._needsBuffer({ mediaId: 'm1', sourceKind: 'audio', fadeIn: 1 }), false, '오디오 원본은 기존 경로');
+  assert.equal(mixer._needsBuffer({ mediaId: 'm1', sourceKind: 'video', kind: 'audio', volume: 1, fadeIn: 0.5 }), true);
+  assert.equal(mixer._needsBuffer({ mediaId: 'm1', sourceKind: 'video', kind: 'audio', volume: 1, fadeOut: 2 }), true);
+  assert.equal(mixer._needsBuffer({ mediaId: 'm1', sourceKind: 'video', kind: 'audio', volume: 1, fadeIn: 0, fadeOut: 0 }), false, '페이드 없음 + 볼륨 1');
+  assert.equal(mixer._needsBuffer({ mediaId: 'm1', sourceKind: 'audio', volume: 1, fadeIn: 1 }), true, 'v53: 일반 오디오도 같은 버퍼 경로');
+  assert.equal(mixer._needsBuffer({ mediaId: 'm1', sourceKind: 'audio', volume: 0.8, fadeIn: 0 }), true, '볼륨 < 100%');
+  assert.equal(mixer._needsBuffer({ mediaId: 'm1', kind: 'video', volume: 1, fadeIn: 1 }), false, 'V1·V2 비디오 클립 본체는 요소 경로');
   assert.equal(mixer._needsBuffer({ mediaId: '', sourceKind: 'video', fadeIn: 1 }), false, '원본 없음');
 });
 
@@ -276,8 +279,7 @@ test('4b) 볼륨·음소거도 GainNode 로 반영된다', async () => {
   const { project, item } = detachedProject(SE);
   item.volume = 0.4;
   item.fadeIn = 0;
-  item.fadeOut = 0;
-  item.fadeIn = 0.0001; /* 버퍼 경로를 타야 하므로 아주 짧은 페이드를 둔다 */
+  item.fadeOut = 0;                    /* v53: 볼륨 <1 만으로도 버퍼 경로를 탄다 */
   const mixer = new SE.audio.TrackMixer();
   const ctx = makeContext('running');
   SE.sfx = { sharedContext: () => ctx };

@@ -9,7 +9,17 @@
    ============================================================ */
 'use strict';
 
-/* v52 (2026-12-04): iPhone 실기에서 페이드 오디오 무음 · 영상/소리 버벅임 수정.
+/* v53 (2026-12-04): iPhone 실기에서 '페이드가 걸린 트랙은 소리가 여전히 안 난다' 수정.
+     · js/audio.js — TrackMixer._needsBuffer 에서 sourceKind='video' 제한 제거. 일반 오디오 파일(오디오
+       트랙 A2~)에 페이드나 볼륨<100% 가 걸려도 AudioBuffer + GainNode 로 재생한다 — iOS Safari 는
+       <audio>.volume 이 읽기 전용이라 요소 볼륨으로 페이드를 만들 수 없다.
+     · js/audio.js — 요소 경로의 ensureSimpleGain(<audio> 에 createMediaElementSource) 호출을 없앴다.
+       iOS Safari 에서 <audio src="blob:"> 를 WebAudio 에 라우팅하면 소리가 통째로 무음이 되던 원인.
+       muted 는 '소리 낼 의도'로만 정하고 페이드는 volume 으로 만든다 — 페이드 인 시작(gain 0)에
+       muted 로 띄운 뒤 풀던 순서가 iOS 에서 늦게/안 먹혀 페이드 구간이 무음이 되던 문제도 함께 고침.
+     · 아주 긴 원본(240초 초과)은 RAM 을 지키려고 요소 경로로 두고 페이드는 요소 볼륨으로 근사한다.
+     · V1·V2 비디오 클립 본체는 v52 처럼 <video> 요소가 직접 낸다.
+   v52 (2026-12-04): iPhone 실기에서 페이드 오디오 무음 · 영상/소리 버벅임 수정.
      · js/player.js — V1·V2 비디오 클립의 ClipAudioRouter(AudioBuffer) 경로 제거. 비디오 파일을
        통째로 decodeAudioData 하면 iPhone 메모리·CPU 가 폭주하고 0.25초 오차마다 stop/start 하며
        소리가 끊겼다 → 원래의 <video> 요소 재생 경로로 복귀(볼륨·페이드는 요소 볼륨으로).
@@ -215,7 +225,7 @@
    v10 (2026-12-01): 모바일 390px 가로 넘침 수정 · 정적 호스팅 /health 404 제거
    (js/engine-config.js 추가) — 설치된 사용자도 바로 받도록 캐시 이름을 올린다.
    v9 (2026-11-30): iOS 홈 화면 PWA 전체화면 — 상단바 safe-area·100dvh 셸. */
-const CACHE_NAME = 'xynx-studio-shell-v52';
+const CACHE_NAME = 'xynx-studio-shell-v53';
 /* 이 제품이 소유한 캐시 접두사 — 같은 오리진의 다른 앱 캐시는 건드리지 않는다 */
 const CACHE_PREFIX = 'xynx-';
 

@@ -279,6 +279,19 @@ tailscale serve --bg --https=9443 http://127.0.0.1:19443
 | **오디오 분리 (J·L 컷)** | 클립 시트·오디오 시트의 **오디오 분리** 버튼: 클립의 소리만 A1·A2 블록으로 떼어 내고 원본 영상은 음소거합니다(Undo 1회). 블록은 원본 영상 전체 길이(`sourceDuration`)까지 양끝을 늘일 수 있고, 이후 영상을 더 자르거나 지워도 남아 재생·내보내기 됩니다. 비디오에서 떼어 낸 소리는 `<video>` 요소로 재생하고, FFmpeg 렌더도 `mediaId`=영상 경로로 그대로 믹싱합니다(원본 클립 음소거도 렌더에 반영) |
 | **코드** | `web/js/player.js` · `web/js/media.js` · `web/js/timeline.js` · `web/js/audio.js` · `web/js/state.js`(`detachClipAudio`) · `web/js/ui.js` · `local/render.py` |
 
+### 페이드 걸린 오디오 트랙 무음 — 일반 오디오도 AudioBuffer (v53)
+| 항목 | 내용 |
+|---|---|
+| **증상** | v52 이후에도 iPhone 실기에서 **페이드가 걸린 오디오 트랙(A2~)은 소리가 여전히 안 났습니다** (버벅임은 줄었습니다) |
+| **원인 ①** | `TrackMixer._needsBuffer` 가 **영상에서 분리한 소리(`sourceKind='video'`)** 에 페이드가 걸린 경우만 AudioBuffer 로 재생했습니다. 일반 오디오 파일(MP3·WAV·M4A)을 오디오 트랙에 올려 페이드를 걸면 요소 경로로 빠지면서 `<audio>` 에 `createMediaElementSource` 를 걸었고, **iOS Safari 는 `<audio src="blob:">` 를 WebAudio 에 라우팅하면 소리가 통째로 무음**이 됩니다 |
+| **원인 ②** | 요소 폴백에서 페이드 인 시작(`gain 0`)에 `el.muted = true` 로 재생을 시작한 뒤 풀었습니다. iOS 는 **재생 중 unmute 를 늦게 먹거나 무시**해 페이드 구간이 통째로 무음이 됐습니다 |
+| **수정 ①** | `sourceKind` 제한을 없앴습니다 — **페이드 인/아웃이 있거나 볼륨이 100% 미만인 순수 오디오·분리 오디오 아이템**은 모두 `AudioBufferSourceNode → GainNode` 로 재생합니다(아이템 기본 볼륨이 0.8 이라 오디오 트랙은 사실상 모두 이 경로). V1·V2 비디오 클립 본체는 v52 처럼 `<video>` 요소가 직접 냅니다 |
+| **수정 ②** | 요소 경로의 `ensureSimpleGain`(`createMediaElementSource`) 호출을 **없앴습니다**. `muted` 는 **소리 낼 의도**(아이템·트랙·마스터 음소거, 볼륨 0)로만 정하고 **페이드는 `volume` 으로만** 만듭니다 — 페이드 인 시작에도 unmuted 로 재생하고 볼륨만 0 에서 올립니다(자동재생 정책이 막으면 무음 재생으로 깨운 뒤 다음 프레임에 언뮤트) |
+| **긴 원본** | 4분(240초)을 넘는 원본은 RAM 을 지키려고 디코딩하지 않고 요소 경로로 둡니다 — 페이드는 요소 볼륨으로 근사하며 소리가 비지는 않습니다 |
+| **확인** | `node --test tests/audio-track-fade.test.js`(8) · `python3 tests/editor_v53_check.py`(29 — 실제 Chromium 에서 A2 페이드가 버퍼 보이스로 울리고 `createMediaElementSource` 0회, 페이드 인 시작에 `muted` 아님) |
+| **캐시** | 서비스 워커 셸 `xynx-studio-shell-v53` — 앱을 새로고침(또는 다시 열기)하면 적용됩니다 |
+| **코드** | `web/js/audio.js`(`TrackMixer._needsBuffer`·`sync`·`_decodeBuffer`) · `web/sw.js` |
+
 ### 오디오 무음·버벅임 수정 — 클립 소리는 <video> 요소로 (v52)
 | 항목 | 내용 |
 |---|---|
@@ -297,7 +310,7 @@ tailscale serve --bg --https=9443 http://127.0.0.1:19443
 | **오클루전 컬링** | V2 레이어가 **화면 전체를 불투명하게 덮고 있으면**, 그 아래 V1 클립과 하위 레이어는 **그리지도(`drawImage` 생략), `<video>` 를 돌리지도** 않습니다. 덮는 조건은 숨김 아님 · 최종 알파(불투명도×페이드×키프레임) ≥ 0.999 · 기본 블렌드 · 크로마키/누끼/원형·모서리 마스크 없음 · 흔들림/회전 없음 · 크롭 줌 ≥ 1 · 레이어 사각형이 화면을 0.5px 도 남기지 않고 덮음입니다. 가려진 V1 의 **낡은 홀드 프레임은 버려서** 다시 드러날 때 옛 화면이 새지 않습니다 — 길게 겹쳐 놓은 프로젝트에서 **디코더 수와 GPU 그리기 비용이 줄어** 발열·버벅임이 내려갑니다 |
 | **검은 화면 방지** | 덮는 레이어의 원본이 없거나 아직 준비 전(`readyState<2`)이면 **덮는 것으로 치지 않습니다**. 판정은 순수 함수 `render.layerOpaqueCover()`·`render.occlusionAt()` 이 하고, 프리뷰·내보내기·재생 엔진이 같은 판정을 씁니다 |
 | **재생 중 보간 품질** | 재생 중에는 `imageSmoothingQuality='low'`(화면 크기로 줄이는 이중선형), **일시정지·스크럽·내보내기는 `'high'`** — 보는 동안은 부드럽게, 결과물 화질은 그대로 |
-| **전 트랙 오디오 페이드** | iOS Safari 는 `<video>.volume`·`<audio>.volume` 이 **읽기 전용(1.0)** 이라 요소 볼륨으로 페이드를 만들 수 없습니다. v51 은 **V1·V2 비디오 클립, BGM(A1)** 까지 원본을 한 번 디코딩해 `AudioBufferSourceNode → GainNode` 로 소리를 내고 `<video>`/`<audio>` 는 **화면용으로만(muted)** 두었습니다. **v52 에서 V1·V2 비디오 클립은 무거운 디코딩 때문에 요소 경로로 되돌렸고**(위 v52 절), 분리 오디오(A2~)와 BGM(A1)만 버퍼 경로를 씁니다 |
+| **전 트랙 오디오 페이드** | iOS Safari 는 `<video>.volume`·`<audio>.volume` 이 **읽기 전용(1.0)** 이라 요소 볼륨으로 페이드를 만들 수 없습니다. v51 은 **V1·V2 비디오 클립, BGM(A1)** 까지 원본을 한 번 디코딩해 `AudioBufferSourceNode → GainNode` 로 소리를 내고 `<video>`/`<audio>` 는 **화면용으로만(muted)** 두었습니다. **v52 에서 V1·V2 비디오 클립은 무거운 디코딩 때문에 요소 경로로 되돌렸고**(위 v52 절), **v53 부터 페이드·볼륨<1 이 걸린 일반 오디오(A2~)까지 버퍼 경로**를 씁니다(분리 오디오·BGM 은 v50 부터) |
 | **가려져도 소리는 산다 (v52에서 방식 변경)** | v51 은 가려진 클립의 소리를 AudioBuffer 가 냈습니다. v52 는 디코딩 없이 **가려진 `<video>` 자체를 계속 재생**해 소리를 살립니다 — 음소거된 가려진 레이어만 쉽니다 |
 | **공용 요소 보호** | 같은 원본(`mediaId`)을 쓰는 분리 오디오 블록이 겹칠 때 한 블록만 페이드여도, 요소가 필요한 다른 블록이 있으면 **공용 `<video>` 를 세우지 않습니다**(한쪽 소리가 함께 죽던 문제). 그 원본은 모든 블록이 요소로 통일됩니다 |
 | **내보내기** | 브라우저 내보내기는 요소의 소리를 그대로 탭해 섞으므로 `player.setBufferPath(false)` + `setOcclusionCull(false)` 로 **버퍼 재생과 요소 쉬기를 잠시 끕니다** — 결과물 오디오가 빠지지 않습니다 |
@@ -560,7 +573,7 @@ shorts-editor/
 ```bash
 cd shorts-editor
 
-# 한 번에 — Node 단위·회귀 테스트(342 체크) / Python 스위트(브라우저·엔진 포함)
+# 한 번에 — Node 단위·회귀 테스트(353 체크) / Python 스위트(브라우저·엔진 포함)
 npm test                            # node --test (모든 *.test.js · 서버 기동·Undo·SW 캐시 포함)
 npm run test:py                     # Cloudflare Function → SW 리다이렉트 → Suno MCP → 렌더 → MCP → iOS PWA → E2E → 2차 브라우저
 
@@ -573,6 +586,8 @@ python3 tests/test_cloudflare_functions.py  # Pages Function — Mock Request/En
 node --test tests/occlusion-culling.test.js  # 오클루전 컬링 — 덮는 조건·최상위 선택·V1 drawImage 스킵·홀드 프레임·보간 품질 (8 체크)
 node --test tests/clip-element-audio.test.js  # v52 클립 소리 = <video> 요소 — 디코딩 0회·가려져도 소리면 계속 재생·음소거면 쉼·내보내기 (8 체크)
 node --test tests/audio-buffer-fade.test.js   # 분리 오디오 AudioBuffer — 디코딩 중 요소 유지·페이드인 gain 0 유지·임계치 0.6초 (15 체크)
+node --test tests/audio-track-fade.test.js    # v53 일반 오디오 페이드도 AudioBuffer — createMediaElementSource 0회·페이드 인 시작 muted 아님·긴 파일 요소 경로 (8 체크)
+python3 tests/editor_v53_check.py --shot  # v53 — A2 일반 오디오 페이드가 버퍼 보이스·요소 라우팅 0회·페이드 인 시작 muted 아님 (29 체크)
 python3 tests/editor_v52_check.py --shot  # v52 — 오클루전(픽셀·drawImage)·가려진 V1 소리 유지·클립 요소 경로·BGM 버퍼·내보내기 (34 체크)
 python3 tests/editor_v50_check.py --shot  # v50 — 페이드 분리 오디오 AudioBuffer·'이 프로젝트 캐시 비우기 (편집본 유지)' (27 체크)
 python3 tests/sw_redirect_check.py  # /index.html → / 308 리다이렉트 · SW 프리캐시·오프라인 폴백 (14 체크)
@@ -970,7 +985,7 @@ python3 tests/e2e_web.py                   # Suno 패널 · A1/A2 자동 삽입 
 | **AudioBuffer** | 오디오 파일 전체를 메모리에 **숫자 배열로 풀어 둔 것**. 요소(`<video>`/`<audio>`)를 거치지 않고 직접 재생·볼륨 조절할 수 있다 | 악보를 **미리 다 펼쳐 놓은 것**. 페이지를 넘기며 찾을 필요가 없다 |
 | **GainNode** | WebAudio 에서 소리 크기를 곱하는 **볼륨 손잡이**. 페이드 인/아웃은 이 손잡이를 매 프레임 돌려 만든다 | 수도꼭지. **틀어 두는 양**을 조절하면 소리가 서서히 커진다 |
 | **AudioContext** | WebAudio 의 작업 공간. **suspended** 면 소리가 안 나므로 사용자 제스처(터치·클릭) 안에서 `resume()` 해야 한다(iOS 정책) | 악기 전원. **손으로 스위치를 눌러야** 켜진다. 자동으로는 안 켜 준다 |
-| **muted vs volume** | `muted` 는 **소리 낼 의도**(켜다/끄다), `volume` 은 **크기**. iOS 는 `volume` 이 읽기 전용(항상 1.0)이라 페이드를 요소 볼륨으로 못 만든다 → 분리 오디오·BGM 은 GainNode 로 만든다(v52 부터 V1·V2 클립은 요소 경로 — 소리가 끊기지 않는 쪽을 택함) | 스위치(`muted`)와 다이얼(`volume`). 아이폰은 **다이얼이 고장 나 있어서** 따로 볼륨 장치(GainNode)를 단다 |
+| **muted vs volume** | `muted` 는 **소리 낼 의도**(켜다/끄다), `volume` 은 **크기**. iOS 는 `volume` 이 읽기 전용(항상 1.0)이라 페이드를 요소 볼륨으로 못 만든다 → 페이드·볼륨<1 이 걸린 오디오 트랙과 BGM 은 GainNode 로 만든다(v53 — v52 부터 V1·V2 클립은 요소 경로, 소리가 끊기지 않는 쪽을 택함) | 스위치(`muted`)와 다이얼(`volume`). 아이폰은 **다이얼이 고장 나 있어서** 따로 볼륨 장치(GainNode)를 단다 |
 | **마스터 클록 (Master Clock)** | 모든 클립·자막·BGM 이 같은 시계(`requestAnimationFrame` + `performance.now()`)를 보며 재생되는 기준 시간 | 지휘자. **한 사람 박자**에 모두 맞춰야 합주가 안 어긋난다 |
 | **스크럽 (Scrub)** | 재생 바를 좌우로 끌며 **원하는 지점을 훑어보는** 것 | LP 판을 손으로 **앞뒤로 돌려** 소리를 찾는 것 |
 | **드리프트 (Drift)** | 시계는 흐르는데 요소가 그만큼 못 따라가 **시간이 벌어지는** 정도. 0.22초 넘으면 `currentTime` 을 다시 맞춘다 | 줄넘기에서 **발이 줄에 점점 뒤처지는** 것 — 한 번 맞춰 준다 |
@@ -990,7 +1005,7 @@ python3 tests/e2e_web.py                   # Suno 패널 · A1/A2 자동 삽입 
 | 마이크로 페이드 | `player.js` `fadeFactor()` · `MICRO_FADE` |
 | 크로스페이드 | `render-core.js` `drawTransitionFrame()` · `player.js` `gains()` |
 | AudioBuffer · GainNode | `web/js/audio.js` `BgmController`(A1) · `TrackMixer`(A2~) · `ensureRunning()` — V1·V2 클립은 `<video>` 요소가 직접 낸다(v52) |
-| muted vs volume | `player.js` `_setGain()` · `_audible()` / `audio.js` `setElementGain()` · `ensureSimpleGain()` |
+| muted vs volume | `player.js` `_setGain()` · `_audible()` / `audio.js` `setElementGain()` · `TrackMixer._needsBuffer()` |
 | 마스터 클록 | `player.js` `_loop()` · `play()` · `seek()` |
 | 드리프트 보정 | `player.js` `_apply()` (0.22초 / 0.05초) · `audio.js` `_syncBuffer()` (0.25초) |
 | 보간 품질 | `render-core.js` `setSmoothing()` · `smoothingQuality()` — 재생 `low`, 일시정지·내보내기 `high` |

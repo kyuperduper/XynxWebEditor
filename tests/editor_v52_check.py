@@ -19,7 +19,7 @@ stop/start 하며 소리가 끊겼다. v52 는 클립 소리를 <video> 요소 �
   8. V3 비디오 레이어도 요소 경로 · BGM 볼륨 0.35 만 AudioBuffer
   9. 보간 품질 — 재생 중 low · 일시정지 high
  10. 내보내기 경로(player.setBufferPath(false) + setOcclusionCull(false)) — 버퍼 없이 요소 경로
- 11. 서비스 워커 캐시 xynx-studio-shell-v52 · 콘솔 오류 0
+ 11. 서비스 워커 캐시 xynx-studio-shell-v52 이상 · 콘솔 오류 0
 
 사용:
   python3 tests/editor_v52_check.py [--shot] [--base https://kyuperduper.github.io/XynxWebEditor/web/]
@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import http.server
 import os
+import re
 import socket
 import sys
 import threading
@@ -419,7 +420,9 @@ def main() -> int:
         # ── 11. 서비스 워커 캐시 · 콘솔 ────────────────────────────
         print("\n[11] 서비스 워커 · 콘솔 오류")
         sw = page.evaluate("async () => (await (await fetch('sw.js', { cache: 'no-store' })).text())")
-        check("SW 캐시가 xynx-studio-shell-v52", "xynx-studio-shell-v52" in sw, sw[sw.find('CACHE_NAME'):sw.find('CACHE_NAME') + 60] if 'CACHE_NAME' in sw else 'CACHE_NAME 없음')
+        hit = re.search(r"xynx-studio-shell-v(\d+)", sw)   # v52 이후 버전도 같은 검사를 통과시킨다
+        check("SW 캐시가 xynx-studio-shell-v52 이상", bool(hit) and int(hit.group(1)) >= 52,
+              (hit.group(0) if hit else "CACHE_NAME 없음"))
         noisy = [e for e in errors if "ERR_CONNECTION_REFUSED" not in e and "favicon" not in e.lower() and "manifest" not in e.lower()]
         check("콘솔 오류 0", not noisy, "; ".join(noisy[:3]))
 

@@ -151,12 +151,15 @@ total       = outEnd[last]
   클립을 `ClipAudioRouter` 로 AudioBuffer 재생했지만, **비디오 파일 전체 `decodeAudioData`** 가
   iPhone 메모리·CPU 를 폭주시켜 영상·소리가 버벅이고 0.25초 오차마다 `stop/start` 로 끊겼습니다.
   페이드·볼륨은 요소 `volume` 으로 걸고, `speed` 는 `playbackRate` 로 맞춥니다.
-- **분리 오디오·BGM AudioBuffer (v50·v51)**: A2~ 분리 오디오(`sourceKind='video'` + 페이드)와
-  BGM(A1, 볼륨<1)은 원본을 한 번 디코딩해 `AudioBufferSourceNode → GainNode` 로 소리를 냅니다.
+- **오디오 트랙 AudioBuffer (v50·v51·v53)**: A2~ 오디오 아이템 중 **페이드 인/아웃이 있거나 볼륨<1**인 것
+  (v53: `sourceKind` 제한 없음 — 일반 오디오 파일 포함)과 BGM(A1, 볼륨<1)은 원본을 한 번 디코딩해
+  `AudioBufferSourceNode → GainNode` 로 소리를 냅니다.
   **디코딩이 끝나기 전에는 요소를 세우지 않고 `<audio>`/`<video>` 로 먼저 재생**하고, `_syncBuffer` 가
   성공한 뒤에만 요소를 세웁니다(v52). 재생 중 `gain` 0(페이드인 시작)에도 보이스를 유지하고,
   위치 드리프트 재시작은 **0.6초**를 넘을 때만 합니다. 내보내기·디코딩 실패·긴 원본(>240초)은
-  요소 경로로 돌아갑니다(`player.setBufferPath(false)`).
+  요소 경로로 돌아갑니다(`player.setBufferPath(false)`). 요소 경로에는 `createMediaElementSource` 를
+  **걸지 않습니다**(v53) — iOS Safari 에서 `<audio src="blob:">` 라우팅이 소리를 통째로 무음으로 만들고,
+  `muted` 는 의도로만 정하며 페이드는 `volume` 으로만 겁니다.
 - **보간 품질 (v51)**: `drawFrame({playing:true})` 이면 `imageSmoothingQuality='low'`,
   일시정지·스크럽·내보내기(기본)는 `'high'`.
 - **BGM**: `trackStart` 이전은 정지, `trimStart~trimEnd` 구간을 `loop` 여부에 따라 반복/종료.
@@ -439,16 +442,17 @@ layerOpaqueCover(layer, W, H, size) =
 ### 전 트랙 AudioBuffer 오디오 (`audio.js`)
 
 iOS Safari 는 `<video>.volume`·`<audio>.volume` 이 읽기 전용(1.0)이고, `<video>` 에
-`createMediaElementSource` 를 걸면 버벅이거나 무음이 된다. 그래서 **분리 오디오·BGM** 은
-소리를 `AudioBufferSourceNode → GainNode → destination` 이 내고 요소는 화면/탭용으로만 둔다.
-**V1·V2 비디오 클립은 v52 에서 요소 경로로 되돌렸다** — 비디오 파일 전체 디코딩이 iPhone 을
-버벅이게 했다(위 표).
+`createMediaElementSource` 를 걸면 버벅이거나 무음이 된다(`<audio src="blob:">` 는 아예 무음 — v53).
+그래서 **페이드·볼륨<1 이 걸린 오디오 아이템과 BGM** 은 소리를 `AudioBufferSourceNode → GainNode →
+destination` 이 내고 요소는 화면/탭용으로만 둔다.
+**V1·V2 비디오 클립은 v52 요소 경로로 되돌렸고**(비디오 전체 디코딩이 iPhone 을 버벅이게 했다),
+**일반 오디오 트랙은 v53 에서 버퍼 경로로 넓혔다**(`sourceKind` 제한 제거).
 
 | 소리 | 버퍼 경로 조건 | 클래스 |
 |---|---|---|
 | V1·V2 비디오 클립 | **버퍼 경로 없음 (v52)** — `<video>` 요소가 직접 낸다 | `Player._apply` |
 | BGM(A1) | 볼륨 < 0.999 (기본 0.35) — `loopStart/loopEnd` 로 트림 구간 반복 | `BgmController` |
-| A2~ 분리 오디오 | `sourceKind==='video'` + 페이드 (v50) | `TrackMixer` |
+| A2~ 오디오 아이템 | 페이드 인/아웃 또는 볼륨 < 0.999 (v53 — 일반 오디오·분리 오디오 모두) | `TrackMixer._needsBuffer` |
 
 - 공통: `AudioContext` 가 `running` 일 때만 버퍼 경로를 맡고, 아니면 요소 경로로 폴백한다.
   사용자 제스처(재생·스크럽·키 입력)에서 `SE.audio.ensureRunning()` 이 `resume()` 한다.
@@ -457,6 +461,9 @@ iOS Safari 는 `<video>.volume`·`<audio>.volume` 이 읽기 전용(1.0)이고, 
 - 재생 중 `gain` 이 0(페이드인 시작)이어도 보이스를 끊지 않고 `GainNode` 값만 0 으로 둔다.
 - 디코딩 중에는 요소를 세우지 않고 `<audio>`/`<video>` 로 먼저 재생한다 — 버퍼가 준비되어
   `_syncBuffer` 가 성공한 뒤에만 `_silenceElement()` 로 요소를 세운다(v52).
+- 요소 경로에는 **`createMediaElementSource` 를 걸지 않는다**(v53) — iOS Safari 에서 `<audio>` 라우팅이
+  무음이 되고, 페이드 인 시작을 `muted` 로 띄우던 순서도 unmute 지연으로 무음이 됐다.
+  `muted` 는 의도(아이템·트랙·마스터 음소거·볼륨 0)로만 정하고 페이드는 `volume` 으로만 만든다.
 - 원본 전체를 32bit float 로 들고 있으므로 **240초(`MAX_BUFFER_SEC`) 넘는 원본은 요소 경로**로 둔다.
 - 음성 변조·노이즈 감소가 걸린 클립은 요소 그래프의 필터가 필요하므로 **요소 경로를 유지**한다(그 클립의 페이드는 기존 방식).
 - 같은 `mediaId` 를 쓰는 분리 오디오 블록이 겹치면, 요소가 필요한 블록이 하나라도 있을 때
@@ -491,6 +498,11 @@ iOS Safari 는 `<video>.volume`·`<audio>.volume` 이 읽기 전용(1.0)이고, 
 엔진 미연결 안내, 390px 넘침 0 을 확인하고, `tests/test_suno_mcp.py`(모의 Suno 로 OAuth PKCE·SSE·라우트 62 체크),
 `tests/test_cloudflare_functions.py`(Mock Request/Env + V8 로 Pages Function 40 체크)가 따로 검증합니다.
 
+**v53 일반 오디오 페이드** 는 `node --test tests/audio-track-fade.test.js`(8) 가
+`_needsBuffer` 규칙, 버퍼 보이스·GainNode 페이드 곡선, 요소 경로의 `muted` 해제, `createMediaElementSource` 0회,
+긴 원본(>240초) 요소 경로를 확인하고,
+`tests/editor_v53_check.py`(29) 가 실제 Chromium 에서 A2 일반 오디오 페이드가 버퍼 보이스로 울리고
+요소 라우팅이 0회인지, 페이드 인 시작에 `muted` 가 아닌지를 확인합니다.
 **v52 클립 소리·버퍼 경로** 는 `node --test tests/clip-element-audio.test.js`(8) · `node --test tests/audio-buffer-fade.test.js`(15) 가
 클립이 AudioBuffer 를 만들지 않고 `<video>` 로 재생되는지, 가려져도 소리가 나면 계속 재생 / 음소거면 쉬는지,
 BGM·분리 오디오가 디코딩 중 요소로 먼저 재생되고 0.6초 임계치로만 재시작하는지를,

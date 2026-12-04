@@ -408,18 +408,19 @@
      비디오 파일에서 분리한 오디오(오디오 분리 / J·L 컷)는 그 원본이 video 이므로 <video> 요소로 연다
      (<audio> 로 mp4 를 열지 못하는 브라우저가 있다). 그림은 싱싱 않고 소리만 쓴다.
 
-     페이드가 걸린 분리 오디오는 다른 길을 쓴다 — iOS Safari 는 <video>.volume 이 읽기 전용이라
-     요소 볼륨으로 페이드를 만들 수 없고, <video> 에 createMediaElementSource 를 걸면 버벅이거나
-     무음이 된다. WAV 로 인코딩해 <audio src="blob:"> 로 트는 것도 iOS 에서 불안정하다.
-     그래서 원본 파일의 오디오를 decodeFile 로 한 번만 디코딩해 AudioBuffer 로 들고 있다가
-     AudioBufferSourceNode → GainNode → destination 으로 직접 재생하며 페이드·볼륨을 건다.
+     페이드·볼륨이 걸린 순수 오디오(분리 오디오·일반 오디오 파일)는 다른 길을 쓴다 — iOS Safari 는
+     <audio>.volume 도 읽기 전용(1.0)이라 요소 볼륨으로 페이드를 만들 수 없고, <audio src="blob:"> 에
+     createMediaElementSource 를 걸면 소리가 통째로 무음이 된다(v53). WAV 로 인코딩해 <audio src="blob:">
+     로 트는 것도 iOS 에서 불안정하다. 그래서 원본 파일의 오디오를 decodeFile 로 한 번만 디코딩해
+     AudioBuffer 로 들고 있다가 AudioBufferSourceNode → GainNode → destination 으로 직접 재생하며
+     페이드·볼륨을 건다 (v53: sourceKind='video' 제한을 없애 일반 오디오 트랙도 같은 길을 쓴다).
      디코딩이 끝나기 전에는 요소로 먼저 재생해 두고(무음으로 기다리지 않는다), 끝난 뒤에만 요소를 세운다. */
   class TrackMixer {
     constructor() {
       this.els = new Map();   /* mediaId → HTMLAudioElement | HTMLVideoElement */
       this.project = null;
       this._playing = false;
-      this.audioBuffers = new Map();   /* mediaId → AudioBuffer (영상에서 분리한 오디오) */
+      this.audioBuffers = new Map();   /* mediaId → AudioBuffer (페이드·볼륨이 걸린 순수 오디오) */
       this.bufferPending = new Map();  /* mediaId → 진행 중인 디코딩 Promise (중복 방지) */
       this.bufferFailed = new Set();   /* 디코딩 실패한 mediaId — <video> 폴백 유지 */
       this.bufSources = new Map();     /* item.id → { src, gain, mediaId, startedAt, offset, loop, loopStart, loopEnd } */
@@ -444,10 +445,17 @@
     }
 
     /* 이 아이템이 '원본 오디오를 디코딩해 WebAudio 로 직접 재생'해야 하는가 —
-       영상에서 분리한 소리(sourceKind='video')이면서 페이드 인/아웃이 걸린 경우만. */
+       순수 오디오 트랙(일반 오디오 파일·영상에서 분리한 소리)이면서 페이드 인/아웃이나
+       볼륨 < 100% 가 필요한 경우. iOS Safari 는 <audio>.volume 이 읽기 전용(1.0)이라 요소
+       볼륨으로 페이드를 만들 수 없고, <audio src="blob:"> 에 createMediaElementSource 를 걸면
+       소리가 통째로 무음이 된다(v53) — 그런 아이템은 버퍼 + GainNode 가 맡는다.
+       V1·V2 비디오 클립 본체(kind='video')는 v52 처럼 <video> 요소가 직접 낸다. */
     _needsBuffer(item) {
-      return !!(item && item.mediaId && item.sourceKind === 'video'
-        && (num(item.fadeIn, 0) > 0 || num(item.fadeOut, 0) > 0));
+      if (!item || !item.mediaId) return false;
+      if (item.kind && item.kind !== 'audio') return false;
+      const fade = num(item.fadeIn, 0) > 0 || num(item.fadeOut, 0) > 0;
+      const quiet = clamp(num(item.volume, 0.8), 0, 1) < 0.999;
+      return fade || quiet;
     }
 
     /* 공유 AudioContext — running 일 때만 버퍼 재생을 맡는다 (아니면 <video> 로 폴백) */
@@ -470,10 +478,14 @@
       const lib = SE.library && SE.library.get ? SE.library.get(id) : null;
       const file = lib && lib.file;
       if (!file) return null;
+      /* 아주 긴 파일은 RAM 을 지키려고 요소 경로로 둔다 (BGM 과 같은 규칙) —
+         페이드는 요소 볼륨으로 근사하고, 소리가 통째로 비지는 않는다. */
+      const secs = Math.max(num(item.sourceDuration, 0), num(lib && lib.duration, 0));
+      if (secs > MAX_BUFFER_SEC) { this.bufferFailed.add(id); return null; }
       const gen = this.bufferGen;
       const job = decodeFile(file).then((buf) => {
         if (gen !== this.bufferGen) return null;      /* 캐시를 비운 뒤 늦게 끝난 결과는 버린다 */
-        if (buf && buf.length) { this.audioBuffers.set(id, buf); return buf; }
+        if (buf && buf.length && buf.duration <= MAX_BUFFER_SEC) { this.audioBuffers.set(id, buf); return buf; }
         this.bufferFailed.add(id);
         return null;
       }).catch(() => {
@@ -688,7 +700,7 @@
       for (const entry of active) {
         const item = entry.item;
         const mediaKey = String(item.mediaId || '');
-        /* 페이드가 걸린 분리 오디오 — 원본 AudioBuffer 를 WebAudio 로 직접 재생 (iOS 볼륨 제약 회피) */
+        /* 페이드·볼륨이 걸린 순수 오디오 — 원본 AudioBuffer 를 WebAudio 로 직접 재생 (iOS 볼륨 제약 회피) */
         if (bctx && this._needsBuffer(item) && !elementIds.has(mediaKey)) {
           if (this.audioBuffers.has(mediaKey)) {
             if (this._syncBuffer(entry, bctx, master)) {
@@ -715,6 +727,11 @@
         }
         const audible = SE.state.trackAudible ? SE.state.trackAudible(project, entry.track) : true;
         const gain = master * clamp(num(item.volume, 0.8), 0, 1) * this.fade(item, entry.local) * (item.muted ? 0 : 1) * (audible ? 1 : 0);
+        /* 소리 낼 '의도' — 페이드 인 시작(gain 0)은 무음이 아니라 작은 소리다.
+           muted 는 의도(음소거·볼륨 0·트랙/마스터 음소거)로만 정하고, 페이드는 volume 으로 만든다
+           (플레이어의 _audible 과 같은 규칙). */
+        const intent = !item.muted && audible && master > 0.0001
+          && clamp(num(item.volume, 0.8), 0, 1) > 0.001;
         const at = SE.state.audioItemSourceAt(item, entry.local);
         const dur = Number.isFinite(el.duration) ? el.duration : 0;
         const target = dur > 0 ? Math.min(at, Math.max(0, dur - 0.03)) : at;
@@ -722,27 +739,31 @@
         if (drift > (playing ? 0.28 : 0.06)) {
           try { el.currentTime = target; } catch (e) { /* 메타데이터 전 */ }
         }
-        /* <video> 요소에 createMediaElementSource 를 걸면 iOS Safari 에서 재생이 버벅이거나 무음이 된다.
-           <audio> 요소이면서 AudioContext 가 running 일 때만 가벼운 단일 GainNode 로 페이드·볼륨을 제어한다. */
-        if (playing && el.tagName === 'AUDIO' && (num(item.fadeIn, 0) > 0 || num(item.fadeOut, 0) > 0 || gain < 0.999)) {
-          ensureSimpleGain(el);
-        }
-        /* 소리 있는 요소를 곧바로 play() 하면 모바일 자동재생 정책이 막을 수 있다.
-           새로 시작할 때는 '무음 → 재생 → 볼륨·언뮤트' 순서로 건다 (플레이어와 같은 규칙). */
-        const starting = playing && el.paused && gain > 0.001;
+        /* 요소 경로에는 WebAudio 라우팅(createMediaElementSource)을 걸지 않는다 —
+           iOS Safari 에서 <audio src="blob:"> 를 라우팅하면 소리가 통째로 무음이 된다(v53).
+           페이드·볼륨이 필요한 아이템은 위 _needsBuffer 가 버퍼+GainNode 로 맡고, 여기 남는
+           요소 경로는 디코딩 전·디코딩 실패·아주 긴 파일·내보내기뿐이다(볼륨은 요소 값으로 근사).
+
+           시작 순서: muted 는 의도로만 정한다. 예전에는 gain 이 0 인 페이드 인 시작을 muted 로
+           띄운 뒤 풀었는데, iOS 는 재생 중 unmute 를 늦게 먹거나 무시해 페이드 구간이 통째로
+           무음이 됐다. 지금은 의도가 있으면 처음부터 unmuted 로 재생하고 volume 만 0 에서 올린다. */
+        const starting = playing && el.paused && intent;
         const appliedGain = starting ? 0 : clamp(gain, 0, 1);
         try { setElementGain(el, appliedGain); } catch (e) { /* ignore */ }
         el.volume = appliedGain;
-        el.muted = gain <= 0.001 || starting;
+        el.muted = !intent;
         el.playbackRate = 1;
         if (playing) {
           if (el.paused) {
             const pr = el.play();
             if (starting) {
-              try { setElementGain(el, clamp(gain, 0, 1)); el.volume = clamp(gain, 0, 1); el.muted = false; } catch (e) { /* ignore */ }
+              try { setElementGain(el, clamp(gain, 0, 1)); el.volume = clamp(gain, 0, 1); el.muted = !intent; } catch (e) { /* ignore */ }
             }
-            if (pr && pr.catch) pr.catch(() => { /* 자동재생 정책 — 다음 프레임에 다시 */ });
-          } else if (el.muted && gain > 0.001) {
+            if (pr && pr.catch) pr.catch(() => {
+              /* 자동재생 정책이 막았다 — 무음 재생으로 깨우고 다음 프레임에 언뮤트한다 */
+              try { el.muted = true; el.play(); } catch (e) { /* ignore */ }
+            });
+          } else if (el.muted && intent) {
             try { el.muted = false; } catch (e) { /* ignore */ }
           }
         } else if (!el.paused) {
@@ -835,35 +856,10 @@
     };
   }
 
-  function ensureSimpleGain(el) {
-    if (!el) return null;
-    let chain = voiceChains.get(el);
-    if (!chain) {
-      const ctx = (SE.sfx && SE.sfx.sharedContext) ? SE.sfx.sharedContext() : null;
-      if (!ctx || ctx.state !== 'running') return null;
-      try {
-        const src = ctx.createMediaElementSource(el);
-        const clipGain = ctx.createGain();
-        clipGain.gain.value = 1;
-        src.connect(clipGain);
-        clipGain.connect(ctx.destination);
-        chain = {
-          ctx, clipGain,
-          setGain(g) {
-            const v = clamp(g, 0, 1);
-            try {
-              if (clipGain.gain.cancelScheduledValues) clipGain.gain.cancelScheduledValues(ctx.currentTime);
-              if (clipGain.gain.setTargetAtTime) clipGain.gain.setTargetAtTime(v, ctx.currentTime, 0.006);
-              else clipGain.gain.value = v;
-            } catch (e) { clipGain.gain.value = v; }
-          },
-          apply() {},
-        };
-        voiceChains.set(el, chain);
-      } catch (e) { return null; }
-    }
-    return chain;
-  }
+  /* v53: createMediaElementSource 로 요소를 WebAudio 에 붙이던 '간단 GainNode' 경로는 없앴다.
+     iOS Safari 는 <audio src="blob:"> 를 라우팅하면 소리가 통째로 무음이 되고(페이드 트랙 무음의
+     원인), <video> 는 버벅인다. 페이드·볼륨은 TrackMixer._needsBuffer → AudioBuffer + GainNode 가
+     맡고, 요소 경로에는 그래프를 걸지 않는다. 음성 변조·노이즈 감소(ensureGainChain)만 남는다. */
 
   function ensureGainChain(el) {
     if (!el) return null;
