@@ -476,6 +476,39 @@ GitHub Pages 편집기를 그대로 쓰고 싶다면 배지가 **FFmpeg ●** �
 > 이때는 ① 주소 표시줄의 사이트 설정에서 *로컬 네트워크 접근*을 허용하고 ⚙ 에서 [연결 확인]을 다시 누르거나,
 > ② `/app/` 경로로 열거나, ③ Tailscale 같은 **원격 엔진 주소**(`?engine=https://…ts.net`)를 쓰세요.
 
+### 맥(macOS)에서 로그인할 때 로컬 엔진 자동 시작 (launchd)
+맥에서는 엔진을 직접 켜 두지 않아도 되게 **로그인할 때 자동 시작**으로 등록합니다(꺼지면 다시 켜집니다).
+`sudo` 필요 없고, 여러 번 실행해도 안전합니다(먼저 내렸다가 다시 등록).
+
+```bash
+cd shorts-editor
+git pull
+
+bash local/install-mac-service.sh      # 설치 · 지금 시작 · /health 200 확인까지
+bash local/uninstall-mac-service.sh    # 자동 시작 해제
+bash local/install-mac-service.sh --dry-run   # 만들 plist 와 실행할 명령만 미리 보기
+```
+
+- **Finder 더블클릭**: `local/install-mac-service.command` · `local/uninstall-mac-service.command`
+- **설치되는 것**
+  - `~/Library/LaunchAgents/com.xynx.webeditor.local.plist` — `RunAtLoad`(로그인 시 시작) + `KeepAlive`(죽으면 재시작)
+  - 로그 `~/Library/Logs/xynx-local-engine.log` (표준출력·에러가 같은 파일로)
+  - `python3`·`ffmpeg` 를 **절대 경로**로 넣고, `PATH` 에 **Apple Silicon `/opt/homebrew/bin` 과 Intel `/usr/local/bin` 을 함께** 넣어 둡니다(launchd 는 로그인 셸 PATH 를 물려받지 않습니다).
+- **ffmpeg 가 없으면** `brew install ffmpeg` 안내를 띄우고, 그래도 설치는 진행합니다(편집기·`/health` 는 뜨고 MP4 렌더만 실패 → 설치 후 다음 로그인부터 자동으로 잡힙니다).
+- **옵션**: `--port 4789` · `--python /경로/python3` · `--ffmpeg /경로/ffmpeg` · `--no-start`(plist 만) · `--yes`
+
+```bash
+curl -s http://127.0.0.1:4789/health        # {"status": "ok", …}
+tail -f ~/Library/Logs/xynx-local-engine.log
+launchctl print gui/$(id -u)/com.xynx.webeditor.local   # 등록 상태
+```
+
+> 편집기는 **http://127.0.0.1:4789/app/** 로 열면 엔진과 같은 오리진이라 브라우저의 '로컬 네트워크 접근' 권한이 필요 없습니다.
+> 저장소 폴더를 **옮기거나 이름을 바꾸면** plist 의 `server.py` 경로가 깨지므로 다시 설치하세요.
+> 4789 를 이미 다른 앱이 쓰고 있으면 `--port 4790` 으로 설치하고 ⚙ 에서 주소를 바꾸세요.
+
+검증: `python3 tests/test_mac_service.py` (가짜 `launchctl` + 임시 HOME 으로 plist·인자·재설치·해제·`/health` 경로를 실제로 실행해 봅니다)
+
 ### AI 기능 (누끼 · 자동 자막) — 선택
 ```bash
 # 엔진이 있는 기기에서 한 번 (용량 큼: 수백 MB)
@@ -711,6 +744,7 @@ python3 tests/sw_redirect_check.py  # /index.html → / 308 리다이렉트 · S
 python3 tests/render_check.py       # CLI 렌더 + 종료 시각·프레임 일치·전환·한글 자막·키프레임·V2·음소거/솔로 (64 체크)
 python3 tests/phase2_browser.py     # 샘플 시작·자막 교정/SRT·미저장 백업·두 탭 충돌·같은 순간 동시 저장·전 트랙 재연결·종류 불일치/짧은 원본·무음 미리듣기 (48 체크)
 python3 tests/test_setup_pipe.py    # curl … | bash 설치 → 모듈 4개 + /health (파이프 실행)
+python3 tests/test_mac_service.py   # macOS launchd 자동 시작 — plist 키·인자·PATH·재설치·해제·/health (가짜 launchctl + 임시 HOME, 49 체크)
 python3 tests/review_check.py       # 리뷰 수정 회귀 — 숨긴 V1·자막 트랙·V1 이후 트랙·libass·V1 없는 PIP·HEIC 변환 (56 체크)
 python3 tests/review_browser.py     # 리뷰 수정 회귀(Chromium) — 줌 토스트·V1 빈 저장본·삭제한 <video>·libass 경고 (26 체크)
 python3 tests/engine_ui_check.py    # 엔진 설정 — 로컬 우선·모드 칩·자동 폴백·팝오버 레이아웃 (45 체크)

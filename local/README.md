@@ -67,6 +67,62 @@ https://kyuperduper.github.io/XynxWebEditor/web/?engine=https://<기기>.<tailne
 > 엔진은 `127.0.0.1` 에만 열리고 Tailscale serve 가 HTTPS 로 감쌉니다.
 > 주소는 브라우저 `localStorage`(`xynx_engine_url`)에만 저장됩니다.
 
+## 🍏 macOS — 로그인할 때 로컬 엔진 자동 시작 (launchd)
+맥에서 `python3 server.py` 를 매번 켜지 않도록 **로그인 시 자동 시작 + 종료 시 자동 재시작**으로 등록합니다.
+`sudo` 는 필요 없고(사용자 LaunchAgent), 여러 번 실행해도 안전합니다.
+
+```bash
+cd shorts-editor
+git pull
+
+bash local/install-mac-service.sh          # 설치 · 시작 · /health(200) 확인
+bash local/uninstall-mac-service.sh        # 해제 (--purge-logs 로 로그도 삭제)
+bash local/install-mac-service.sh --dry-run      # plist·launchctl 명령만 미리 보기
+```
+
+Finder 더블클릭: `local/install-mac-service.command` · `local/uninstall-mac-service.command`
+
+| 항목 | 값 |
+|---|---|
+| Label | `com.xynx.webeditor.local` (다른 값: `XYNX_LAUNCHD_LABEL`) |
+| plist | `~/Library/LaunchAgents/com.xynx.webeditor.local.plist` |
+| 로그 | `~/Library/Logs/xynx-local-engine.log` (`StandardOutPath` = `StandardErrorPath`) |
+| 실행 | `<python3 절대경로> <저장소>/local/server.py --host 127.0.0.1 --port 4789 --ffmpeg <절대경로>` |
+| `PATH` | `/opt/homebrew/bin`(Apple Silicon) + `/usr/local/bin`(Intel) + `/usr/bin:/bin:/usr/sbin:/sbin` + 설치 시 PATH |
+| `RunAtLoad` | `true` — 로그인하면 바로 켜짐 |
+| `KeepAlive` | `true` — 죽으면 launchd 가 다시 켬(`ThrottleInterval` 10초) |
+
+| 옵션 | 설명 |
+|---|---|
+| `--port 4789` | 엔진 포트 (기본 4789) |
+| `--python /경로/python3` | Homebrew·pyenv 등 특정 파이썬 |
+| `--ffmpeg /경로/ffmpeg` | ffmpeg 직접 지정 (기본: PATH → Homebrew → /usr/bin) |
+| `--no-start` | plist 만 만들고 등록은 다음 로그인까지 미룸 |
+| `--dry-run` | 아무것도 쓰지 않고 plist 원문과 `launchctl` 명령만 출력 |
+| `-y`, `--yes` | ffmpeg 가 없어도 묻지 않고 설치 |
+
+- **ffmpeg 가 없으면** `brew install ffmpeg` 를 명확히 안내하고, 계속 설치할지 묻습니다(터미널이 아니면 경고만 하고 진행).
+  엔진은 ffmpeg 없이도 뜨므로 편집기·`/health` 는 정상이고 MP4 렌더만 실패합니다 — 나중에 ffmpeg 를 설치하면 다음 로그인부터 자동으로 잡힙니다.
+- **재설치**는 `launchctl bootout gui/<uid>/<Label>` → `bootstrap gui/<uid> <plist>` 순서로 합니다(구버전 macOS 는 `bootstrap` 실패 시 `launchctl load -w` 로 폴백).
+- 설치 직후 **`http://127.0.0.1:4789/health` 를 최대 20초 확인**하고 결과를 출력합니다. 응답이 없으면 plist 는 그대로 두고 로그 확인 방법과 **종료 코드 3** 을 돌려줍니다(KeepAlive 가 계속 재시도).
+
+```bash
+curl -s http://127.0.0.1:4789/health
+launchctl print gui/$(id -u)/com.xynx.webeditor.local
+tail -n 40 ~/Library/Logs/xynx-local-engine.log
+```
+
+| 증상 | 해결 |
+|---|---|
+| `/health` 가 200 이 아니다 | `tail -n 40 ~/Library/Logs/xynx-local-engine.log` — 대개 ffmpeg 경로·포트 충돌 |
+| 4789 를 다른 앱이 쓴다 | `bash local/install-mac-service.sh --port 4790` 후 편집기 ⚙ 주소 변경 |
+| 저장소 폴더를 옮겼다 | 경로가 박혀 있으므로 다시 설치 (`uninstall` 후 `install`) |
+| `bootstrap` 실패 | `launchctl print gui/$(id -u)/com.xynx.webeditor.local` · `plutil -lint` 로 plist 확인 |
+| 자동 시작을 잠시 끄고 싶다 | `launchctl bootout gui/$(id -u)/com.xynx.webeditor.local` (plist 유지 — 다음 로그인에 다시 켜짐) |
+
+검증: `python3 tests/test_mac_service.py` — 리눅스에서도 **가짜 `launchctl` + 임시 HOME** 으로 실제 `launchctl` 호출 직전까지,
+그리고 진짜 `server.py` 로 `/health` 200 경로까지 확인합니다.
+
 ## 1. 준비
 
 - **macOS**: `brew install ffmpeg`
