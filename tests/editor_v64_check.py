@@ -204,6 +204,29 @@ def sec_order(page, base):
       return out;
     }""")
     check("헤더도 같은 순서", rows[:6] == ["S1", "PIP", "V2", "V1", "A1", "SFX"], str(rows))
+
+    # 새 순서에서도 V1 → V2(위 레인) 드래그가 그 트랙으로 옮긴다 (대상 판정 확인)
+    blocks = page.query_selector_all('.clip-block[data-id="a"]')
+    if blocks:
+        bb = blocks[0].bounding_box()
+        v2lane = None
+        for lane in page.query_selector_all(".tl-lane[data-track-type='video']"):
+            if lane.get_attribute("data-track-id") and lane.query_selector(".layer-block") is not None:
+                v2lane = lane
+                break
+        lanes = page.query_selector_all(".tl-lane[data-track-type='video']")
+        v2lane = v2lane or (lanes[0] if lanes else None)
+        if v2lane:
+            lb = v2lane.bounding_box()
+            page.mouse.move(bb["x"] + bb["width"] / 2, bb["y"] + bb["height"] / 2)
+            page.mouse.down()
+            for i in range(1, 9):
+                page.mouse.move(bb["x"] + bb["width"] / 2, bb["y"] + bb["height"] / 2 + (lb["y"] + lb["height"] / 2 - bb["y"] - bb["height"] / 2) * i / 8)
+                page.wait_for_timeout(18)
+            page.mouse.up()
+            page.wait_for_timeout(400)
+            moved = page.evaluate("() => ({ clips: window.__shorts.project.clips.length, layers: (SE.state.tracksOf(window.__shorts.project,'video').filter(t=>t.legacy!=='clips').flatMap(t=>t.items)).length })")
+            check("V1 클립을 위쪽 V2 레인으로 끌어 옮긴다 (새 순서에서도 대상 판정)", moved["clips"] == 0 and moved["layers"] >= 1, str(moved))
     page.screenshot(path=os.path.join(SHOTS, "64-track-order.png"))
 
 
