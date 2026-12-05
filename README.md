@@ -292,6 +292,18 @@ tailscale serve --bg --https=9443 http://127.0.0.1:19443
 | **오디오 분리 (J·L 컷)** | 클립 시트·오디오 시트의 **오디오 분리** 버튼: 클립의 소리만 A1·A2 블록으로 떼어 내고 원본 영상은 음소거합니다(Undo 1회). 블록은 원본 영상 전체 길이(`sourceDuration`)까지 양끝을 늘일 수 있고, 이후 영상을 더 자르거나 지워도 남아 재생·내보내기 됩니다. 비디오에서 떼어 낸 소리는 `<video>` 요소로 재생하고, FFmpeg 렌더도 `mediaId`=영상 경로로 그대로 믹싱합니다(원본 클립 음소거도 렌더에 반영) |
 | **코드** | `web/js/player.js` · `web/js/media.js` · `web/js/timeline.js` · `web/js/audio.js` · `web/js/state.js`(`detachClipAudio`) · `web/js/ui.js` · `local/render.py` |
 
+### 분리 오디오 앞 핸들 소리 튐 · 재시크 드리프트 (v65)
+| 항목 | 내용 |
+|---|---|
+| **제보** | *"비디오에서 오디오 분리 후 왼쪽 핸들을 앞으로 늘렸을 때 소리가 튐"* |
+| **원인 1 — 왼쪽 하한** | 타임라인의 오디오 블록 앞 핸들(`trim-l`) 하한이 `0` 이었습니다. 원본 선두(`trimStart`)보다 더 왼쪽으로 당기면 `trimStart` 는 0 에 묶인 채 `start` 만 앞으로 가고 `duration` 만 커져 **`duration > trimEnd − trimStart`** 인 '꼬리'가 생겼습니다(블록 뒷부분이 원본 구간을 넘어 소리가 밀림) |
+| **원인 2 — 꼬리 재시크** | `TrackMixer` 가 그 꼬리에서도 요소를 `trimEnd` 로 계속 되감아 **0.28초마다** 소리가 끊겼고, 재생 중 드리프트 재시크가 **0.28초·쿨다운 없음**이라 미세 지터만으로도 같은 일이 났습니다 |
+| **고침 — 하한** | 앞 핸들의 왼쪽 하한 = `max(0, start − trimStart)`. 원본에 남은 앞부분까지만 왼쪽으로 늘어나고(앞을 자른 블록은 잘린 만큼만 J 컷), 끝(원본 안 끝 지점)은 그대로입니다. 반복(loop) 블록도 같은 하한. 다 늘리면 안내 문구에 `· 원본 앞머리까지` |
+| **고침 — 재생** | 원본 구간이 끝난 꼬리에서는 요소·버퍼 보이스를 **다시 되감지 않고 조용히 멈춥니다**. 요소 경로 재생 중 임계치 **0.65초**(v64 0.28) + 원본별 **1.2초 재시크 쿨다운**(일시정지·스크럽·방금 멈춘 요소·1초 넘는 시크는 즉시). 새 버퍼 보이스는 **0 → gain 8ms 마이크로 페이드**로 시작해 '툭' 소리를 없앴습니다 |
+| **확인** | `npm test` **479 통과**(+`audio-trim-left-limit.test.js` 6 · `audio-tail-drift.test.js` 8 — 고치기 전 코드에서 14건 중 10건 실패, 고친 뒤 14/14) · `test_tunnel_auth.py` **72** · `test_mcp.py` **107** · `test_suno_mcp.py` **62** · `rotation_check.py` **17** · `render_check.py` **90** |
+| **캐시** | 서비스 워커 셸 `xynx-studio-shell-v65` |
+| **코드** | `web/js/timeline.js`(aitem `trim-l` 하한·안내) · `web/js/audio.js`(`_inTail`·`SEEK_DRIFT_PLAYING`·`SEEK_COOLDOWN_MS`·마이크로 페이드) · `web/sw.js` · `tests/audio-trim-left-limit.test.js` · `tests/audio-tail-drift.test.js` · `tests/editor_v64_check.py`(셸 캐시 v64 이상) |
+
 ### V1 자유 배치·빈 공간 · 마우스 우클릭 메뉴 · 레이어 순 트랙 배치 · 자석 붙이기 (v64)
 | 항목 | 내용 |
 |---|---|

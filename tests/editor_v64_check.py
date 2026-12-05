@@ -152,7 +152,10 @@ def sec_sw(page, base):
     page.goto(base + "?new=1", wait_until="load")
     wait_ready(page)
     names = page.evaluate("async () => await caches.keys()")
-    check("서비스 워커 셸 캐시 xynx-studio-shell-v64", any("xynx-studio-shell-v64" in n for n in names), f"{names}")
+    # v65 에서 캐시 이름이 올라간다 — 이 검사는 v64 동작을 보는 것이므로 v64 이상이면 통과한다
+    import re as _re
+    _v = max([int(m.group(1)) for m in (_re.search(r"xynx-studio-shell-v(\d+)", n) for n in names) if m] or [0])
+    check("서비스 워커 셸 캐시 xynx-studio-shell-v64 이상", _v >= 64, f"{names}")
     mods = page.evaluate("() => ({ menu: !!SE.contextMenu, join: !!document.getElementById('btnAutoJoin') })")
     check("context-menu 모듈 로드", mods.get("menu") is True, str(mods))
     check("타임라인 툴바에 자석 붙이기 버튼", mods.get("join") is True, str(mods))

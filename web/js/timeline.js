@@ -890,7 +890,15 @@
       if (d.kind === 'aitem') {
         const item = this._findAudioItem(p, d.id);
         if (!item) return '';
-        return this._gMoveTrim(tname || '오디오', d, item.start, S.audioItemDuration(item));
+        const text = this._gMoveTrim(tname || '오디오', d, item.start, S.audioItemDuration(item));
+        /* 원본 선두까지 다 늘렸으면 더 왼쪽으로 늘어나지 않는다(v65) — 왜 멈칫는지 한 줄로 알려 준다.
+           막힌 하한은 드래그를 시작할 때의 원본 상태로 계산한다(원본 선두 = start - trimStart). */
+        if (d.mode === 'trim-l' && !item.loop && item.trimStart <= 0.001) {
+          const floor = d.orig ? Math.max(0, S.num(d.orig.start, 0) - S.num(d.orig.trimStart, 0))
+            : Math.max(0, S.num(item.start, 0) - S.num(item.trimStart, 0));
+          if (Math.abs(S.num(item.start, 0) - floor) < 0.02) return text + ' · 원본 앞머리까지';
+        }
+        return text;
       }
       if (d.kind === 'pip') {
         const pip = (p.pips || []).find(x => x.id === d.id);
@@ -1259,14 +1267,26 @@
           const at = this.snapSpan(Math.max(0, d.orig.start + dt), d.orig.duration, d.id);
           item.start = S.round(Math.max(0, at), 3);
         } else if (d.mode === 'trim-l') {
-          /* 왼쪽 다듬기도 자석에 붙는다 — 예전에는 스냅이 아예 없었다 */
-          const rawStart = clamp(d.orig.start + dt, 0, d.orig.start + d.orig.duration - 0.05);
+          /* 왼쪽 다듬기도 자석에 붙는다 — 예전에는 스냅이 아예 없었다.
+             v65 — 원본에 실제로 남아 있는 앞부분까지만 왼쪽으로 늘린다.
+             하한이 0 이던 때는 분리한 오디오(trimStart 0)나 앞을 잘라 둔 블록을 계속 왼쪽으로 당기면
+             trimStart 가 0 에 묶인 채 start 만 앞으로 가고 duration 만 커져, 블록 뒷부분이 원본 구간
+             (trimEnd)을 넘어섰다. 그 블록은 꼬리에서 소리가 밀리고 0.28초마다 되감기며 튀었다(사용자 제보).
+             하한을 start - trimStart 로 두면 왼쪽으로 늘어나는 양이 원본 선두까지로 정확히 막힌다
+             (앞을 자른 블록이면 잘린 그만큼만 J 컷으로 늘어난다). 반복(loop) 블록도 같은 하한을 쓴다 —
+             길이는 늘되 시작 위치가 원본 선두를 벗어나지 않아 반복 구간·동기화가 그대로 유지된다. */
+          const maxStart = d.orig.start + d.orig.duration - 0.05;
+          const minStart = Math.max(0, d.orig.start - S.num(d.orig.trimStart, 0));
+          const rawStart = clamp(d.orig.start + dt, minStart, maxStart);
           const snapped = this.snapTime(rawStart, d.id);
-          const newStart = clamp(Math.max(0, snapped), 0, d.orig.start + d.orig.duration - 0.05);
+          const newStart = clamp(snapped, minStart, maxStart);
           const shift = newStart - d.orig.start;
           item.start = S.round(Math.max(0, newStart), 3);
           item.trimStart = S.round(clamp(d.orig.trimStart + shift, 0, d.orig.trimEnd - 0.05), 3);
           item.duration = S.round(Math.max(0.05, d.orig.duration - shift), 3);
+          /* 끝(원본 안 끝 지점)은 앞 핸들을 잡아도 그대로 둔다 — 앞 핸들은 끝 고정(v64 규칙).
+             예전 버그로 꼬리가 남은 저장본은 여기서 억지로 줄이지 않고, 재생 쪽(audio.js)이
+             원본 구간이 끝난 꼬리를 조용히 멈춰 소리가 튀지 않게 한다. */
         } else {
           /* 오른쪽 핸들 — 원본에 남은 길이까지만 늘린다(영상에서 분리한 소리도 원본 전체 길이까지).
              오른쪽 끝도 앞뒤 클립 경계·플레이헤드에 스냅된다 (v57 — 예전에는 스냅 없음). */

@@ -9,7 +9,16 @@
    ============================================================ */
 'use strict';
 
-/* v64 (2026-12-05): V1 자유 배치(빈 공간) · 마우스 우클릭 컨텍스트 메뉴 · 레이어 순 트랙 배치 · 자석 붙이기.
+/* v65 (2026-12-05): 사용자 제보 — 비디오에서 오디오를 분리한 뒤 왼쪽 핸들을 앞으로 늘리면 소리가 튐.
+     · js/timeline.js — 오디오 블록 앞 핸들의 왼쪽 하한을 '원본에 남은 앞부분'(start − trimStart)으로.
+       예전에는 하한이 0 이라 trimStart 가 0 에 묶인 채 start·duration 만 커져 duration > trimEnd−trimStart 가
+       됐고, 블록 뒷부분이 원본 구간을 넘어 소리가 밀리고 꼬리에서 튀었다. 이제 원본 선두까지만 늘어난다
+       (앞을 자른 블록은 잘린 만큼만 J 컷으로 늘어남). 다 늘리면 안내 문구에 '· 원본 앞머리까지'.
+     · js/audio.js — 원본 구간이 끝난 꼬리에서는 요소·버퍼 보이스를 계속 trimEnd 로 되감지 않고 조용히 멈춘다.
+       요소 경로 재생 중 재시크 임계치 0.28 → 0.65초 + 원본별 1.2초 쿨다운(일시정지·진짜 시크는 즉시).
+       새 버퍼 보이스는 0 → gain 8ms 마이크로 페이드로 시작해 '툭' 소리를 없었다.
+     · tests: audio-trim-left-limit.test.js · audio-tail-drift.test.js
+   v64 (2026-12-05): V1 자유 배치(빈 공간) · 마우스 우클릭 컨텍스트 메뉴 · 레이어 순 트랙 배치 · 자석 붙이기.
      · js/state.js — V1 클립마다 타임라인 자리(tlStart). 길이 조절·제자리 삭제 뒤에도 뒤 클립·자막·오디오는
        제자리(빈 공간). 예전 저장본은 읽을 때 순차 누적으로 마이그레이션. v1Gaps/normalizeClipLayout/
        rippleDeleteClip/closeAllGaps/setMagnet, mapOutputTime 은 갭 구간을 gap:true(클립 없음)로 준다.
@@ -409,7 +418,7 @@
    v10 (2026-12-01): 모바일 390px 가로 넘침 수정 · 정적 호스팅 /health 404 제거
    (js/engine-config.js 추가) — 설치된 사용자도 바로 받도록 캐시 이름을 올린다.
    v9 (2026-11-30): iOS 홈 화면 PWA 전체화면 — 상단바 safe-area·100dvh 셸. */
-const CACHE_NAME = 'xynx-studio-shell-v64';
+const CACHE_NAME = 'xynx-studio-shell-v65';
 /* 이 제품이 소유한 캐시 접두사 — 같은 오리진의 다른 앱 캐시는 건드리지 않는다 */
 const CACHE_PREFIX = 'xynx-';
 

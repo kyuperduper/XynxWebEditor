@@ -39,6 +39,19 @@
   /* 버퍼 재생을 맡았더라도 원본 버퍼가 아이템 구간을 덮지 못하면(짧은 오디오 트랙·잘린 원본)
      그 구간은 버퍼로 낼 수 없다 — 요소 경로로 넘긴다. 이 여유 안쪽까지는 버퍼로 재생한다. */
   const BUFFER_END_EPS = 0.02;
+  /* v65 — 원본 구간이 끝난 '꼬리' 판정 여유(초). start·duration 이 원본 구간(trimEnd-trimStart)보다
+     길게 늘어난 블록의 뒷부분이다. 여기서는 더 읽을 원본이 없으므로 요소를 계속 trimEnd 로
+     되감으며 재생하지 않고 조용히 멈춘다(사용자 제보: 오디오 분리 후 왼쪽 핸들을 늘리면 소리가 튐). */
+  const TAIL_EPS = 0.02;
+  /* v65 — <video>/<audio> 요소 경로의 재생 중 드리프트 재시크 임계치(초).
+     v54 까지 0.28초였다. 요소의 currentTime 을 다시 쓰면 iOS 는 디코더·오디오 파이프라인을 새로 세우며
+     소리가 잠깐 끊기는데, 0.28초마다 덮어쓰면 미세 지터·재생 시작 직후만으로도 소리가 뚝뚝 튀었다.
+     0.65초까지는 그냥 두고, 같은 원본 요소는 1.2초 쿨다운 안에서 다시 시크하지 않는다.
+     (진짜 시크 — 일시정지 중이거나 1.0초 넘게 벌어짐 — 는 쿨다운을 기다리지 않는다.) */
+  const SEEK_DRIFT_PLAYING = 0.65;
+  const SEEK_DRIFT_PAUSED = 0.06;
+  const SEEK_COOLDOWN_MS = 1200;
+  const SEEK_BIG_JUMP = 1.0;
 
   /* 저장된 파일이 없어도(IndexedDB 복원 프로젝트처럼 lib.url 만 있는 경우) 그 URL 을 읽어
      디코딩할 수 있게 File 비슷한 객체를 만든다. 이 폴백이 없으면 페이드가 걸린 트랙이
@@ -353,6 +366,26 @@
       this.bufSources = new Map();     /* item.id → { src, gain, mediaId, startedAt, offset, rate, loop, loopStart, loopEnd, ended } */
       this.bufferGen = 0;              /* 캐시를 비운 세대 — 늦게 끝난 디코딩이 되살리지 않게 */
       this.bufferPathEnabled = true;   /* 내보내기(요소 탭 믹싱) 중에는 끈다 */
+      this.lastSeekAt = new Map();     /* mediaId → 마지막으로 currentTime 을 다시 쓴 시각(ms) — 재시크 쿨다운(v65) */
+    }
+
+    /* 쿨다운용 시계 — performance.now 가 있으면 그걸, 없으면 Date.now */
+    _now() {
+      try {
+        const perf = global.performance;
+        if (perf && typeof perf.now === 'function') return perf.now();
+      } catch (e) { /* ignore */ }
+      return Date.now();
+    }
+
+    /* 원본 구간이 이미 끝난 꼬리인가 — start·duration 이 원본 구간(trimEnd-trimStart)보다 길게 늘어난 블록의
+       뒷부분. 여기에선 원본에서 더 읽을 것이 없으므로 소리를 내지 않는다. 반복(loop) 블록은 구간을 돌려
+       쓰므로 꼬리가 없다(재생 위치 계산이 modulo 로 감싼다). */
+    _inTail(item, local) {
+      if (!item || item.loop) return false;
+      const trimStart = num(item.trimStart, 0);
+      const len = Math.max(0.05, num(item.trimEnd, trimStart) - trimStart);
+      return num(local, 0) >= len - TAIL_EPS;
     }
 
     _el(mediaId, preferVideo) {
@@ -573,6 +606,9 @@
       const loop = !!(item.loop && itemDur > (trimEnd - trimStart) + 0.05);
       const bufDur = Math.max(0, num(buf.duration, 0));
       const now = Number(ctx.currentTime) || 0;
+      /* v65 — 원본 구간이 끝난 꼬리에서는 버퍼 보이스를 계속 걸지 않는다. 전에는 재생 위치가
+         trimEnd 에 묶인 채 보이스만 계속 흘러 1초마다 trimEnd 로 되감기는 소리가 났다. */
+      if (this._inTail(item, entry.local)) { this._stopBuffer(item.id); return false; }
       /* 소리를 내야 하는 상태인가 — 페이드 인 시작(gain 0)과 음소거를 구분한다.
          페이드 인 시작에도 보이스를 걸어 두어야 GainNode 가 0 에서 올라오며 소리가 이어진다. */
       const intent = !item.muted && audible && master > 0.0001 && clamp(num(item.volume, 0.8), 0, 3) > 0.0001;
@@ -583,6 +619,7 @@
          아래 sync() 의 요소 경로가 원본을 직접 재생한다. */
       if (!loop && want > bufDur - BUFFER_END_EPS) { this._stopBuffer(item.id); return false; }
       let cur = this.bufSources.get(item.id);
+      let fresh = false;   /* 이번 프레임에 새로 건 보이스인가 — 0→gain 마이크로 페이드(v65) */
       if (cur && (cur.mediaId !== mediaId || Math.abs((cur.rate || 1) - rate) > 0.001)) { this._stopBuffer(item.id); cur = null; }
       /* 보이스를 걸어 두었지만 이미 끝났다(짧은 원본·반복 아님) → 없는 것으로 보고 다시 건다 */
       if (cur && !cur.loop) {
@@ -620,7 +657,10 @@
           if (src.playbackRate) src.playbackRate.value = rate;
           if (loop) { src.loop = true; src.loopStart = trimStart; src.loopEnd = trimEnd; }
           node = ctx.createGain();
-          node.gain.value = gain;
+          /* v65 — 새 보이스는 0 에서 시작해 시작 시각부터 8ms 마이크로 페이드로 gain 까지 올라간다.
+             전에는 보이스가 걸리는 순간 gain 이 곧바로 목표값이라 파형이 0→gain 으로 튀어 '툭' 소리가 났다
+             (특히 페이드 없는 블록을 시크·반복 재생할 때). */
+          node.gain.value = 0;
           src.connect(node);
           node.connect(ctx.destination);
           const at = clamp(want, 0, Math.max(0, bufDur - 0.01));
@@ -633,6 +673,7 @@
           src.start(when, at);
           cur = { src, gain: node, mediaId, startedAt: when, offset: want, rate, loop, loopStart: trimStart, loopEnd: trimEnd, ended: false };
           this.bufSources.set(item.id, cur);
+          fresh = true;
         } catch (e) {
           /* 보이스를 걸지 못했다 — 이 원본은 다시 시도하지 않고 요소 경로로 소리를 낸다.
              여기서 true 를 돌려주면 요소까지 세워져 그 아이템이 통째로 무음이 된다(v58). */
@@ -646,7 +687,9 @@
       if (!cur) return false;
       try {
         const g = cur.gain.gain;
-        if (g.setTargetAtTime) g.setTargetAtTime(gain, now, 0.008);
+        /* 새 보이스는 시작 시각(when)부터, 이미 달리고 있던 보이스는 지금부터 목표 gain 으로 부드럽게 */
+        const at2 = fresh ? cur.startedAt : now;
+        if (g.setTargetAtTime) g.setTargetAtTime(gain, at2, 0.008);
         else g.value = gain;
       } catch (e) { /* ignore */ }
       return true;
@@ -669,6 +712,7 @@
         this.bufferFailed.delete(id);
         this.bufferRetry.delete(id);
         this.bufferPending.delete(id);
+        this.lastSeekAt.delete(id);   /* 재시크 쿨다운 기록도 같이 비운다 */
         return 1;
       };
       this.bufferGen += 1;   /* 진행 중이던 디코딩 결과는 버린다 */
@@ -761,6 +805,10 @@
       for (const entry of active) {
         const item = entry.item;
         const mediaKey = String(item.mediaId || '');
+        /* v65 — 원본 구간이 끝난 꼬리(원본보다 길게 늘어진 블록의 뒷부분)에서는 소리를 내지 않는다.
+           여기서 continue 하면 보이스는 아래 정리 루프가 멈추고, 이 원본을 이 프레임에 쓰는 다른 블록이
+           없으면 요소도 마지막 정리 루프가 조용히 세운다. 같은 원본을 쓰는 다른 블록이 있으면 건드리지 않는다. */
+        if (this._inTail(item, entry.local)) continue;
         /* 페이드가 걸린 순수 오디오 — 원본 AudioBuffer 를 WebAudio 로 직접 재생 (iOS 볼륨 제약 회피) */
         if (bctx && this._needsBuffer(item) && !elementIds.has(mediaKey)) {
           if (this.audioBuffers.has(mediaKey)) {
@@ -797,8 +845,23 @@
         const dur = Number.isFinite(el.duration) ? el.duration : 0;
         const target = dur > 0 ? Math.min(at, Math.max(0, dur - 0.03)) : at;
         const drift = Math.abs((el.currentTime || 0) - target);
-        if (drift > (playing ? 0.28 : 0.06)) {
-          try { el.currentTime = target; } catch (e) { /* 메타데이터 전 */ }
+        /* v65 — 재생 중 드리프트 임계치 0.28 → 0.65초, 같은 원본 요소에 1.2초 재시크 쿨다운.
+           디코딩 중인 요소의 currentTime 을 0.28초마다 덮어쓰면 iOS 가 디코더·오디오 파이프라인을
+           계속 새로 세워 소리가 뚝뚝 끊긴다.
+           · 방금 멈춰 있던 요소(el.paused)는 시작 위치부터 0.03초 안으로 맞춘다 — 재생을 다시 걸 때는
+             어긋남의 크기와 상관없이 자리를 잡아야 한다(이미 맞아 있으면 쓰지 않는다).
+           · 1초 넘게 벌어진 진짜 시크와 일시정지·스크럽 중(!playing)도 쿨다운을 기다리지 않는다. */
+        const pausedBefore = !!el.paused;
+        const limit = pausedBefore ? 0.03 : (playing ? SEEK_DRIFT_PLAYING : SEEK_DRIFT_PAUSED);
+        if (drift > limit) {
+          const stamped = this.lastSeekAt.get(mediaKey) || 0;
+          const urgent = !playing || pausedBefore || drift > SEEK_BIG_JUMP;
+          if (urgent || this._now() - stamped >= SEEK_COOLDOWN_MS) {
+            try {
+              el.currentTime = target;
+              this.lastSeekAt.set(mediaKey, this._now());
+            } catch (e) { /* 메타데이터 전 */ }
+          }
         }
         /* 요소 경로에는 WebAudio 라우팅(createMediaElementSource)을 걸지 않는다 —
            iOS Safari 에서 <audio src="blob:"> 를 라우팅하면 소리가 통째로 무음이 된다(v53).
