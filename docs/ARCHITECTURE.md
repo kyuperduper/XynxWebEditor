@@ -306,13 +306,52 @@ history.undo()/redo()   // apply → state.fromJSON(snapshot)
 [vxA][axA][v2][a2]concat=n=2:v=1:a=1 [vcat][acat]
 [vcat]ass=subs.ass:fontsdir=fonts,format=yuv420p [vout]
 [acat]volume=1.0 [amain]
-[bgm]atrim=trimStart:trimEnd,volume=B,adelay=trackStart,apad,atrim=duration=total [bgm]
+[bgm]atrim=trimStart:trimEnd,volume=B,asetpts=PTS+trackStart/TB,aresample=async=1:first_pts=0,
+     apad,atrim=duration=total [bgm]   # v67 — adelay 쓰지 않음 (11-1 참고)
 [amain][bgm]amix=inputs=2:duration=first:normalize=0 → alimiter → aout
 ```
 - `atempo` 는 0.5~2.0 만 받으므로 0.25/4× 는 두 번 이어 붙입니다.
 - 자막은 `build_ass()` 가 `\an5\pos(x·W, y·H)` 로 배치하고, 박스는 `BorderStyle=3`+`Outline`,
   외곽선은 `BorderStyle=1`+`Shadow` 로 그립니다. `FONT_SCALE=1.4645` 로 Canvas px 와 크기를 맞춥니다.
 - 진행률은 `-progress pipe:1` 의 `out_time` 파싱.
+
+### 11-1. 오디오를 타임라인 뒤로 미는 법 — `adelay` 금지 (v67)
+
+**증상.** 프리뷰는 정상인데 FFmpeg 내보내기에서만, V1 에서 음소거한 클립들 소리가 A2 소리와 섞여
+들렸다(예: `IMG_2923-project.json`, 0~50초). 실제로는 V1 소리가 아니었다 — **A2 의 두 번째 블록부터
+(50.3초 IMG_2905, 65초 IMG_2892, 84.5초 IMG_2908 …)와 182.7초 BGM 이 전부 타임라인 0초로 당겨져**
+첫 블록 위에 겹쳐 재생됐다. 그 블록들이 V1 클립과 같은 원본이라 "음소거한 클립 소리"로 들렸다.
+
+**원인.** 블록을 제 자리로 밀 때 쓰던 체인
+`…,adelay=delays=MS:all=1,apad,atrim=duration=TOTAL`.
+iPhone MOV 의 AAC 오디오는 첫 패킷 pts 가 음수(-0.044초, 인코더 프라이밍)라 디코딩 뒤 첫 프레임이
+짧다(1024 가 아니라 832 샘플). 이런 입력에서 `adelay` 가 **pts 없는(NOPTS) 프레임**을 내보내고,
+뒤의 `atrim=duration` 이 그 지연 구간을 통째로 버린다 → 블록 소리가 0초부터 나온다.
+- `asetpts=PTS-STARTPTS`, `asetpts=N/SR/TB`, `asetnsamples` 로 앞을 다듬어도 고쳐지지 않는다.
+- `apad=whole_dur` 로 바꾸면 그 자리에서는 맞지만, 뒤에 `atrim` 이 하나라도 붙으면 다시 깨진다.
+- `lavfi sine` 같은 합성 소스로는 재현되지 않는다 — **테스트 미디어는 반드시 실제 iPhone MOV 로**.
+- ffmpeg 8.1·9.1 모두 같다.
+- 프리뷰(WebAudio·`<video>`)는 이 경로를 쓰지 않으므로 정상이다.
+
+**고친 법.** `local/render.py` 의 `_audio_delay(seconds)` 하나로 통일했다.
+
+```
+asetpts=PTS+SECONDS/TB,aresample=async=1:first_pts=0
+```
+pts 를 밀고, `aresample` 의 async 보정이 0초~SECONDS 공백을 무음 샘플로 채운다. 뒤의
+`apad,atrim=duration=TOTAL` 과 함께 써도 자리가 유지된다. 쓰는 곳: A2·A3 자유 오디오 블록, BGM,
+효과음(`_sfx_filter`), V2 레이어 소리, V1 클립 앞 정지(hold_in) 구간.
+**새 코드에서 `adelay` 를 쓰지 말 것.**
+
+**같이 고친 것 — A2 페이드 시각.** 자유 오디오 블록의 `afade` 는 `adelay` 앞(블록 체인 안 시간)에
+걸리는데, 시작 시각을 타임라인 절대 시각(`offset`)으로 넣고 있었다. 154초 블록의 페이드 인이
+체인 안 154초에 걸려 블록 전체가 무음이 되거나, 페이드 아웃이 아예 안 걸렸다. 지금은 체인 안 시각
+(`item.start - offset` = 디졸브 앞 여유 `ext_l`)을 쓴다.
+
+**검증 방법(재발 확인).** 실제 원본으로 렌더한 뒤, 각 A2 블록·BGM 자리의 소리를 그 블록 원본 구간과
+상관(±0.15초 지연 탐색)으로 비교한다. 수정 전 0.00(빠짐)·0.27(겹침) → 수정 후 0.95~1.00.
+"V1 만 렌더(A2·BGM 끔)"와 "A2+BGM 만 렌더(V1 전부 음소거)"를 나눠 만들어 내보낸 파일과 빼 보면
+어느 트랙에서 온 소리인지 바로 갈린다.
 
 ## 12. 크롭 수식 (공통)
 
