@@ -2294,6 +2294,17 @@ def _clip_video_stage(clip: dict, ow: int, oh: int, fps: float, pfx: str,
     return stmts, cur
 
 
+def _audio_delay(seconds: float) -> str:
+    """오디오를 타임라인에서 seconds 만큼 뒤로 민다 (앞은 무음).
+
+    adelay 를 쓰지 않는다 — iPhone MOV 처럼 첫 오디오 패킷 pts 가 음수(-0.044초)라 첫 프레임이
+    짧은(832샘플) 원본에서 adelay 가 pts 없는(NOPTS) 프레임을 내보내고, 뒤의 apad·atrim 이 그 지연을
+    통째로 버린다. 그러면 A2·BGM·효과음 블록이 모두 0초로 당겨져 겹쳐 들렸다.
+    대신 pts 를 밀고 aresample(async) 가 그 앞 공백을 무음 샘플로 채우게 한다.
+    """
+    return f"asetpts=PTS+{max(0.0, seconds):.4f}/TB,aresample=async=1:first_pts=0"
+
+
 def _clip_audio_stage(clip: dict, pfx: str, src_label: str | None) -> tuple[list[str], str | None]:
     """클립 하나의 오디오 체인. src_label 이 None 이면 무음.
 
@@ -2321,7 +2332,7 @@ def _clip_audio_stage(clip: dict, pfx: str, src_label: str | None) -> tuple[list
     parts.append(atempo_chain(clip["speed"]))
     if hold_in > 0.001:
         # 소스 앞 여유가 없으면 그만큼 무음으로 미룬다 (영상의 첫 프레임 홀드와 같은 시간)
-        parts.append(f"adelay=delays={int(round(hold_in * 1000))}:all=1")
+        parts.append(_audio_delay(hold_in))
     parts.append("aresample=48000")
     parts.append("aformat=sample_fmts=fltp:channel_layouts=stereo")
     # 클립 음소거(오디오 분리 뒤 원본 클립, 수동 음소거) — 프리뷰(player.js _audible)와 같은 규칙으로 0
@@ -2380,7 +2391,7 @@ def _sfx_filter(block: dict, in_label: str, total: float, out_label: str) -> str
         f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
         f"volume={block['volume']:.4f},"
         + fade
-        + (f"adelay=delays={delay}:all=1," if delay > 0 else "")
+        + (_audio_delay(delay / 1000.0) + "," if delay > 0 else "")
         + f"apad,atrim=duration={total:.4f}[{out_label}]"
     )
 
@@ -2804,7 +2815,7 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
             parts.extend(ast)
             if alabel:
                 delay = int(round(layer["tl_start"] * 1000))
-                parts.append(f"[{alabel}]" + (f"adelay=delays={delay}:all=1," if delay > 0 else "")
+                parts.append(f"[{alabel}]" + (_audio_delay(delay / 1000.0) + "," if delay > 0 else "")
                              + f"apad,atrim=duration={total:.4f}[{pfx}la]")
                 extra_audio.append(f"{pfx}la")
 
@@ -2881,7 +2892,7 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
             f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
             f"volume={bgm['volume']:.4f},"
             + bgm_fade
-            + (f"adelay=delays={delay_ms}:all=1," if delay_ms > 0 else "")
+            + (_audio_delay(delay_ms / 1000.0) + "," if delay_ms > 0 else "")
             + f"apad,atrim=duration={total:.4f}[bgm]"
         )
         mix_inputs.append("bgm")
@@ -2945,9 +2956,9 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
             f"volume={item['volume'] * master:.4f}",
         ]
         if item["fade_in"] > 0.02:
-            chain.append(f"afade=t=in:st={offset:.3f}:d={min(item['fade_in'], item['duration']):.3f}")
+            chain.append(f"afade=t=in:st={item['start'] - offset:.3f}:d={min(item['fade_in'], item['duration']):.3f}")
         if item["fade_out"] > 0.02:
-            chain.append(f"afade=t=out:st={max(0.0, offset + item['duration'] - item['fade_out']):.3f}"
+            chain.append(f"afade=t=out:st={max(0.0, item['start'] - offset + item['duration'] - item['fade_out']):.3f}"
                          f":d={min(item['fade_out'], item['duration']):.3f}")
         env = []
         if prev:
@@ -2958,7 +2969,7 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
             chain.append(f"volume=volume='{expr}':eval=frame")
         delay = int(round(offset * 1000))
         if delay > 0:
-            chain.append(f"adelay=delays={delay}:all=1")
+            chain.append(_audio_delay(delay / 1000.0))
         chain.append("apad")
         chain.append(f"atrim=duration={total:.4f}")
         parts.append(f"[{idx}:a]{','.join(chain)}[{label}]")
