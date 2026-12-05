@@ -801,6 +801,64 @@ def main() -> int:
     except ImportError:
         print("     (PIL 없음 — 디졸브 픽셀 검사 생략)")
 
+    # v62 — 사용자 제보 재현: 10초 단일 영상을 5초에서 분할(커팅)하고 0.6초 디졸브를 넣으면
+    #   출력 길이가 10.00초 그대로이고, 4.7~5.3초 중간 프레임이 원본과 같다(튐 없음).
+    print("\n· 커팅한 경계에 디졸브 (10초 원본 · 5초 분할 · 0.6초 디졸브 · 길이 불변·무튐)")
+    split_src = os.path.join(MEDIA, "v62_split10.mp4")
+    if not os.path.isfile(split_src) or os.path.getsize(split_src) < 10000:
+        subprocess.run([ffmpeg_bin(), "-hide_banner", "-y", "-f", "lavfi",
+                        "-i", "testsrc2=size=540x960:rate=30:duration=10",
+                        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=10",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "30",
+                        "-c:a", "aac", "-b:a", "96k", "-shortest", split_src],
+                       check=True, capture_output=True)
+
+    def _split_project(transition: str, name: str) -> str:
+        def _c(cid, s, e, tr):
+            return {"id": cid, "kind": "video", "mediaId": "m1", "name": "v62_split10.mp4",
+                    "start": s, "end": e, "speed": 1,
+                    "crop": {"zoom": 1, "panX": 0, "panY": 0},
+                    "filter": {"preset": "none", "brightness": 0, "contrast": 1, "saturation": 1},
+                    "transition": tr}
+        proj = {"app": "shorts-editor", "version": 3, "aspect": "9:16",
+                "output": {"width": 540, "height": 960, "fps": 30, "crf": 26, "preset": "veryfast"},
+                "audio": {"volume": 1, "muted": False},
+                "clips": [_c("s1", 0, 5, {"type": transition, "duration": 0.6}), _c("s2", 5, 10, {"type": "none", "duration": 0})],
+                "subtitles": [], "pips": [], "sfx": []}
+        pj = os.path.join(OUT_DIR, name + ".json")
+        with open(pj, "w", encoding="utf-8") as fh:
+            json.dump(proj, fh, ensure_ascii=False)
+        out = os.path.join(OUT_DIR, name + ".mp4")
+        proc = subprocess.run([sys.executable, os.path.join(ROOT, "local", "render.py"),
+                               "--clip", split_src, "--clip", split_src,
+                               "--project", pj, "--out", out, "--json"],
+                              capture_output=True, text=True)
+        if proc.returncode != 0:
+            print(proc.stdout[-800:], proc.stderr[-1200:])
+            return ""
+        return out
+
+    cut_plain = _split_project("none", "v62-cut-plain")
+    cut_dis = _split_project("dissolve", "v62-cut-dissolve")
+    if cut_plain and cut_dis:
+        check_exact_frames("커팅만: 10.00초 (300프레임)", cut_plain, 10.0)
+        check_exact_frames("커팅 + 0.6초 디졸브: 길이 그대로 10.00초 (300프레임)", cut_dis, 10.0)
+        worst, worst_t = 0.0, 0.0
+        for t in (4.4, 4.7, 4.85, 5.0, 5.15, 5.3, 5.6):
+            fa = frame_at(cut_plain, t, os.path.join(OUT_DIR, f"v62-plain-{t:.2f}.png"))
+            fb = frame_at(cut_dis, t, os.path.join(OUT_DIR, f"v62-dis-{t:.2f}.png"))
+            if not fa or not fb:
+                continue
+            gb_a = gray_bytes(fa, size=(64, 64))
+            gb_b = gray_bytes(fb, size=(64, 64))
+            d = sum(abs(x - y) for x, y in zip(gb_a, gb_b)) / max(1, len(gb_a))
+            if d > worst:
+                worst, worst_t = d, t
+        check("디졸브 구간(4.4~5.6초) 프레임이 커팅만과 같다 (튐 없음 · 평균차 < 3)", worst < 3.0,
+              f"최대 {worst:.2f} @ {worst_t:.2f}s")
+    else:
+        check("커팅 + 디졸브 렌더", False)
+
     # v61 — HDR(HLG·bt2020·10bit) 클립이 섞여도 클립별로 색이 튀지 않는가
     print("\n· HDR → SDR 색 정규화 (아이폰 HLG 10bit + bt709 섞기)")
     try:
