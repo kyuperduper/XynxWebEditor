@@ -163,8 +163,12 @@ def sec_sw(page, base):
       const keys = await caches.keys();
       return keys;
     }""")
-    check("서비스 워커 셸 캐시 xynx-studio-shell-v62", any("xynx-studio-shell-v62" in n for n in names),
-          f"{names}")
+    # 이 검사는 v62 동작(경계 중심 전환)을 보는 것이므로 셸 캐시는 v62 이상이면 통과한다
+    def _ver(name):
+        import re as _re
+        m = _re.search(r"xynx-studio-shell-v(\d+)", name)
+        return int(m.group(1)) if m else 0
+    check("서비스 워커 셸 캐시 v62 이상", any(_ver(n) >= 62 for n in names), f"{names}")
     errs = page.evaluate("() => (window.__shorts && window.__shorts.__errors) || []")
     check("콘솔 오류 0", not errs, f"{errs}")
 

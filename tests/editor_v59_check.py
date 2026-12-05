@@ -277,7 +277,10 @@ def sec_sw(page, base):
         wait_ready(page)
         page.wait_for_timeout(1200)
         names = page.evaluate("""async () => { try { return await caches.keys(); } catch (e) { return []; } }""")
-    check("서비스 워커 캐시 xynx-studio-shell-v59", any("v59" in n for n in names), f"{names}")
+    # 이 검사는 v59 동작을 보는 것이므로 셸 캐시는 v59 이상이면 통과한다
+    import re as _re59
+    _v59 = max([int(m.group(1)) for m in (_re59.search(r"xynx-studio-shell-v(\d+)", n) for n in names) if m] or [0])
+    check("서비스 워커 캐시 xynx-studio-shell-v59 이상", _v59 >= 59, f"{names}")
     errors = page.evaluate("() => (window.__errors || []).slice(0, 3)")
     check("콘솔 오류 0", not errors, f"{errors}")
 
