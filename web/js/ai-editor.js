@@ -474,7 +474,10 @@
     const dur = S.clipDuration(clip);
     const local = round(clamp(num(localOut, 0), 0, dur), 3);
     if (local < S.CLIP_MIN || dur - local < S.CLIP_MIN) return null;
-    const raw = Object.assign(S.clipJSON(clip), { id: null });
+    /* v64 — 분할 뒤 두 조각은 맞붙은 채로 제자리를 지킨다 (뒤 클립은 그대로) */
+    const startOut = S.clipStart(project, clip.id);
+    clip.tlStart = round(startOut, 3);
+    const raw = Object.assign(S.clipJSON(clip), { id: null, tlStart: round(startOut + local, 3) });
     let second;
     if (S.isStill(clip)) {
       second = S.normalizeClip(Object.assign(raw, { start: 0, end: round(dur - local, 3) }));

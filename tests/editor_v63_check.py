@@ -146,7 +146,9 @@ def sec_sw(page, base):
     page.goto(base + "?new=1", wait_until="load")
     wait_ready(page)
     names = page.evaluate("async () => await caches.keys()")
-    check("서비스 워커 셸 캐시 xynx-studio-shell-v63", any("xynx-studio-shell-v63" in n for n in names), f"{names}")
+    # v63 이후 버전도 같은 검사를 통과시킨다 (배포판 캐시 이름은 버전마다 올라간다)
+    hit = [int(m.group(1)) for n in names for m in [__import__("re").search(r"xynx-studio-shell-v(\d+)", n)] if m]
+    check("서비스 워커 셸 캐시 xynx-studio-shell-v63 이상", bool(hit) and max(hit) >= 63, f"{names}")
     fonts = page.evaluate("""async () => {
       await document.fonts.ready;
       return { mono: document.fonts.check('800 92px Pretendard'), files: !!SE.motion };

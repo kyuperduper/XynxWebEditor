@@ -10,6 +10,15 @@ scratch/
 *.m4a
 !screenshots/*.png
 
+# v64 검증 스크립트가 매번 다시 만드는 로컬 스크린샷(배포용은 64-live-*.png 로 따로 둔다)
+screenshots/64-ctx-menu.png
+screenshots/64-magnet-on.png
+screenshots/64-timeline-gap.png
+screenshots/64-timeline-menu-ops.png
+screenshots/64-track-order.png
+screenshots/64-trim-gap.png
+screenshots/64-live-mobile-toolbar.png
+
 # ── 로그 / 캐시 ──
 *.log
 __pycache__/

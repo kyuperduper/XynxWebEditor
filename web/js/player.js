@@ -630,16 +630,29 @@
        일시정지·스크러빙 중에는 play() 하지 않고 시작 시점에 세워 둔다.
        같은 <video> 를 이어 쓰는 연속 컷 체인은 준비할 것이 없다. */
     _prerollNext(p, map, playing, used) {
-      if (!map || !map.clip || map.transition) { this._prerollClear(); return; }
-      const remaining = S.clipDuration(map.clip) - (map.local || 0);
-      if (remaining > PREROLL_WINDOW) { this._prerollClear(); return; }
+      if (!map) { this._prerollClear(); return; }
       const items = S.timeline(p).items;
-      const nextItem = items[map.index + 1];
+      let remaining;
+      let nextItem;
+      let curClip = null;
+      if (map.gap) {
+        /* v64 — V1 빈 공간(갭): 다음 클립이 곧 시작한다 — 미리 데워 두고, 비어 있는 동안은 아무것도 굴리지 않는다 */
+        nextItem = items[map.index + 1];
+        if (!nextItem) { this._prerollClear(); return; }
+        remaining = nextItem.outStart - this.t;
+        if (remaining > PREROLL_WINDOW) { this._prerollClear(); return; }
+      } else {
+        if (!map.clip || map.transition) { this._prerollClear(); return; }
+        remaining = S.clipDuration(map.clip) - (map.local || 0);
+        if (remaining > PREROLL_WINDOW) { this._prerollClear(); return; }
+        nextItem = items[map.index + 1];
+        curClip = map.clip;
+      }
       const nc = nextItem && nextItem.clip;
       if (!nc || nc.kind === 'image' || nc.kind === 'freeze' || nc.kind === 'motion') { this._prerollClear(); return; }
       /* v62 — 전환 경계도 미리 데워 둔다. 전환이 시작되면 반대편 요소가 바로 필요하고,
          같은 요소를 이어 쓰는 경계(연속 컷·같은 그림 전환)는 아래 el === cur 에서 걸러진다. */
-      const cur = this.getSource(map.clip);
+      const cur = curClip ? this.getSource(curClip) : null;
       const el = this.getSource(nc);
       if (!el || el === cur) { this._prerollClear(); return; }   /* 연속 컷 체인: 같은 <video> 를 이어 쓴다 */
       used.add(el);                                  /* 아래 일괄 pause 에서 살려 둔다 */

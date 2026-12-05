@@ -49,8 +49,11 @@
     if (!p) return null;
     const card = SE.motion.cardFromPreset(presetId, opts.motion || {});
     const dur = Math.max(1, Math.min(20, num(opts.duration, presetId === 'cta' ? 3 : 3)));
-    const at = opts.at === undefined ? app().player.currentTime() : num(opts.at, 0);
-    const idx = insertIndexAt(at);
+    const atRaw = opts.at === undefined ? app().player.currentTime() : num(opts.at, 0);
+    const idx = insertIndexAt(atRaw);
+    /* v64 — 카드는 '그 장면이 시작하는 경계'에 끼워 넣고, 뒤 클립을 카드 길이만큼 민다 */
+    const tl0 = S.timeline(p).items;
+    const at = idx < tl0.length ? tl0[idx].outStart : S.v1Tail(p);
     const name = (card.title || SE.motion.LAYOUT_LABEL[card.layout] || '모션 카드').replace(/\n/g, ' ').slice(0, 40);
     if (SE.history) SE.history.before('모션 카드 추가');
     const clip = S.normalizeClip({
@@ -58,7 +61,12 @@
       motion: card,
       transition: { type: 'none', duration: S.DEFAULT_TRANSITION.duration },
     });
-    p.clips.splice(idx, 0, clip);
+    clip.tlStart = S.round(at, 3);
+    const clipsArr = p.clips;
+    for (let k = idx; k < clipsArr.length; k++) {
+      if (clipsArr[k]) clipsArr[k].tlStart = S.round(S.num(clipsArr[k].tlStart, at) + dur, 3);
+    }
+    clipsArr.splice(idx, 0, clip);
     /* 카드 → 다음 장면은 기본으로 페이드 (경계 중심·길이 불변 규칙 그대로) */
     const next = p.clips[idx + 1];
     if (next && opts.transition !== null) {

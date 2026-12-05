@@ -1829,3 +1829,61 @@ button.mi-card[hidden]{display:none}
 .storage-list li{display:flex;align-items:baseline;gap:8px;justify-content:space-between;padding:7px 9px;
   border:1px solid var(--line);border-radius:8px;background:rgba(255,90,120,.05);font-size:11.5px}
 .storage-list li em{font-style:normal;font-size:10.5px;color:var(--muted)}
+
+/* ============================================================
+   v64 — 타임라인 마우스 우클릭 컨텍스트 메뉴 · V1 빈 공간(갭) · 자석 붙이기 버튼
+   ============================================================ */
+.ctx-menu{
+  position:fixed;z-index:9000;min-width:206px;max-width:290px;
+  padding:5px;border-radius:11px;
+  background:rgba(17,20,27,.98);
+  border:1px solid var(--line-strong);
+  box-shadow:0 18px 44px rgba(0,0,0,.6),0 2px 8px rgba(0,0,0,.4);
+  -webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);
+  font-family:var(--font);animation:ctxIn .09s ease-out;
+}
+@keyframes ctxIn{from{opacity:0;transform:translateY(-3px) scale(.985)}to{opacity:1;transform:none}}
+.ctx-head{
+  padding:5px 9px 6px;font-size:10px;font-weight:700;letter-spacing:.04em;
+  color:var(--muted-2);text-transform:none;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+.ctx-sep{height:1px;margin:4px 6px;background:var(--line)}
+.ctx-item{
+  display:flex;align-items:center;gap:8px;width:100%;
+  padding:6px 9px;border:0;border-radius:7px;background:transparent;
+  color:var(--text);font:inherit;font-size:12px;font-weight:520;
+  text-align:left;cursor:pointer;transition:background .1s,color .1s;
+}
+.ctx-item:hover,.ctx-item:focus-visible{background:rgba(255,255,255,.07);outline:none}
+.ctx-item:disabled{opacity:.36;cursor:default;background:transparent}
+.ctx-item.danger{color:#ff9aa8}
+.ctx-item.danger:hover,.ctx-item.danger:focus-visible{background:rgba(255,107,129,.13);color:#ffb3bd}
+.ctx-item .ctx-ico{display:inline-flex;width:15px;height:15px;color:var(--muted);flex:none}
+.ctx-item:hover .ctx-ico{color:var(--accent-2)}
+.ctx-item .ctx-label{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ctx-item .ctx-key{font-size:10px;color:var(--muted-2);letter-spacing:.02em;flex:none}
+.ctx-item .ctx-check{font-size:11px;color:var(--accent-2);flex:none}
+
+/* V1 빈 공간 — 점선 띠 + 길이 */
+.tl-gap{
+  position:absolute;top:2px;bottom:2px;pointer-events:none;
+  border-radius:5px;border:1px dashed rgba(139,148,167,.42);
+  background:repeating-linear-gradient(135deg,rgba(139,148,167,.13) 0 6px,transparent 6px 12px);
+  display:flex;align-items:center;justify-content:center;overflow:hidden;
+}
+.tl-gap span{
+  font-size:9.5px;font-weight:650;color:var(--muted);letter-spacing:.03em;
+  padding:0 4px;background:rgba(9,11,16,.72);border-radius:4px;
+}
+/* 자석 붙이기(자동 붙임) — 기본 OFF, 켜면 강조 */
+.join-btn.on{color:#cfe4ff;border-color:rgba(76,141,255,.5);background:rgba(76,141,255,.18)}
+.join-btn:not(.on) .ico{opacity:.62}
+
+/* v64 — 좁은 폰에서 툴바가 한 줄에 들어가도록 자석 붙이기 라벨을 아이콘만 남긴다 */
+@media (max-width:520px){
+  #btnAutoJoin span{display:none}
+  #btnAutoJoin{padding:0 8px}
+  .dock-head{gap:4px}
+  .dock-head .zoom-wrap{flex:0 1 56px;min-width:40px}
+}

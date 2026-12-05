@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -964,6 +965,7 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
                 continue
             clips.append({
                 "index": len(clips), "kind": "video", "path": paths[0] if paths else meta.get("path", ""),
+                "tl_start_raw": seg.get("tlStart"),
                 "width": meta.get("width", 0), "height": meta.get("height", 0),
                 "has_audio": bool(meta.get("has_audio")),
                 "start": start, "end": end, "speed": _num(seg.get("speed"), 1.0, 0.25, 4.0),
@@ -986,6 +988,7 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
                 dur = max(0.2, min(60.0, dur))
                 clips.append({
                     "index": len(clips), "kind": "motion", "path": "",
+                    "tl_start_raw": raw.get("tlStart"),
                     "width": ow, "height": oh, "has_audio": False,
                     "start": 0.0, "end": dur, "speed": 1.0, "source_duration": dur,
                     "volume": 0.0, "muted": True, "color": {},
@@ -1025,6 +1028,7 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
             kf_dur = (end - start) if kind != "video" else (end - start) / max(0.001, _num(raw.get("speed"), 1.0, 0.25, 4.0))
             clips.append({
                 "index": len(clips), "kind": kind,
+                "tl_start_raw": raw.get("tlStart"),
                 "path": clip_path,
                 "width": int(meta.get("width") or raw.get("width") or 0),
                 "height": int(meta.get("height") or raw.get("height") or 0),
@@ -1099,6 +1103,19 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
         c["keyframes"] = _normalize_keyframes(c["keyframes"], c["duration"])
         if c["kind"] == "freeze":
             c["speed"] = 1.0
+
+    # v64 — V1 자유 배치: 각 클립의 타임라인 자리(tl_start). 예전 JSON 처럼 없으면 앞 클립 끝에 잇는다.
+    #        겹치게 저장된 클립은 앞 클립 끝으로 밀어 낸다 (web/js/state.js normalizeClipLayout 과 같은 규칙).
+    prev_end = 0.0
+    for c in clips:
+        raw_ts = c.pop("tl_start_raw", None)
+        ts = _num(raw_ts, prev_end) if raw_ts is not None else prev_end
+        if not math.isfinite(ts):
+            ts = prev_end
+        if ts < prev_end - 0.0005:
+            ts = prev_end
+        c["tl_start"] = round(max(0.0, ts), 4)
+        prev_end = c["tl_start"] + c["duration"]
 
     for i, c in enumerate(clips):
         c["transition"] = _normalize_transition(
@@ -1466,12 +1483,19 @@ def _track_flags(project: dict) -> dict:
 
 
 def timeline_duration(project: dict) -> float:
-    """결과 길이 = Σ 클립 길이.
+    """V1 길이 = 마지막 클립이 끝나는 시각.
 
     v62 — 전환은 클립 경계 양쪽으로 td/2 씩 '걸쳐' 놓일 뿐 길이를 줄이지 않는다.
-    (web/js/state.js timeline() 과 같은 규칙 — 전환을 넣고 빼도 후속 클립·자막·오디오 싱크가 그대로다)
+    v64 — 클립은 각자 자리(tl_start)에 서고 사이에 빈 공간이 있을 수 있다.
+          (자리가 없는 예전 JSON 은 Σ 클립 길이 — web/js/state.js timeline() 과 같은 규칙)
     """
-    return max(0.0, sum(float(c.get("duration") or 0.0) for c in (project.get("clips") or [])))
+    clips = project.get("clips") or []
+    if not clips:
+        return 0.0
+    if any("tl_start" in c for c in clips):
+        return max(0.0, max(float(c.get("tl_start") or 0.0) + float(c.get("duration") or 0.0)
+                            for c in clips))
+    return max(0.0, sum(float(c.get("duration") or 0.0) for c in clips))
 
 
 # ---------------------------------------------------------------------------
@@ -1790,17 +1814,32 @@ def _identity_boundary(a: dict, b: dict) -> bool:
     return all(a.get(k) == b.get(k) for k in look)
 
 
+def v1_gap_before(clips: list[dict], i: int) -> float:
+    """i번 클립 앞의 빈 공간(초). 자리(tl_start)가 없으면 0."""
+    if i <= 0 or i >= len(clips):
+        return 0.0
+    prev = clips[i - 1]
+    cur = clips[i]
+    if "tl_start" not in cur or "tl_start" not in prev:
+        return 0.0
+    prev_end = float(prev.get("tl_start") or 0.0) + float(prev.get("duration") or 0.0)
+    return max(0.0, float(cur.get("tl_start") or 0.0) - prev_end)
+
+
 def _v1_transitions(clips: list[dict]) -> tuple[list[dict], list[bool]]:
     """경계별 전환 배치 → (클립별 여유 핸들 pad_in/pad_out, 경계별 identity 여부).
 
     전환이 있는 경계는 앞 클립이 뒤로 td/2, 뒤 클립이 앞으로 td/2 만큼 소스를 더 쓴다.
     같은 그림이 이어지는 경계(identity)는 아무것도 섞지 않고 그대로 잇는다.
+    v64 — 두 클립이 실제로 맞붙어 있을 때만 (빈 공간이 끼면 전환 없음).
     """
     pads = [{"in": 0.0, "out": 0.0} for _ in clips]
     ident = [False] * len(clips)
     for i in range(1, len(clips)):
         td = float((clips[i - 1].get("transition") or {}).get("duration") or 0.0)
         if td <= 0:
+            continue
+        if v1_gap_before(clips, i) > 0.01:
             continue
         if _identity_boundary(clips[i - 1], clips[i]):
             ident[i] = True
@@ -1817,7 +1856,8 @@ def _transition_groups(clips: list[dict], ident: list[bool] | None = None) -> li
     for i in range(1, len(clips)):
         td = clips[i - 1]["transition"]["duration"] if i - 1 < len(clips) else 0.0
         same_shot = bool(ident[i]) if (ident and i < len(ident)) else False
-        if td > 0 and not same_shot:
+        gap = v1_gap_before(clips, i)
+        if td > 0 and not same_shot and gap <= 0.01:
             groups[-1].append(i)
         else:
             groups.append([i])
@@ -2540,20 +2580,7 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
     groups = _transition_groups(clips, ident)
     group_v: list[str] = []
     group_a: list[str] = []
-    if clips and v1_hidden:
-        # V1 영상은 그리지 않는다 — 클립 소리만 순서대로(전환 구간은 크로스페이드)
-        cur_a = audio_labels[0]
-        for i in range(1, len(clips)):
-            td = clips[i - 1]["transition"]["duration"]
-            nxt = audio_labels[i]
-            label = f"ah{i}"
-            if td > 0 and not ident[i]:
-                parts.append(f"[{cur_a}][{nxt}]acrossfade=d={td:.3f}:{_across(i)}[{label}]")
-            else:
-                parts.append(f"[{cur_a}][{nxt}]concat=n=2:v=0:a=1[{label}]")
-            cur_a = label
-        asrc_only = cur_a
-    for gi, group in enumerate(groups if (clips and not v1_hidden) else []):
+    for gi, group in enumerate(groups if clips else []):
         cur_v, cur_a = video_labels[group[0]], audio_labels[group[0]] or ""
         acc = clips[group[0]]["duration"]
         for k in range(1, len(group)):
@@ -2571,6 +2598,46 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
         group_v.append(cur_v)
         group_a.append(cur_a)
 
+    # v64 — V1 빈 공간(갭): 검정 화면 + 무음 세그먼트를 클립 묶음 사이에 끼워 concat 한다.
+    #        (프리뷰 render-core.js 의 map.gap = 검정 + 무음과 같은 결과)
+    seg_v: list[str] = []
+    seg_a: list[str] = []
+    gap_n = 0
+
+    def _fill_gap(dur: float) -> None:
+        nonlocal next_input, gap_n
+        d = max(0.02, float(dur))
+        inputs.extend(["-f", "lavfi", "-t", f"{d + 0.2:.3f}", "-i",
+                       f"color=c=black:s={ow}x{oh}:r={fps:g}"])
+        vi = next_input
+        next_input += 1
+        inputs.extend(["-f", "lavfi", "-t", f"{d + 0.4:.3f}", "-i",
+                       "anullsrc=channel_layout=stereo:sample_rate=48000"])
+        ai = next_input
+        next_input += 1
+        gv, ga = f"gv{gap_n}", f"ga{gap_n}"
+        gap_n += 1
+        if not v1_hidden:
+            parts.append(f"[{vi}:v]trim=duration={d:.4f},setpts=PTS-STARTPTS,fps={fps:g},"
+                         f"format=yuv420p[{gv}]")
+        parts.append(f"[{ai}:a]atrim=duration={d:.4f},asetpts=PTS-STARTPTS,"
+                     f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0[{ga}]")
+        seg_v.append(gv)
+        seg_a.append(ga)
+
+    if clips:
+        prev_end = 0.0
+        for gi, group in enumerate(groups):
+            first = clips[group[0]]
+            if "tl_start" in first:
+                gap = float(first.get("tl_start") or 0.0) - prev_end
+                if gap > 0.01:
+                    _fill_gap(gap)
+            seg_v.append(group_v[gi])
+            seg_a.append(group_a[gi])
+            last = clips[group[-1]]
+            prev_end = float(last.get("tl_start") or 0.0) + float(last.get("duration") or 0.0)
+
     if not clips:
         # V1 이 없는 프로젝트(V2 레이어·자막만) — 검정 베이스 + 무음
         base_v = add_black()
@@ -2585,13 +2652,19 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
                      f"volume=0[aempty]")
         vsrc, asrc = "vbase", "aempty"
     elif v1_hidden:
-        asrc = asrc_only
-    elif len(groups) > 1:
-        pairs = "".join(f"[{v}][{a}]" for v, a in zip(group_v, group_a))
-        parts.append(f"{pairs}concat=n={len(groups)}:v=1:a=1[vcat][acat]")
+        # V1 영상은 그리지 않는다 — 클립 소리·갭 무음을 순서대로 이어 붙인다
+        cur_a = seg_a[0]
+        for i in range(1, len(seg_a)):
+            label = f"ah{i}"
+            parts.append(f"[{cur_a}][{seg_a[i]}]concat=n=2:v=0:a=1[{label}]")
+            cur_a = label
+        asrc = cur_a
+    elif len(seg_v) > 1:
+        pairs = "".join(f"[{v}][{a}]" for v, a in zip(seg_v, seg_a))
+        parts.append(f"{pairs}concat=n={len(seg_v)}:v=1:a=1[vcat][acat]")
         vsrc, asrc = "vcat", "acat"
     else:
-        vsrc, asrc = group_v[0], group_a[0]
+        vsrc, asrc = seg_v[0], seg_a[0]
 
     if clips and v1_hidden:
         # V1 트랙 숨김 — 영상은 검정 베이스로(아래가 비친다), 클립 소리는 그대로 (V1 음소거 설정 따름)

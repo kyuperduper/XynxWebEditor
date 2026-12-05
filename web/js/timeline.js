@@ -124,6 +124,8 @@
           this.setZoom(S.num(e.target.value, 1), true, this.opts.getTime ? this.opts.getTime() : undefined);
         });
       }
+      /* 마우스 우클릭 — 타임라인 요소별 컨텍스트 메뉴 (v64) */
+      this.scroll.addEventListener('contextmenu', (e) => this._onContextMenu(e));
       if (this.snapBtn) this.snapBtn.addEventListener('click', () => this.toggleSnap());
       if (this.toolSelectBtn) this.toolSelectBtn.addEventListener('click', () => this.setTool('select', true));
       if (this.toolRazorBtn) this.toolRazorBtn.addEventListener('click', () => this.setTool('razor', true));
@@ -284,6 +286,45 @@
       this._hideSnapLine();
     }
 
+    /* ================================================================ 마우스 우클릭 (v64)
+       타임라인 요소(클립·레이어·PIP·오디오·자막·효과음·BGM·전환 아이콘·빈 레인)에서
+       문맥에 맞는 메뉴를 띄운다. 메뉴 구성·실행은 ui.js(openTimelineContextMenu)가 맡는다. */
+    _onContextMenu(e) {
+      if (!this.opts.contextMenu) return;
+      /* 드래그·스크럽 중에는 띄우지 않는다 (놓은 뒤에 다시 우클릭) */
+      if (this._drag || this._scrub) return;
+      const target = e.target;
+      const trBtn = target.closest ? target.closest('.tr-btn') : null;
+      const block = target.closest ? target.closest('[data-block]') : null;
+      const lane = target.closest ? target.closest('[data-lane]') : null;
+      const head = target.closest ? target.closest('[data-track-id]') : null;
+      const t = Math.max(0, this.timeAt(e.clientX));
+      e.preventDefault();
+      e.stopPropagation();
+      if (trBtn) {
+        const i = Number(trBtn.dataset.i);
+        if (this.opts.select) this.opts.select('clip', ((this.opts.getProject().clips || [])[i] || {}).id || null);
+        this.opts.contextMenu({
+          kind: 'transition', index: i, time: t, x: e.clientX, y: e.clientY,
+        }, e.clientX, e.clientY);
+        return;
+      }
+      if (block) {
+        const kind = block.dataset.block;
+        const id = block.dataset.id;
+        const trackId = block.dataset.track || '';
+        /* 우클릭한 요소를 먼저 선택해 둔다 — 메뉴 동작이 ‘선택’ 기준으로 안전하게 돈다 */
+        if (this.opts.select) this.opts.select(kind, id);
+        this.opts.contextMenu({ kind, id, trackId, time: t }, e.clientX, e.clientY);
+        return;
+      }
+      this.opts.contextMenu({
+        kind: 'empty', time: t,
+        trackId: (head && head.dataset.trackId) || (lane && lane.dataset.trackId) || '',
+        lane: (lane && lane.dataset.lane) || '',
+      }, e.clientX, e.clientY);
+    }
+
     setZoom(z, rerender, anchorTime) {
       const prevPps = this.pps;
       const anchor = Number.isFinite(anchorTime) ? anchorTime : null;
@@ -424,6 +465,8 @@
 
     /* ------------------------------------------------------------ 드래그 */
     _onDown(e) {
+      /* v64 — 우클릭(보조 버튼)은 드래그·스크럽을 시작하지 않는다. 컨텍스트 메뉴가 맡는다. */
+      if (e.button !== undefined && e.button !== 0) return;
       /* 스크럽 중 들어온 두 번째 손가락은 무시 — 핀치 줌·블록 드래그로 번지지 않게 */
       if (this._scrub) return;
       const trBtn = e.target.closest('.tr-btn');
@@ -524,7 +567,10 @@
         this.opts.select('clip', id);
         if (this.opts.onSelect) this.opts.onSelect();
         const mode = handle ? (handle.dataset.h === 'l' ? 'trim-l' : 'trim-r') : 'move';
-        this._beginDrag(e, { kind, id, mode, block, trackId, orig: { start: clip.start, end: clip.end } });
+        this._beginDrag(e, {
+          kind, id, mode, block, trackId,
+          orig: { start: clip.start, end: clip.end, tlStart: S.clipStart(p, clip.id), dur: S.clipDuration(clip) },
+        });
         return;
       }
       if (kind === 'layer') {
@@ -813,10 +859,18 @@
             const to = S.trackById(p, d.dropTrackId);
             return `${name} 이동 · ${to ? to.name : ''} 트랙`;
           }
-          return d.targetIndex === undefined ? '' : `순서 이동 · ${name} → ${d.targetIndex + 1}번째`;
+          /* v64 — 자유 배치: 자리(초)와 앞 빈 공간을 그대로 보여 준다 */
+          const gap = S.gapBeforeClip(p, clip.id);
+          return `${name} 이동 · ${S.num(clip.tlStart, 0).toFixed(2)}초`
+            + (gap > S.GAP_EPS ? ` (앞 빈 공간 ${gap.toFixed(2)}s)` : '');
         }
         /* 사진·프리즈는 원본 인점이 없다 — 앞을 당겨도 길이만 줄어든다 */
-        if (S.isStill(clip)) return `${d.mode === 'trim-l' ? '앞' : '뒤'} 다듬기 · 길이 ${dur.toFixed(1)}s`;
+        if (S.isStill(clip)) {
+          const idx = (p.clips || []).indexOf(clip);
+          const after = S.v1Gaps(p).find(g => g.index === idx + 1);
+          return `${d.mode === 'trim-l' ? '앞' : '뒤'} 다듬기 · 길이 ${dur.toFixed(1)}s`
+            + (after ? ` · 뒤 빈 공간 ${after.duration.toFixed(1)}s` : '');
+        }
         return d.mode === 'trim-l'
           ? `앞 다듬기 · ${this._gSec(clip.start)} (길이 ${dur.toFixed(1)}s)`
           : `뒤 다듬기 · ${this._gSec(clip.end)} (길이 ${dur.toFixed(1)}s)`;
@@ -883,14 +937,15 @@
         }
         block.classList.add('reorder-hint');
         this._blockTouchScroll();
-        SE.history.begin('클립 순서');
+        SE.history.begin('클립 이동');
         const d = {
           kind: 'clip', id, mode: 'move', block, trackId, longPress: true,
           startX, startY, pps: this.pps, moved: false,
-          orig: { start: clip.start, end: clip.end },
+          orig: { start: clip.start, end: clip.end, tlStart: S.clipStart(p, clip.id), dur: S.clipDuration(clip) },
         };
         this._drag = d;
-        this._paintReorder(d, startX, startY);
+        /* v64 — V1 은 자유 배치다. 손가락으로 끌면 클립이 시간축에서 그대로 움직인다
+           (삽입 바·고스트 없이 타임라인 블록 자체가 따라온다). */
         /* 길게 눌러 잡은 자리가 가장자리라면 바로 자동 스크롤을 건다 */
         this._edgeScrollUpdate(startX, startY, pid);
         try { if (global.navigator && global.navigator.vibrate) global.navigator.vibrate(12); } catch (err) { /* 무진동 기기 */ }
@@ -1064,18 +1119,11 @@
         /* d.trackId 가 비어 있는 옛 블록(트랙 표시 없는 V1 클립)은 같은 트랙으로 본다 */
         d.dropTrackId = (target && d.trackId && target.id !== d.trackId) ? target.id : '';
         if (d.dropTrackId) {
+          /* V2·V3 같은 다른 비디오 트랙 위로 끌면 그 트랙으로 옮긴다 (놓을 때 적용) */
           this._paintDropTarget(d.dropTrackId);
-          if (d.bar) d.bar.hidden = true;
-          if (d.lab) d.lab.hidden = true;
-          if (d.ghost) d.ghost.style.opacity = '.55';
-          this._gesture(this._gestureFor(d, this.opts.getProject()));
           return;
         }
         this._paintDropTarget('');
-        if (d.ghost) d.ghost.style.opacity = '';
-        d.targetIndex = this._reorderTarget(d, e.clientX);
-        this._paintReorder(d, e.clientX, e.clientY);
-        return;
       }
       const dt = dx / d.pps;
       const p = this.opts.getProject();
@@ -1088,31 +1136,77 @@
       if (d.kind === 'clip') {
         const clip = (p.clips || []).find(c => c.id === d.id);
         if (!clip) return;
-        if (d.mode === 'trim-l') {
+        const clips = p.clips || [];
+        const ci = clips.indexOf(clip);
+        const prevClip = ci > 0 ? clips[ci - 1] : null;
+        const nextClip = ci >= 0 && ci < clips.length - 1 ? clips[ci + 1] : null;
+        /* orig 는 드래그 시작 시점의 값 — 오래된 호출(테스트·옛 코드)이 tlStart·dur 를 안 넘기면 지금 값으로 채운다 */
+        const tlItems = S.timeline(p).items;
+        const ti = tlItems.findIndex(x => x.clip.id === clip.id);
+        const oTl = S.num(d.orig.tlStart, ti >= 0 ? tlItems[ti].outStart : 0);
+        const oDur = S.num(d.orig.dur, S.clipDuration(clip));
+        const prevEnd = ti > 0 ? tlItems[ti - 1].outEnd : 0;
+        /* 뒤 클립이 자기 자리(tlStart)를 가진 경우에만 그 앞에서 멈춘다 — 예전 저장본(순차 누적)은
+           자리가 정의되지 않으므로 늘릴 수 있게 두고, 놓을 때 normalizeClipLayout 이 정리한다 */
+        const nextStart = (nextClip && Number.isFinite(Number(nextClip.tlStart)))
+          ? Number(nextClip.tlStart) : Infinity;
+        const speed = clip.speed || 1;
+        if (d.mode === 'move') {
+          /* v64 — V1 클립을 타임라인에서 좌우로 밀어 자리를 옮긴다 (빈 공간 만들기·갭 줄이기).
+             다른 클립과 겹치면 뒤 클립이 최소한으로 밀려나고, 자석 붙이기가 켜져 있으면 빈틈을 닫는다. */
+          const at = this.snapTime(Math.max(0, oTl + dt), d.id);
+          clip.tlStart = S.round(Math.max(0, at), 3);
+          S.normalizeClipLayout(p);
+          if (p.magnet) S.closeAllGaps(p);
+        } else if (d.mode === 'trim-l') {
+          /* 앞을 다듬을 때는 클립의 '끝'이 타임라인에 고정된다 — 뒤 클립은 움직이지 않는다 */
+          const origEndTL = oTl + oDur;
           if (S.isStill(clip)) {
-            const dur = clamp((d.orig.end - d.orig.start) - dt, S.CLIP_MIN, S.IMAGE_MAX_DURATION);
+            const rawDur = clamp(oDur - dt, S.CLIP_MIN, S.IMAGE_MAX_DURATION);
+            const edge = this.snapTime(origEndTL - rawDur, d.id);
+            const dur = clamp(origEndTL - edge, S.CLIP_MIN, S.IMAGE_MAX_DURATION);
             clip.start = 0;
             clip.end = S.round(dur, 3);
+            clip.tlStart = S.round(Math.max(prevEnd, origEndTL - dur), 3);
           } else {
-            const ds = dt * (clip.speed || 1);
-            clip.start = S.round(clamp(d.orig.start + ds, 0, d.orig.end - S.CLIP_MIN * (clip.speed || 1)), 3);
+            const maxSrc = d.orig.end - S.CLIP_MIN * speed;
+            let newStart = clamp(d.orig.start + dt * speed, 0, maxSrc);
+            let dur = (d.orig.end - newStart) / speed;
+            const edge = this.snapTime(origEndTL - dur, d.id);
+            const snappedDur = origEndTL - edge;
+            if (snappedDur >= S.CLIP_MIN && origEndTL - snappedDur >= prevEnd - 0.001) {
+              dur = snappedDur;
+              newStart = d.orig.end - dur * speed;
+            }
+            clip.start = S.round(newStart, 3);
+            clip.tlStart = S.round(Math.max(prevEnd, origEndTL - dur), 3);
           }
         } else if (d.mode === 'trim-r') {
+          /* 뒤를 다듬으면 시작 자리는 그대로 — 줄이면 뒤에 빈 공간이 생긴다 (뒤 클립 고정) */
+          const startTL = S.num(clip.tlStart, oTl);
           if (S.isStill(clip)) {
-            clip.end = S.round(clamp((d.orig.end - d.orig.start) + dt, S.CLIP_MIN, S.IMAGE_MAX_DURATION), 3);
+            const rawDur = clamp(oDur + dt, S.CLIP_MIN, S.IMAGE_MAX_DURATION);
+            const snapped = this.snapTime(startTL + rawDur, d.id) - startTL;
+            const dur = clamp(clamp(snapped, S.CLIP_MIN, S.IMAGE_MAX_DURATION), S.CLIP_MIN, nextStart - startTL);
+            clip.end = S.round(dur, 3);
           } else {
-            const ds = dt * (clip.speed || 1);
             const max = clip.sourceDuration || d.orig.end;
-            clip.end = S.round(clamp(d.orig.end + ds, d.orig.start + S.CLIP_MIN * (clip.speed || 1), max), 3);
+            let newEnd = clamp(d.orig.end + dt * speed, d.orig.start + S.CLIP_MIN * speed, max);
+            let dur = (newEnd - d.orig.start) / speed;
+            const snapped = this.snapTime(startTL + dur, d.id) - startTL;
+            if (snapped >= S.CLIP_MIN) dur = snapped;
+            if (nextClip) dur = Math.min(dur, nextStart - startTL);
+            dur = Math.max(S.CLIP_MIN, dur);
+            newEnd = d.orig.start + dur * speed;
+            clip.end = S.round(Math.min(newEnd, max), 3);
           }
-        } else {
-          d.targetIndex = this._reorderTarget(d, e.clientX);
+          clip.tlStart = S.round(startTL, 3);
         }
       } else if (d.kind === 'layer') {
         const item = this._findLayer(p, d.id);
         if (!item) return;
         if (d.mode === 'move') {
-          const at = this.snapTime(Math.max(0, d.orig.tlStart + dt), d.id);
+          const at = this.snapTime(Math.max(0, oTl + dt), d.id);
           item.tlStart = S.round(Math.max(0, at), 3);
         } else if (d.mode === 'trim-l') {
           const ds = dt * (item.speed || 1);
@@ -1258,8 +1352,12 @@
       if (!cancelled && d.dropTrackId && this.opts.moveItemToTrack) {
         const dropT = this.timeAt(e.clientX);
         this.opts.moveItemToTrack(d.kind, d.id, d.dropTrackId, S.round(Math.max(0, dropT), 3));
-      } else if (!cancelled && d.kind === 'clip' && d.mode === 'move' && d.targetIndex !== undefined) {
-        this._moveClipTo(d.id, d.targetIndex);
+      }
+      /* v64 — V1 배치가 바뀌었으면 자석 붙이기(켜져 있을 때)를 적용하고 배열을 정리한다 */
+      if (!cancelled && d.kind === 'clip') {
+        S.normalizeClipLayout(p);
+        if (p.magnet) S.closeAllGaps(p);
+        if (this.opts.afterLayoutChange) this.opts.afterLayoutChange();
       }
       void p;
       SE.history.end();
@@ -1450,13 +1548,16 @@
     }
 
     _rowsOf(project) {
+      /* v64 — 레이어 위계와 같은 순서로 위에서 아래에 놓는다:
+         자막(S2·S1) → 오버레이(PIP → V2·V3…) → 메인 비디오(V1) → 오디오(A1·A2…) → 효과음(SFX)
+         화면에서 위에 얹히는 것이 타임라인에서도 위에 있다. */
       const vids = S.tracksOf(project, 'video').slice().sort((a, b) => b.order - a.order);
       const subs = S.tracksOf(project, 'subtitle').slice().sort((a, b) => b.order - a.order);
       const auds = S.tracksOf(project, 'audio').filter(t => t.legacy !== 'sfx').sort((a, b) => a.order - b.order);
       const rows = [];
-      for (const track of vids) rows.push({ type: 'track', track, rowH: rowH('video') });
-      rows.push({ type: 'pip', rowH: rowH('pip') });
       for (const track of subs) rows.push({ type: 'track', track, rowH: rowH('subtitle') });
+      rows.push({ type: 'pip', rowH: rowH('pip') });
+      for (const track of vids) rows.push({ type: 'track', track, rowH: rowH('video') });
       for (const track of auds) rows.push({ type: 'track', track, rowH: rowH('audio') });
       rows.push({ type: 'sfx', rowH: rowH('sfx') });
       return rows;
@@ -1944,14 +2045,25 @@
         heads += this._trackHead(track);
         let body = '';
         if (track.type === 'video' && track.legacy === 'clips') {
+          /* v64 — 빈 공간(갭) 표시 — 클립 사이가 비어 있으면 점선 자리와 길이를 보여 준다 */
+          for (const g of S.v1Gaps(p)) {
+            const gx = g.start * this.pps;
+            const gw = Math.max(4, g.duration * this.pps);
+            body += `<div class="tl-gap" style="left:${gx.toFixed(1)}px;width:${gw.toFixed(1)}px"
+              title="빈 공간 ${g.duration.toFixed(2)}초 — 우클릭으로 당겨 붙이거나 클립을 끌어 채우세요">`
+              + (gw > 34 ? `<span>${g.duration.toFixed(1)}s</span>` : '') + '</div>';
+          }
           tl.items.forEach((it, i) => { body += this._clipBlockHtml(p, track, it, i, sel, tl.items.length); });
           tl.items.forEach((it, i) => {
             if (i >= tl.items.length - 1) return;
+            const next = tl.items[i + 1];
+            /* v64 — 전환은 두 클립이 실제로 맞붙어 있을 때만 (빈 공간이 끼면 표시하지 않는다) */
+            if (!next.abuts) return;
             const tr = it.clip.transition || S.DEFAULT_TRANSITION;
-            const on = tr.type !== 'none' && S.transitionDuration(it.clip, tl.items[i + 1].clip, tr) > 0;
-            const bx = tl.items[i + 1].outStart * this.pps;
+            const on = tr.type !== 'none' && S.transitionDuration(it.clip, next.clip, tr) > 0;
+            const bx = next.outStart * this.pps;
             body += `<button class="tr-btn${on ? ' on' : ''}" type="button" data-i="${i}"
-              style="left:${bx.toFixed(1)}px" title="전환: ${S.transitionLabel(tr.type)} — 눌러서 변경">${SE.icons.icon('transition', '', 11)}</button>`;
+              style="left:${bx.toFixed(1)}px" title="전환: ${S.transitionLabel(tr.type)} — 눌러서 변경 · 우클릭으로 0.5초 디졸브/제거">${SE.icons.icon('transition', '', 11)}</button>`;
           });
         } else if (track.type === 'video') {
           const items = S.trackItems(p, track).slice().sort((a, b) => S.num(a.tlStart, 0) - S.num(b.tlStart, 0));

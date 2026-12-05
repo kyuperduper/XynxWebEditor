@@ -250,6 +250,8 @@
       pips: [],
       sfx: [],
       tracks: [],
+      /* v64 — 자석 붙이기(자동 붙임). OFF = 자유 배치(빈 공간 허용), ON = 캡컷식으로 빈틈 없이 이어 붙임 */
+      magnet: false,
       createdAt: new Date().toISOString(),
     };
     syncTracks(p);
@@ -303,6 +305,169 @@
       if (Array.isArray(tr.items) && tr.items.length) return true;
     }
     return false;
+  }
+
+  /* ================================================================ V1 자유 배치 (v64)
+     V1 클립은 각자 타임라인 시작 시각 `tlStart`(초)를 들고 있다.
+       · tlStart 가 없는 예전 저장본·외부 JSON 은 앞 클립이 끝나는 자리에서 이어 붙인다(하위 호환).
+       · 클립 배열 순서 = 타임라인 순서다(겹치지 않게 유지).
+       · 클립 길이를 줄이거나 제자리 삭제해도 뒤 클립은 제자리에 남는다 → 빈 공간(갭)이 생긴다.
+       · 자석 붙이기(project.magnet)가 켜져 있으면 조작 뒤 빈 공간을 닫아 캡컷처럼 이어 붙인다.
+     ================================================================ */
+  const GAP_EPS = 0.01;          /* 이보다 작은 틈은 '맞붙은 경계'로 본다 (전환·연속 컷 판정) */
+
+  function clipHasTLStart(clip) {
+    return !!clip && Number.isFinite(Number(clip.tlStart));
+  }
+
+  /* 예전 저장본 마이그레이션 — tlStart 가 없는 V1 클립에 순차 누적 위치를 박아 넣는다.
+     이미 있으면 손대지 않는다(자유 배치 유지). */
+  function migrateClips(project) {
+    const clips = (project && project.clips) || [];
+    let prevEnd = 0;
+    for (const clip of clips) {
+      if (!clip) continue;
+      if (!clipHasTLStart(clip)) clip.tlStart = round(prevEnd, 3);
+      clip.tlStart = round(Math.max(0, num(clip.tlStart, prevEnd)), 3);
+      prevEnd = clip.tlStart + clipDuration(clip);
+    }
+    return prevEnd;
+  }
+
+  /* V1 마지막 클립이 끝나는 시각 — 새 클립을 이어 붙일 자리 */
+  function v1Tail(project) {
+    let end = 0;
+    for (const clip of ((project && project.clips) || [])) {
+      if (!clip) continue;
+      end = Math.max(end, num(clip.tlStart, end) + clipDuration(clip));
+    }
+    return end;
+  }
+
+  /* 배치 정리 — 배열을 타임라인 순서로 세우고, 겹친 클립을 앞 클립 끝으로 밀어 낸다.
+     opts.close = true 면 빈 공간까지 모두 닫는다(자석 붙이기). */
+  function normalizeClipLayout(project, opts) {
+    const o = opts || {};
+    const clips = (project && project.clips) || [];
+    if (!clips.length) return;
+    const before = new Map();
+    clips.forEach((c, i) => { if (c) before.set(c, i); });
+    clips.sort((a, b) => {
+      const d = num(a && a.tlStart, 0) - num(b && b.tlStart, 0);
+      if (Math.abs(d) > 1e-6) return d;
+      return (before.get(a) || 0) - (before.get(b) || 0);
+    });
+    let prevEnd = 0;
+    for (let i = 0; i < clips.length; i++) {
+      const clip = clips[i];
+      if (!clip) continue;
+      let start = num(clip.tlStart, prevEnd);
+      if (!Number.isFinite(start)) start = prevEnd;
+      if (i === 0) start = Math.max(0, start);
+      else if (o.close) start = prevEnd;
+      else if (start < prevEnd - 0.0005) start = prevEnd;   /* 겹침 → 앞 클립 끝으로 */
+      clip.tlStart = round(Math.max(0, start), 3);
+      prevEnd = clip.tlStart + clipDuration(clip);
+    }
+  }
+
+  /* 빈 공간(갭) 목록 — [{ index: 이 갭 뒤에 오는 클립 인덱스, start, duration }]
+     index === 0 이면 첫 클립 앞의 빈 공간이다. */
+  function v1Gaps(project) {
+    const out = [];
+    let prevEnd = 0;
+    const clips = (project && project.clips) || [];
+    for (let i = 0; i < clips.length; i++) {
+      const clip = clips[i];
+      if (!clip) continue;
+      const start = num(clip.tlStart, prevEnd);
+      if (start - prevEnd > GAP_EPS) out.push({ index: i, start: round(prevEnd, 3), duration: round(start - prevEnd, 3) });
+      prevEnd = start + clipDuration(clip);
+    }
+    return out;
+  }
+
+  function hasV1Gaps(project) {
+    return v1Gaps(project).length > 0;
+  }
+
+  /* 갭이 있는가 / 그 앞 클립이 무엇인가 — 타임라인·메뉴가 '빈 공간 당기기'를 보여 줄지 판단한다 */
+  function gapBeforeClip(project, clipId) {
+    const clips = (project && project.clips) || [];
+    const i = clips.findIndex(c => c && c.id === clipId);
+    if (i < 0) return 0;
+    const prevEnd = i > 0 ? num(clips[i - 1].tlStart, 0) + clipDuration(clips[i - 1]) : 0;
+    return Math.max(0, num(clips[i].tlStart, 0) - prevEnd);
+  }
+
+  /* 이 클립 앞의 빈 공간을 닫는다 — 클립을 앞 클립 끝(첫 클립이면 0초)으로 당긴다.
+     뒤 클립은 그대로 — 그래서 클립 뒤에 빈 공간이 생긴다. */
+  function closeGapBefore(project, clipId) {
+    const clips = (project && project.clips) || [];
+    const i = clips.findIndex(c => c && c.id === clipId);
+    if (i < 0) return 0;
+    const clip = clips[i];
+    const prevEnd = i > 0 ? num(clips[i - 1].tlStart, 0) + clipDuration(clips[i - 1]) : 0;
+    const moved = num(clip.tlStart, 0) - prevEnd;
+    if (moved <= GAP_EPS) return 0;
+    clip.tlStart = round(prevEnd, 3);
+    return moved;
+  }
+
+  /* V2·V3·글자·오디오는 그대로 두고, 이 클립 뒤(배열상 뒤) V1 클립만 delta 만큼 민다 */
+  function shiftClipsAfter(project, clipId, delta, opts) {
+    const o = opts || {};
+    const clips = (project && project.clips) || [];
+    const i = clips.findIndex(c => c && c.id === clipId);
+    if (i < 0 || !delta) return;
+    const from = o.includeSelf ? i : i + 1;
+    for (let k = from; k < clips.length; k++) {
+      const c = clips[k];
+      if (!c) continue;
+      c.tlStart = round(Math.max(0, num(c.tlStart, 0) + delta), 3);
+    }
+  }
+
+  /* 리플 삭제 — 클립을 지우고, 뒤 클립을 그 길이만큼 당겨 빈 공간을 남기지 않는다.
+     (겹치게 당겨지면 normalizeClipLayout 이 앞 클립 끝으로 정리한다) */
+  function rippleDeleteClip(project, clipId) {
+    const clips = (project && project.clips) || [];
+    const i = clips.findIndex(c => c && c.id === clipId);
+    if (i < 0) return null;
+    const dur = clipDuration(clips[i]);
+    clips.splice(i, 1);
+    for (let k = i; k < clips.length; k++) {
+      if (!clips[k]) continue;
+      clips[k].tlStart = round(Math.max(0, num(clips[k].tlStart, 0) - dur), 3);
+    }
+    normalizeClipLayout(project);
+    return { duration: dur };
+  }
+
+  /* 제자리 삭제 — 클립만 지우고 뒤 클립은 그 자리에 둔다(빈 공간 유지) */
+  function deleteClipInPlace(project, clipId) {
+    const clips = (project && project.clips) || [];
+    const i = clips.findIndex(c => c && c.id === clipId);
+    if (i < 0) return null;
+    const dur = clipDuration(clips[i]);
+    const start = num(clips[i].tlStart, 0);
+    clips.splice(i, 1);
+    return { duration: dur, start };
+  }
+
+  /* 자석 붙이기 — 모든 빈 공간을 닫아 0초부터 빈틈 없이 잇는다 */
+  function closeAllGaps(project) {
+    const had = v1Gaps(project);
+    normalizeClipLayout(project, { close: true });
+    return had.length;
+  }
+
+  /* 자석 붙이기 설정 — 켜면 곧바로 빈 공간을 닫는다 */
+  function setMagnet(project, on) {
+    if (!project) return false;
+    project.magnet = !!on;
+    if (project.magnet) closeAllGaps(project);
+    return project.magnet;
   }
 
   /* ---------------------------------------------------------------- 클립 */
@@ -373,6 +538,10 @@
     };
     /* 모션 카드만 카드 명세를 들고 다닌다 — 다른 클립 JSON 에 빈 객체를 남기지 않는다 */
     if (kind === 'motion') out.motion = normalizeMotion(raw && raw.motion);
+    /* v64 — V1 클립의 타임라인 자리(초). 없으면 읽는 쪽(migrateClips·timeline)이 순차 누적으로 정한다 */
+    if (raw && raw.tlStart !== undefined && raw.tlStart !== null && Number.isFinite(Number(raw.tlStart))) {
+      out.tlStart = round(Math.max(0, num(raw.tlStart, 0)), 3);
+    }
     return out;
   }
 
@@ -640,6 +809,11 @@
     if (!isPlainVideoClip(clipA) || !isPlainVideoClip(clipB)) return false;
     if (!clipA.mediaId || clipA.mediaId !== clipB.mediaId) return false;
     if (transitionDuration(clipA, clipB, clipA.transition) > 0 && !identityBoundary(clipA, clipB)) return false;
+    /* v64 — 타임라인에서 떨어져 있으면(빈 공간) 한 요소를 이어 쓸 수 없다 */
+    if (clipHasTLStart(clipA) && clipHasTLStart(clipB)) {
+      const aEnd = num(clipA.tlStart, 0) + clipDuration(clipA);
+      if (Math.abs(num(clipB.tlStart, aEnd) - aEnd) > SEAMLESS_EPS) return false;
+    }
     return Math.abs(num(clipA.end, 0) - num(clipB.start, 0)) <= SEAMLESS_EPS;
   }
 
@@ -693,6 +867,7 @@
       h = seamlessSigNum(c.start, h);
       h = seamlessSigNum(c.end, h);
       h = seamlessSigNum(c.speed, h);
+      h = seamlessSigNum(c.tlStart, h);
       h = seamlessSigStr((c.transition && c.transition.type) || 'none', h);
       h = seamlessSigNum(c.transition && c.transition.duration, h);
     }
@@ -1123,14 +1298,25 @@
     }
     const items = [];
     let total = 0;
+    let prevEnd = 0;
     for (let i = 0; i < clips.length; i++) {
       const clip = clips[i];
       const dur = clipDuration(clip);
-      const tdIn = i > 0 ? transitionDuration(clips[i - 1], clip, clips[i - 1].transition) : 0;
-      const outStart = total;
+      /* v64 — 클립은 자기 자리(tlStart)에 선다. 예전 저장본처럼 tlStart 가 없으면 앞 클립 끝에 잇는다. */
+      let start = clipHasTLStart(clip) ? num(clip.tlStart, prevEnd) : prevEnd;
+      start = Math.max(0, start);
+      const prev = i > 0 ? clips[i - 1] : null;
+      /* 전환은 두 클립이 실제로 맞붙어 있을 때만 (갭이 생기면 표시·적용하지 않는다) */
+      const abuts = !!prev && Math.abs(start - prevEnd) <= GAP_EPS;
+      const tdIn = abuts ? transitionDuration(prev, clip, prev.transition) : 0;
+      const outStart = start;
       const outEnd = outStart + dur;
-      items.push({ index: i, clip, dur, tdIn, outStart, outEnd });
-      total = outEnd;
+      items.push({
+        index: i, clip, dur, tdIn, outStart, outEnd,
+        gapBefore: Math.max(0, outStart - prevEnd), abuts,
+      });
+      prevEnd = outEnd;
+      if (outEnd > total) total = outEnd;
     }
     timelineCache = { project, sig, value: { items, total } };
     return timelineCache.value;
@@ -1246,12 +1432,34 @@
   function mapOutputTime(project, tOut) {
     const tl = timeline(project);
     if (!tl.items.length) {
-      return { index: 0, clip: null, local: 0, srcTime: 0, transition: null, pastEnd: false };
+      return { index: 0, clip: null, local: 0, srcTime: 0, transition: null, pastEnd: false, gap: false };
     }
     const t = clamp(tOut, 0, tl.total);
-    let item = tl.items[tl.items.length - 1];
+    /* 끝점 정각(t === total)은 마지막 클립의 끝 프레임 — pastEnd 가 아니다 (기존 동작 유지) */
+    if (tOut >= tl.total - 1e-9) {
+      const last = tl.items[tl.items.length - 1];
+      return {
+        index: last.index, clip: last.clip, local: last.dur,
+        srcTime: last.clip.start + last.dur * (last.clip.speed || 1),
+        outStart: last.outStart, transition: null,
+        pastEnd: Number(tOut) > tl.total + 1e-4, gap: false,
+      };
+    }
+    let item = null;
     for (const it of tl.items) {
-      if (t < it.outEnd - 1e-6) { item = it; break; }
+      if (t >= it.outStart - 1e-6 && t < it.outEnd - 1e-6) { item = it; break; }
+    }
+    /* v64 — 빈 공간(갭): V1 에 아무 클립도 없다. 그리는 쪽은 검정, 소리는 무음. */
+    if (!item) {
+      let index = -1;
+      for (const it of tl.items) {
+        if (it.outEnd <= t + 1e-6) index = it.index;
+      }
+      return {
+        index: Math.max(0, index), clip: null, local: 0, srcTime: 0,
+        outStart: t, transition: null, pastEnd: Number(tOut) > tl.total + 1e-4,
+        gap: true, gapIndex: index,
+      };
     }
     const local = clamp(t - item.outStart, 0, item.dur);
     const speed = item.clip.speed || 1;
@@ -1260,6 +1468,7 @@
       srcTime: item.clip.start + local * speed,
       outStart: item.outStart, transition: null,
       pastEnd: Number(tOut) > tl.total + 1e-4,
+      gap: false,
     };
     /* 경계 중심 전환 — 이 클립의 앞 경계와 뒤 경계 두 곳만 본다.
        앞 경계가 우선이다 (경계 정각은 앞 전환의 50% 지점). */
@@ -1567,6 +1776,11 @@
     distributeTracks(base, raw.tracks);
     /* 레거시 배열을 새로 만들었어도 코어 트랙 items 가 같은 배열을 가리키게 한다 */
     syncTracks(base);
+    /* v64 — V1 자유 배치: tlStart 가 없는 예전 저장본은 순차 누적으로 마이그레이션하고,
+       겹치게 저장된 클립은 앞 클립 끝으로 정리한다 (자유 배치·빈 공간은 그대로 유지). */
+    base.magnet = !!raw.magnet;
+    migrateClips(base);
+    normalizeClipLayout(base);
 
     /* 모든 트랙을 합친 뒤에 자막 시간을 전체 타임라인 기준으로 정리한다 —
        V1 보다 긴 V2·A2 가 있는 프로젝트에서 V1 이후 자막이 잘리지 않도록 */
@@ -1583,6 +1797,8 @@
       id: c.id, kind: c.kind, mediaId: c.mediaId, name: c.name,
       width: c.width, height: c.height, sourceDuration: c.sourceDuration,
       start: c.start, end: c.end, speed: c.speed,
+      /* v64 — V1 클립의 타임라인 자리 (없으면 읽는 쪽에서 순차 누적으로 마이그레이션) */
+      tlStart: num(c.tlStart, 0),
       volume: c.volume, muted: c.muted,
       crop: { zoom: c.crop.zoom, panX: c.crop.panX, panY: c.crop.panY },
       filter: { ...(c.filter || DEFAULT_FILTER) },
@@ -1794,6 +2010,9 @@
   /* 내보내기용 JSON (IndexedDB 저장 · FFmpeg 엔진 전송 공통) */
   function toJSON(project) {
     syncTracks(project);
+    /* v64 — 저장·히스토리·엔진 전송 전에 V1 클립마다 자리(tlStart)를 확정한다.
+       예전 저장본을 읽었거나 새 클립이 아직 자리를 받지 않았으면 여기서 순차 누적으로 채운다. */
+    migrateClips(project);
     return {
       app: 'shorts-editor',
       version: 3,
@@ -1802,6 +2021,8 @@
       outputWidth: project.output.width,
       outputHeight: project.output.height,
       output: { ...project.output },
+      /* v64 — 자석 붙이기(자동 붙임) 상태도 프로젝트와 함께 저장한다 */
+      magnet: !!project.magnet,
       audio: normalizeAudio(project.audio),
       bgm: normalizeBgm(project.bgm),
       clips: (project.clips || []).map(clipJSON),
@@ -1886,6 +2107,10 @@
     SEAMLESS_EPS, seamlessJoin, seamlessChains, seamlessInfo, seamlessHeadId, seamlessEdge,
     normalizeVisual, normalizeChroma, normalizeKeyframes, normalizeSpeedCurve, keyframeAt, splitClipKeyframes,
     timeline, duration, mapOutputTime, clipStart, clipEnd,
+    /* v64 — V1 자유 배치·빈 공간·자석 붙이기 */
+    GAP_EPS, clipHasTLStart, migrateClips, v1Tail, normalizeClipLayout, v1Gaps, hasV1Gaps,
+    gapBeforeClip, closeGapBefore, shiftClipsAfter, rippleDeleteClip, deleteClipInPlace,
+    closeAllGaps, setMagnet,
     normalizeSubtitle, fitSubtitles, prepareSubtitles, activeSubtitles, hasContent,
     normalizePip, preparePips, activePips, pipEnd,
     normalizeSfx, prepareSfx, activeSfx,

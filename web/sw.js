@@ -9,7 +9,22 @@
    ============================================================ */
 'use strict';
 
-/* v63 (2026-12-05): 모션 그래픽 카드(오프닝 타이틀·핵심 문구·CTA·하단 카드·단색 카드)와
+/* v64 (2026-12-05): V1 자유 배치(빈 공간) · 마우스 우클릭 컨텍스트 메뉴 · 레이어 순 트랙 배치 · 자석 붙이기.
+     · js/state.js — V1 클립마다 타임라인 자리(tlStart). 길이 조절·제자리 삭제 뒤에도 뒤 클립·자막·오디오는
+       제자리(빈 공간). 예전 저장본은 읽을 때 순차 누적으로 마이그레이션. v1Gaps/normalizeClipLayout/
+       rippleDeleteClip/closeAllGaps/setMagnet, mapOutputTime 은 갭 구간을 gap:true(클립 없음)로 준다.
+       전환은 두 클립이 맞붙어 있을 때(gap < 0.01s)만 — 갭이 끼면 표시·적용하지 않는다.
+     · js/render-core.js · js/player.js — 갭은 검정 화면 + 무음(활성 <video> 정지, 다음 클립은 프리롤).
+     · local/render.py — 클립 묶음 사이에 color=black + anullsrc 세그먼트를 끼워 concat. timeline_duration 은
+       마지막 클립 끝. 전환 그룹은 갭에서 끊긴다.
+     · js/timeline.js — V1 클립을 좌우로 끌어 자유 배치(겹치면 뒤 클립을 밀어냄) · 앞 핸들은 끝 고정/뒤 핸들은
+       시작 고정 · 빈 공간(.tl-gap) 표시 · 타임라인 트랙 순서를 화면 위계대로(자막 → PIP → V2 → V1 → 오디오 → SFX).
+     · js/context-menu.js + js/ui.js — 타임라인 마우스 우클릭 메뉴(분할·복제·복사/붙여넣기·음소거·오디오 분리·
+       앞 빈 공간 붙이기·빈 공간 모두 당기기·삭제(빈 공간 유지)·리플 삭제·디졸브 0.5초·편집 시트). 모두 Undo.
+     · index.html — 타임라인 툴바 「자동 붙임」(자석 붙이기) 토글, 기본 OFF(자유 배치). 켜면 모든 편집 경로에서
+       commit 이 빈틈을 닫는다(project.magnet 으로 저장).
+     · tests: v64-layout.test.js 19 · v64_gap_render_check.py 13(실제 FFmpeg) · editor_v64_check.py 46(실제 Chromium).
+   v63 (2026-12-05): 모션 그래픽 카드(오프닝 타이틀·핵심 문구·CTA·하단 카드·단색 카드)와
      Motion.md 내보내기/적용. 카드 텍스트가 프리뷰·FFmpeg 에서 같게 나오도록 Pretendard 를
      앱이 직접 싣는다(web/fonts). 카드 프레임은 FFmpeg 렌더가 local/motion.py 로 만든다.
    v62 (2026-12-05): 사용자 제보 2건 — ①커팅한 경계에 디졸브를 넣으면 화면이 튀고 길이가 줄어들던 문제
@@ -394,7 +409,7 @@
    v10 (2026-12-01): 모바일 390px 가로 넘침 수정 · 정적 호스팅 /health 404 제거
    (js/engine-config.js 추가) — 설치된 사용자도 바로 받도록 캐시 이름을 올린다.
    v9 (2026-11-30): iOS 홈 화면 PWA 전체화면 — 상단바 safe-area·100dvh 셸. */
-const CACHE_NAME = 'xynx-studio-shell-v63';
+const CACHE_NAME = 'xynx-studio-shell-v64';
 /* 이 제품이 소유한 캐시 접두사 — 같은 오리진의 다른 앱 캐시는 건드리지 않는다 */
 const CACHE_PREFIX = 'xynx-';
 
@@ -427,6 +442,7 @@ const SHELL = [
   './js/export.js',
   './js/shortcuts.js',
   './js/timeline.js',
+  './js/context-menu.js',
   './js/ui-import.js',
   './js/ui-export.js',
   './js/ui-captions.js',

@@ -245,12 +245,23 @@ test('V1 클립 앞/뒤 다듬기 — 값과 길이가 같은 자리에서 갱�
   assert.equal(h.toast.slots.size, 1);
 });
 
-test('V1 클립 순서 이동 — "순서 이동 · 이름 → n번째"', () => {
+test('V1 클립 자유 이동 — 자리(초)와 앞 빈 공간을 보여 준다 (v64)', () => {
   const h0 = loadTimeline({ project: {} });
   const { p } = buildProject(h0.SE.state);
   const h = loadTimeline({ project: p });
-  const text = h.tl._gestureFor({ kind: 'clip', id: 'c0', mode: 'move', targetIndex: 2 }, p);
-  assert.equal(text, '순서 이동 · a.mp4 → 3번째', text);
+  const tl = h.tl;
+  tl.pps = 60;
+
+  /* c1(0~3초, 자리 4초)을 오른쪽으로 1초 민다 → 자리 5초, 앞 빈 공간 1초 */
+  tl._drag = {
+    kind: 'clip', id: 'c1', mode: 'move', trackId: '', startX: 0, startY: 0,
+    pps: 60, moved: true, orig: { start: 0, end: 3, tlStart: 4, dur: 3 },
+  };
+  sx(h, 60);
+  assert.equal(h0.SE.state.round(p.clips[1].tlStart, 3), 5, '클립이 5초 자리로 이동');
+  assert.equal(h0.SE.state.clipStart(p, 'c0'), 0, '앞 클립은 제자리');
+  assert.equal(h0.SE.state.clipStart(p, 'c1'), 5, '뒤 클립은 옮긴 자리에');
+  assert.equal([...h.toast.slots.values()][0], 'b.mp4 이동 · 5.00초 (앞 빈 공간 1.00s)');
 });
 
 test('레이어·자막·오디오·BGM·PIP·효과음 — 트랙 이름과 시작~끝·길이', () => {

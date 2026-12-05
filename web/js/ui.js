@@ -1147,6 +1147,9 @@
   }
 
   function commit() {
+    /* v64 — 자석 붙이기(자동 붙임)가 켜져 있으면 어떤 경로로 편집했든 빈틈 없이 이어 붙인다
+       (타임라인 드래그·시트 길이 입력·AI 편집·붙여넣기 모두 같은 규칙) */
+    if (app.project && app.project.magnet) S.closeAllGaps(app.project);
     if (S.syncTracks) S.syncTracks(app.project);
     if (S.preparePips) S.preparePips(app.project);
     if (S.prepareSfx) S.prepareSfx(app.project);
@@ -1160,6 +1163,99 @@
     refreshUndo();
     refreshSheet();
     if (app.timeline) app.timeline.render();
+  }
+
+  /* ================================================================ v64 — V1 자유 배치 · 자석 붙이기
+     자석 붙이기(OFF 기본)가 켜져 있으면 클립 추가·길이 조절·삭제 뒤 빈 공간을 닫아
+     캡컷처럼 빈틈 없이 이어 붙인다. 꺼져 있으면 클립은 제자리를 지키고 빈 공간이 남는다. */
+  function paintMagnetBtn() {
+    const btn = $('btnAutoJoin');
+    if (!btn) return;
+    const on = !!app.project.magnet;
+    btn.classList.toggle('on', on);
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    btn.title = on
+      ? '자석 붙이기 켜짐 — 클립이 빈틈 없이 이어 붙습니다 (누르면 끄기 · 자유 배치)'
+      : '자석 붙이기 꺼짐 — 자유 배치 (빈 공간 허용) · 누르면 켜기 (캡컷식 자동 붙임)';
+  }
+
+  function applyMagnetIfOn() {
+    if (!app.project || !app.project.magnet) return 0;
+    return S.closeAllGaps(app.project);
+  }
+
+  function toggleMagnet() {
+    SE.history.before('자석 붙이기');
+    const on = S.setMagnet(app.project, !app.project.magnet);
+    commit();
+    paintMagnetBtn();
+    flushSave();
+    toast(on
+      ? '자석 붙이기 켜짐 — 클립 추가·길이 조절·삭제 시 빈틈 없이 이어 붙습니다.'
+      : '자석 붙이기 꺼짐 — 자유 배치. 클립 길이를 줄여도 뒤 클립은 제자리에 있습니다.', 'ok', 2600);
+    return on;
+  }
+
+  /* V1 빈 공간을 한 번에 당긴다 (0초부터 빈틈 없이) */
+  function closeAllV1Gaps() {
+    const gaps = S.v1Gaps(app.project);
+    if (!gaps.length) { toast('V1 에 빈 공간이 없습니다.', '', 1600); return 0; }
+    SE.history.before('빈 공간 당기기');
+    const total = gaps.reduce((n, g) => n + g.duration, 0);
+    S.closeAllGaps(app.project);
+    commit();
+    flushSave();
+    toast(`빈 공간 ${gaps.length}곳(합 ${total.toFixed(2)}초)을 당겨 붙였습니다.`, 'ok', 2400);
+    return gaps.length;
+  }
+
+  function closeGapBeforeClip(clipId) {
+    const gap = S.gapBeforeClip(app.project, clipId);
+    if (gap <= S.GAP_EPS) { toast('이 클립 앞에 빈 공간이 없습니다.', '', 1600); return 0; }
+    SE.history.before('앞 빈 공간 붙이기');
+    S.closeGapBefore(app.project, clipId);
+    commit();
+    flushSave();
+    toast(`앞 빈 공간 ${gap.toFixed(2)}초를 당겨 붙였습니다.`, 'ok', 1800);
+    return gap;
+  }
+
+  /* V1 클립 삭제 — mode: 'inplace'(빈 공간 유지, 기본) | 'ripple'(뒤 클립 당기기) */
+  function deleteClipById(clipId, mode) {
+    const clips = app.project.clips || [];
+    const i = clips.findIndex(c => c.id === clipId);
+    if (i < 0) return false;
+    const title = mode === 'ripple' ? '클립 리플 삭제' : '클립 삭제';
+    SE.history.before(title);
+    if (mode === 'ripple') {
+      S.rippleDeleteClip(app.project, clipId);
+    } else {
+      S.deleteClipInPlace(app.project, clipId);
+      if (app.project.magnet) S.closeAllGaps(app.project);
+    }
+    const last = clips[clips.length - 1];
+    if (last) last.transition = { type: 'none', duration: S.DEFAULT_TRANSITION.duration };
+    app.selection = { kind: null, id: null };
+    /* 지운 자리(앞 클립 끝)로 플레이헤드 — 기존 삭제 규칙 그대로 */
+    if (!clips.length || i === 0) app.player.seek(0);
+    else app.player.seek(S.clipEnd(app.project, clips[i - 1]));
+    S.prepareSubtitles(app.project);
+    commit();
+    flushSave();
+    toast(mode === 'ripple' ? '클립을 지우고 뒤 클립을 당겼습니다.' : '클립을 삭제했습니다. (빈 공간은 그대로)', 'ok', 1900);
+    return true;
+  }
+
+  /* 우클릭한 클립을 플레이헤드에서 분할 */
+  function splitClipAtPlayhead(clipId) {
+    const t = app.player.currentTime();
+    const it = S.timeline(app.project).items.find(x => x.clip.id === clipId);
+    if (!it) return false;
+    if (t <= it.outStart + S.CLIP_MIN * 0.5 || t >= it.outEnd - S.CLIP_MIN * 0.5) {
+      toast('플레이헤드를 이 클립 안(양끝에서 조금 안쪽)으로 옮기면 그 자리에서 나뉩니다.', 'err', 2800);
+      return false;
+    }
+    return splitAtTime(t);
   }
 
   /* ---------------------------------------------------------------- 클립 생성/추가 */
@@ -1379,11 +1475,14 @@
     for (const item of list) {
       if (!autoAspect) autoAspect = autoAspectForItem(item);
       const clip = makeClip(item);
+      /* v64 — 새 클립은 타임라인 끝(마지막 클립이 끝나는 자리)에 이어 붙인다 */
+      clip.tlStart = S.round(S.v1Tail(app.project), 3);
       app.project.clips.push(clip);
       app.selection = { kind: 'clip', id: clip.id };
       added += 1;
     }
     if (!added) return { added: 0, autoAspect: '' };
+    applyMagnetIfOn();
     app.player.seek(S.clipStart(app.project, app.selection.id) + 0.01);
     commit();
     toast(added === 1 ? '클립을 추가했습니다.' : `클립 ${added}개를 추가했습니다.`, 'ok');
@@ -1430,15 +1529,18 @@
     SE.history.before('클립 분할');
     const idx = map.index;
     const first = clip;
+    /* v64 — 두 조각은 원래 자리에 맞붙은 채로 남는다 (뒤 클립은 제자리) */
+    const startOut = it.outStart;
+    first.tlStart = S.round(startOut, 3);
     let second;
     if (S.isStill(clip)) {
       const dur = it.dur;
-      second = S.normalizeClip({ ...S.toJSON(app.project).clips[idx], id: null, start: 0, end: S.round(dur - local, 3) });
+      second = S.normalizeClip({ ...S.toJSON(app.project).clips[idx], id: null, start: 0, end: S.round(dur - local, 3), tlStart: S.round(startOut + local, 3) });
       first.start = 0;
       first.end = S.round(local, 3);
     } else {
       const cut = S.round(clip.start + local * (clip.speed || 1), 3);
-      second = S.normalizeClip({ ...S.toJSON(app.project).clips[idx], id: null, start: cut, end: clip.end });
+      second = S.normalizeClip({ ...S.toJSON(app.project).clips[idx], id: null, start: cut, end: clip.end, tlStart: S.round(startOut + local, 3) });
       first.end = cut;
     }
     /* 원래 전환은 뒤쪽 클립이 이어받는다 */
@@ -1557,6 +1659,12 @@
       toast('다음 클립이 있어야 전환을 적용할 수 있습니다.', '', 1800);
       return false;
     }
+    /* v64 — 두 클립이 맞붙어 있을 때만 (빈 공간이 끼면 전환을 걸 수 없다) */
+    const nextItem = S.timeline(app.project).items[idx + 1];
+    if (!nextItem || !nextItem.abuts) {
+      toast('두 클립 사이에 빈 공간이 있어 전환을 넣을 수 없습니다 — 앞 빈 공간을 붙이거나 클립을 맞대 주세요.', 'err', 2800);
+      return false;
+    }
     SE.history.before('기본 전환 적용');
     const cur = (clip.transition && clip.transition.type) || 'none';
     if (cur === 'none') {
@@ -1573,59 +1681,26 @@
 
   function copySelection() {
     const sel = app.selection;
+    if (!sel || !sel.kind) { toast('복사할 항목을 먼저 선택하세요.', '', 1600); return false; }
     if (sel.kind === 'clip') {
       const clip = selectedClip();
       if (!clip) return false;
-      app.clipboard = { kind: 'clip', data: JSON.parse(JSON.stringify(clip)) };
+      app.clipboard = { kind: 'clip', data: JSON.parse(JSON.stringify(clip)), at: app.player.currentTime() };
       toast('클립을 복사했습니다 (Ctrl+C)', '', 1300);
       return true;
     }
     if (sel.kind === 'sub') {
       const sub = selectedSub();
       if (!sub) return false;
-      app.clipboard = { kind: 'sub', data: JSON.parse(JSON.stringify(sub)) };
+      app.clipboard = { kind: 'sub', data: JSON.parse(JSON.stringify(sub)), at: app.player.currentTime() };
       toast('자막을 복사했습니다 (Ctrl+C)', '', 1300);
       return true;
     }
-    toast('복사할 클립 또는 자막을 먼저 선택하세요.', '', 1600);
-    return false;
+    return copyTarget(sel.kind, sel.id);
   }
 
   function pasteClipboard() {
-    if (!app.clipboard) { toast('복사한 항목이 없습니다.', '', 1400); return false; }
-    if (app.clipboard.kind === 'clip') {
-      SE.history.before('클립 붙여넣기');
-      const raw = JSON.parse(JSON.stringify(app.clipboard.data));
-      raw.id = null;
-      const copy = S.normalizeClip(raw);
-      copy.transition = { type: 'none', duration: S.DEFAULT_TRANSITION.duration };
-      const cur = selectedClip();
-      const idx = cur ? app.project.clips.indexOf(cur) : app.project.clips.length - 1;
-      app.project.clips.splice(idx + 1, 0, copy);
-      app.selection = { kind: 'clip', id: copy.id };
-      commit();
-      toast('클립을 붙여넣었습니다 (Ctrl+V)', 'ok', 1400);
-      return true;
-    }
-    if (app.clipboard.kind === 'sub') {
-      const total = S.duration(app.project);
-      if (!total) { toast('먼저 영상·사진 클립을 추가하세요.', 'err'); return false; }
-      SE.history.before('자막 붙여넣기');
-      const raw = JSON.parse(JSON.stringify(app.clipboard.data));
-      const len = Math.max(0.4, (raw.end || 2) - (raw.start || 0));
-      const start = S.round(S.clamp(app.player.currentTime(), 0, Math.max(0, total - 0.3)), 2);
-      const end = S.round(Math.min(total, start + len), 2);
-      raw.id = null;
-      raw.start = start;
-      raw.end = Math.max(start + 0.25, end);
-      const copy = S.normalizeSubtitle(raw);
-      app.project.subtitles.push(copy);
-      app.selection = { kind: 'sub', id: copy.id };
-      commit();
-      toast('자막을 붙여넣었습니다 (Ctrl+V)', 'ok', 1400);
-      return true;
-    }
-    return false;
+    return pasteTarget({ at: app.player.currentTime() });
   }
 
   function toggleFullscreen() {
@@ -1816,6 +1891,7 @@
       if (i < 0) return false;
       SE.history.before('클립 삭제');
       app.project.clips.splice(i, 1);
+      if (app.project.magnet) S.closeAllGaps(app.project);
       const last = app.project.clips[app.project.clips.length - 1];
       if (last) last.transition = { type: 'none', duration: S.DEFAULT_TRANSITION.duration };
       app.selection = { kind: null, id: null };
@@ -1878,8 +1954,16 @@
       return;
     }
     SE.history.before('클립 순서');
+    const other = app.project.clips[j];
+    /* v64 — 순서를 바꾸면 두 클립이 타임라인 자리도 맞바꿔 선다 */
+    const aStart = S.num(clip.tlStart, 0);
+    const bStart = S.num(other.tlStart, 0);
     app.project.clips.splice(i, 1);
     app.project.clips.splice(j, 0, clip);
+    clip.tlStart = S.round(bStart, 3);
+    other.tlStart = S.round(aStart, 3);
+    S.normalizeClipLayout(app.project);
+    applyMagnetIfOn();
     const last = app.project.clips[app.project.clips.length - 1];
     if (last) last.transition = { type: 'none', duration: S.DEFAULT_TRANSITION.duration };
     commit();
@@ -1895,7 +1979,11 @@
     raw.id = null;
     const copy = S.normalizeClip(raw);
     copy.transition = { type: 'none', duration: S.DEFAULT_TRANSITION.duration };
+    /* v64 — 복제본은 원본 바로 뒤(끝)에 놓는다. 뒤 클립은 겹치지 않게만 밀린다. */
+    copy.tlStart = S.round(S.clipEnd(app.project, clip), 3);
     app.project.clips.splice(i + 1, 0, copy);
+    S.normalizeClipLayout(app.project);
+    applyMagnetIfOn();
     app.selection = { kind: 'clip', id: copy.id };
     commit();
     toast('클립을 복제했습니다.', 'ok');
@@ -1982,7 +2070,12 @@
       crop: { ...clip.crop }, filter: { ...clip.filter }, visual: { ...clip.visual },
       transition: { type: 'none', duration: S.DEFAULT_TRANSITION.duration },
     });
+    /* v64 — 플레이헤드 자리에 끼워 넣고, 뒤 클립은 그 길이만큼 민다 (삽입) */
+    still.tlStart = S.round(it.outStart + local, 3);
+    S.shiftClipsAfter(app.project, clip.id, S.clipDuration(still));
     app.project.clips.splice(map.index + 1, 0, still);
+    S.normalizeClipLayout(app.project);
+    applyMagnetIfOn();
     app.selection = { kind: 'clip', id: still.id };
     commit();
     app.player.seek(S.clipStart(app.project, still.id) + 0.02);
@@ -2034,6 +2127,13 @@
       pieces.push(piece);
     }
     if (!pieces.length) return false;
+    /* v64 — 조각들은 원래 자리에서 이어 진다 */
+    const baseStart = S.clipStart(app.project, clip.id);
+    let at = baseStart;
+    for (const piece of pieces) {
+      piece.tlStart = S.round(at, 3);
+      at += S.clipDuration(piece);
+    }
     const gid = 'cg_' + Math.random().toString(36).slice(2, 8);
     pieces.forEach((p, i) => {
       p.speedCurve = preset === 'none' ? null : {
@@ -2042,6 +2142,8 @@
       };
     });
     clips.splice(from, count, ...pieces);
+    S.normalizeClipLayout(app.project);
+    applyMagnetIfOn();
     const lastClip = clips[clips.length - 1];
     if (lastClip) lastClip.transition = { type: 'none', duration: S.DEFAULT_TRANSITION.duration };
     app.selection = { kind: 'clip', id: pieces[0].id };
@@ -3073,14 +3175,20 @@
       if (!from || !item || to.type !== 'video') return false;
       if (to.legacy === 'clips') {
         const raw = S.layerJSON(item);
+        const atTL = S.num(item.tlStart, 0);
         from.items = S.trackItems(p, from).filter(x => x.id !== id);
-        const clip = S.normalizeClip({ ...raw, transition: { type: 'none', duration: S.DEFAULT_TRANSITION.duration } });
+        /* v64 — 레이어를 V1 으로 내리면 그 타임라인 자리 그대로 선다 */
+        const clip = S.normalizeClip({
+          ...raw, tlStart: atTL,
+          transition: { type: 'none', duration: S.DEFAULT_TRANSITION.duration },
+        });
         const tl = S.timeline(p);
         let at = p.clips.length;
         for (let i = 0; i < tl.items.length; i++) {
-          if (S.num(item.tlStart, 0) < tl.items[i].outStart + tl.items[i].dur / 2) { at = i; break; }
+          if (atTL < tl.items[i].outStart + tl.items[i].dur / 2) { at = i; break; }
         }
         p.clips.splice(at, 0, clip);
+        S.normalizeClipLayout(p);
         app.selection = { kind: 'clip', id: clip.id };
         commit();
         trackToast(`레이어를 ${to.name} 로 옮겼습니다.`, 'ok', TRACK_DROP_TOAST);
@@ -5831,6 +5939,7 @@
     app.project = project;
     showSplitDelete(false);   /* 문서가 통째로 바뀌면 맥락 삭제도 거둔다 */
     if (S.syncTracks) S.syncTracks(project);
+    paintMagnetBtn();
     pruneSurfaces(project);
     if (app.selection.kind === 'layer' && !findLayer(app.selection.id)) app.selection = { kind: null, id: null };
     if (app.selection.kind === 'aitem' && !selectedAudioItem()) app.selection = { kind: null, id: null };
@@ -6023,6 +6132,336 @@
   }
 
   /* ---------------------------------------------------------------- 초기화 */
+  /* ================================================================ v64 — 타임라인 우클릭 컨텍스트 메뉴
+     timeline.js 가 대상({kind,id,trackId,time})과 마우스 좌표를 넘긴다.
+     모든 편집은 history.before 로 감싸 Undo 한 번으로 돌아간다. */
+  function clipById(id) { return (app.project.clips || []).find(c => c && c.id === id) || null; }
+  function pipById(id) { return (app.project.pips || []).find(p => p && p.id === id) || null; }
+  function sfxById(id) { return (app.project.sfx || []).find(b => b && b.id === id) || null; }
+
+  function layerTrackOfId(id) {
+    for (const tr of S.tracksOf(app.project, 'video')) {
+      if (tr.legacy === 'clips') continue;
+      if (S.trackItems(app.project, tr).some(it => it.id === id)) return tr;
+    }
+    return null;
+  }
+
+  /* ---------- 복사·붙여넣기 (클립·레이어·PIP·오디오·자막·효과음) ---------- */
+  function copyTarget(kind, id) {
+    let data = null;
+    if (kind === 'clip') { const c = clipById(id); if (c) data = S.clipJSON(c); }
+    else if (kind === 'layer') { const it = findLayer(id); if (it) data = S.layerJSON(it); }
+    else if (kind === 'aitem') { const it = findAudioItemById(id); if (it) data = S.audioItemJSON(it); }
+    else if (kind === 'sub') { const s = findSubItem(id); if (s) data = S.subtitleJSON(s); }
+    else if (kind === 'pip') { const p = pipById(id); if (p) data = JSON.parse(JSON.stringify(p)); }
+    else if (kind === 'sfx') { const b = sfxById(id); if (b) data = JSON.parse(JSON.stringify(b)); }
+    else if (kind === 'bgm') {
+      const b = app.project.bgm;
+      if (b && b.mediaId) data = JSON.parse(JSON.stringify(b));
+      kind = 'bgm';
+    }
+    if (!data) { toast('복사할 항목을 찾지 못했습니다.', 'err'); return false; }
+    app.clipboard = { kind, data, at: app.player.currentTime() };
+    const name = { clip: '클립', layer: '레이어', aitem: '오디오 블록', sub: '자막', pip: 'PIP', sfx: '효과음', bgm: 'BGM' }[kind] || '항목';
+    toast(`${name}을(를) 복사했습니다 (Ctrl+C)`, '', 1400);
+    return true;
+  }
+
+  /* 붙여넣기 — at(초) 자리에. V1 클립은 고른 클립 끝 또는 at 자리에 놓는다 */
+  function pasteTarget(opts) {
+    const o = opts || {};
+    const cb = app.clipboard;
+    if (!cb) { toast('복사한 항목이 없습니다.', '', 1500); return false; }
+    const at = S.round(Math.max(0, S.num(o.at, app.player.currentTime())), 3);
+    const raw = JSON.parse(JSON.stringify(cb.data));
+    raw.id = null;
+    if (cb.kind === 'clip') {
+      SE.history.before('클립 붙여넣기');
+      const copy = S.normalizeClip(raw);
+      copy.transition = { type: 'none', duration: S.DEFAULT_TRANSITION.duration };
+      copy.tlStart = at;
+      const clips = app.project.clips;
+      let ins = clips.length;
+      for (let i = 0; i < clips.length; i++) { if (S.num(clips[i].tlStart, 0) >= at - 0.001) { ins = i; break; } }
+      clips.splice(ins, 0, copy);
+      S.normalizeClipLayout(app.project);
+      applyMagnetIfOn();
+      app.selection = { kind: 'clip', id: copy.id };
+      commit();
+      flushSave();
+      toast('클립을 붙여넣었습니다 (Ctrl+V)', 'ok', 1500);
+      return true;
+    }
+    if (cb.kind === 'layer') {
+      const tracks = S.tracksOf(app.project, 'video').filter(t => t.legacy !== 'clips' && !t.locked);
+      const track = (o.trackId && S.trackById(app.project, o.trackId) && S.trackById(app.project, o.trackId).legacy !== 'clips')
+        ? S.trackById(app.project, o.trackId) : tracks[0];
+      if (!track) { toast('붙여넣을 비디오 트랙이 없습니다 — 먼저 V2 트랙을 추가하세요.', 'err', 2600); return false; }
+      SE.history.before('레이어 붙여넣기');
+      const item = S.normalizeLayerItem({ ...raw, id: null, tlStart: at, trackId: track.id });
+      if (!Array.isArray(track.items)) track.items = [];
+      track.items.push(item);
+      app.selection = { kind: 'layer', id: item.id };
+      commit();
+      flushSave();
+      toast(`${track.name} 에 레이어를 붙여넣었습니다.`, 'ok', 1800);
+      return true;
+    }
+    if (cb.kind === 'aitem') {
+      SE.history.before('오디오 붙여넣기');
+      const dur = Math.max(0.05, S.num(raw.duration, 1));
+      const track = S.freeAudioTrack(app.project, at, dur);
+      if (!track) { toast('오디오 트랙을 더 만들 수 없습니다.', 'err'); return false; }
+      const item = S.normalizeAudioItem({ ...raw, id: null, start: at, trackId: track.id });
+      if (!Array.isArray(track.items)) track.items = [];
+      track.items.push(item);
+      app.selection = { kind: 'aitem', id: item.id };
+      commit();
+      flushSave();
+      toast(`${track.name} 에 오디오를 붙여넣었습니다.`, 'ok', 1800);
+      return true;
+    }
+    if (cb.kind === 'pip') {
+      SE.history.before('PIP 붙여넣기');
+      const pip = S.normalizePip({ ...raw, id: null, start: at });
+      app.project.pips.push(pip);
+      app.selection = { kind: 'pip', id: pip.id };
+      commit();
+      flushSave();
+      toast('PIP 를 붙여넣었습니다.', 'ok', 1600);
+      return true;
+    }
+    if (cb.kind === 'sfx') {
+      SE.history.before('효과음 붙여넣기');
+      const block = S.normalizeSfx({ ...raw, id: null, start: at });
+      app.project.sfx.push(block);
+      app.selection = { kind: 'sfx', id: block.id };
+      commit();
+      flushSave();
+      toast('효과음을 붙여넣었습니다.', 'ok', 1600);
+      return true;
+    }
+    if (cb.kind === 'sub') {
+      const len = Math.max(0.4, S.num(raw.end, 2) - S.num(raw.start, 0));
+      SE.history.before('자막 붙여넣기');
+      const copy = S.normalizeSubtitle({ ...raw, id: null, start: at, end: at + len });
+      app.project.subtitles.push(copy);
+      app.selection = { kind: 'sub', id: copy.id };
+      commit();
+      flushSave();
+      toast('자막을 붙여넣었습니다.', 'ok', 1500);
+      return true;
+    }
+    if (cb.kind === 'bgm') {
+      SE.history.before('BGM 붙여넣기');
+      app.project.bgm = { ...S.normalizeBgm(raw), trackStart: at };
+      commit();
+      toast('BGM 을 붙여넣었습니다.', 'ok', 1600);
+      return true;
+    }
+    return false;
+  }
+
+  /* 오디오·영상 블록 음소거 토글 (종류별) */
+  function toggleMuteTarget(target) {
+    const p = app.project;
+    const kind = target.kind;
+    let obj = null;
+    if (kind === 'clip') obj = clipById(target.id);
+    else if (kind === 'layer') obj = findLayer(target.id);
+    else if (kind === 'aitem') obj = findAudioItemById(target.id);
+    else if (kind === 'bgm') obj = p.bgm;
+    if (!obj) return false;
+    SE.history.before('음소거');
+    obj.muted = !obj.muted;
+    app.player.sync(true);
+    commit();
+    toast(obj.muted ? '음소거 켰습니다.' : '음소거를 껐습니다.', '', 1400);
+    return true;
+  }
+
+  /* PIP 플레이헤드 분할 */
+  function splitPipAtTime(id, t) {
+    const p = app.project;
+    const pip = pipById(id);
+    if (!pip) return null;
+    const local = t - S.num(pip.start, 0);
+    const dur = S.num(pip.duration, 0);
+    if (local < 0.15 || dur - local < 0.15) {
+      toast('PIP 양끝에서 0.15초 안쪽은 나눌 수 없습니다 — 자를 곳으로 플레이헤드를 옮겨 주세요.', 'err', 2600);
+      return null;
+    }
+    SE.history.before('PIP 분할');
+    const second = S.normalizePip({ ...JSON.parse(JSON.stringify(pip)), id: null, start: S.round(t, 3), duration: S.round(dur - local, 3) });
+    const kf = S.splitClipKeyframes(pip.keyframes, local, local, S.round(dur - local, 3));
+    if (kf) { pip.keyframes = kf.first; second.keyframes = kf.second; }
+    pip.duration = S.round(local, 3);
+    p.pips.push(second);
+    app.selection = { kind: 'pip', id: second.id };
+    commit();
+    flushSave();
+    toast('PIP 를 분할했습니다.', 'ok', 1400);
+    return second;
+  }
+
+  /* 대상별 ‘플레이헤드에서 분할’ */
+  function splitTargetAtPlayhead(target) {
+    const t = app.player.currentTime();
+    const kind = target.kind;
+    if (kind === 'clip') return splitClipAtPlayhead(target.id);
+    if (kind === 'pip') return !!splitPipAtTime(target.id, t);
+    if (kind === 'layer' || kind === 'sub' || kind === 'aitem') {
+      const res = splitItemAtTime(kind, target.id, t);
+      return !!res;
+    }
+    return false;
+  }
+
+  function openTimelineContextMenu(target, x, y) {
+    if (!target || !SE.contextMenu) return;
+    const p = app.project;
+    const kind = target.kind;
+    if (kind === 'transition') {
+      const clips = p.clips || [];
+      const a = clips[target.index];
+      const b = clips[target.index + 1];
+      const tl = S.timeline(p);
+      const abuts = tl.items[target.index + 1] && tl.items[target.index + 1].abuts;
+      const cur = (a && a.transition) || S.DEFAULT_TRANSITION;
+      SE.contextMenu.open({
+        x, y, title: `전환 · ${a ? (a.name || '클립') : ''} → ${b ? (b.name || '클립') : ''}`,
+        items: [
+          { label: '디졸브 0.5초 넣기', icon: 'transition', disabled: !abuts,
+            action: () => setTransitionAt(target.index, 'dissolve', 0.5) },
+          { label: '페이드 0.5초 넣기', icon: 'transition', disabled: !abuts,
+            action: () => setTransitionAt(target.index, 'fade', 0.5) },
+          { sep: true },
+          { label: cur.type === 'none' ? '전환 없음' : `전환 제거 (${S.transitionLabel(cur.type)})`, icon: 'close', disabled: cur.type === 'none',
+            action: () => setTransitionAt(target.index, 'none', 0.5) },
+          { label: '전환 설정 열기…', icon: 'fx', action: () => openTransitionSheet(target.index) },
+        ],
+      });
+      return;
+    }
+
+    if (kind === 'empty' || kind === 'track') {
+      const trackId = target.trackId || '';
+      const track = trackId ? S.trackById(p, trackId) : null;
+      const laneKind = target.lane || (track ? track.type : '');
+      const at = S.round(Math.max(0, S.num(target.time, 0)), 3);
+      const items = [];
+      if (app.clipboard) {
+        items.push({ label: `여기에 붙여넣기 (${clipboardLabel()})`, icon: 'copy', shortcut: 'Ctrl+V',
+          action: () => pasteTarget({ at, trackId }) });
+        items.push({ sep: true });
+      }
+      /* 빈 트랙 공간 — 어느 레인에서든 같은 기본 항목을 준다 (계획: 미디어·자막·모션 카드) */
+      items.push({ label: '미디어 추가…', icon: 'media', action: () => openMediaImport() });
+      items.push({ label: '모션 카드 추가', icon: 'sparkle', action: () => { if (SE.motionUi) SE.motionUi.insert('title', { at }); } });
+      items.push({ label: '자막 추가', icon: 'captions', action: () => { app.player.seek(at); addSubtitleAtPlayhead(); } });
+      if (laneKind === 'audio') {
+        items.push({ label: '오디오 클립 추가…', icon: 'music', action: () => { if (trackId && S.trackById(p, trackId) && S.trackById(p, trackId).type === 'audio') addTrackAudio(trackId); else $('fileAudioTrack') && $('fileAudioTrack').click(); } });
+        items.push({ label: 'BGM 고르기…', icon: 'music', action: () => openSheet('audio', null, 'bgm') });
+      }
+      const gaps = S.v1Gaps(p);
+      items.push({ sep: true });
+      items.push({ label: gaps.length ? `V1 빈 공간 모두 당기기 (${gaps.length}곳)` : 'V1 빈 공간 모두 당기기', icon: 'join',
+        disabled: !gaps.length, action: () => closeAllV1Gaps() });
+      SE.contextMenu.open({ x, y, title: track ? `${track.name} 트랙` : '타임라인', items });
+      return;
+    }
+
+    /* 블록 종류별 공통 항목 */
+    const isClip = kind === 'clip';
+    const isLayer = kind === 'layer';
+    const clip = isClip ? clipById(target.id) : (isLayer ? findLayer(target.id) : null);
+    const label = clip ? (clip.name || S.clipKindLabel(clip)) : ({ layer: '레이어', aitem: '오디오', sub: '자막', pip: 'PIP', sfx: '효과음', bgm: 'BGM' }[kind] || '항목');
+    const items = [];
+    const canSplit = kind !== 'bgm' && kind !== 'sfx';
+    items.push({ label: '플레이헤드에서 분할', icon: 'cut', shortcut: 'Ctrl+K', disabled: !canSplit,
+      action: () => splitTargetAtPlayhead(target) });
+    items.push({ label: '복제', icon: 'copy', action: () => duplicateTarget(target) });
+    items.push({ label: '복사', icon: 'copy', shortcut: 'Ctrl+C', action: () => copyTarget(kind, target.id) });
+    items.push({ label: '붙여넣기', icon: 'paste', shortcut: 'Ctrl+V', disabled: !app.clipboard,
+      action: () => pasteTarget({ at: S.round(Math.max(0, S.num(target.time, 0)), 3), trackId: target.trackId }) });
+    const muteTarget = isClip ? clip : (isLayer ? clip : (kind === 'aitem' ? findAudioItemById(target.id) : (kind === 'bgm' ? p.bgm : null)));
+    const canMute = !!muteTarget && (isClip ? (clip.kind || 'video') === 'video' : true);
+    if (canMute) {
+      items.push({ sep: true });
+      items.push({ label: '음소거', icon: 'mute', checked: !!muteTarget.muted, action: () => toggleMuteTarget(target) });
+    }
+    if (isClip && (clip.kind || 'video') === 'video') {
+      const info = detachInfoFor(clip);
+      items.push({ label: info.detached ? '오디오 분리됨 (다시 분리)' : '오디오 분리', icon: 'music',
+        disabled: !info.ok, action: () => detachClipAudio(clip.id) });
+    }
+    if (isClip) {
+      const gap = S.gapBeforeClip(p, clip.id);
+      items.push({ label: '앞 빈 공간 붙이기', icon: 'join', disabled: gap <= S.GAP_EPS,
+        action: () => closeGapBeforeClip(clip.id) });
+    }
+    items.push({ sep: true });
+    items.push({ label: '편집 시트 열기', icon: 'settings', action: () => openSheetForTarget(target) });
+    items.push({ sep: true });
+    if (isClip) {
+      items.push({ label: '삭제 (빈 공간 유지)', icon: 'trash', danger: true, shortcut: 'Del',
+        action: () => deleteClipById(clip.id, 'inplace') });
+      items.push({ label: '리플 삭제 (뒤 클립 당기며)', icon: 'trash', danger: true,
+        action: () => deleteClipById(clip.id, 'ripple') });
+    } else {
+      items.push({ label: '삭제', icon: 'trash', danger: true, shortcut: 'Del',
+        action: () => { app.selection = { kind, id: target.id }; deleteSelection(); } });
+    }
+    SE.contextMenu.open({ x, y, title: label, items });
+  }
+
+  function clipboardLabel() {
+    const cb = app.clipboard;
+    if (!cb) return '';
+    return { clip: '클립', layer: '레이어', aitem: '오디오', sub: '자막', pip: 'PIP', sfx: '효과음', bgm: 'BGM' }[cb.kind] || '항목';
+  }
+
+  function duplicateTarget(target) {
+    const kind = target.kind;
+    if (kind === 'clip') {
+      const clip = clipById(target.id);
+      if (!clip) return false;
+      app.selection = { kind: 'clip', id: clip.id };
+      duplicateClip();
+      return true;
+    }
+    if (!copyTarget(kind, target.id)) return false;
+    const at = S.round(S.num(target.time, 0) + 0.0, 3);
+    const obj = kind === 'sub' ? findSubItem(target.id) : null;
+    const startAt = kind === 'sub' && obj ? S.num(obj.start, at) : at;
+    return pasteTarget({ at: startAt, trackId: target.trackId });
+  }
+
+  function openSheetForTarget(target) {
+    const kind = target.kind;
+    if (kind === 'clip' || kind === 'layer') openClipSheet(target.id);
+    else if (kind === 'sub') openSubSheet(target.id);
+    else if (kind === 'aitem') openAudioItemSheet(target.id);
+    else if (kind === 'pip') openPipSheet(target.id);
+    else if (kind === 'sfx') openSfxSheet();
+    else if (kind === 'bgm') openSheet('audio', null, 'bgm');
+  }
+
+  function setTransitionAt(index, type, duration) {
+    const clips = app.project.clips || [];
+    const clip = clips[index];
+    if (!clip) return false;
+    const next = clips[index + 1];
+    if (!next && type !== 'none') { toast('다음 클립이 있어야 전환을 넣을 수 있습니다.', '', 2000); return false; }
+    SE.history.before('전환');
+    clip.transition = S.normalizeTransition({ type, duration });
+    commit();
+    flushSave();
+    toast(type === 'none' ? '전환을 제거했습니다.' : `${S.transitionLabel(type)} ${duration}초를 넣었습니다.`, 'ok', 1800);
+    return true;
+  }
+
   function init() {
     $('btnUndo').addEventListener('click', () => doUndo());
     $('btnRedo').addEventListener('click', () => doRedo());
@@ -6108,8 +6547,13 @@
       openAudioItem: (id) => openAudioItemSheet(id),
       addTrackMedia,
       addTrackAudio,
+      /* v64 — 마우스 우클릭 컨텍스트 메뉴 · 클립 배치가 바뀐 뒤 마무리 · 자석 붙이기 */
+      contextMenu: (target, x, y) => openTimelineContextMenu(target, x, y),
+      afterLayoutChange: () => { if (app.project.magnet) S.closeAllGaps(app.project); },
       toast,
     });
+    if ($('btnAutoJoin')) $('btnAutoJoin').addEventListener('click', () => toggleMagnet());
+    paintMagnetBtn();
 
     bindPreview();
 
