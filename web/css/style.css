@@ -602,6 +602,30 @@ select{appearance:none;padding-right:26px;
 .tr-btn:hover{color:#fff;border-color:var(--line-strong);background:#18202c}
 .tr-btn.on{background:var(--accent);color:#061020;border-color:rgba(255,255,255,.28)}
 
+/* v66 — 오디오 블록 경계의 디졸브 버튼(⋈)과 크로스페이드 시각 표시
+   · 버튼은 블록 경계의 작은 원 — 블록 드래그/트림과 겹치지 않게 세로 가운데에 둔다
+   · 시각 표시는 pointer-events:none 이라 손가락은 블록으로 그대로 내려간다 */
+.atr-btn{
+  position:absolute;top:50%;z-index:7;transform:translate(-50%,-50%);
+  width:16px;height:16px;border-radius:50%;display:grid;place-items:center;
+  font:inherit;cursor:pointer;color:#8fd8bd;padding:0;opacity:.82;
+  background:#0b1512;border:1px solid rgba(120,205,175,.45);
+  box-shadow:0 1px 3px rgba(0,0,0,.65);transition:.14s;
+}
+.atr-btn:hover{opacity:1;color:#d8fff0;border-color:rgba(143,240,203,.9);background:#123024}
+.atr-btn.on{opacity:1;background:linear-gradient(180deg,#5ef0b8,#2bbd8a);color:#04231a;border-color:rgba(255,255,255,.35)}
+.aitem-dissolve{
+  position:absolute;top:3px;bottom:3px;z-index:4;pointer-events:none;
+  border-radius:5px;overflow:hidden;
+  background:linear-gradient(180deg,rgba(94,240,184,.26),rgba(43,189,138,.12));
+  box-shadow:inset 0 0 0 1px rgba(143,240,203,.45);
+}
+.aitem-dissolve svg{position:absolute;inset:0;width:100%;height:100%;display:block}
+.aitem-dissolve line{stroke:rgba(216,255,240,.75);stroke-width:1.6;vector-effect:non-scaling-stroke}
+/* 원본 여유가 없어 앞/뒤 페이드로 넘기는 경우 — 점선으로 구분 */
+.aitem-dissolve.fade{background:linear-gradient(180deg,rgba(255,196,75,.2),rgba(255,196,75,.06));box-shadow:inset 0 0 0 1px rgba(255,196,75,.4)}
+.aitem-dissolve.fade line{stroke:rgba(255,214,130,.8);stroke-dasharray:3 3}
+
 /* 자막 블록 */
 .sub-block{
   position:absolute;top:2px;bottom:2px;border-radius:5px;overflow:hidden;
@@ -1336,6 +1360,7 @@ button.mi-card[hidden]{display:none}
   .h{width:16px}
   .h::before{height:20px;width:4px}
   .tr-btn{width:22px;height:22px;top:-11px}
+  .atr-btn{width:20px;height:20px}
 
   /* ── 하단 메인 툴바 (좌우 스와이프) ─────────────────────── */
   .context-bar{

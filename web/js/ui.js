@@ -2864,7 +2864,7 @@
      (내보내기·저장소·원본 연결·Suno·무음 자동 컷처럼 작업을 막는 대화상자만 모달로 남긴다.) */
   const INSPECTOR_SHEETS = {
     clip: true, sub: true, audio: true, pip: true, sfx: true, aitem: true,
-    transition: true, aspect: true, captions: true,
+    transition: true, aspect: true, captions: true, adissolve: true,
   };
   /* 선택을 따라가는 시트 — 한 대상(클립·자막·오디오…)을 편집하는 시트만 */
   const FOLLOW_SHEETS = { clip: true, sub: true, pip: true, sfx: true, aitem: true, transition: true };
@@ -2928,6 +2928,7 @@
     else if (s.kind === 'aspect') renderAspectSheet();
     else if (s.kind === 'export') renderExportSheet();
     else if (s.kind === 'transition') renderTransitionSheet(s.id);
+    else if (s.kind === 'adissolve') renderAudioDissolveSheet(s.id);
     else if (s.kind === 'pip') renderPipSheet(s.id);
     else if (s.kind === 'sfx') renderSfxSheet(s.id);
     else if (s.kind === 'aitem') renderAudioItemSheet(s.id);
@@ -4248,6 +4249,31 @@
         </div>
       </div>
       <div class="sheet-card">
+        <p class="section-title">다음 블록과의 디졸브</p>
+        ${(() => {
+          const nb = audioNeighborsOf(item.id);
+          const b = nb && nb.b;
+          if (!b) return '<p class="hint">같은 트랙에서 이어지는 다음 블록이 없습니다.</p>';
+          const bd = S.audioDissolveBoundary(item, b);
+          const tr = item.transition || S.DEFAULT_AUDIO_TRANSITION;
+          const on = tr.type === 'dissolve';
+          if (!bd) return `<p class="hint">다음 블록 <b>${esc(b.name || '오디오')}</b> 과(와) 맞닿아 있지 않아 디졸브를 걸 수 없습니다.</p>`;
+          const geo = S.audioDissolvePair(item, b);
+          const shown = geo ? (geo.mode === 'fade' ? geo.d : geo.length) : S.num(tr.duration, 0.5);
+          return `<div class="chip-row">
+              <button class="chip-btn${on ? '' : ' sel'}" data-adnext="none" type="button">없음</button>
+              <button class="chip-btn${on ? ' sel' : ''}" data-adnext="dissolve" type="button">디졸브</button>
+            </div>
+            <div class="field" style="margin-top:10px">
+              <div class="field-head"><label for="aitemAdDur">길이</label><output id="aitemAdDurVal">${shown.toFixed(2)}초</output></div>
+              <input type="range" id="aitemAdDur" min="20" max="300" step="5" value="${Math.round(S.num(tr.duration, 0.5) * 100)}" ${on ? '' : 'disabled'}>
+            </div>
+            <p class="hint">${geo && geo.mode === 'fade'
+              ? '원본 여유가 없어 경계 앞/뒤 페이드로 넘깁니다.'
+              : (geo ? `경계 앞 ${geo.left.toFixed(2)}초 + 뒤 ${geo.right.toFixed(2)}초를 겹쳐 등출력으로 섞습니다.` : '')}</p>`;
+        })()}
+      </div>
+      <div class="sheet-card">
         <label class="switch"><input type="checkbox" id="aitemLoop" ${item.loop ? 'checked' : ''}><span>블록 길이만큼 반복</span></label>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="aitemMute" ${item.muted ? 'checked' : ''}><span>이 오디오 클립 음소거</span></label>
       </div>
@@ -4321,6 +4347,28 @@
     });
     $('aitemLoop').addEventListener('change', (e) => { SE.history.before('오디오 반복'); item.loop = e.target.checked; commit(); });
     $('aitemMute').addEventListener('change', (e) => { SE.history.before('오디오 음소거'); item.muted = e.target.checked; commit(); });
+    /* v66 — 다음 블록과의 오디오 디졸브 */
+    const nbNext = audioNeighborsOf(item.id);
+    const nextItem = nbNext && nbNext.b;
+    $('sheetBody').querySelectorAll('[data-adnext]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        if (!nextItem) return;
+        setAudioDissolve(item.id, nextItem.id, btn.dataset.adnext, S.num(item.transition && item.transition.duration, 0.5));
+        renderAudioItemSheet(item.id);
+      });
+    });
+    if ($('aitemAdDur')) {
+      const dur = $('aitemAdDur');
+      dur.addEventListener('pointerdown', () => SE.history.begin('오디오 디졸브 길이'));
+      dur.addEventListener('input', () => {
+        item.transition = S.normalizeAudioTransition({ type: 'dissolve', duration: S.num(dur.value, 50) / 100 });
+        const g = nextItem ? S.audioDissolvePair(item, nextItem) : null;
+        $('aitemAdDurVal').textContent = (g ? (g.mode === 'fade' ? g.d : g.length) : 0).toFixed(2) + '초';
+        touch();
+        if (app.timeline) app.timeline.render();
+      });
+      dur.addEventListener('change', () => { SE.history.end(); commit(); flushSave(); });
+    }
     $('btnAitemGlobalAudio').addEventListener('click', () => openSheet('audio'));
     $('btnAitemDelete').addEventListener('click', () => { deleteSelection(); closeSheet(); });
   }
@@ -4666,6 +4714,113 @@
       <p class="hint">현재 결과: ${app.project.output.width}×${app.project.output.height} · ${S.ASPECTS.find(a => a.id === cur) ? S.ASPECTS.find(a => a.id === cur).note : ''}</p>`;
     $('sheetBody').querySelectorAll('[data-aspect-opt]').forEach(btn => {
       btn.addEventListener('click', () => { setAspect(btn.dataset.aspectOpt); renderAspectSheet(); });
+    });
+  }
+
+  /* ---------- 오디오 디졸브 시트 (v66) ---------- */
+  /* 한 오디오 블록과 같은 트랙에서 시간순으로 이웃한 블록들 */
+  function audioNeighborsOf(aId) {
+    const a = findAudioItemById(aId);
+    if (!a) return null;
+    for (const track of S.tracksOf(app.project, 'audio')) {
+      if (track.legacy) continue;
+      const items = S.sortedAudioItems(app.project, track);
+      const i = items.findIndex(it => it.id === a.id);
+      if (i < 0) continue;
+      return { a, b: items[i + 1] || null, prev: items[i - 1] || null, track };
+    }
+    return null;
+  }
+
+  /* 두 블록 사이 오디오 디졸브를 켜거나 끈다 (히스토리·저장·타임라인 다시 그리기 포함) */
+  function setAudioDissolve(aId, bId, type, duration) {
+    const a = findAudioItemById(aId);
+    const b = bId ? findAudioItemById(bId) : null;
+    if (!a) return false;
+    if (type === 'dissolve') {
+      const bd = b ? S.audioDissolveBoundary(a, b) : null;
+      if (!bd) { toast('두 오디오 블록이 맞닿아 있어야 디졸브를 걸 수 있습니다.', 'err', 2400); return false; }
+    }
+    SE.history.before('오디오 디졸브');
+    a.transition = S.normalizeAudioTransition({ type, duration });
+    commit();
+    flushSave();
+    if (app.timeline) app.timeline.render();
+    if (type === 'dissolve' && b) {
+      const geo = S.audioDissolvePair(a, b);
+      if (geo && geo.mode === 'fade') toast(`오디오 디졸브 ${geo.d.toFixed(1)}초 — 원본 여유가 없어 경계 앞/뒤 페이드로 넘깁니다.`, 'ok', 2400);
+      else if (geo) toast(`오디오 디졸브 ${geo.length.toFixed(1)}초 — 두 블록을 겹쳐 넘깁니다.`, 'ok', 2200);
+    } else if (type !== 'dissolve') {
+      toast('오디오 디졸브를 껐습니다.', '', 1600);
+    }
+    return true;
+  }
+
+  /* 타임라인의 ⋈ 버튼·컨텍스트 메뉴가 여는 시트 — 앞 블록 id 로 연다 */
+  function openAudioDissolveSheet(aId, bId) {
+    const nb = audioNeighborsOf(aId);
+    if (!nb || !nb.b) { toast('이어지는 다음 오디오 블록이 없습니다.', '', 2000); return; }
+    app.selection = { kind: 'aitem', id: nb.a.id };
+    openSheet('adissolve', nb.a.id);
+  }
+
+  function renderAudioDissolveSheet(aId) {
+    const nb = audioNeighborsOf(aId);
+    if (!nb || !nb.b) { closeSheet(); return; }
+    const a = nb.a, b = nb.b;
+    const tr = a.transition || S.DEFAULT_AUDIO_TRANSITION;
+    const on = tr.type === 'dissolve';
+    const geo = S.audioDissolvePair(a, b);
+    const bd = S.audioDissolveBoundary(a, b);
+    const boundary = bd ? bd.boundary : S.num(a.start, 0) + S.audioItemDuration(a);
+    const curDur = S.num(tr.duration, 0.5);
+    let state = '두 블록이 맞닿아 있지 않아 디졸브를 걸 수 없습니다 (같은 트랙에서 이어 붙이세요).';
+    if (bd && on && geo) {
+      state = geo.mode === 'fade'
+        ? `원본 여유가 없어 경계 앞 ${(geo.d / 2).toFixed(2)}초 페이드아웃 + 뒤 ${(geo.d / 2).toFixed(2)}초 페이드인으로 넘깁니다.`
+        : `실제 크로스페이드 ${geo.length.toFixed(2)}초 — 경계 앞 ${geo.left.toFixed(2)}초 + 뒤 ${geo.right.toFixed(2)}초를 겹쳐 등출력(cos/sin)으로 섞습니다.`;
+    }
+    $('sheetTitle').textContent = '오디오 디졸브';
+    $('sheetBody').innerHTML = `
+      <div class="sheet-note">${esc(a.name || '오디오')} → ${esc(b.name || '오디오')} · 경계 ${boundary.toFixed(2)}초
+        · 원본 여유 앞 ${S.audioHeadRoom(b).toFixed(2)}초 / 뒤 ${S.audioTailRoom(a).toFixed(2)}초</div>
+      <div class="chip-row">
+        <button class="chip-btn${on ? '' : ' sel'}" data-ad="none" type="button">없음</button>
+        <button class="chip-btn${on ? ' sel' : ''}" data-ad="dissolve" type="button">디졸브</button>
+      </div>
+      <div class="field" style="margin-top:14px">
+        <div class="field-head"><label for="adDur">디졸브 길이</label><output id="adDurVal">${(geo ? (geo.mode === 'fade' ? geo.d : geo.length) : curDur).toFixed(2)}초</output></div>
+        <input type="range" id="adDur" min="20" max="300" step="5" value="${Math.round(curDur * 100)}" ${on ? '' : 'disabled'}>
+      </div>
+      <div class="row wrap" style="margin-top:10px">
+        ${[0.3, 0.5, 1, 2].map(v => `<button class="btn ghost small" data-adv="${v}" type="button" ${on ? '' : 'disabled'}>${v}초</button>`).join('')}
+      </div>
+      <p class="hint">${esc(state)}<br>
+        두 블록이 같은 트랙에서 맞닿아 있으면(0.08초 이내) 경계 양쪽으로 반씩 겹쳐 끊김 없이 넘깁니다.
+        영상 길이는 그대로이고, 소리만 겹칩니다. 앞 블록의 원본 뒤쪽·뒤 블록의 앞쪽이 남아 있을수록 진짜 크로스페이드가 됩니다.</p>`;
+    $('sheetBody').querySelectorAll('[data-ad]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        setAudioDissolve(a.id, b.id, btn.dataset.ad, curDur);
+        renderAudioDissolveSheet(a.id);
+      });
+    });
+    const dur = $('adDur');
+    if (dur) {
+      dur.addEventListener('pointerdown', () => SE.history.begin('오디오 디졸브 길이'));
+      dur.addEventListener('input', () => {
+        a.transition = S.normalizeAudioTransition({ type: 'dissolve', duration: S.num(dur.value, 50) / 100 });
+        const g = S.audioDissolvePair(a, b);
+        $('adDurVal').textContent = (g ? (g.mode === 'fade' ? g.d : g.length) : 0).toFixed(2) + '초';
+        touch();
+        if (app.timeline) app.timeline.render();
+      });
+      dur.addEventListener('change', () => { SE.history.end(); commit(); flushSave(); });
+    }
+    $('sheetBody').querySelectorAll('[data-adv]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        setAudioDissolve(a.id, b.id, 'dissolve', S.num(btn.dataset.adv, 0.5));
+        renderAudioDissolveSheet(a.id);
+      });
     });
   }
 
@@ -6322,6 +6477,25 @@
     if (!target || !SE.contextMenu) return;
     const p = app.project;
     const kind = target.kind;
+    if (kind === 'adissolve') {
+      const a = findAudioItemById(target.aId);
+      const b = findAudioItemById(target.bId);
+      const cur = (a && a.transition) || S.DEFAULT_AUDIO_TRANSITION;
+      SE.contextMenu.open({
+        x, y, title: `오디오 디졸브 · ${a ? (a.name || '오디오') : ''} → ${b ? (b.name || '오디오') : ''}`,
+        items: [
+          { label: '디졸브 0.5초 넣기', icon: 'transition',
+            action: () => setAudioDissolve(target.aId, target.bId, 'dissolve', 0.5) },
+          { label: '디졸브 1초 넣기', icon: 'transition',
+            action: () => setAudioDissolve(target.aId, target.bId, 'dissolve', 1) },
+          { sep: true },
+          { label: cur.type === 'none' ? '디졸브 없음' : '디졸브 제거', icon: 'close', disabled: cur.type === 'none',
+            action: () => setAudioDissolve(target.aId, target.bId, 'none', 0.5) },
+          { label: '디졸브 설정 열기…', icon: 'fx', action: () => openAudioDissolveSheet(target.aId, target.bId) },
+        ],
+      });
+      return;
+    }
     if (kind === 'transition') {
       const clips = p.clips || [];
       const a = clips[target.index];
@@ -6395,6 +6569,18 @@
       const info = detachInfoFor(clip);
       items.push({ label: info.detached ? '오디오 분리됨 (다시 분리)' : '오디오 분리', icon: 'music',
         disabled: !info.ok, action: () => detachClipAudio(clip.id) });
+    }
+    /* v66 — 오디오 블록: 다음 블록과의 디졸브 */
+    if (kind === 'aitem') {
+      const nb = audioNeighborsOf(target.id);
+      if (nb) {
+        const next = nb.b;
+        const on = !!(nb.a.transition && nb.a.transition.type === 'dissolve');
+        items.push({ label: on ? '다음 블록과 디졸브 해제' : '다음 블록과 디졸브 0.5초', icon: 'transition',
+          disabled: !next || (!on && !S.audioDissolveBoundary(nb.a, next)),
+          action: () => setAudioDissolve(nb.a.id, next ? next.id : '', on ? 'none' : 'dissolve', 0.5) });
+        if (next) items.push({ label: '디졸브 설정 열기…', icon: 'fx', action: () => openAudioDissolveSheet(nb.a.id, next.id) });
+      }
     }
     if (isClip) {
       const gap = S.gapBeforeClip(p, clip.id);
@@ -6530,6 +6716,8 @@
       },
       toggleFade: (id, which) => toggleFade(id, which),
       openTransition: (i) => openTransitionSheet(i),
+      /* v66 — 오디오 블록 경계의 ⋈ 버튼 */
+      openAudioDissolve: (aId, bId) => openAudioDissolveSheet(aId, bId),
       openClip: (id) => openClipSheet(id),
       openSub: (id) => openSubSheet(id),
       openAudio: () => openAudioSheet(),
@@ -6913,7 +7101,7 @@
     openShortcutsModal, closeShortcutsModal, toggleShortcutsModal, handleShortcutAction,
     deleteSelection, moveClip, duplicateClip, addSubtitleAtPlayhead,
     setBgmFile, clearBgm, setAspect, openClipSheet, openSubSheet, openAudioSheet, openAspectSheet,
-    openExportSheet, openTransitionSheet, closeSheet, runExport, runExtractAudio,
+    openExportSheet, openTransitionSheet, openAudioDissolveSheet, setAudioDissolve, closeSheet, runExport, runExtractAudio,
     refreshEngine, openEngineSettings, closeEngineSettings, probeEngineInput, saveEngineInput,
     resetEngineInput, setEngineModeUi, saveEngineRemote, toggleEngineFallback, syncEngineControls,
     openMediaImport, closeMediaImport, restoreSession, clearSavedState, applyProject, markDirty, flushSave,

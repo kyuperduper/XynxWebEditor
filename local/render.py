@@ -50,6 +50,11 @@ ASPECTS = {
 DEFAULT_ASPECT = "9:16"
 
 TRANSITION_TYPES = ("none", "fade", "dissolve", "wipeleft")
+
+# v66 — 오디오 간 디졸브 (같은 트랙에서 이어지는 두 오디오 블록)
+AUDIO_DISSOLVE_MIN = 0.1
+AUDIO_DISSOLVE_MAX = 3.0
+AUDIO_DISSOLVE_EPS = 0.08
 TRANSITION_MIN = 0.1
 TRANSITION_MAX = 1.0
 DEFAULT_TRANSITION_DURATION = 0.4
@@ -1249,6 +1254,7 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
                 start = max(0.0, _num(it.get("start"), 0.0))
                 total = max(total, start + dur)
                 audio_raw.append({"raw": it, "start": start, "duration": dur,
+                                  "track": tid,
                                   "audible": bool(fl.get("audible", True))})
 
     # V1 트랙 음소거 · (오디오/비디오) 다른 트랙 솔로 → V1 클립 소리 끄기
@@ -1412,6 +1418,88 @@ def _norm_video_item(raw: dict, meta: dict, path: str) -> dict | None:
     }
 
 
+def _normalize_audio_transition(raw) -> dict:
+    """오디오 블록의 다음 블록과의 디졸브 설정 (web/js/state.js normalizeAudioTransition 과 같은 규칙)."""
+    t = raw if isinstance(raw, dict) else {}
+    if str(t.get("type") or "") != "dissolve":
+        return {"type": "none", "duration": 0.0}
+    d = _num(t.get("duration"), 0.5, AUDIO_DISSOLVE_MIN, AUDIO_DISSOLVE_MAX)
+    return {"type": "dissolve", "duration": round(d, 3)}
+
+
+def _audio_tail_room(item: dict) -> float:
+    """블록 끝 너머로 더 읽을 수 있는 원본 여유(초) — 잘라 둔 꼬리 + 원본 끝까지."""
+    if item.get("loop"):
+        return 0.0
+    from_ = float(item.get("trim_start") or 0.0)
+    trim_end = max(from_, float(item.get("trim_end") or 0.0))
+    dur = float(item.get("duration") or 0.0)
+    src = max(trim_end, float(item.get("src_dur") or 0.0))
+    block_end = from_ + min(dur, trim_end - from_)
+    return max(0.0, src - block_end)
+
+
+def _audio_head_room(item: dict) -> float:
+    """블록 시작 앞으로 미리 들을 수 있는 원본 여유(초) — trimStart 앞부분."""
+    if item.get("loop"):
+        return 0.0
+    return max(0.0, float(item.get("trim_start") or 0.0))
+
+
+def _audio_dissolve_pair(a: dict, b: dict) -> dict | None:
+    """a → b 오디오 디졸브 기하 (web/js/state.js audioDissolvePair 와 같은 규칙)."""
+    if not a or not b:
+        return None
+    tr = a.get("transition") or {}
+    if tr.get("type") != "dissolve":
+        return None
+    boundary = float(a["start"]) + float(a["duration"])
+    gap = float(b["start"]) - boundary
+    if gap > AUDIO_DISSOLVE_EPS or gap < -AUDIO_DISSOLVE_MAX:
+        return None
+    over = max(0.0, -gap)
+    d = min(
+        max(AUDIO_DISSOLVE_MIN, min(AUDIO_DISSOLVE_MAX, float(tr.get("duration") or 0.5))),
+        float(a["duration"]), float(b["duration"]),
+    )
+    if d < AUDIO_DISSOLVE_MIN - 1e-6:
+        return None
+    tail = _audio_tail_room(a)
+    head = _audio_head_room(b)
+    left = min(d / 2.0, over + head)
+    right = min(d / 2.0, tail)
+    width = left + right
+    if width <= 0.02:
+        return {"mode": "fade", "boundary": boundary, "d": d,
+                "start": boundary - d / 2.0, "end": boundary + d / 2.0, "length": d,
+                "left": 0.0, "right": 0.0}
+    return {"mode": "cross", "boundary": boundary, "d": d,
+            "start": boundary - left, "end": boundary + right, "length": width,
+            "left": left, "right": right}
+
+
+def _audio_dissolve_expr(geo: dict, role: str, offset: float) -> str:
+    """volume eval=frame 식 — 프리뷰(web/js/state.js audioDissolveGain)와 같은 cos/sin 곡선.
+
+    offset 은 이 오디오 체인의 0초가 놓이는 타임라인 시각이다 (앞머리 여유만큼 앞당겨져 있다).
+    """
+    out = role == "out"
+    if geo["mode"] == "fade":
+        half = float(geo["d"]) / 2.0
+        s = geo["boundary"] - half if out else geo["boundary"]
+        e = geo["boundary"] if out else geo["boundary"] + half
+    else:
+        s = geo["start"]
+        e = geo["end"]
+    length = max(1e-4, float(e) - float(s))
+    a = float(s) - offset
+    b = float(e) - offset
+    lo, hi = (1, 0) if out else (0, 1)
+    fn = "cos" if out else "sin"
+    return (f"if(lt(t,{a:.4f}),{lo},if(gte(t,{b:.4f}),{hi},"
+            f"{fn}((t-({a:.4f}))/{length:.4f}*PI/2)))")
+
+
 def _norm_audio_item(raw: dict, meta: dict, path: str) -> dict | None:
     """자유 오디오 트랙 아이템(A2, A3…) 하나를 렌더용 구조로 정규화한다."""
     if not isinstance(raw, dict) or not str(raw.get("mediaId") or ""):
@@ -1439,6 +1527,9 @@ def _norm_audio_item(raw: dict, meta: dict, path: str) -> dict | None:
         "fade_in": _num(raw.get("fadeIn"), 0.0, 0.0, 5.0),
         "fade_out": _num(raw.get("fadeOut"), 0.0, 0.0, 5.0),
         "track": str(raw.get("trackId") or ""),
+        "src_dur": round(src_dur, 3),
+        # v66 — 다음 블록과의 오디오 디졸브
+        "transition": _normalize_audio_transition(raw.get("transition") or raw.get("transitionOut")),
     }
 
 
@@ -2796,6 +2887,11 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
         mix_inputs.append("bgm")
 
     # A2·A3… 자유 오디오 트랙
+    # v66 — 같은 트랙에서 이어지는 두 블록의 오디오 디졸브(cos/sin 등출력 크로스페이드)를 반영한다.
+    #   · 앞 블록의 원본 뒤 여유(tail)·뒤 블록의 앞 여유(head)만큼 atrim 을 늘리고 adelay 를 앞당긴다
+    #   · 크로스페이드 창에서는 volume eval=frame 으로 프리뷰와 같은 곡선을 곱한다
+    #   · 여유가 없으면 경계 앞 d/2 페이드아웃 + 뒤 d/2 페이드인(같은 곡선)
+    audio_all: list[dict] = []
     for ai, entry in enumerate(project.get("audio_items") or []):
         path = track_paths.get(entry["raw"].get("mediaId")) or ""
         if not path or not os.path.isfile(path):
@@ -2804,8 +2900,32 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
         item = _norm_audio_item(entry["raw"], meta, path)
         if not item:
             continue
-        if not entry.get("audible", True) or item["muted"] or item["volume"] <= 0:
+        audio_all.append({
+            "ai": ai, "item": item, "path": path,
+            "play": bool(entry.get("audible", True)) and not item["muted"] and item["volume"] > 0,
+        })
+
+    # 이웃 관계는 음소거된 블록까지 포함해 계산한다 — 프리뷰(activeAudioItems)와 같은 짝이 되도록
+    by_track: dict[str, list[dict]] = {}
+    for rec in audio_all:
+        by_track.setdefault(str(rec["item"].get("track") or ""), []).append(rec)
+    for recs in by_track.values():
+        recs.sort(key=lambda r: r["item"]["start"])
+        for k, rec in enumerate(recs):
+            rec["prev"] = _audio_dissolve_pair(recs[k - 1]["item"], rec["item"]) if k > 0 else None
+            rec["next"] = (_audio_dissolve_pair(rec["item"], recs[k + 1]["item"])
+                           if k + 1 < len(recs) else None)
+
+    for rec in audio_all:
+        if not rec["play"]:
             continue
+        ai = rec["ai"]
+        item = rec["item"]
+        path = rec["path"]
+        prev = rec.get("prev")
+        nxt = rec.get("next")
+        ext_l = float(prev["left"]) if prev else 0.0        # 블록 시작 앞으로 미리 듣는 길이
+        ext_r = float(nxt["right"]) if nxt else 0.0        # 블록 끝 뒤로 더 듣는 길이
         if item["loop"]:
             inputs += ["-stream_loop", "-1", "-i", path]
         else:
@@ -2813,18 +2933,30 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
         idx = next_input
         next_input += 1
         label = f"at{ai}"
+        src_dur = float(item.get("src_dur") or item["trim_end"])
+        t_start = max(0.0, item["trim_start"] - ext_l)
+        t_end = min(max(t_start + 0.05, item["trim_end"] + ext_r),
+                    max(src_dur, item["trim_end"]))
+        offset = max(0.0, item["start"] - ext_l)           # 이 체인의 0초가 놓이는 타임라인 시각
         chain = [
-            f"atrim=start={item['trim_start']:.3f}:end={item['trim_end']:.3f}",
+            f"atrim=start={t_start:.3f}:end={t_end:.3f}",
             "asetpts=PTS-STARTPTS", "aresample=48000",
             "aformat=sample_fmts=fltp:channel_layouts=stereo",
             f"volume={item['volume'] * master:.4f}",
         ]
         if item["fade_in"] > 0.02:
-            chain.append(f"afade=t=in:st=0:d={min(item['fade_in'], item['duration']):.3f}")
+            chain.append(f"afade=t=in:st={offset:.3f}:d={min(item['fade_in'], item['duration']):.3f}")
         if item["fade_out"] > 0.02:
-            chain.append(f"afade=t=out:st={max(0.0, item['duration'] - item['fade_out']):.3f}"
+            chain.append(f"afade=t=out:st={max(0.0, offset + item['duration'] - item['fade_out']):.3f}"
                          f":d={min(item['fade_out'], item['duration']):.3f}")
-        delay = int(round(item["start"] * 1000))
+        env = []
+        if prev:
+            env.append(_audio_dissolve_expr(prev, "in", offset))
+        if nxt:
+            env.append(_audio_dissolve_expr(nxt, "out", offset))
+        for expr in env:
+            chain.append(f"volume=volume='{expr}':eval=frame")
+        delay = int(round(offset * 1000))
         if delay > 0:
             chain.append(f"adelay=delays={delay}:all=1")
         chain.append("apad")

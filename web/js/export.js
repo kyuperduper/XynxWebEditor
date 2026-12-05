@@ -1190,6 +1190,9 @@
     if (player.setBufferPath) { try { player.setBufferPath(false); } catch (e) { /* ignore */ } }
     /* v61 — BGM 볼륨·페이드는 아래 믹서 GainNode 가 맡는다(요소 volume 은 1 로 고정) */
     if (player.bgm && player.bgm.setMixControlled) { try { player.bgm.setMixControlled(true); } catch (e) { /* ignore */ } }
+    /* v66 — 자유 오디오 트랙의 볼륨·페이드·디졸브도 아래 믹서 GainNode 가 맡는다(요소 volume 은 1 로 고정).
+       두 번 곱해지면 크로스페이드 곡선이 cos² 이 되어 가운데가 더 꺼진다. */
+    if (player.mixer && player.mixer.setMixControlled) { try { player.mixer.setMixControlled(true); } catch (e) { /* ignore */ } }
     if (player.setOcclusionCull) { try { player.setOcclusionCull(false); } catch (e) { /* ignore */ } }
     if (player.mixer && player.mixer.prepare) { try { player.mixer.prepare(project); } catch (e) { /* ignore */ } }
     for (const track of (S.tracksOf ? S.tracksOf(project, 'audio') : [])) {
@@ -1255,18 +1258,31 @@
             mix.setClipGain(keyOf(item), on ? master * tg * (item.muted ? 0 : 1) * fade * (item.volume === undefined ? 1 : item.volume) : 0);
           }
         }
-        /* 자유 오디오 트랙 */
+        /* 자유 오디오 트랙 — v66 오디오 간 디졸브도 프리뷰와 같은 cos/sin 곡선으로 섞는다 */
         for (const track of S.tracksOf ? S.tracksOf(project, 'audio') : []) {
           if (track.legacy) continue;
           const audible = S.trackAudible ? S.trackAudible(project, track) : true;
-          for (const item of S.trackItems(project, track)) {
+          const list = (S.sortedAudioItems ? S.sortedAudioItems(project, track)
+            : S.trackItems(project, track)).slice();
+          for (let i = 0; i < list.length; i++) {
+            const item = list[i];
             const start = S.num(item.start, 0);
             const dur = S.audioItemDuration(item);
+            const next = (i + 1 < list.length && S.audioDissolvePair) ? S.audioDissolvePair(item, list[i + 1]) : null;
+            const prev = (i > 0 && S.audioDissolvePair) ? S.audioDissolvePair(list[i - 1], item) : null;
+            const extL = prev ? S.num(prev.left, 0) : 0;
+            const extR = next ? S.num(next.right, 0) : 0;
             const local = t - start;
-            const on = local >= 0 && local <= dur;
-            const fade = on ? Math.min(1, Math.max(0, local / Math.max(0.01, item.fadeIn || 0.01)))
-              * Math.min(1, Math.max(0, (dur - local) / Math.max(0.01, item.fadeOut || 0.01))) : 0;
-            mix.setAudioGain(item.id, on && audible && !item.muted ? master * (item.volume === undefined ? 0.8 : item.volume) * fade : 0);
+            const on = local >= -extL - 1e-6 && local <= dur + extR + 1e-6;
+            const localForFade = Math.min(dur, Math.max(0, local));
+            const fade = on ? Math.min(1, Math.max(0, localForFade / Math.max(0.01, item.fadeIn || 0.01)))
+              * Math.min(1, Math.max(0, (dur - localForFade) / Math.max(0.01, item.fadeOut || 0.01))) : 0;
+            let dg = 1;
+            if (prev && S.audioDissolveGain) dg *= S.audioDissolveGain(prev, 'in', t);
+            if (next && S.audioDissolveGain) dg *= S.audioDissolveGain(next, 'out', t);
+            const g = on && audible && !item.muted
+              ? master * (item.volume === undefined ? 0.8 : item.volume) * fade * dg : 0;
+            mix.setAudioGain(item.id, g);
           }
         }
         const bgm = project.bgm || {};
@@ -1314,6 +1330,7 @@
       if (signal) signal.removeEventListener('abort', onAbort);
       if (player.setBufferPath) { try { player.setBufferPath(true); } catch (e) { /* ignore */ } }
       if (player.bgm && player.bgm.setMixControlled) { try { player.bgm.setMixControlled(false); } catch (e) { /* ignore */ } }
+      if (player.mixer && player.mixer.setMixControlled) { try { player.mixer.setMixControlled(false); } catch (e) { /* ignore */ } }
       if (player.bgm && player.bgm.apply) { try { player.bgm.apply(project); } catch (e) { /* ignore */ } }
       if (player.setOcclusionCull) { try { player.setOcclusionCull(true); } catch (e) { /* ignore */ } }
       if (sfxHandle) { try { sfxHandle.stop(); } catch (e) { /* ignore */ } }

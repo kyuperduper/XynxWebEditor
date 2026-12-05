@@ -30,6 +30,18 @@
   const TRANSITION_MAX = 1.0;
   const DEFAULT_TRANSITION = { type: 'none', duration: 0.4 };
 
+  /* ---------- 오디오 간 디졸브 (A1·A2… 같은 트랙에서 이어지는 두 블록) ----------
+     V1 클립 전환과 달리 '영상'이 아니라 소리만 겹친다. 앞 블록(a)의 transition 에 담는다.
+       · 두 블록이 맞닿아 있으면(간격 ≤ 0.08초) 경계 중심으로 최대 d/2 씩, 원본에 여유(핸들)가
+         있는 만큼 겹쳐 등출력(cos/sin)으로 넘긴다 — 타임라인 길이는 그대로다.
+       · 겹칠 여유가 전혀 없으면 경계 앞 d/2 페이드아웃 + 뒤 d/2 페이드인(같은 곡선)으로
+         부드럽게 넘긴다(이때만 경계에서 잠깐 작아진다).
+       · 이미 타임라인에서 겹쳐 놓은 두 블록도 그 겹침을 크로스페이드 구간으로 쓴다. */
+  const AUDIO_DISSOLVE_MIN = 0.1;
+  const AUDIO_DISSOLVE_MAX = 3.0;
+  const AUDIO_DISSOLVE_EPS = 0.08;   /* 맞닿음 허용 오차(초) */
+  const DEFAULT_AUDIO_TRANSITION = { type: 'none', duration: 0 };
+
   /* ---------- 클립 ---------- */
   const CLIP_MIN = 0.2;              /* 클립 최소 길이(초) */
   const IMAGE_DEFAULT_DURATION = 3;  /* 사진 클립 기본 길이 */
@@ -721,6 +733,13 @@
     return Math.max(0, (clip.end - clip.start) / Math.max(0.01, clip.speed || 1));
   }
 
+  /* 오디오 디졸브 값 — 꺼짐은 { type:'none', duration:0 }, 켜짐은 0.1~3.0초 */
+  function normalizeAudioTransition(raw) {
+    const t = raw && typeof raw === 'object' ? raw : {};
+    if (t.type !== 'dissolve') return { type: 'none', duration: 0 };
+    return { type: 'dissolve', duration: round(clamp(num(t.duration, 0.5), AUDIO_DISSOLVE_MIN, AUDIO_DISSOLVE_MAX), 3) };
+  }
+
   function normalizeTransition(raw) {
     const t = raw && typeof raw === 'object' ? raw : {};
     const type = TRANSITION_TYPES.includes(t.type) ? t.type : 'none';
@@ -1119,6 +1138,8 @@
       muted: !!a.muted,
       fadeIn: round(clamp(num(a.fadeIn, 0), 0, 5), 2),
       fadeOut: round(clamp(num(a.fadeOut, 0), 0, 5), 2),
+      /* v66 — 다음 블록과의 오디오 디졸브 (저장·불러오기·복제·undo 모두 이 값을 그대로 쓴다) */
+      transition: normalizeAudioTransition(a.transition || a.transitionOut),
       trackId: String(a.trackId || ''),
     };
   }
@@ -1127,13 +1148,121 @@
     return Math.max(0, num(item && item.duration, Math.max(0, num(item && item.trimEnd, 0) - num(item && item.trimStart, 0))));
   }
 
-  /* 타임라인 로컬 시간 → 오디오 파일 안의 위치 */
-  function audioItemSourceAt(item, local) {
+  /* 타임라인 로컬 시간 → 오디오 파일 안의 위치.
+     opts.head / opts.tail (초) — 디졸브 크로스페이드에서 블록 앞·뒤로 원본 여유를 더 읽을 때.
+     예전 호출(인자 2개)은 trim 창 안으로 자르는 종전 동작 그대로다. */
+  function audioItemSourceAt(item, local, opts) {
     const from = num(item && item.trimStart, 0);
     const len = Math.max(0.05, num(item && item.trimEnd, from + 1) - from);
     const l = Math.max(0, num(local, 0));
     if (item && item.loop) return from + (l % len);
-    return from + Math.min(l, len);
+    const o = opts || {};
+    const head = Math.max(0, num(o.head, 0));
+    const tail = Math.max(0, num(o.tail, 0));
+    const lo = -Math.min(head, from);                       /* 원본 선두(0초)까지만 */
+    return from + Math.max(lo, Math.min(num(local, 0), len + tail));
+  }
+
+  /* ---------- 오디오 디졸브 기하 ---------- */
+  /* 블록 끝 너머로 더 읽을 수 있는 원본 여유(초) — 잘라 둔 꼬리 + 원본 끝까지 */
+  function audioTailRoom(item) {
+    if (!item || item.loop) return 0;
+    const from = num(item.trimStart, 0);
+    const trimEnd = Math.max(from, num(item.trimEnd, from));
+    const dur = audioItemDuration(item);
+    const src = Math.max(trimEnd, num(item.sourceDuration, 0));
+    const blockEnd = from + Math.min(dur, trimEnd - from);
+    return Math.max(0, src - blockEnd);
+  }
+
+  /* 블록 시작 앞으로 미리 들을 수 있는 원본 여유(초) — trimStart 앞부분 */
+  function audioHeadRoom(item) {
+    if (!item || item.loop) return 0;
+    return Math.max(0, num(item.trimStart, 0));
+  }
+
+  /* 두 오디오 블록이 '이어지는' 경계인가 — 맞닿음(≤0.08초) 또는 살짝 겹친 배치 */
+  function audioDissolveBoundary(a, b) {
+    if (!a || !b || !a.mediaId) return null;
+    const durA = audioItemDuration(a);
+    if (durA <= 0.01) return null;
+    const boundary = num(a.start, 0) + durA;
+    const gap = num(b.start, 0) - boundary;
+    if (gap > AUDIO_DISSOLVE_EPS) return null;          /* 떨어져 있다 — 디졸브 없음 */
+    if (gap < -AUDIO_DISSOLVE_MAX) return null;         /* 크게 겹친 중복 배치 — 디졸브 대상 아님 */
+    return { boundary, gap, over: Math.max(0, -gap) };
+  }
+
+  /* a → b 오디오 디졸브 기하. a.transition 이 dissolve 가 아니면 null.
+     돌려주는 값:
+       mode   'cross' (두 블록이 실제로 겹쳐 등출력 크로스페이드) | 'fade' (여유 없음 — 앞/뒤 페이드)
+       boundary 기준 경계 시각, start·end·length 크로스페이드 창(결과 타임라인 기준)
+       left  = 경계 앞으로 당겨 들을 길이(B 가 미리 시작), right = 경계 뒤로 더 들을 길이(A 가 늘어남) */
+  function audioDissolvePair(a, b) {
+    const bd = audioDissolveBoundary(a, b);
+    if (!bd) return null;
+    const tr = a.transition || {};
+    if (tr.type !== 'dissolve') return null;
+    const durA = audioItemDuration(a);
+    const durB = audioItemDuration(b);
+    let d = clamp(num(tr.duration, 0.5), AUDIO_DISSOLVE_MIN, AUDIO_DISSOLVE_MAX);
+    d = Math.min(d, durA, durB);                        /* 짧은 블록보다 길 수 없다 */
+    if (d < AUDIO_DISSOLVE_MIN - 1e-6) return null;
+    const boundary = bd.boundary;
+    const tail = audioTailRoom(a);
+    const head = audioHeadRoom(b);
+    const left = Math.min(d / 2, bd.over + head);       /* B 가 경계 앞으로 당겨질 수 있는 만큼 */
+    const right = Math.min(d / 2, tail);                /* A 가 경계 뒤로 늘어날 수 있는 만큼 */
+    const W = left + right;
+    const base = {
+      a, b, boundary, d, over: bd.over, tail, head, requested: d,
+      left: 0, right: 0, mode: 'fade',
+      start: boundary - d / 2, end: boundary + d / 2, length: d,
+    };
+    if (W <= 0.02) return base;                          /* 원본 여유가 없다 — 앞/뒤 페이드 */
+    return Object.assign(base, {
+      mode: 'cross', left, right,
+      start: boundary - left, end: boundary + right, length: W,
+    });
+  }
+
+  /* 디졸브 창에서의 등출력 게인. role 'out' = 앞 블록(cos), 'in' = 뒤 블록(sin).
+     창 밖은 앞 블록 1 → 0, 뒤 블록 0 → 1 로 이어져 섞어도 파워가 1 로 유지된다. */
+  function audioDissolveGain(geo, role, t) {
+    if (!geo) return 1;
+    const out = role === 'out';
+    if (geo.mode === 'fade') {
+      const half = geo.d / 2;
+      const s = out ? geo.boundary - half : geo.boundary;
+      const e = out ? geo.boundary : geo.boundary + half;
+      if (t <= s) return out ? 1 : 0;
+      if (t >= e) return out ? 0 : 1;
+      const pr = (t - s) / Math.max(1e-6, e - s);
+      return out ? Math.cos(pr * Math.PI / 2) : Math.sin(pr * Math.PI / 2);
+    }
+    if (t <= geo.start) return out ? 1 : 0;
+    if (t >= geo.end) return out ? 0 : 1;
+    const pr = (t - geo.start) / Math.max(1e-6, geo.length);
+    return out ? Math.cos(pr * Math.PI / 2) : Math.sin(pr * Math.PI / 2);
+  }
+
+  /* 한 트랙의 오디오 블록을 시간순으로 돌려준다 */
+  function sortedAudioItems(project, track) {
+    return trackItems(project, track).slice().sort((x, y) => num(x.start, 0) - num(y.start, 0));
+  }
+
+  /* 이 아이템이 앞(prev)·뒤(next) 블록과 맺은 디졸브 기하 */
+  function audioDissolveNeighbors(project, item) {
+    if (!project || !item) return null;
+    for (const track of audioTrackList(project)) {
+      const items = sortedAudioItems(project, track);
+      const i = items.findIndex(it => it && it.id === item.id);
+      if (i < 0) continue;
+      const prev = i > 0 ? audioDissolvePair(items[i - 1], item) : null;
+      const next = i + 1 < items.length ? audioDissolvePair(item, items[i + 1]) : null;
+      return (prev || next) ? { prev, next, track } : null;
+    }
+    return null;
   }
 
   /* ================================================================ 오디오 분리 (J·L 컷)
@@ -1233,16 +1362,39 @@
     return { ok: true, item: aitem, track: live, clip, previous: before };
   }
 
+  /* 그 시각에 소리를 내야 하는 오디오 블록들.
+     v66 — 디졸브가 걸린 경계는 크로스페이드 창만큼 양쪽 블록을 함께 돌려준다.
+       · local 이 블록 길이를 넘거나(앞 블록이 꼬리를 더 읽음) 음수일 수 있다(뒤 블록이 앞머리를 미리 읽음)
+       · dissolve.gain (0~1) 을 블록 볼륨에 곱한다 — 프리뷰(TrackMixer)·내보내기·FFmpeg 가 같은 값
+       · sourceOpts { head, tail } 로 원본 여유를 얼마나 더 읽을지 알려 준다 */
   function activeAudioItems(project, t) {
     const out = [];
     for (const track of tracksOf(project, 'audio')) {
       if (track.legacy === 'bgm' || track.legacy === 'sfx') continue;
-      for (const item of trackItems(project, track)) {
-        const start = num(item.start, 0);
+      const items = sortedAudioItems(project, track);
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
         const dur = audioItemDuration(item);
         if (dur <= 0.01 || !item.mediaId) continue;
-        if (t < start - 0.0005 || t > start + dur + 0.0005) continue;
-        out.push({ track, item, local: clamp(t - start, 0, dur) });
+        const next = i + 1 < items.length ? audioDissolvePair(item, items[i + 1]) : null;
+        const prev = i > 0 ? audioDissolvePair(items[i - 1], item) : null;
+        const extLeft = prev ? prev.left : 0;
+        const extRight = next ? next.right : 0;
+        const start = num(item.start, 0);
+        if (t < start - extLeft - 0.0005 || t > start + dur + extRight + 0.0005) continue;
+        const local = t - start;
+        let dissolve = null;
+        if (prev && t < prev.end - 1e-6) {
+          dissolve = { role: 'in', gain: audioDissolveGain(prev, 'in', t), geo: prev };
+        } else if (next && t > next.start + 1e-6) {
+          dissolve = { role: 'out', gain: audioDissolveGain(next, 'out', t), geo: next };
+        }
+        out.push({
+          track, item, local,
+          start: start - extLeft, end: start + dur + extRight,
+          dissolve,
+          sourceOpts: { head: extLeft, tail: extRight },
+        });
       }
     }
     return out;
@@ -1865,6 +2017,7 @@
       sourceKind: a.sourceKind === 'video' ? 'video' : '',
       loop: !!a.loop, volume: num(a.volume, 0.8), muted: !!a.muted,
       fadeIn: num(a.fadeIn, 0), fadeOut: num(a.fadeOut, 0),
+      transition: normalizeAudioTransition(a.transition),
       trackId: a.trackId || '',
     };
   }
@@ -2121,6 +2274,10 @@
     normalizeLayerItem, layerEnd, videoLayers,
     normalizeRotation, rotationOf,
     normalizeAudioItem, audioItemDuration, audioItemSourceAt, activeAudioItems,
+    /* v66 — 오디오 간 디졸브 */
+    AUDIO_DISSOLVE_MIN, AUDIO_DISSOLVE_MAX, AUDIO_DISSOLVE_EPS, DEFAULT_AUDIO_TRANSITION,
+    normalizeAudioTransition, audioTailRoom, audioHeadRoom, audioDissolveBoundary,
+    audioDissolvePair, audioDissolveGain, audioDissolveNeighbors, sortedAudioItems,
     detachedItemFor, detachClipAudio, freeAudioTrack, clipTimelineStart, findLayerItem, audioTrackList,
     soloActive, videoSoloActive, trackAudible, videoTrackGain, allSubtitles, distributeTracks,
     bgmItemJSON, audioItemJSON, layerJSON, clipJSON, subtitleJSON, serializeTrack,

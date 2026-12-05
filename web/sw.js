@@ -9,7 +9,27 @@
    ============================================================ */
 'use strict';
 
-/* v65 (2026-12-05): 사용자 제보 — 비디오에서 오디오를 분리한 뒤 왼쪽 핸들을 앞으로 늘리면 소리가 튐.
+/* v66 (2026-12-05): ① 분리 전 비디오 클립의 페이드 인/아웃이 iOS 프리뷰에서 안 먹던 문제
+     ② 오디오 트랙 안에서 블록끼리 디졸브(크로스페이드)로 이어 붙이는 기능.
+     · js/player.js — _wantClipVoice 에 fadeIn/fadeOut > 0 조건 추가. iOS Safari 의 <video>.volume 은
+       읽기 전용(1.0)이라 요소 경로에서는 페이드가 아예 안 먹었다 → WebAudio 버퍼 목소리
+       (AudioBufferSourceNode → GainNode)로 낸다. 이미지·프리즈·역재생·내보내기는 요소 경로 그대로.
+     · js/audio.js ClipVoiceMixer.syncAll — gain 0 인 페이드 인 시작에도 의도(intent)가 있으면 보이스를
+       0 에서 걸어 두고 setTargetAtTime 으로 올린다(그 프레임에 <video> 가 풀볼륨으로 새지 않게).
+       드리프트 재시크 임계치 0.25 → 0.65초.
+     · js/audio.js TrackMixer — 디졸브가 걸린 오디오 블록(앞·뒤 모두)은 AudioBuffer+GainNode 경로.
+       블록 앞·뒤 원본 여유(head/tail)를 읽어 cos/sin 등출력으로 섞고, 꼬리 판정(_inTail)도 예외.
+       내보내기는 setMixControlled 로 요소 volume 1 (곡선은 믹서 GainNode 한 곳에서만).
+     · js/state.js — normalizeAudioItem.transition({type:'none'|'dissolve', duration:0.1~3.0}),
+       audioDissolveBoundary/Pair/Gain, audioDissolveNeighbors, activeAudioItems 가 크로스페이드 창에서
+       두 블록을 함께 돌려주고 dissolve.gain·sourceOpts 를 붙인다. audioItemJSON 에 저장(복제·undo 포함).
+     · js/timeline.js · js/ui.js · js/context-menu.js · css/style.css — 오디오 블록 경계에 ⋈ 버튼과
+       크로스페이드 시각 표시(X자 밴드). ⋈ 를 누르면 오디오 디졸브 시트(꺼짐/켜짐·길이 0.2~3.0초),
+       블록 인스펙터와 우클릭 메뉴에서도 같은 설정. 블록 드래그·트림과 충돌하지 않게 버튼은 경계 중앙의 작은 원.
+     · local/render.py — 같은 규칙으로 atrim 을 여유만큼 늘리고 adelay 를 앞당긴 뒤
+       volume eval=frame 으로 cos/sin 곡선(프리뷰와 동일) 을 곱한다. 여유가 없으면 경계 앞/뒤 페이드.
+     · tests: audio-dissolve.test.js 9 · clip-fade-voice.test.js 5 · v66_audio_dissolve_render_check.py 10
+   v65 (2026-12-05): 사용자 제보 — 비디오에서 오디오를 분리한 뒤 왼쪽 핸들을 앞으로 늘리면 소리가 튐.
      · js/timeline.js — 오디오 블록 앞 핸들의 왼쪽 하한을 '원본에 남은 앞부분'(start − trimStart)으로.
        예전에는 하한이 0 이라 trimStart 가 0 에 묶인 채 start·duration 만 커져 duration > trimEnd−trimStart 가
        됐고, 블록 뒷부분이 원본 구간을 넘어 소리가 밀리고 꼬리에서 튀었다. 이제 원본 선두까지만 늘어난다
@@ -418,7 +438,7 @@
    v10 (2026-12-01): 모바일 390px 가로 넘침 수정 · 정적 호스팅 /health 404 제거
    (js/engine-config.js 추가) — 설치된 사용자도 바로 받도록 캐시 이름을 올린다.
    v9 (2026-11-30): iOS 홈 화면 PWA 전체화면 — 상단바 safe-area·100dvh 셸. */
-const CACHE_NAME = 'xynx-studio-shell-v65';
+const CACHE_NAME = 'xynx-studio-shell-v66';
 /* 이 제품이 소유한 캐시 접두사 — 같은 오리진의 다른 앱 캐시는 건드리지 않는다 */
 const CACHE_PREFIX = 'xynx-';
 

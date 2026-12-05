@@ -292,6 +292,22 @@ tailscale serve --bg --https=9443 http://127.0.0.1:19443
 | **오디오 분리 (J·L 컷)** | 클립 시트·오디오 시트의 **오디오 분리** 버튼: 클립의 소리만 A1·A2 블록으로 떼어 내고 원본 영상은 음소거합니다(Undo 1회). 블록은 원본 영상 전체 길이(`sourceDuration`)까지 양끝을 늘일 수 있고, 이후 영상을 더 자르거나 지워도 남아 재생·내보내기 됩니다. 비디오에서 떼어 낸 소리는 `<video>` 요소로 재생하고, FFmpeg 렌더도 `mediaId`=영상 경로로 그대로 믹싱합니다(원본 클립 음소거도 렌더에 반영) |
 | **코드** | `web/js/player.js` · `web/js/media.js` · `web/js/timeline.js` · `web/js/audio.js` · `web/js/state.js`(`detachClipAudio`) · `web/js/ui.js` · `local/render.py` |
 
+### 비디오 클립 페이드(iOS) · 오디오 간 디졸브 (v66)
+| 항목 | 내용 |
+|---|---|
+| **제보 1** | *"분리 전 비디오 클립(V1·V2)에 페이드 인/아웃을 걸어도 아이폰 프리뷰에서 소리가 서서히 커지지 않는다"* |
+| **원인 1** | 클립 소리는 `<video>` 요소가 내는데 iOS Safari 의 `<video>.volume` 은 읽기 전용(1.0 고정)입니다. 페이드를 요소 volume 으로 만들던 경로에서는 페이드가 아예 먹지 않았습니다(100% 초과 볼륨·음성 보정만 WebAudio 버퍼 목소리 경로) |
+| **고침 1** | `Player._wantClipVoice` 가 **fadeIn/fadeOut > 0 인 비디오 클립도 버퍼 목소리**(`AudioBufferSourceNode → GainNode`)로 냅니다(이미지·프리즈·역재생·내보내기는 요소 경로 그대로). `ClipVoiceMixer` 는 gain 0 인 페이드 인 시작에도 **의도(intent)가 있으면 보이스를 0 에서 걸어 두고** `setTargetAtTime` 으로 올려 `<video>` 가 풀볼륨으로 새지 않게 하고, 드리프트 재시크를 0.25 → **0.65초**로 완화했습니다. 화면 페이드(`render-core.fadeAlpha`)는 종전대로 동작합니다 |
+| **요구 2** | *"오디오 트랙 안에서도 블록끼리 V1 전환처럼 디졸브로 이어 붙이기"* |
+| **데이터 모델** | `normalizeAudioItem.transition = { type: 'none' \| 'dissolve', duration: 0.1~3.0 }` (기본 `{none,0}`). 저장·불러오기·복제·Undo·`audioItemJSON` 모두 이 값을 그대로 씁니다. `audioDissolveBoundary`(맞닿음 ≤0.08초 또는 살짝 겹친 배치) · `audioDissolvePair`(기하) · `audioDissolveGain`(등출력) · `audioDissolveNeighbors` |
+| **겹침 규칙** | 원본 여유(앞 블록의 꼬리 `tail`, 뒤 블록의 앞머리 `head`)만큼 **경계 양쪽 d/2**를 실제로 겹쳐 `cos`(앞)·`sin`(뒤) 등출력 크로스페이드(`cos²+sin²=1`). 여유가 없으면 **경계 앞 d/2 페이드아웃 + 뒤 d/2 페이드인**(같은 곡선). 타임라인 길이는 그대로이고, 이미 겹쳐 놓은 두 블록도 그 겹침을 크로스페이드 구간으로 씁니다 |
+| **프리뷰** | `activeAudioItems` 가 크로스페이드 창에서 두 블록을 함께 돌려주고 `dissolve.gain`·`sourceOpts{head,tail}` 를 붙입니다. `TrackMixer` 는 디졸브 블록(앞·뒤 모두)을 **AudioBuffer+GainNode** 로만 재생(iOS 요소 volume 우회), 블록 밖 꼬리 여유도 `_inTail` 예외로 계속 읽습니다. 워밍(`_warm`)도 디졸브 이웃을 미리 디코딩 |
+| **타임라인·UI** | 오디오 블록 경계에 **⋈ 버튼**(`.atr-btn`, 경계 중앙의 작은 원 — 블록 드래그/트림과 충돌 없음)과 **X자 크로스페이드 밴드**(`.aitem-dissolve`, `pointer-events:none`). ⋈ 를 누르면 **오디오 디졸브 시트**(없음/디졸브 · 길이 0.2~3.0초 · 실제 겹침·여유 안내 · 0.3/0.5/1/2초 단축), 블록 인스펙터 「다음 블록과의 디졸브」 카드와 우클릭 메뉴(디졸브 0.5/1초·해제·설정 열기)에서도 같은 설정 |
+| **내보내기** | 브라우저 내보내기는 아디오 아이템 GainNode 에 프리뷰와 같은 `cos/sin` 을 걸고, `TrackMixer.setMixControlled` 로 요소 volume 을 1 에 고정해 곡선이 두 번 곱해지지 않게 했습니다. `local/render.py` 는 `atrim` 을 여유만큼 늘리고 `adelay` 를 앞당긴 뒤 `volume=volume='if(...cos/sin...)':eval=frame` 으로 같은 곡선을 곱합니다 |
+| **확인** | `npm test` **498 통과** (+`audio-dissolve.test.js` 9 · `audio-dissolve-timeline.test.js` 5 · `clip-fade-voice.test.js` 5) · `v66_audio_dissolve_render_check.py` **10**(실제 FFmpeg: 경계 RMS 87% — 꺼지지 않음, 경계에서 440/880Hz 두 톤이 함께, 디졸브 없음 대조군은 앞 톤 0) · `render_check.py` **90** · `v61_fade_render_check.py` **16** · `v62_transition_render_check.py` **16** · `v64_gap_render_check.py` **13** |
+| **캐시** | 서비스 워커 셸 `xynx-studio-shell-v66` |
+| **코드** | `web/js/player.js`(`_wantClipVoice`) · `web/js/audio.js`(`ClipVoiceMixer` intent·재시크 0.65초·RAM 상한, `TrackMixer` 디졸브·`setMixControlled`) · `web/js/state.js`(`normalizeAudioTransition`·`audioDissolveBoundary/Pair/Gain/Neighbors`·`activeAudioItems`) · `web/js/timeline.js`(`_audioDissolveHtml`·`.atr-btn`) · `web/js/ui.js`(디졸브 시트·인스펙터 카드·컨텍스트 메뉴) · `web/css/style.css` · `web/js/export.js` · `local/render.py` · `web/sw.js` |
+
 ### 분리 오디오 앞 핸들 소리 튐 · 재시크 드리프트 (v65)
 | 항목 | 내용 |
 |---|---|

@@ -124,12 +124,16 @@
 
     /* 이 클립의 소리를 WebAudio 버퍼 목소리로 내야 하는가.
        요소 volume 이 1.0 상한이라 100% 초과(최대 300%)와 음성 보정(speech)은 요소로 못 낸다.
+       v66 — 페이드 인/아웃이 걸린 분리 전 비디오 클립도 여기로 온다. iOS Safari 의 <video>.volume 은
+       읽기 전용(1.0)이라 요소 경로에서는 페이드가 아예 먹지 않았다(사용자 제보).
        역재생·이미지·프리즈·내보내기(요소 탭)에는 쓰지 않는다. */
     _wantClipVoice(clip, gain) {
       if (!this.clipVoice || this._bufferOff) return false;
       if (!clip || !clip.mediaId || clip.kind !== 'video' || clip.reverse) return false;
       const vol = Number.isFinite(Number(clip.volume)) ? Number(clip.volume) : 1;
-      if (clip.voice !== 'speech' && !(vol > 1.005)) return false;
+      const faded = (Number(clip.fadeIn) > 0 || Number(clip.fadeOut) > 0)
+        && clip.kind !== 'image' && clip.kind !== 'freeze';
+      if (clip.voice !== 'speech' && !(vol > 1.005) && !faded) return false;
       return this.clipVoice.ready(clip.mediaId, clip.sourceDuration);
     }
 
@@ -351,7 +355,7 @@
         else if (curSide && curSide.hold) this._applyFreeze(el, map.clip, g, hear, curSide.elTime);
         else if (vox) this._apply(el, map.clip, at, playing, 0, scrubbing, false);
         else this._apply(el, map.clip, at, playing, g, scrubbing, hear);
-        if (vox) voiceJobs.push({ key: clipKey(map.clip), mediaId: map.clip.mediaId, at, gain: g, rate: this._voiceRate(map.clip), speech: map.clip.voice === 'speech' });
+        if (vox) voiceJobs.push({ key: clipKey(map.clip), mediaId: map.clip.mediaId, at, gain: g, rate: this._voiceRate(map.clip), speech: map.clip.voice === 'speech', intent: hear });
       }
       /* 전환 반대편 클립 — 같은 요소면 건드리지 않는다 */
       if (nextEl && otherSide) {
@@ -368,7 +372,7 @@
           } else {
             this._apply(nextEl, oc, otherSide.elTime, playing, g, scrubbing, hear);
           }
-          if (vox) voiceJobs.push({ key: clipKey(oc), mediaId: oc.mediaId, at: otherSide.elTime, gain: g, rate: this._voiceRate(oc), speech: oc.voice === 'speech' });
+          if (vox) voiceJobs.push({ key: clipKey(oc), mediaId: oc.mediaId, at: otherSide.elTime, gain: g, rate: this._voiceRate(oc), speech: oc.voice === 'speech', intent: hear });
         }
       }
       /* 다음 V1 클립 프리롤 — 비연속 경계에서 <video> 를 갈아타기 전에 시점·속도를 맞춰 둔다.
@@ -400,7 +404,7 @@
         else if (vox) {
           this._apply(el, item, at, playing, 0, scrubbing, false);
           voiceJobs.push({ key: clipKey(item), mediaId: item.mediaId, at, gain: g,
-            rate: this._voiceRate(item), speech: item.voice === 'speech' });
+            rate: this._voiceRate(item), speech: item.voice === 'speech', intent: hear });
         } else this._apply(el, item, at, playing, g, scrubbing, hear);
       }
 

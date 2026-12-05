@@ -295,12 +295,20 @@
       if (this._drag || this._scrub) return;
       const target = e.target;
       const trBtn = target.closest ? target.closest('.tr-btn') : null;
+      const atrBtn = target.closest ? target.closest('.atr-btn') : null;
       const block = target.closest ? target.closest('[data-block]') : null;
       const lane = target.closest ? target.closest('[data-lane]') : null;
       const head = target.closest ? target.closest('[data-track-id]') : null;
       const t = Math.max(0, this.timeAt(e.clientX));
       e.preventDefault();
       e.stopPropagation();
+      if (atrBtn) {
+        const a = atrBtn.dataset.atrA;
+        const b = atrBtn.dataset.atrB;
+        if (this.opts.select) this.opts.select('aitem', a);
+        this.opts.contextMenu({ kind: 'adissolve', aId: a, bId: b, time: t, x: e.clientX, y: e.clientY }, e.clientX, e.clientY);
+        return;
+      }
       if (trBtn) {
         const i = Number(trBtn.dataset.i);
         if (this.opts.select) this.opts.select('clip', ((this.opts.getProject().clips || [])[i] || {}).id || null);
@@ -473,6 +481,13 @@
       if (trBtn) {
         e.preventDefault();
         this.opts.openTransition(Number(trBtn.dataset.i));
+        return;
+      }
+      /* v66 — 오디오 디졸브 버튼(⋈): 두 오디오 블록 경계. 탭하면 디졸브 시트를 연다 */
+      const atrBtn = e.target.closest('.atr-btn');
+      if (atrBtn) {
+        e.preventDefault();
+        if (this.opts.openAudioDissolve) this.opts.openAudioDissolve(atrBtn.dataset.atrA, atrBtn.dataset.atrB);
         return;
       }
       /* 페이드 핸들(◐) — 첫 클립 왼쪽 끝·마지막 클립 오른쪽 끝. 탭하면 0.8초 토글 */
@@ -1763,6 +1778,36 @@
         </div>`;
     }
 
+    /* v66 — 오디오 블록 사이 디졸브: 경계 버튼(⋈)과 크로스페이드 시각 표시.
+       블록 드래그·트림과 부딪지지 않게 버튼은 경계 위 작은 원(히트 영역 분리), 시각 표시는
+       pointer-events:none 이라 손가락은 블록으로 그대로 내려간다. */
+    _audioDissolveHtml(items) {
+      let out = '';
+      for (let i = 0; i + 1 < items.length; i++) {
+        const a = items[i], b = items[i + 1];
+        const bd = S.audioDissolveBoundary(a, b);
+        if (!bd) continue;
+        const geo = S.audioDissolvePair(a, b);
+        const bx = bd.boundary * this.pps;
+        if (geo) {
+          const x = geo.start * this.pps;
+          const w = Math.max(6, (geo.end - geo.start) * this.pps);
+          const label = geo.mode === 'fade'
+            ? `오디오 디졸브 ${geo.d.toFixed(1)}초 · 원본 여유가 없어 경계 앞/뒤 페이드`
+            : `오디오 디졸브 ${geo.length.toFixed(1)}초 · 경계 겹침 ${geo.left.toFixed(2)}+${geo.right.toFixed(2)}초`;
+          out += `<div class="aitem-dissolve ${geo.mode}" style="left:${x.toFixed(1)}px;width:${w.toFixed(1)}px" title="${esc(label)}">`
+            + '<svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">'
+            + '<line x1="0" y1="100" x2="100" y2="0"/><line x1="0" y1="0" x2="100" y2="100"/></svg></div>';
+        }
+        const title = geo
+          ? `오디오 디졸브 ${geo.length.toFixed(2)}초 — 눌러서 길이 조절 · 우클릭으로 끄기`
+          : '오디오 디졸브 — 이 경계에서 두 오디오를 겹쳐 넘깁니다';
+        out += `<button class="atr-btn${geo ? ' on' : ''}" type="button" data-atr-a="${esc(a.id)}" data-atr-b="${esc(b.id)}"`
+          + ` style="left:${bx.toFixed(1)}px" title="${esc(title)}">${SE.icons.icon('transition', '', 11)}</button>`;
+      }
+      return out;
+    }
+
     _pipBlockHtml(project, pip, sel) {
       const x = pip.start * this.pps;
       const w = Math.max(16, pip.duration * this.pps);
@@ -2093,6 +2138,7 @@
           else {
             const items = S.trackItems(p, track).slice().sort((a, b) => S.num(a.start, 0) - S.num(b.start, 0));
             for (const item of items) body += this._audioItemBlockHtml(track, item, sel);
+            body += this._audioDissolveHtml(items);
           }
         } else {
           const list = S.trackItems(p, track).slice().sort((a, b) => a.start - b.start);

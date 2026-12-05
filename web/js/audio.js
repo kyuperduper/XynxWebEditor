@@ -366,6 +366,7 @@
       this.bufSources = new Map();     /* item.id → { src, gain, mediaId, startedAt, offset, rate, loop, loopStart, loopEnd, ended } */
       this.bufferGen = 0;              /* 캐시를 비운 세대 — 늦게 끝난 디코딩이 되살리지 않게 */
       this.bufferPathEnabled = true;   /* 내보내기(요소 탭 믹싱) 중에는 끈다 */
+      this.mixControlled = false;      /* 내보내기 — 볼륨·페이드·디졸브를 아래 믹서 GainNode 가 맡는다(v66) */
       this.lastSeekAt = new Map();     /* mediaId → 마지막으로 currentTime 을 다시 쓴 시각(ms) — 재시크 쿨다운(v65) */
     }
 
@@ -386,6 +387,19 @@
       const trimStart = num(item.trimStart, 0);
       const len = Math.max(0.05, num(item.trimEnd, trimStart) - trimStart);
       return num(local, 0) >= len - TAIL_EPS;
+    }
+
+    /* 아이템의 타임라인 길이 (state 가 없으면 duration) */
+    _itemDur(item) {
+      const S = SE.state || {};
+      return Math.max(0.05, S.audioItemDuration ? S.audioItemDuration(item) : num(item && item.duration, 0));
+    }
+
+    /* 내보내기(MediaRecorder 요소 탭) 중에는 요소 volume 을 1 로 두고 아래 믹서 GainNode 만 쓴다 —
+       같은 곡선을 요소와 GainNode 에서 두 번 곱하면 cos 가 cos² 이 되어 크로스페이드 가운데가 꺼진다. */
+    setMixControlled(on) {
+      this.mixControlled = on !== false;
+      return this.mixControlled;
     }
 
     _el(mediaId, preferVideo) {
@@ -416,6 +430,9 @@
       if (item.kind && item.kind !== 'audio') return false;
       /* v61 — 100% 초과 증폭은 <audio>.volume 으로 낼 수 없다(최대 1). 버퍼+GainNode 로 보낸다. */
       if (num(item.volume, 0.8) > 1.001) return true;
+      /* v66 — 오디오 디졸브는 cos/sin 곡선을 표본 단위로 정확히 곱해야 한다. 요소 volume 은
+         iOS 에서 1.0 으로 고정되므로 크로스페이드가 아예 안 먹는다 → 버퍼+GainNode 경로. */
+      if (item.transition && item.transition.type === 'dissolve') return true;
       return num(item.fadeIn, 0) > 0 || num(item.fadeOut, 0) > 0;
     }
 
@@ -547,11 +564,24 @@
       if (!project || !SE.state || !SE.state.tracksOf) return;
       for (const track of SE.state.tracksOf(project, 'audio')) {
         if (!track || track.legacy) continue;
-        for (const item of SE.state.trackItems(project, track)) {
-          if (!this._needsBuffer(item)) continue;
+        const list = SE.state.sortedAudioItems
+          ? SE.state.sortedAudioItems(project, track)
+          : SE.state.trackItems(project, track);
+        for (let i = 0; i < list.length; i++) {
+          const item = list[i];
+          /* v66 — 디졸브 짝(앞·뒤)은 한 번만 계산해 쓴다 (매 프레임 정렬 반복 방지) */
+          const nextGeo = (i + 1 < list.length && SE.state.audioDissolvePair)
+            ? SE.state.audioDissolvePair(item, list[i + 1]) : null;
+          const prevGeo = (i > 0 && SE.state.audioDissolvePair)
+            ? SE.state.audioDissolvePair(list[i - 1], item) : null;
+          const nb = (nextGeo || prevGeo) ? { next: nextGeo, prev: prevGeo } : null;
+          if (!this._needsBuffer(item) && !nb) continue;
           const start = num(item.start, 0);
           const dur = SE.state.audioItemDuration ? SE.state.audioItemDuration(item) : num(item.duration, 0);
-          if (start > t + 4 || start + dur < t - 0.5) continue;
+          /* 디졸브는 경계 앞뒤로 조금 더 일찍·늦게 울린다 */
+          const lead = nb && nb.prev ? num(nb.prev.left, 0) : 0;
+          const tail = nb && nb.next ? num(nb.next.right, 0) : 0;
+          if (start - lead > t + 4 || start + dur + tail < t - 0.5) continue;
           this._decodeBuffer(item);
         }
       }
@@ -598,20 +628,30 @@
       const trimStart = num(item.trimStart, 0);
       const itemDur = Math.max(0.05, S.audioItemDuration ? S.audioItemDuration(item) : num(item.duration, 0));
       const trimEnd = Math.max(trimStart + 0.05, num(item.trimEnd, trimStart + itemDur));
-      const want = S.audioItemSourceAt ? S.audioItemSourceAt(item, entry.local) : trimStart + num(entry.local, 0);
+      /* v66 — 디졸브 크로스페이드 창에서는 블록 밖(앞머리·꼬리)도 원본 여유만큼 읽는다 */
+      const srcOpts = entry.sourceOpts || null;
+      const want = S.audioItemSourceAt ? S.audioItemSourceAt(item, entry.local, srcOpts) : trimStart + num(entry.local, 0);
       const rate = clamp(num(item.speed, 1), 0.25, 4);   /* 클립 속도(playbackRate) 반영 */
       const audible = S.trackAudible ? S.trackAudible(this.project, entry.track) : true;
-      const gain = clamp(master * clamp(num(item.volume, 0.8), 0, 3) * this.fade(item, entry.local)
-        * (item.muted ? 0 : 1) * (audible ? 1 : 0), 0, 1);
+      /* 페이드 인/아웃은 블록 안 시간으로 계산한다 — 디졸브로 블록을 벗어난 구간은 1 */
+      const localForFade = clamp(num(entry.local, 0), 0, itemDur);
+      const dg = entry.dissolve ? clamp(num(entry.dissolve.gain, 1), 0, 1) : 1;
+      const gain = clamp(master * clamp(num(item.volume, 0.8), 0, 3) * this.fade(item, localForFade)
+        * dg * (item.muted ? 0 : 1) * (audible ? 1 : 0), 0, 1);
       const loop = !!(item.loop && itemDur > (trimEnd - trimStart) + 0.05);
       const bufDur = Math.max(0, num(buf.duration, 0));
       const now = Number(ctx.currentTime) || 0;
       /* v65 — 원본 구간이 끝난 꼬리에서는 버퍼 보이스를 계속 걸지 않는다. 전에는 재생 위치가
-         trimEnd 에 묶인 채 보이스만 계속 흘러 1초마다 trimEnd 로 되감기는 소리가 났다. */
-      if (this._inTail(item, entry.local)) { this._stopBuffer(item.id); return false; }
+         trimEnd 에 묶인 채 보이스만 계속 흘러 1초마다 trimEnd 로 되감기는 소리가 났다.
+         v66 — 디졸브 크로스페이드를 위해 꼬리 여유를 더는 읽는 구간(entry.local > 블록 길이)은 예외. */
+      const outsideBlock = num(entry.local, 0) > itemDur - 1e-6 || num(entry.local, 0) < 0;
+      if (!(outsideBlock && srcOpts) && this._inTail(item, entry.local)) { this._stopBuffer(item.id); return false; }
       /* 소리를 내야 하는 상태인가 — 페이드 인 시작(gain 0)과 음소거를 구분한다.
          페이드 인 시작에도 보이스를 걸어 두어야 GainNode 가 0 에서 올라오며 소리가 이어진다. */
       const intent = !item.muted && audible && master > 0.0001 && clamp(num(item.volume, 0.8), 0, 3) > 0.0001;
+      /* v66 — 디졸브 창의 0 게인(앞 블록 끝·뒤 블록 시작)도 '소리 낼 의도'다. 보이스를 걸어 두지
+         않으면 그 프레임에 요소 경로로 빠져 크로스페이드가 끊긴다. */
+      const keepVoice = intent && (dg > 0.0001 || !!(entry.dissolve && entry.dissolve.role));
       /* 원본 버퍼가 요구 위치를 덮지 못한다(짧은 오디오 트랙·잘린 원본·원본보다 길게 늘인 블록).
          예전에는 at 을 버퍼 끝으로 잘라 걸어 두고 '재생 중'으로 간주해, 걸자마자 끝난 보이스를
          계속 살아 있는 것으로 보고 요소까지 세워 그 아이템이 통째로 무음이 됐다(v58).
@@ -648,7 +688,7 @@
       }
       if (!cur) {
         /* 음소거·볼륨 0 처럼 '소리를 낼 의도가 없는' 아이템은 보이스를 걸지 않는다 */
-        if (!(gain > 0.0001 || intent)) { this._stopBuffer(item.id); return false; }
+        if (!(gain > 0.0001 || keepVoice)) { this._stopBuffer(item.id); return false; }
         let src = null;
         let node = null;
         try {
@@ -787,10 +827,12 @@
       for (const entry of active) {
         const id = String((entry.item && entry.item.mediaId) || '');
         if (!id) continue;
-        if (!bctx || !this._needsBuffer(entry.item) || this.bufferFailed.has(id)) elementIds.add(id);
+        /* v66 — 디졸브가 걸린 블록(앞·뒤 어느 쪽이든)은 버퍼 경로로 통일한다 */
+        const needsBuf = this._needsBuffer(entry.item) || !!entry.dissolve;
+        if (!bctx || !needsBuf || this.bufferFailed.has(id)) elementIds.add(id);
         /* 지금 이 프레임의 위치가 버퍼 밖이면(짧은 원본·잘린 원본의 꼬리) 이 원본은 요소가 내야 한다.
            그때는 공용 요소를 세우지 않아야 다른 블록·같은 블록의 꼬리 소리가 함께 죽지 않는다(v58). */
-        const buf = bctx && this._needsBuffer(entry.item) ? this.audioBuffers.get(id) : null;
+        const buf = bctx && needsBuf ? this.audioBuffers.get(id) : null;
         if (buf && !this.bufferFailed.has(id)) {
           const trimStart = num(entry.item.trimStart, 0);
           const trimEnd = num(entry.item.trimEnd, trimStart);
@@ -798,8 +840,9 @@
             ? SE.state.audioItemDuration(entry.item) : num(entry.item.duration, 0);
           const loop = !!(entry.item.loop && (trimEnd - trimStart) > 0 && itemDur > (trimEnd - trimStart) + 0.05);
           const want = (SE.state && SE.state.audioItemSourceAt)
-            ? SE.state.audioItemSourceAt(entry.item, entry.local) : trimStart + num(entry.local, 0);
-          if (!loop && want > num(buf.duration, 0) - BUFFER_END_EPS) elementIds.add(id);
+            ? SE.state.audioItemSourceAt(entry.item, entry.local, entry.sourceOpts) : trimStart + num(entry.local, 0);
+          const outside = num(entry.local, 0) > itemDur - 1e-6 || num(entry.local, 0) < 0;
+          if ((!loop && want > num(buf.duration, 0) - BUFFER_END_EPS) && !(outside && entry.sourceOpts)) elementIds.add(id);
         }
       }
       for (const entry of active) {
@@ -807,10 +850,13 @@
         const mediaKey = String(item.mediaId || '');
         /* v65 — 원본 구간이 끝난 꼬리(원본보다 길게 늘어진 블록의 뒷부분)에서는 소리를 내지 않는다.
            여기서 continue 하면 보이스는 아래 정리 루프가 멈추고, 이 원본을 이 프레임에 쓰는 다른 블록이
-           없으면 요소도 마지막 정리 루프가 조용히 세운다. 같은 원본을 쓰는 다른 블록이 있으면 건드리지 않는다. */
-        if (this._inTail(item, entry.local)) continue;
+           없으면 요소도 마지막 정리 루프가 조용히 세운다. 같은 원본을 쓰는 다른 블록이 있으면 건드리지 않는다.
+           v66 — 디졸브로 블록 앞·뒤 여유를 읽는 프레임(entry.local 이 블록 밖)은 예외. */
+        const outsideBlock = num(entry.local, 0) > this._itemDur(entry.item) - 1e-6 || num(entry.local, 0) < 0;
+        if (!(outsideBlock && entry.sourceOpts) && this._inTail(item, entry.local)) continue;
+        const needsBuf = this._needsBuffer(item) || !!entry.dissolve;
         /* 페이드가 걸린 순수 오디오 — 원본 AudioBuffer 를 WebAudio 로 직접 재생 (iOS 볼륨 제약 회피) */
-        if (bctx && this._needsBuffer(item) && !elementIds.has(mediaKey)) {
+        if (bctx && needsBuf && !elementIds.has(mediaKey)) {
           if (this.audioBuffers.has(mediaKey)) {
             if (this._syncBuffer(entry, bctx, master)) {
               buffered.add(item.id);
@@ -835,13 +881,16 @@
           try { el.load(); } catch (e) { /* ignore */ }
         }
         const audible = SE.state.trackAudible ? SE.state.trackAudible(project, entry.track) : true;
-        const gain = master * clamp(num(item.volume, 0.8), 0, 3) * this.fade(item, entry.local) * (item.muted ? 0 : 1) * (audible ? 1 : 0);
+        const localForFade = clamp(num(entry.local, 0), 0, this._itemDur(item));
+        const dg = entry.dissolve ? clamp(num(entry.dissolve.gain, 1), 0, 1) : 1;
+        const gain = master * clamp(num(item.volume, 0.8), 0, 3) * this.fade(item, localForFade) * dg
+          * (item.muted ? 0 : 1) * (audible ? 1 : 0);
         /* 소리 낼 '의도' — 페이드 인 시작(gain 0)은 무음이 아니라 작은 소리다.
            muted 는 의도(음소거·볼륨 0·트랙/마스터 음소거)로만 정하고, 페이드는 volume 으로 만든다
            (플레이어의 _audible 과 같은 규칙). */
         const intent = !item.muted && audible && master > 0.0001
           && clamp(num(item.volume, 0.8), 0, 3) > 0.001;
-        const at = SE.state.audioItemSourceAt(item, entry.local);
+        const at = SE.state.audioItemSourceAt(item, entry.local, entry.sourceOpts);
         const dur = Number.isFinite(el.duration) ? el.duration : 0;
         const target = dur > 0 ? Math.min(at, Math.max(0, dur - 0.03)) : at;
         const drift = Math.abs((el.currentTime || 0) - target);
@@ -876,8 +925,9 @@
            0 을 먼저 쓰고 play() 뒤에 되돌리면 그 되돌림이 늦게/무시되는 기기에서 페이드 구간이
            통째로 무음이된다 — 버퍼+GainNode 로 갈아탈 때까지 소리를 유지한다. */
         const g = clamp(gain, 0, 1);
-        try { setElementGain(el, intent ? g : 0); } catch (e) { /* ignore */ }
-        el.volume = intent ? g : 0;
+        const elemGain = this.mixControlled ? 1 : g;
+        try { setElementGain(el, intent ? elemGain : 0); } catch (e) { /* ignore */ }
+        el.volume = intent ? elemGain : 0;
         el.muted = !intent;
         if (Math.abs((el.playbackRate || 1) - 1) > 0.005) el.playbackRate = 1;
         if (playing) {
@@ -1021,6 +1071,9 @@
      createMediaElementSource 는 쓰지 않는다 — iOS Safari 에서 버벅임·무음의 원인이었다(v53).
      모든 클립을 디코딩하지 않는다(그 경로는 iPhone 메모리를 폭주시켰다, v51→v52). */
   const CLIP_VOICE_MAX_SEC = 180;   /* 이보다 긴 원본은 요소 경로로 둔다 (RAM 보호 — 볼륨은 100% 로) */
+  /* v66 — 페이드가 걸린 V1·V2 클립도 버퍼 목소리를 쓰게 되면서 동시에 풀어 두는 원본이 늘었다.
+     디코딩해 둔 총 길이가 이 상한을 넘으면 지금 울리지 않는 오래된 원본부터 걷어낸다(iPhone RAM 보호). */
+  const CLIP_VOICE_TOTAL_SEC = 300;
 
   class ClipVoiceMixer {
     constructor() {
@@ -1050,6 +1103,23 @@
       return false;
     }
 
+    /* 디코딩해 둔 총 길이 상한 — 넘치면 지금 울리지 않는 가장 오래된 원본부터 버린다 */
+    _makeRoom(needSecs, keepId) {
+      let total = 0;
+      for (const b of this.buffers.values()) total += num(b && b.duration, 0);
+      if (total + needSecs <= CLIP_VOICE_TOTAL_SEC) return true;
+      const busy = new Set();
+      for (const v of this.voices.values()) if (v && v.mediaId) busy.add(v.mediaId);
+      for (const id of Array.from(this.buffers.keys())) {
+        if (total + needSecs <= CLIP_VOICE_TOTAL_SEC) return true;
+        if (id === keepId || busy.has(id)) continue;
+        const buf = this.buffers.get(id);
+        total -= num(buf && buf.duration, 0);
+        this.buffers.delete(id);      /* 다음에 그 클립이 울리면 다시 디코딩한다 */
+      }
+      return total + needSecs <= CLIP_VOICE_TOTAL_SEC;
+    }
+
     _decode(id, sourceDuration) {
       if (this.pending.has(id) || this.buffers.has(id) || this.failed.has(id)) return;
       const ctx = this.ctx();
@@ -1063,6 +1133,7 @@
       const job = decodeFile(file).then((buf) => {
         if (gen !== this.gen) return null;
         if (buf && buf.length && num(buf.duration, 0) > 0.02) {
+          if (!this._makeRoom(num(buf.duration, 0), id)) { this.failed.add(id); return null; }
           this.buffers.set(id, buf);
           return buf;
         }
@@ -1103,7 +1174,10 @@
     }
 
     /* 이번 프레임에 소리를 내야 하는 클립들 → 실제로 소리를 내고 있는 key 의 Set
-       list: [{ key, mediaId, at(미디어 시각), rate, gain, speech }] */
+       list: [{ key, mediaId, at(미디어 시각), rate, gain, speech, intent }]
+       intent — 소리를 낼 의도(음소거 아님). 페이드 인 시작처럼 gain 이 0 이어도 의도가 있으면
+       보이스를 0 에서 걸어 두고 부드럽게 올린다(v66). 아니면 그 프레임에 요소 경로로 빠져
+       <video> 가 잠깐 풀볼륨으로 새어 나온다. */
     syncAll(list, playing) {
       const live = new Set();
       const items = Array.isArray(list) ? list : [];
@@ -1119,21 +1193,26 @@
         const rate = clamp(num(it.rate, 1), 0.25, 4);
         const want = clamp(num(it.at, 0), 0, Math.max(0, dur - 0.01));
         const gain = clamp(num(it.gain, 0), 0, 4);
+        const intent = it.intent === undefined ? true : !!it.intent;
         let cur = this.voices.get(key);
         if (cur && (cur.mediaId !== id || Math.abs(cur.rate - rate) > 0.001)) { this.stop(key); cur = null; }
         if (cur) {
           const played = cur.offset + (now - cur.startedAt) * cur.rate;
-          if (played > dur + 0.02 || Math.abs(played - want) > 0.25) { this.stop(key); cur = null; }
+          /* v66 — 재시크 임계치 0.25 → 0.65초. 페이드 인·디졸브 중 0.25초 오차마다 보이스를
+             다시 걸면 매번 파형이 0 에서 다시 시작해 튄다. */
+          if (played > dur + 0.02 || Math.abs(played - want) > 0.65) { this.stop(key); cur = null; }
         }
         if (!cur) {
-          if (!(gain > 0.0001)) continue;   /* 소리를 낼 의도가 없다 — 보이스를 걸지 않는다 */
+          if (!(gain > 0.0001 || intent)) continue;   /* 소리를 낼 의도가 없다 — 보이스를 걸지 않는다 */
           let src = null, node = null, hp = null, comp = null;
           try {
             src = ctx.createBufferSource();
             src.buffer = buf;
             if (src.playbackRate) src.playbackRate.value = rate;
             node = ctx.createGain();
-            node.gain.value = gain;
+            /* v66 — 새 보이스는 0 에서 시작해 setTargetAtTime 으로 목표 gain 까지 올라간다.
+               페이드 인 시작(gain 0)도 이 경로로 걸어 두어야 <video> 가 풀볼륨으로 새지 않는다. */
+            node.gain.value = 0;
             if (it.speech) {
               /* 음성 보정 — 저역 웅웅(highpass 90Hz) 컷 + 컴프레서로 작은 말소리를 끌어올린다
                  (FFmpeg 쪽 highpass=f=90 + acompressor 와 같은 방향) */
