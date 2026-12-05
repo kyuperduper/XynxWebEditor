@@ -41,6 +41,7 @@ from __future__ import annotations
 import argparse
 import http.server
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -247,7 +248,11 @@ def sec_sw(page, base):
         return { reg: !!reg, names };
       } catch (e) { return { reg: false, names: [], err: String(e) }; }
     }""")
-    check("서비스 워커 캐시 xynx-studio-shell-v58", any("v58" in n for n in swc.get("names", [])),
+    def _shell_v(n):
+        m = re.search(r"xynx-studio-shell-v(\d+)", n)
+        return int(m.group(1)) if m else 0
+    check("서비스 워커 캐시 xynx-studio-shell-v58 이상",
+          any(_shell_v(n) >= 58 for n in swc.get("names", [])),
           f"{swc.get('names')}")
 
 

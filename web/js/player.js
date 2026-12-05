@@ -247,6 +247,9 @@
       if (S.seamlessInfo) S.seamlessInfo(p);
       const map = this.map(this.t);
       const playing = this.playing;
+      /* v59 — V1 이 끝난 뒤(오디오·BGM·V2·자막만 남은 구간)에는 마지막 V1 클립을 활성으로 보지 않는다.
+         끝 프레임을 붙잡아 반복 재생하거나 되감지 않고, 그 <video> 는 아래 _stopStale 이 멈춘다. */
+      const pastEnd = !!map.pastEnd;
       const gains = this.gains(map);
 
       const used = this._used;
@@ -262,9 +265,9 @@
         : null;
       const v1Covered = !!(occl && occl.skipV1);
       const coveredItems = (occl && occl.hidden) ? occl.hidden : null;
-      const v1Hear = !!(map.clip && this._audible(map.clip, ctx.trackGain));
+      const v1Hear = !!(map.clip && !pastEnd && this._audible(map.clip, ctx.trackGain));
       /* 가려진 V1 이라도 들려야 하는 클립이면 계속 재생한다 */
-      const keepV1 = !v1Covered || v1Hear;
+      const keepV1 = !pastEnd && (!v1Covered || v1Hear);
       /* V2 레이어들이 지금 <video> 를 돌려야 하는지 먼저 센다 — V1 과 겹쳐 두 디코더가 동시에
          돌면 _apply 가 요소를 덜 건드리게(불필요한 시크·속도 재설정 금지) 하기 위해서다(v54). */
       const layers = S.videoLayers ? S.videoLayers(p, this.t) : [];
@@ -277,26 +280,26 @@
         if (coveredItems && coveredItems.has(it) && !hear2) continue;   /* 그리지도 소리도 없는 레이어 */
         v2Decoding += 1;
       }
-      const v1Decoding = !!(map.clip && map.clip.mediaId && map.clip.kind === 'video' && keepV1);
+      const v1Decoding = !!(map.clip && !pastEnd && map.clip.mediaId && map.clip.kind === 'video' && keepV1);
       this._overlap = !!(playing && !scrubbing && v1Decoding && v2Decoding > 0);
       let freezeEl = null;
-      if (map.clip && map.clip.mediaId && keepV1) {
+      if (map.clip && !pastEnd && map.clip.mediaId && keepV1) {
         const el = this.getSource(map.clip);
         if (el && map.clip.kind !== 'image') used.add(el);
         if (el && map.clip.kind === 'freeze') freezeEl = el;
       }
       let nextEl = null;
-      if (!v1Covered && map.transition && map.transition.type !== 'none' && map.transition.nextClip.mediaId
+      if (!v1Covered && !pastEnd && map.transition && map.transition.type !== 'none' && map.transition.nextClip.mediaId
         && map.transition.nextClip.kind !== 'image') {
         nextEl = this.getSource(map.transition.nextClip);
         if (nextEl) used.add(nextEl);
       }
 
       /* 이번 프레임 활성 클립의 요소 — 프리롤 정리가 이것을 멈추면 안 된다 */
-      this._activeEl = (keepV1 && map.clip && map.clip.mediaId && map.clip.kind !== 'image') ? this.getSource(map.clip) : null;
+      this._activeEl = (keepV1 && !pastEnd && map.clip && map.clip.mediaId && map.clip.kind !== 'image') ? this.getSource(map.clip) : null;
 
       /* 활성 클립 — 소리는 <video> 요소가 직접 낸다 (가려져 있어도 hear 면 계속 재생) */
-      if (map.clip && map.clip.mediaId && map.clip.kind !== 'image' && keepV1) {
+      if (map.clip && !pastEnd && map.clip.mediaId && map.clip.kind !== 'image' && keepV1) {
         const el = this.getSource(map.clip);
         const g = gains.has(clipKey(map.clip)) ? gains.get(clipKey(map.clip)) : 0;
         const hear = this._audible(map.clip, ctx.trackGain);
@@ -315,7 +318,7 @@
          단, V2 가 화면 전체를 불투명하게 덮은 동안은 V1 소리가 살아 있어도 프리롤을 중단한다(v54).
          이미 V1·V2 두 <video> 가 디코딩 중인데 프리롤 세 번째 요소까지 굴리면 iPhone 하드웨어
          디코더가 감당하지 못해 화면·소리가 함께 버벅인다. 덮인 V1 은 화면에 보이지도 않는다. */
-      if (v1Covered) this._prerollClear();
+      if (v1Covered || pastEnd) this._prerollClear();
       else this._prerollNext(p, map, playing, used);
 
       /* 자유 비디오 트랙(V2, V3…) — 활성 레이어만 재생하고 나머지는 멈춘다 */

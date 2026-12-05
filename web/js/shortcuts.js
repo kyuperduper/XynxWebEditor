@@ -63,10 +63,25 @@
     },
   ];
 
+  /* 실제로 글자를 치는 입력칸인가 — 단축키를 막아야 하는 대상만 true.
+     <input> 이라고 다 막으면 안 된다: 안전영역 체크박스·타임라인 줌 슬라이더처럼
+     한 번 클릭해 포커스가 남은 컨트롤이 스페이스·S·V 같은 단축키를 통째로 먹고,
+     preventDefault 도 걸리지 않아 스페이스가 그 토글을 켜고 끄던 원인(v59). */
+  const TEXT_INPUT_TYPES = [
+    'text', 'search', 'url', 'tel', 'email', 'password', 'number',
+    'date', 'datetime-local', 'month', 'time', 'week', '',
+  ];
+
   function isTypingTarget(target) {
     if (!target) return false;
     const tag = String(target.tagName || '').toLowerCase();
-    if (tag === 'input' || tag === 'textarea' || tag === 'select') return true;
+    if (tag === 'textarea' || tag === 'select') return true;
+    if (tag === 'input') {
+      /* type 이 없으면 브라우저는 text 로 본다. checkbox/radio/range/button/file/color 등은
+         글자 입력이 아니므로 단축키를 막지 않는다 */
+      const type = String(target.type || 'text').toLowerCase();
+      return TEXT_INPUT_TYPES.indexOf(type) >= 0;
+    }
     if (target.isContentEditable) return true;
     return false;
   }

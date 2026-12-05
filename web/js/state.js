@@ -1012,9 +1012,18 @@
     return total;
   }
 
+  /* 출력 시각 → V1 클립 매핑.
+     v59 — `pastEnd`: V1 이 이미 끝나고(V1 클립 합 tl.total 뒤) 오디오·BGM·V2·자막만 남은 구간.
+     이 구간에서 예전에는 `clamp` 때문에 마지막 클립이 그대로 활성으로 남아, 프리뷰·내보내기가
+     마지막 영상 프레임을 계속 보여 주고 <video> 도 끝에서 되감기며 재생됐다.
+     `clip`(마지막 클립)은 기존 호출부(split/trim/자막 얹기) 호환을 위해 그대로 두고,
+     그리는 쪽(render-core)과 재생하는 쪽(player)만 `pastEnd` 를 보고 V1 을 비운다.
+     끝점 정각(t === tl.total)은 기존 동작 그대로 — pastEnd 가 아니다. */
   function mapOutputTime(project, tOut) {
     const tl = timeline(project);
-    if (!tl.items.length) return { index: 0, clip: null, local: 0, srcTime: 0, transition: null };
+    if (!tl.items.length) {
+      return { index: 0, clip: null, local: 0, srcTime: 0, transition: null, pastEnd: false };
+    }
     const t = clamp(tOut, 0, tl.total);
     let item = tl.items[tl.items.length - 1];
     for (const it of tl.items) {
@@ -1026,6 +1035,7 @@
       index: item.index, clip: item.clip, local,
       srcTime: item.clip.start + local * speed,
       outStart: item.outStart, transition: null,
+      pastEnd: Number(tOut) > tl.total + 1e-4,
     };
     const next = tl.items[item.index + 1];
     if (next && next.tdIn > 0) {

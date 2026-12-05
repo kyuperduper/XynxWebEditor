@@ -788,7 +788,19 @@
   /* ---------------------------------------------------------------- 그리기 */
   const PREVIEW_MIN_W = 240;      /* 너무 작은 백업 버퍼는 글자가 뭉개진다 */
   const PREVIEW_MAX_W = 540;      /* 고해상도 폰(DPR 3)에서도 프레임 비용을 묶어 둔다 */
+  const PREVIEW_MAX_W_DESKTOP = 1280;  /* 데스크톱 — 1080p급 선명도(출력 해상도는 넘지 않는다) */
   let previewCtx = null;
+
+  /* 이 기기의 프리뷰 백업 버퍼 최대 폭 — 폰은 540(프레임 비용), 맥·윈도우는 1280(선명도).
+     판별은 내보내기 엔진이 쓰는 것과 같은 isMobileDevice() 하나로 맞춘다. */
+  function previewMaxW() {
+    try {
+      if (SE.exporters && typeof SE.exporters.isMobileDevice === 'function' && SE.exporters.isMobileDevice()) {
+        return PREVIEW_MAX_W;
+      }
+    } catch (e) { /* 판별 실패 → 데스크톱 */ }
+    return PREVIEW_MAX_W_DESKTOP;
+  }
   let previewBackingKey = '';
 
   /* 프리뷰 캔버스의 화면 크기(px) — 예전 레이아웃(max-width/height + auto)과 같은 결과:
@@ -820,7 +832,7 @@
     const dpr = Math.min(3, Math.max(1, global.devicePixelRatio || 1));
     const shown = Math.round(box.cssW * dpr);
     /* 출력 해상도를 넘지 않게(더 선명해도 의미 없다) · 최소 폭은 지키고 최대 비용은 묶는다 */
-    const w = Math.min(outW, PREVIEW_MAX_W, Math.max(PREVIEW_MIN_W, shown));
+    const w = Math.min(outW, previewMaxW(), Math.max(PREVIEW_MIN_W, shown));
     const h = Math.max(2, Math.round(w * outH / Math.max(1, outW)));
     return [w, h];
   }
@@ -953,7 +965,7 @@
       const map = S.mapOutputTime(app.project, t);
       const active = isLayerSel
         ? (t >= S.num(clipSel.tlStart, 0) - 0.001 && t <= S.layerEnd(clipSel) + 0.001)
-        : !!(map.clip && map.clip.id === clipSel.id);
+        : !!(map.clip && !map.pastEnd && map.clip.id === clipSel.id);
       const src = getSource(clipSel);
       let rect = null;
       if (active && src) {
@@ -4235,6 +4247,9 @@
       subtitleSupport: (info) => subtitleSupport(info),
       runExport: (kind) => runExport(kind),
       clearSavedState: () => clearSavedState(),
+      /* v59 — 내보내기 시트의 「폴더째 열기」 → importUi.openFolder()
+         (project.json + 같은 폴더 원본을 한 번에 열어 자동 연결) */
+      openFolder: () => (importUi ? importUi.openFolder() : Promise.resolve({ opened: 0 })),
     })
     : null;
 
@@ -5687,6 +5702,27 @@
       handleShortcutAction(action);
     });
 
+    /* 스페이스로 재생 — 바로 앞에 누른 토글(안전영역 체크박스·타임라인 줌·툴바 버튼)이
+       같은 스페이스에 반응하지 않게 keyup 에서도 막는다(v59).
+       keydown 의 preventDefault 만으로는 브라우저에 따라 keyup 단계에서 click 이 만들어져
+       체크박스가 꺼졌다 켜지거나 버튼이 다시 눌리는 경로가 남는다. 글자 입력칸은 건드리지 않는다. */
+    document.addEventListener('keyup', (e) => {
+      if (!(e.code === 'Space' || e.key === ' ')) return;
+      const t = e.target;
+      if (!t || (SE.shortcuts && SE.shortcuts.isTypingTarget(t))) return;
+      const tag = String(t.tagName || '').toLowerCase();
+      if (tag === 'button' || tag === 'input' || tag === 'select' || tag === 'a' || tag === 'summary') {
+        e.preventDefault();
+      }
+    }, true);
+
+    /* 토글·슬라이더를 마우스로 누른 뒤에는 포커스를 돌려준다 — 다음 스페이스가 그 컨트롤로
+       가지 않고 재생으로 간다. 값은 그대로 두고 포커스만 뗀다. */
+    ['safeZone', 'tlZoom'].forEach((id) => {
+      const el = $(id);
+      if (el) el.addEventListener('change', () => { try { el.blur(); } catch (e) { /* ignore */ } });
+    });
+
     if (global.ResizeObserver) {
       new ResizeObserver(() => { syncPreviewSize(); drawPreview(); }).observe($('previewWrap'));
     }
@@ -5796,6 +5832,7 @@
     /* 폴더·JSON+영상 자동 연결 (테스트·진단용) */
     openFilesAsProject: (files) => (importUi ? importUi.openFilesAsProject(files) : null),
     openFolder: () => (importUi ? importUi.openFolder() : null),
+    relinkState: () => (importUi && importUi.relinkState ? importUi.relinkState() : { refs: [], busy: false }),
     handleDropped,
     select, selectedClip, activeClip, updateTransport,
     /* 분할 직후 맥락 '삭제' 버튼 상태 — 테스트·진단용 */

@@ -279,6 +279,27 @@ tailscale serve --bg --https=9443 http://127.0.0.1:19443
 | **오디오 분리 (J·L 컷)** | 클립 시트·오디오 시트의 **오디오 분리** 버튼: 클립의 소리만 A1·A2 블록으로 떼어 내고 원본 영상은 음소거합니다(Undo 1회). 블록은 원본 영상 전체 길이(`sourceDuration`)까지 양끝을 늘일 수 있고, 이후 영상을 더 자르거나 지워도 남아 재생·내보내기 됩니다. 비디오에서 떼어 낸 소리는 `<video>` 요소로 재생하고, FFmpeg 렌더도 `mediaId`=영상 경로로 그대로 믹싱합니다(원본 클립 음소거도 렌더에 반영) |
 | **코드** | `web/js/player.js` · `web/js/media.js` · `web/js/timeline.js` · `web/js/audio.js` · `web/js/state.js`(`detachClipAudio`) · `web/js/ui.js` · `local/render.py` |
 
+### 데스크톱(맥) 4건 + 꼬리 검정 + 폴더째 열기 · 눈금자 고정 (v59)
+| 항목 | 내용 |
+|---|---|
+| **증상 ①** | 데스크톱 큰 화면에서 미리보기가 흐리다 — `PREVIEW_MAX_W = 540` 이 모바일·데스크톱 구분 없이 백업 버퍼를 540px 로 묶고 있었습니다 |
+| **수정 ①** | `previewBacking()` 이 `isMobileDevice()` 로 판별해 **폰은 540 그대로, 데스크톱은 1280까지**(출력 해상도 초과 금지) 그립니다. 1440×840·DPR2 에서 1280×720 버퍼 — 화면에 보이는 크기보다 작아 흐려지지 않습니다 |
+| **증상 ②** | 로컬 FFmpeg 엔진을 켜 두어도 렌더가 느린 외부 서버로 간다 — `auto` 모드에서 `savedExternal`(과거 외부 주소 저장 이력)이 있으면 외부를 먼저 프로브했습니다 |
+| **수정 ②** | 데스크톱 `auto` 는 저장 이력과 무관하게 **항상 로컬(127.0.0.1:4789 → 저장한 로컬 주소)이 1순위**이고, 로컬이 응답하지 않을 때만(폴백 켜짐) 외부로 갑니다. 모바일·`local`·`remote` 강제 동작은 그대로 |
+| **증상 ③** | V2 트랙을 더하면 하단 컨텍스트 툴바가 화면 밖으로 잘린다 — 타임라인 독이 기본 5레인 높이로 **고정**돼 있었고, 맥 「독에 추가」 웹앱(`standalone`)에서는 `screen.height` 로 앱 높이를 부풀려 페이지가 창보다 커졌습니다 |
+| **수정 ③** | `--app-h` 는 **터치 기기에서만** 화면 높이로 보정하고 데스크톱은 창 높이를 넘지 않습니다. 독은 `height:auto` 로 내용(V2·A2·S2…)만큼 자라고 `max-height:min(46vh,360px)` 을 넘으면 타임라인이 세로 스크롤합니다 — 어떤 창 높이에서도 `.context-bar` 가 뷰포트 안에 있습니다 |
+| **증상 ④** | 스페이스바가 재생이 아니라 **방금 누른 토글을 껐다 켠다** · 단축키가 먹통 — `isTypingTarget()` 이 `<input>` 을 `type` 구분 없이 전부 타이핑으로 봤습니다 |
+| **수정 ④** | `<input>` 은 **글자 입력 타입(text·search·url·tel·email·password·number·date…)** 일 때만 타이핑으로 보고 `checkbox`·`radio`·`range`·`button`·`file`·`color` 는 단축키를 막지 않습니다. `keyup` 스페이스 가드 + 토글 포커스 정리로 버튼 재활성화도 막습니다 |
+| **증상 ⑤** | V1 이 끝나고 오디오·BGM·자막만 남은 구간에서 **마지막 영상 프레임이 붙잡힌 채** 반복 재생·표시됩니다 — `mapOutputTime()` 이 `tOut` 을 `tl.total` 로 clamp 해 마지막 클립을 계속 활성으로 돌려줬습니다 |
+| **수정 ⑤** | `mapOutputTime()` 에 **`pastEnd`**(V1 클립 합 뒤) 를 두고, `drawFrame` 은 그 구간에 클립을 그리지 않고 **순수 검정 #000** 만 깝니다(V2·자막은 그대로). 플레이어는 그 V1 `<video>` 를 재생·보유하지 않고 `_stopStale` 이 멈춥니다. 끝점 정각(`t === tl.total`)과 `clip`/`index` 반환은 기존 호출부 호환을 위해 그대로. 브라우저 내보내기(`export.js`)도 같은 `drawFrame` 을 쓰고, FFmpeg 엔진은 이미 `tpad stop_mode=add color=black` 으로 검정 꼬리를 만들고 있음을 실제 렌더 픽셀로 확인했습니다 |
+| **증상 ⑥** | `프로젝트 열기` 로 `.json` 만 고르면 브라우저 보안상 같은 폴더 원본에 접근할 수 없어 **누락된 원본 연결**을 한 번 더 거쳐야 합니다 |
+| **수정 ⑥** | 내보내기 시트 「프로젝트 파일」에 **폴더째 열기**(`#btnOpenFolder`)를 추가해 `openFolder()` → `project.json` + 같은 폴더 원본을 한 번에 열고 파일 이름으로 자동 연결합니다. `showDirectoryPicker` 가 없는 브라우저는 숨은 `<input webkitdirectory>` 폴백으로 같은 경로를 태웁니다(`webkitRelativePath` 기준 최상위 `project.json` 우선) |
+| **증상 ⑦** | 트랙이 많아 타임라인을 세로로 스크롤하면 눈금자·플레이헤드 ▼ 가 같이 올라가 사라집니다 |
+| **수정 ⑦** | `.tl-ruler`·`.head.ruler-head` 를 `position:sticky; top:0` 으로 상단 고정(흐름 높이는 `margin-bottom:-ruler-h` 로 상쇄해 레인 좌표는 그대로)하고, 눈금자 위에 **플레이헤드 ▼ 마커**(`.tl-ph-mark`)를 두어 스크롤 중에도 잡고 긁을 수 있습니다. 모바일 중앙 고정 플레이헤드와는 충돌하지 않습니다(마커 숨김) |
+| **확인** | `node --test`(395 통과 — `shortcuts.test.js` 2개: 체크박스·슬라이더 포커스에서 Space/V/C/S, 글자 입력칸 차단 / `engine-modes.test.js` 3개: 저장 이력이 있어도 로컬 1순위·폴백 끄면 외부 미접근 / `tests/past-end.test.js` 4개: pastEnd 경계·render-core 검정) · `tests/editor_v59_check.py`(**실제 Chromium** — 1280×740·1440×840·1280×635 에서 V2·A2 트랙 상태의 `.context-bar` 뷰포트 포함 + 스크린샷, 프리뷰 버퍼 540 초과/모바일 540 이하, 체크박스·슬라이더·자석 클릭 직후 Space 재생 전환·토글 불변·V/C/S, V1 2초+A1 5초에서 t=3.0 검정·`<video>` 정지·내보내기 drawFrame 검정, 「폴더째 열기」로 project.json+원본 자동 연결·webkitdirectory 폴백, 세로 스크롤 뒤 눈금자 sticky·▼ 마커·모바일 중앙 헤드, 맥 웹앱 `--app-h` 회귀) · `tests/v59_tail_render_check.py`(FFmpeg 렌더 5초·t=1.0 밝음·t=3.5 검정) · `tests/mobile_ui_check.py`(130) · `tests/engine_ui_check.py`(45) · `tests/ios_pwa_check.py`(16) · `tests/editor_v57_check.py`(37) · `tests/editor_v58_check.py`(34) |
+| **캐시** | 서비스 워커 셸 `xynx-studio-shell-v59` |
+| **코드** | `web/js/ui.js`(`previewMaxW`·keyup 가드·`pastEnd` 가드) · `web/js/export.js`(`resolveEngineBase`) · `web/js/pwa.js`(`applyHeight`) · `web/js/shortcuts.js`(`isTypingTarget`) · `web/js/state.js`(`mapOutputTime.pastEnd`) · `web/js/render-core.js` · `web/js/player.js` · `web/js/timeline.js`(`.tl-ph-mark`) · `web/js/ui-export.js`·`web/js/ui-import.js`(`폴더째 열기`·webkitdirectory 폴백) · `web/css/style.css` · `web/sw.js` · `tests/past-end.test.js` · `tests/editor_v59_check.py` · `tests/v59_tail_render_check.py` |
+
 ### 페이드 오디오 무음 — 버퍼가 못 내면 요소가 낸다 (v58)
 | 항목 | 내용 |
 |---|---|

@@ -347,9 +347,15 @@ select{appearance:none;padding-right:26px;
 
 /* ── 타임라인 ─────────────────────────────────────────────── */
 .dock{
-  flex:none;
-  height:calc(var(--ruler-h) + var(--video-gap) + var(--lane-video-h) + var(--lane-pip-h) + var(--lane-subs-h)
-    + var(--lane-audio-h) + var(--lane-sfx-h) + var(--lane-gap) * 4 + 46px);
+  /* v59 — 높이를 기본 5레인 계산식으로 고정하지 않고 내용(V1·V2·A2·S2 …)만큼 늘린다.
+     예전에는 트랙을 더하면 레인이 잘렸고, 반대로 창이 낮으면 이 고정 높이가
+     미리보기를 밀어내 하단 컨텍스트 툴바를 화면 밖으로 밀었다.
+     상한을 넘으면 .tl-scroll 이 세로로 스크롤한다(레이아웃은 그대로 — 툴바는 항상 보인다). */
+  flex:0 0 auto;
+  height:auto;
+  max-height:min(46vh, 360px);
+  min-height:0;
+  overflow:hidden;
   display:flex;flex-direction:column;
   background:var(--panel);
   border:1px solid var(--line);border-radius:var(--radius);
@@ -396,7 +402,7 @@ select{appearance:none;padding-right:26px;
   color:#7d8798;background:rgba(255,255,255,.025);
   border:1px solid rgba(255,255,255,.04);border-radius:6px;
 }
-.head.ruler-head{height:var(--ruler-h);margin-bottom:calc(var(--video-gap) - var(--lane-gap));background:transparent;border-color:transparent;color:#5b6678}
+.head.ruler-head{position:sticky;top:0;z-index:7;height:var(--ruler-h);margin-bottom:calc(var(--video-gap) - var(--lane-gap));background:var(--panel);border-color:transparent;color:#5b6678}
 .head.head-video{height:var(--lane-video-h)}
 .head.head-pip{height:var(--lane-pip-h);border-color:transparent;background:rgba(255,255,255,.018);color:#6f7d95}
 .head.head-subs{height:var(--lane-subs-h);border-color:transparent;background:rgba(255,255,255,.018)}
@@ -410,8 +416,19 @@ select{appearance:none;padding-right:26px;
 .tl-content{position:relative;height:calc(var(--ruler-h) + var(--video-gap) + var(--lane-video-h) + var(--lane-pip-h)
   + var(--lane-subs-h) + var(--lane-audio-h) + var(--lane-sfx-h) + var(--lane-gap) * 4);min-width:100%;touch-action:pan-x;cursor:pointer}
 
-/* 눈금자는 손가락 드래그 = 스크럽 — 브라우저 가로 스크롤(pan-x)에 뺏기지 않게 none */
-.tl-ruler{position:absolute;left:0;right:0;top:0;height:var(--ruler-h);overflow:hidden;touch-action:none}
+/* 눈금자는 손금자 스크럽 — 브라우저 가로 스크롤(pan-x)에 뺏기지 않게 none.
+   v59: 트랙이 많아 .tl-scroll 이 세로로 스크롤될 때도 눈금자가 상단에 붙어 있어야
+   아래 트랙을 보는 중에도 바로 긁어 시간을 옮길 수 있다 → position:sticky + top:0.
+   sticky 는 흐름에 남으므로 아래 레인(.tl-lanes)이 밀리지 않게 높이만큼 당겨 둔다. */
+.tl-ruler{position:sticky;top:0;height:var(--ruler-h);overflow:hidden;touch-action:none;
+  z-index:6;background:var(--panel);margin-bottom:calc(-1 * var(--ruler-h))}
+/* 스크롤해도 눈금자 위에 남는 플레이헤드 ▼ — 시간 위치만 JS 가 따라 쓴다 */
+.tl-ph-mark{
+  position:absolute;top:0;left:0;width:0;height:0;transform:translateX(-50%);
+  border-left:5px solid transparent;border-right:5px solid transparent;border-top:8px solid #f5f8ff;
+  filter:drop-shadow(0 1px 1px rgba(0,0,0,.5));pointer-events:none;z-index:8;
+}
+.tl-content.center-head .tl-ph-mark{display:none}
 .tl-tick{
   position:absolute;top:0;height:100%;padding-left:4px;border-left:1px solid rgba(255,255,255,.07);
   font-size:8.5px;color:#5c6675;font-variant-numeric:tabular-nums;font-feature-settings:"tnum" 1;
@@ -622,7 +639,7 @@ select{appearance:none;padding-right:26px;
 .tl-content.tool-razor,
 .tl-content.tool-razor .clip-block{cursor:crosshair}
 .tl-playhead{
-  position:absolute;top:1px;bottom:0;width:1.5px;background:#f5f8ff;z-index:7;pointer-events:none;
+  position:absolute;top:1px;bottom:0;width:1.5px;background:#f5f8ff;z-index:8;pointer-events:none;
   box-shadow:0 0 5px rgba(0,0,0,.65);touch-action:none;
 }
 

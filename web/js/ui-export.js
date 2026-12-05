@@ -113,7 +113,9 @@
           <div class="row wrap">
             <button class="btn ghost small" id="btnSaveJson" type="button">project.json 저장</button>
             <button class="btn ghost small" id="btnOpenJson" type="button">프로젝트 열기</button>
+            <button class="btn ghost small" id="btnOpenFolder" type="button" title="project.json 과 같은 폴더의 영상·오디오를 한 번에 열고 자동으로 연결합니다">폴더째 열기</button>
           </div>
+          <p class="hint">「폴더째 열기」는 project.json 과 같은 폴더의 원본을 파일 이름으로 찾아 한 번에 연결합니다 — 누락된 원본을 따로 고를 필요가 없습니다.</p>
         </div>
         <div class="section">
           <p class="section-title">기기 저장</p>
@@ -130,6 +132,16 @@
         toast('project.json 을 저장했습니다.', 'ok');
       });
       $('btnOpenJson').addEventListener('click', () => $('fileProject').click());
+      const openFolderBtn = $('btnOpenFolder');
+      if (openFolderBtn) openFolderBtn.addEventListener('click', () => {
+        /* v59 — project.json 만 고르면 브라우저 보안상 같은 폴더 원본에 손댈 수 없어
+           「누락된 원본 연결」을 한 번 더 거쳐야 했다. 폴더째 열면 project.json + 원본을
+           한 번에 열고 파일 이름으로 자동 연결한다(ui-import.js openFolder). */
+        if (typeof ctx.openFolder !== 'function') { toast('폴더 열기를 쓸 수 없습니다.', 'err'); return; }
+        Promise.resolve(ctx.openFolder()).catch((err) => {
+          toast('폴더를 열지 못했습니다: ' + ((err && err.message) || err), 'err', 5200);
+        });
+      });
       $('btnClearSaved').addEventListener('click', () => ctx.clearSavedState());
     }
 

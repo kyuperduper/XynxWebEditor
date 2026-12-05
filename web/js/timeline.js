@@ -1823,7 +1823,10 @@
         const label = step < 1 ? S.fmtTime(t, true) : S.fmtTime(t);
         ruler += `<div class="tl-tick" style="left:${(t * this.pps).toFixed(1)}px">${label}</div>`;
       }
+      /* 스크롤해도 눈금자 위에 남는 플레이헤드 ▼ (v59) — 위치는 updatePlayhead 가 시간으로 쓴다 */
+      ruler += '<div class="tl-ph-mark" id="tlPhMark" aria-hidden="true"></div>';
       this.ruler.innerHTML = ruler;
+      this.phMark = this.ruler.querySelector('.tl-ph-mark');
 
       const rows = this._rowsOf(p);
       this._rows = rows;
@@ -1982,6 +1985,7 @@
       }
       const x = t * this.pps;
       this.playhead.style.left = x.toFixed(1) + 'px';
+      if (this.phMark) this.phMark.style.left = x.toFixed(1) + 'px';
       if (this.opts.isPlaying && this.opts.isPlaying()) {
         const left = this.scroll.scrollLeft;
         const view = this.scroll.clientWidth;

@@ -355,8 +355,8 @@
       /* 외부 서버만 — 주소가 없으면 연결할 곳이 없다 */
       push(remote, 'remote');
       push(savedExternal ? saved : '', 'remote');
-    } else if (mobile || savedExternal) {
-      /* 모바일·이미 외부 주소를 쓰던 사용자 — 기존처럼 외부 우선 */
+    } else if (mobile) {
+      /* 모바일 — 이 기기에는 FFmpeg 가 없다. 외부 서버가 기본이고 로컬은 마지막에 본다 */
       if (!savedExternal && embedded) push(sameOriginUrl, 'embedded');
       push(savedExternal ? saved : '', 'remote');
       push(remote, 'remote');
@@ -364,11 +364,17 @@
       push(LOCAL_BASE, 'local');
       if (embedded && !savedExternal) push(sameOriginUrl, 'embedded');
     } else {
-      /* 데스크톱 기본 — 로컬(127.0.0.1:4789) 먼저, 안 되면 외부 서버로 자동 폴백 */
+      /* 데스크톱 auto — 예전에 외부 주소를 저장한 사용자도 **항상 로컬이 1순위**다.
+         (v59: savedExternal 이 있으면 외부 서버를 먼저 프로브해, 켜 둔 로컬 엔진이 있는데도
+          네트워크 너머 느린 서버로 렌더가 가던 문제를 없앤다)
+         로컬(127.0.0.1:4789 → 저장한 로컬 주소)이 응답하지 않을 때만, 폴백이 켜져 있으면 외부로 간다. */
       if (!saved && embedded) push(sameOriginUrl, 'embedded');
       push(LOCAL_BASE, 'local');
       push(savedLocal, 'local');
-      if (fallback) push(remote, 'remote');
+      if (fallback) {
+        push(savedExternal ? saved : '', 'remote');
+        push(remote, 'remote');
+      }
       if (embedded) push(sameOriginUrl, 'embedded');
     }
 

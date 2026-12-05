@@ -2,6 +2,7 @@
 
 /* 렌더 엔진 모드(로컬 우선 · 외부 서버 원클릭 전환 · 자동 폴백) 회귀 테스트
    · auto + 데스크톱: 로컬(127.0.0.1:4789)이 살아 있으면 로컬만 프로브하고 로컬로 확정
+   · auto + 데스크톱: 외부 주소를 저장해 둔 사용자도 로컬이 1순위 (v59 — 예전엔 외부 우선)
    · auto + 데스크톱: 로컬이 죽어 있고 외부 주소·폴백이 있으면 외부 서버로 자동 연결
    · auto + 데스크톱: 폴백이 꺼져 있으면 외부 서버를 건드리지 않는다
    · 'local' 강제: 외부 주소가 있어도 로컬만 본다
@@ -210,12 +211,48 @@ test('?engine=http://127.0.0.1:4789 — 로컬 모드로 저장한다', () => {
 });
 
 test('예전 저장값(엔진 키에 외부 주소만)은 외부 서버 주소로 이어받는다', async () => {
-  const { X } = loadExport({ storage: { xynx_engine_url: REMOTE } });
+  const { X, probes } = loadExport({ storage: { xynx_engine_url: REMOTE } });
   assert.equal(X.remoteEngineUrl(), REMOTE);
   assert.equal(X.resolveEngineBase().savedExternal, true);
   const res = await X.checkEngine();
   assert.equal(res.ok, false, '이 주소는 살아 있지 않다');
-  assert.equal(res.url, REMOTE, '예전 저장값(외부)을 먼저 확인한다');
+  /* v59 — 외부 주소를 저장해 둔 사용자라도 데스크톱 auto 는 로컬을 먼저 보고,
+     로컬이 죽어 있을 때만(폴백 켜짐) 그 저장 주소로 간다 */
+  assert.deepEqual(probes, [LOCAL, REMOTE]);
+  assert.equal(X.resolveEngineBase().candidates[0].url, LOCAL, '1순위는 언제나 로컬');
+});
+
+test('auto + 데스크톱 — 외부 주소를 저장해 둔 사용자도 로컬이 살아 있으면 로컬로 간다 (v59)', async () => {
+  const { X, probes, storage } = loadExport({
+    live: [LOCAL, REMOTE],
+    storage: { xynx_engine_url: REMOTE, xynx_remote_engine_url: REMOTE },
+  });
+  const res = await X.checkEngine();
+  assert.equal(res.ok, true);
+  assert.equal(res.activeSource, 'local');
+  assert.equal(res.url, LOCAL);
+  assert.deepEqual(probes, [LOCAL], '로컬이 되면 외부 서버는 프로브하지 않는다');
+  assert.equal(storage.getItem('xynx_engine_url'), REMOTE, '저장 주소는 건드리지 않는다');
+});
+
+test('auto + 데스크톱 — 저장한 로컬 주소(4789 아닌 포트)도 BASE 다음 2순위다', async () => {
+  const custom = 'http://127.0.0.1:4790';
+  const { X, probes } = loadExport({ live: [custom], storage: { xynx_engine_url: custom } });
+  const res = await X.checkEngine();
+  assert.equal(res.ok, true);
+  assert.equal(res.url, custom);
+  assert.equal(res.activeSource, 'local');
+  assert.deepEqual(probes, [LOCAL, custom]);
+});
+
+test('auto + 데스크톱 — 로컬이 죽고 폴백이 꺼져 있으면 저장한 외부 주소도 보지 않는다', async () => {
+  const { X, probes } = loadExport({
+    live: [REMOTE],
+    storage: { xynx_engine_url: REMOTE, xynx_remote_engine_url: REMOTE, xynx_engine_fallback: '0' },
+  });
+  const res = await X.checkEngine();
+  assert.equal(res.ok, false);
+  assert.deepEqual(probes, [LOCAL]);
 });
 
 test('로컬 주소를 외부 서버 주소로 저장하지 않는다', () => {

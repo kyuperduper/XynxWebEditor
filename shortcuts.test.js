@@ -71,6 +71,42 @@ test('resolveAction suppresses editing keys while typing or copying selected tex
   assert.equal(shortcuts.resolveAction({ code: 'KeyV', key: 'v', ctrlKey: true }, { hasTextSelection: false }), 'pasteClipboard');
 });
 
+test('isTypingTarget — 글자 입력칸만 true, 체크박스·슬라이더·버튼은 false (v59)', () => {
+  const el = (tagName, type) => ({ tagName, type, isContentEditable: false });
+  /* 실제로 글자를 치는 칸 */
+  for (const type of ['text', 'search', 'url', 'tel', 'email', 'password', 'number',
+    'date', 'datetime-local', 'month', 'time', 'week']) {
+    assert.equal(shortcuts.isTypingTarget(el('INPUT', type)), true, type);
+  }
+  assert.equal(shortcuts.isTypingTarget(el('INPUT', undefined)), true, 'type 미지정 = text');
+  assert.equal(shortcuts.isTypingTarget(el('INPUT', '')), true, '빈 type = text');
+  assert.equal(shortcuts.isTypingTarget(el('TEXTAREA')), true);
+  assert.equal(shortcuts.isTypingTarget(el('SELECT')), true);
+  assert.equal(shortcuts.isTypingTarget({ tagName: 'DIV', isContentEditable: true }), true);
+  /* 글자 입력이 아닌 컨트롤 — 여기서 포커스가 남아도 단축키를 막으면 안 된다 */
+  for (const type of ['checkbox', 'radio', 'range', 'button', 'submit', 'reset', 'file', 'color']) {
+    assert.equal(shortcuts.isTypingTarget(el('INPUT', type)), false, type);
+  }
+  assert.equal(shortcuts.isTypingTarget(el('BUTTON', 'button')), false);
+  assert.equal(shortcuts.isTypingTarget(el('DIV')), false);
+  assert.equal(shortcuts.isTypingTarget(null), false);
+});
+
+test('체크박스·슬라이더에 포커스가 남아도 Space 재생과 V/C/S 단축키가 동작한다 (v59)', () => {
+  for (const type of ['checkbox', 'range']) {
+    const typing = shortcuts.isTypingTarget({ tagName: 'INPUT', type, isContentEditable: false });
+    assert.equal(shortcuts.resolveAction({ code: 'Space', key: ' ' }, { typing }), 'togglePlay', type);
+    assert.equal(shortcuts.resolveAction({ code: 'KeyS', key: 's' }, { typing }), 'toggleSnap', type);
+    assert.equal(shortcuts.resolveAction({ code: 'KeyV', key: 'v' }, { typing }), 'toolSelect', type);
+    assert.equal(shortcuts.resolveAction({ code: 'KeyC', key: 'c' }, { typing }), 'toolRazor', type);
+    assert.equal(shortcuts.resolveAction({ code: 'ArrowLeft', key: 'ArrowLeft' }, { typing }), 'stepPrevFrame', type);
+  }
+  /* 글자 입력칸에서는 그대로 막힌다 (Esc 만 통과) */
+  const inText = shortcuts.isTypingTarget({ tagName: 'INPUT', type: 'text', isContentEditable: false });
+  assert.equal(shortcuts.resolveAction({ code: 'Space', key: ' ' }, { typing: inText }), null);
+  assert.equal(shortcuts.resolveAction({ code: 'Escape', key: 'Escape' }, { typing: inText }), 'escape');
+});
+
 test('nextShuttleRate steps J/K/L like Premiere Pro', () => {
   assert.deepEqual(shortcuts.nextShuttleRate(1, false, 1), { playing: true, rate: 1 });
   assert.deepEqual(shortcuts.nextShuttleRate(1, true, 1), { playing: true, rate: 2 });

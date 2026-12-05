@@ -990,6 +990,11 @@
     if (coverIndex >= 0) {
       /* V1 이 가려졌다 — 홀드 프레임을 버려 나중에 다시 드러날 때 낡은 프레임이 새지 않게 한다 */
       resetHold();
+    } else if (map.pastEnd) {
+      /* v59 — V1 이 끝나고 오디오·BGM·V2·자막만 남은 구간: 마지막 프레임을 붙잡지 않고 검은 배경만.
+         (V2 레이어·자막은 아래에서 그대로 얹힌다. FFmpeg 엔진과 같은 순수 검정 #000 으로 맞춘다) */
+      resetHold();
+      fillBlack(ctx, W, H, 1);
     } else if (!v1Hidden) {
       if (!map.clip) {
         resetHold();

@@ -51,11 +51,17 @@
     const dvh = root.clientHeight || 0;
     const standalone = (global.matchMedia && global.matchMedia('(display-mode: standalone)').matches)
       || global.navigator.standalone === true;
+    /* 터치 기기(아이폰·아이패드·안드로이드)만 screen.height 로 보정한다.
+       v59: 맥의 「독에 추가」 웹앱처럼 standalone 이지만 창이 화면보다 작은 경우
+       (screen.height - innerHeight < 160) screen.height 로 부풀리면, 페이지가 창보다
+       커져 하단 컨텍스트 툴바가 창 밖으로 밀려 사라졌다. 데스크톱은 보이는 높이를 넘지 않는다. */
+    const touch = Number((global.navigator && global.navigator.maxTouchPoints) || 0) > 0;
     let h = Math.max(inner, dvh);
-    if (standalone) {
+    if (standalone && touch) {
       const screenH = (global.screen && global.screen.height) || 0;
       if (screenH && screenH - h > 0 && screenH - h < 160) h = screenH;
     }
+    if (!touch && inner > 0) h = inner;   /* 데스크톱: 창 밖으로 나가는 높이는 쓰지 않는다 */
     if (!h || Math.abs(h - lastH) < 1) return;
     lastH = h;
     root.style.setProperty('--app-h', h + 'px');

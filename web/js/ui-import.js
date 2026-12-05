@@ -28,9 +28,15 @@
       const layer = $('mediaImport');
       if (!layer) { $('fileMedia').click(); return; }
       layer.hidden = false;
-      /* 폴더 선택은 PC Chrome·Edge·Safari 15.4+ 만 — 없는 기기에서는 카드를 숨긴다 */
+      /* 폴더 선택은 PC Chrome·Edge·Safari 15.4+ — 없는 브라우저는 webkitdirectory 폴백으로 연다 */
       const folderBtn = $('miFolder');
-      if (folderBtn) folderBtn.hidden = typeof global.showDirectoryPicker !== 'function';
+      if (folderBtn) {
+        let canFolder = typeof global.showDirectoryPicker === 'function';
+        if (!canFolder) {
+          try { canFolder = 'webkitdirectory' in document.createElement('input'); } catch (e) { canFolder = false; }
+        }
+        folderBtn.hidden = !canFolder;
+      }
       const go = layer.querySelector('.mi-card');
       if (go && !isTouchUi()) { try { go.focus({ preventScroll: true }); } catch (e) { /* ignore */ } }
     }
@@ -382,11 +388,17 @@
       return '';
     }
 
-    /* 폴더/선택 목록 속 프로젝트 JSON — 이름이 project…json 인 것을 우선한다 */
+    /* 폴더/선택 목록 속 프로젝트 JSON — 최상위 폴더의 것이 우선, 그다음 이름이 project…json 인 것 */
     function pickProjectJson(files) {
       const jsons = (files || []).filter(isJsonFile);
       if (!jsons.length) return null;
-      return jsons.find(f => /project.*\.json$/i.test(fileName(f))) || jsons[0];
+      /* webkitdirectory 로 고른 파일은 webkitRelativePath = '폴더/파일' 이다 — 최상위 폴더의 project.json */
+      const top = jsons.filter((f) => {
+        const rel = String(f.webkitRelativePath || '');
+        return !rel || rel.split('/').length <= 2;
+      });
+      const pool = top.length ? top : jsons;
+      return pool.find(f => /project.*\.json$/i.test(fileName(f))) || pool[0];
     }
 
     /* 누락 원본 ↔ 후보 파일 매칭. 이미 쓴 파일은 다시 쓰지 않는다. */
@@ -510,12 +522,38 @@
       } catch (e) { /* 읽지 못한 폴더는 건너뛴다 */ }
     }
 
-    /* ① 폴더 선택 — PC Chrome·Edge·Safari 15.4+ */
+    /* ①-b 숨은 <input webkitdirectory> — showDirectoryPicker 가 없는 브라우저(사파리 일부)용 폴더 선택.
+       고른 파일은 webkitRelativePath('폴더/이름')를 그대로 달고 온다 → 같은 폴더 원본 매칭에 쓴다. */
+    function pickFolderWithInput() {
+      return new Promise((resolve) => {
+        let el = document.getElementById('fileFolderDir');
+        if (el) { try { el.remove(); } catch (e) { /* ignore */ } }
+        el = document.createElement('input');
+        el.type = 'file';
+        el.id = 'fileFolderDir';
+        el.multiple = true;
+        el.hidden = true;
+        try { el.webkitdirectory = true; } catch (e) { /* ignore */ }
+        el.setAttribute('webkitdirectory', '');
+        el.setAttribute('directory', '');
+        document.body.appendChild(el);
+        const done = (files) => {
+          try { el.remove(); } catch (e) { /* ignore */ }
+          resolve(Array.from(files || []));
+        };
+        el.addEventListener('change', () => done(el.files), { once: true });
+        el.addEventListener('cancel', () => done([]), { once: true });
+        el.click();
+      });
+    }
+
+    /* ① 폴더 선택 — PC Chrome·Edge·Safari 15.4+ (그 밖에는 webkitdirectory 폴백) */
     async function openFolder() {
       const picker = global.showDirectoryPicker;
       if (typeof picker !== 'function') {
-        toast('이 브라우저는 폴더 선택을 지원하지 않습니다 — 폴더를 화면으로 끌어다 놓거나, project.json 과 영상을 한꺼번에 골라 주세요.', 'err', 6500);
-        return { opened: 0 };
+        const picked = await pickFolderWithInput();
+        if (!picked.length) return { opened: 0 };
+        return openFilesAsProject(picked);
       }
       let dir = null;
       try {

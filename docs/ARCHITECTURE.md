@@ -121,9 +121,17 @@ outEnd[i]   = outStart[i] + clipDur[i]
 total       = outEnd[last]
 ```
 
-`mapOutputTime(project, t)` 는 `{index, clip, local, srcTime, transition}` 을 돌려줍니다.
+`mapOutputTime(project, t)` 는 `{index, clip, local, srcTime, transition, pastEnd}` 을 돌려줍니다.
 `transition` 은 `{type, duration, progress, nextIndex, nextClip, nextSrcTime}` 으로,
 `local ≥ dur − td` 인 구간에서만 채워집니다. 프리뷰는 이 값으로 두 프레임을 합성합니다.
+
+**v59 — `pastEnd`**: `tOut > total + 1e-4`(V1 클립이 모두 끝나고 오디오·BGM·V2·자막만 남은 구간)이면 `true`.
+`total` 은 V1 클립 시퀀스의 끝일 뿐이고 프로젝트 길이는 `duration(project)`(오디오·BGM·V2·자막 포함)이므로,
+그 사이 구간에서 예전에는 `clamp` 때문에 마지막 클립이 활성으로 남아 마지막 프레임이 붙잡혔다.
+이제 `render-core.drawFrame` 은 그 구간에 클립을 그리지 않고(순수 검정 `#000`, V2·자막은 그대로) `player.js` 는
+그 V1 `<video>` 를 `used` 에 넣지 않아 `_stopStale` 이 멈춘다. `clip`·`index` 는 기존 호출부(split/trim/자막·ai-editor)
+호환을 위해 그대로 두고, 끝점 정각(`t === total`)도 종전처럼 last 클립을 돌려준다. FFmpeg 엔진은 같은 경계를
+`tpad=stop_mode=add:color=black` 으로 처리한다(`tests/v59_tail_render_check.py` 가 실제 렌더 픽셀로 확인).
 
 ## 5. 재생 엔진 (`player.js`)
 
@@ -210,6 +218,11 @@ total       = outEnd[last]
   **모드 전환에서 인라인 `left` 는 반드시 지웁니다(v55)** — 데스크톱이 적어 둔 `left = 시간×pps` 가 남으면
   인라인 스타일이 CSS 중앙 정렬을 이겨 선이 화면 밖에 서고, 사용자에게는 플레이헤드가 사라진 것으로 보입니다.
   타임라인 좌우 패딩은 `_centerPad() = (스크롤창 − 헤더폭)/2` 로 0초·끝도 중앙에 오고, 스크롤(`scrollLeft`)이 곧 시간입니다.
+- **세로 스크롤에서도 눈금자는 상단 고정(v59)**: `.tl-ruler` 와 `.head.ruler-head` 가 `position:sticky; top:0`
+  이고, sticky 가 흐름에 남겨 놓는 높이는 `margin-bottom:calc(-1 * var(--ruler-h))` 로 상쇄해 레인 절대좌표
+  (`lane-video{top: ruler+gap}` 등)와 `#tlContent` 높이 계산은 그대로입니다. 눈금자는 `z-index:6`,
+  플레이헤드 선은 `8` 이라 스크롤 중에도 선이 눈금자 위를 지나고, 눈금자 안의 **`.tl-ph-mark`(▼)** 가
+  `updatePlayhead()` 의 시간 좌표를 따라가 스크롤 중에도 잡고 긁을 수 있습니다(모바일 중앙 헤드 모드에서는 숨김).
 
 ## 8. 실행 취소 / 다시 실행 (`history.js`)
 
