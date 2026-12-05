@@ -265,9 +265,262 @@
     const a = document.createElement('a');
     a.href = url;
     a.download = filename;
+    a.rel = 'noopener';
     document.body.appendChild(a);
     a.click();
-    setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 4000);
+    /* v61 — 예전에는 4초 뒤 URL 을 회수했다. 큰 MP4 는 다운로드가 '시작'되기까지 그보다 오래 걸릴 수
+       있어, 내려받기가 취소되고 폴더에 파일이 남지 않는 일이 있었다. 넉넉히 유지한다. */
+    setTimeout(() => { try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ } a.remove(); }, 120000);
+    return { ok: true, method: 'download', path: filename };
+  }
+
+  /* ---------- 내보내기 진행 모델 (v61) ----------
+     업로드(해시·전송)와 렌더링을 하나의 바에 섞으면 해시→전송→렌더로 넘어갈 때마다 값이 0%로
+     돌아가 바가 앞뒤로 꿀렁였다. 단계(prep/render/save)를 나누어 각 단계 바를 따로 움직이고,
+     전체 바는 절대 뒤로 가지 않게(단조 증가) 만든다. */
+  const PROGRESS_WEIGHT = { prep: 0.45, render: 0.52, save: 0.03 };
+
+  function createExportProgress() {
+    let prep = 0;
+    let render = 0;
+    let save = 0;
+    let last = 0;
+    let stage = 'prep';
+    const c01 = (v) => {
+      const n = Number(v);
+      return Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : 0;
+    };
+
+    /* 단계 안 비율 — 해시는 준비 단계의 앞 15%, 전송은 나머지 85% */
+    function stageValue(phase, pct) {
+      const p = c01(pct);
+      if (phase === 'hash') return stage === 'prep' ? Math.max(prep, p * 0.15) : prep;
+      if (phase === 'upload') return Math.max(prep, 0.15 + p * 0.85);
+      if (phase === 'ai' || phase === 'prepare') return Math.max(prep, 1);
+      return prep;
+    }
+
+    function overall() {
+      return Math.min(0.995, prep * PROGRESS_WEIGHT.prep
+        + render * PROGRESS_WEIGHT.render
+        + save * PROGRESS_WEIGHT.save);
+    }
+
+    return {
+      /* phase: 'hash' | 'upload' | 'ai' | 'render' | 'record' | 'save' */
+      update(phase, pct) {
+        if (phase === 'render' || phase === 'record') {
+          stage = 'render';
+          render = Math.max(render, c01(pct));
+        } else if (phase === 'save') {
+          stage = 'save';
+          save = Math.max(save, c01(pct));
+        } else {
+          stage = 'prep';
+          prep = stageValue(phase, pct);
+        }
+        last = Math.max(last, overall());
+        return last;
+      },
+      stage() { return stage; },
+      stagePct() { return stage === 'render' ? render : (stage === 'save' ? save : prep); },
+      overall() { return last; },
+      finish() { prep = 1; render = 1; save = 1; last = 1; stage = 'save'; return 1; },
+    };
+  }
+
+  /* ---------- 저장 위치 (출력 폴더 · 다른 이름으로 저장) (v61) ----------
+     File System Access API 로 고른 폴더 핸들은 IndexedDB 에 보관해 다음 실행에도 쓴다.
+     미지원 브라우저(Firefox·Safari·폰)는 지금처럼 다운로드 폴더로 떨어뜨린다. */
+  const OUT_MODE_KEY = 'xynx_out_mode';      /* 'download' | 'folder' */
+  const OUT_ASK_KEY = 'xynx_out_ask';        /* '1' = 내보낼 때마다 파일 이름을 묻는다 */
+  const OUT_DB = 'xynx_export_db';
+  const OUT_STORE = 'handles';
+  const OUT_HANDLE_KEY = 'outputDir';
+  let dirHandle = null;
+  let lastSave = null;
+
+  function outSupported() {
+    return !!(global.showDirectoryPicker && global.FileSystemDirectoryHandle);
+  }
+
+  function outMode() { return lsGet(OUT_MODE_KEY) === 'folder' ? 'folder' : 'download'; }
+  function outAsk() { return lsGet(OUT_ASK_KEY) === '1' && !!global.showSaveFilePicker; }
+  function setOutMode(mode) { lsSet(OUT_MODE_KEY, mode === 'folder' ? 'folder' : 'download'); }
+  function setOutAsk(on) { lsSet(OUT_ASK_KEY, on ? '1' : '0'); }
+
+  function outDb() {
+    return new Promise((resolve, reject) => {
+      try {
+        const req = global.indexedDB.open(OUT_DB, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(OUT_STORE)) db.createObjectStore(OUT_STORE);
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      } catch (e) { reject(e); }
+    });
+  }
+
+  async function outStore(mode, fn) {
+    const db = await outDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(OUT_STORE, mode);
+      const st = tx.objectStore(OUT_STORE);
+      let out;
+      try { out = fn(st); } catch (e) { reject(e); return; }
+      tx.oncomplete = () => resolve(out && 'result' in out ? out.result : undefined);
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  async function loadDirHandle() {
+    if (dirHandle) return dirHandle;
+    try {
+      const h = await outStore('readonly', (st) => st.get(OUT_HANDLE_KEY));
+      if (h && typeof h.getFileHandle === 'function') dirHandle = h;
+    } catch (e) { /* ignore */ }
+    return dirHandle;
+  }
+
+  async function rememberDirHandle(h) {
+    dirHandle = h || null;
+    try {
+      if (h) await outStore('readwrite', (st) => st.put(h, OUT_HANDLE_KEY));
+      else await outStore('readwrite', (st) => st.delete(OUT_HANDLE_KEY));
+    } catch (e) { /* 저장 실패해도 이번 세션에는 쓴다 */ }
+  }
+
+  async function dirPermission(h, interactive) {
+    if (!h || typeof h.queryPermission !== 'function') return 'denied';
+    try {
+      const q = await h.queryPermission({ mode: 'readwrite' });
+      if (q === 'granted') return 'granted';
+      if (!interactive || typeof h.requestPermission !== 'function') return q || 'prompt';
+      return await h.requestPermission({ mode: 'readwrite' });
+    } catch (e) { return 'denied'; }
+  }
+
+  /* 사용자가 '출력 폴더 선택'을 누른 순간(제스처)에만 부를 수 있다 */
+  async function pickOutDir() {
+    if (!global.showDirectoryPicker) throw new Error('이 브라우저는 출력 폴더 지정을 지원하지 않습니다.');
+    let h;
+    try { h = await global.showDirectoryPicker({ id: 'xynx-export', mode: 'readwrite', startIn: 'videos' }); }
+    catch (e) {
+      if (e && e.name === 'AbortError') throw e;
+      h = await global.showDirectoryPicker({ mode: 'readwrite' });
+    }
+    await rememberDirHandle(h);
+    setOutMode('folder');
+    return h;
+  }
+
+  async function resetOutTarget() {
+    dirHandle = null;
+    try { await outStore('readwrite', (st) => st.delete(OUT_HANDLE_KEY)); } catch (e) { /* ignore */ }
+    setOutMode('download');
+    setOutAsk(false);
+  }
+
+  /* 지금 설정의 사람이 읽는 상태 — 내보내기 시트가 그대로 보여 준다 */
+  async function outTargetInfo() {
+    const supported = outSupported();
+    const mode = outMode();
+    const ask = outAsk();
+    const h = mode === 'folder' ? await loadDirHandle() : null;
+    let perm = 'none';
+    if (h) perm = await dirPermission(h, false);
+    return {
+      supported, mode: supported ? mode : 'download', ask,
+      dirName: h ? String(h.name || '출력 폴더') : '',
+      permission: perm,
+      label: !supported
+        ? '브라우저 기본 다운로드 폴더 (이 브라우저는 폴더 지정 미지원)'
+        : (mode === 'folder'
+            ? (h ? `출력 폴더 · ${h.name}` : '출력 폴더가 아직 선택되지 않았습니다')
+            : '브라우저 기본 다운로드 폴더'),
+    };
+  }
+
+  function safeName(name) {
+    return String(name || 'shorts').replace(/[\\/:*?"<>|]+/g, '_') || 'shorts';
+  }
+
+  /* 같은 이름이 있으면 '이름 (2).mp4' 로 비켜 간다 — 기존 파일을 말없이 덮지 않는다 */
+  async function uniqueFileName(dir, filename) {
+    const m = /^(.*?)(\.[^.]*)?$/.exec(filename) || [];
+    const stem = m[1] || filename;
+    const ext = m[2] || '';
+    for (let i = 1; i <= 50; i++) {
+      const name = i === 1 ? filename : `${stem} (${i})${ext}`;
+      try { await dir.getFileHandle(name); } catch (e) { return name; }   // 없는 이름 = NotFoundError
+    }
+    return `${stem} (${Date.now()})${ext}`;
+  }
+
+  async function writeIntoDir(dir, blob, filename) {
+    const name = await uniqueFileName(dir, safeName(filename));
+    const fh = await dir.getFileHandle(name, { create: true });
+    const w = await fh.createWritable();
+    try {
+      await w.write(blob);
+      await w.close();
+    } catch (e) {
+      try { await w.abort(); } catch (e2) { /* ignore */ }
+      throw e;
+    }
+    return { ok: true, method: 'folder', path: (dir.name ? dir.name + '/' : '') + name, filename: name };
+  }
+
+  /* 내보내기 시작 직전(제스처 안)에 목적지를 확정한다.
+     'ask' 모드면 여기서 파일 이름을 묻고, 폴더 모드면 권한을 지금 받아 둔다. */
+  async function prepareSaveTarget(filename) {
+    const name = safeName(filename);
+    if (outAsk()) {
+      try {
+        const fh = await global.showSaveFilePicker({
+          suggestedName: name,
+          types: [{ description: '동영상', accept: { 'video/mp4': ['.mp4'], 'video/webm': ['.webm'] } }],
+        });
+        return { mode: 'file', fileHandle: fh };
+      } catch (e) {
+        if (e && e.name === 'AbortError') throw e;
+        /* 대화상자를 못 열면 폴더/다운로드로 물러난다 */
+      }
+    }
+    if (outMode() === 'folder') {
+      const dir = await loadDirHandle();
+      if (dir) {
+        const perm = await dirPermission(dir, true);
+        if (perm === 'granted') return { mode: 'folder', dir };
+      }
+    }
+    return { mode: 'download' };
+  }
+
+  /* 완료된 blob 을 목적지에 쓴다. 실패하면 다운로드로 물러나고 그 사실을 돌려준다. */
+  async function saveResult(target, blob, filename) {
+    const name = safeName(filename);
+    try {
+      if (target && target.fileHandle) {
+        const w = await target.fileHandle.createWritable();
+        await w.write(blob);
+        await w.close();
+        lastSave = { ok: true, method: 'file', path: target.fileHandle.name || name, filename: target.fileHandle.name || name };
+        return lastSave;
+      }
+      if (target && target.dir) {
+        lastSave = await writeIntoDir(target.dir, blob, name);
+        return lastSave;
+      }
+    } catch (e) {
+      const dl = downloadBlob(blob, name);
+      lastSave = { ...dl, fallback: true, error: (e && e.message) || String(e) };
+      return lastSave;
+    }
+    lastSave = downloadBlob(blob, name);
+    return lastSave;
   }
 
   /* ---------- project.json ---------- */
@@ -508,7 +761,9 @@
       const to = Math.min(file.size || 0, from + chunkSize);
       if (to <= from) return null;
       const blob = file.slice(from, to);
-      const res = await fetch(`${base}/upload/chunk`, {
+      /* v61 — 청크 하나가 일시적 502/연결 끊김으로 실패해도 업로드 전체를 버리지 않는다.
+         서버는 조각을 인덱스로 보관하므로 같은 조각을 다시 보내도 안전하다. */
+      const res = await fetchRetry(`${base}/upload/chunk`, {
         method: 'POST',
         cache: 'no-store',
         mode: 'cors',
@@ -522,12 +777,12 @@
           'X-Upload-Size': String(file.size || 0),
         }),
         body: blob,
-      });
+      }, { tries: 3, stage: 'upload', label: `업로드 · ${name} 조각 ${index + 1}/${total}` });
       if (!res.ok) {
         let msg = `청크 업로드 실패 (HTTP ${res.status})`;
         try { const j = await res.json(); if (j.error) msg = j.error; } catch (e) { /* ignore */ }
         const hint = authHint(res.status);
-        throw new Error(hint ? `${msg} — ${hint}` : msg);
+        throw stageError('upload', hint ? `${msg} — ${hint}` : msg, { httpStatus: res.status });
       }
       const data = await res.json().catch(() => ({}));
       if (data && data.mediaId) mediaId = data.mediaId;
@@ -569,6 +824,67 @@
     return Math.max(1, Math.round(bps / 1024)) + 'KB/s';
   }
 
+  /* ---------- 내보내기 단계 오류 · 짧은 재시도 (v61) ----------
+     원격 엔진(TX2) 렌더가 업로드가 끝나는 60% 지점에서 '아무 말 없이' 꺼지는 제보.
+     일시적인 네트워크 끊김·502/504 에도 긴 렌더가 통째로 날아가지 않게 몇 번 다시 물어보고,
+     끝내 실패하면 '어느 단계에서 무엇이 났는지'를 그대로 담은 오류를 올린다(화면이 그대로 보여 준다). */
+  const RETRY_STATUS = [408, 425, 429, 500, 502, 503, 504];
+
+  function stageError(stage, message, extra) {
+    const err = new Error(message);
+    err.stage = stage;
+    if (extra) Object.assign(err, extra);
+    return err;
+  }
+
+  function sleepMs(ms, signal) {
+    return new Promise((resolve, reject) => {
+      const t = setTimeout(resolve, ms);
+      if (signal && signal.addEventListener) {
+        signal.addEventListener('abort', () => { clearTimeout(t); reject(abortError()); }, { once: true });
+      }
+    });
+  }
+
+  function netError(e, stage, label) {
+    const why = (e && (e.message || e.type)) || '연결 실패';
+    return stageError(stage, `${label} — 서버에 연결하지 못했습니다 (${why})`,
+      { detail: why, network: true });
+  }
+
+  /* transient(네트워크 오류·408·5xx)만 tries 회까지 재시도한다. 4xx 는 그대로 돌려준다. */
+  async function fetchRetry(url, opts, cfg) {
+    const o = opts || {};
+    const tries = Math.max(1, (cfg && cfg.tries) || 4);
+    const stage = (cfg && cfg.stage) || 'render';
+    const label = (cfg && cfg.label) || '요청';
+    let last = null;
+    for (let i = 0; i < tries; i++) {
+      if (o.signal && o.signal.aborted) throw abortError();
+      try {
+        const res = await fetch(url, o);
+        if (res.ok || !RETRY_STATUS.includes(res.status)) return res;
+        last = stageError(stage, `${label} — HTTP ${res.status}${i + 1 < tries ? ' · 다시 시도 중' : ''}`,
+          { httpStatus: res.status, transient: true, tries: i + 1 });
+        try { await res.text(); } catch (e) { /* 본문을 비워 연결을 돌려준다 */ }
+      } catch (e) {
+        if (e && e.name === 'AbortError') throw e;
+        last = netError(e, stage, label);
+        last.transient = true;
+        last.tries = i + 1;
+      }
+      if (i + 1 < tries) {
+        if (cfg && cfg.onRetry) { try { cfg.onRetry(i + 1, tries, last); } catch (e) { /* ignore */ } }
+        await sleepMs(500 * Math.pow(2, i), o.signal);
+      }
+    }
+    if (last) {
+      last.message = `${(cfg && cfg.label) || '요청'} — ${tries}회 시도했지만 응답이 없습니다`
+        + (last.httpStatus ? ` (마지막 HTTP ${last.httpStatus})` : (last.detail ? ` (${last.detail})` : ''));
+    }
+    throw last || stageError(stage, `${label} 실패`);
+  }
+
   /* ---------- FFmpeg 렌더 (멀티 클립) ---------- */
   /* files: [{file, name}] (클립 순서) · bgmFile · onProgress(p, info) */
   async function renderLocal({ files, project, onProgress, signal, bgmFile, pipFiles, trackFiles }) {
@@ -586,19 +902,30 @@
       + tracks.reduce((n, f) => n + (f.file.size || 0), 0)
       + pips.reduce((n, p) => n + (p.file.size || 0), 0)
       + (bgmFile ? bgmFile.size || 0 : 0);
+    /* v61 — 단계별 진행 모델. info.stage('prep'|'render'|'save')와 info.stagePct 로
+       화면이 단계 바를 따로 그리고, p 는 뒤로 가지 않는 전체 값이다. */
+    const prog = createExportProgress();
+    const emit = (phase, extra) => {
+      if (!onProgress) return;
+      onProgress(prog.overall(), Object.assign({
+        phase, stage: prog.stage(), stagePct: prog.stagePct(), overall: prog.overall(),
+      }, extra || {}));
+    };
     const ctx = {
       bytes: 0, cached: 0, cachedBytes: 0, parts: 0, reused: 0, totalBytes,
       onHash(pct, file) {
-        onProgress && onProgress(Math.min(0.05, (pct || 0) * 0.05), {
-          phase: 'hash', name: (file && file.name) || '', pct: pct || 0,
-        });
+        /* 해시는 파일마다 0→100% 로 다시 시작한다 — 전체 바는 max 로만 올린다 */
+        prog.update('hash', pct);
+        emit('hash', { name: (file && file.name) || '', pct: pct || 0 });
       },
       onBytes(c) {
-        const pct = totalBytes ? c.bytes / totalBytes : 0;
+        const done = (c.bytes || 0) + (c.cachedBytes || 0);
+        const pct = totalBytes ? done / totalBytes : 0;
         const secs = Math.max(0.001, ((global.performance ? performance.now() : Date.now()) - started) / 1000);
-        onProgress && onProgress(Math.min(0.6, pct * 0.6), {
-          phase: 'upload', bytes: c.bytes, total: totalBytes,
-          speed: fmtSpeed(c.bytes / secs), cached: c.cached, parts: c.parts,
+        prog.update('upload', pct);
+        emit('upload', {
+          bytes: c.bytes, cachedBytes: c.cachedBytes || 0, total: totalBytes,
+          speed: fmtSpeed((c.bytes || 0) / secs), cached: c.cached, parts: c.parts,
         });
       },
     };
@@ -624,7 +951,8 @@
       if (err && (err.code === 404 || err.message === 'no-upload-api')) {
         return renderLocalMultipart({ files, project, onProgress, signal, bgmFile, base, pipFiles: pips, trackFiles: tracks });
       }
-      throw err;
+      if (err && (err.name === 'AbortError' || err.stage)) throw err;
+      throw stageError('upload', (err && err.message) || '업로드에 실패했습니다.');
     }
 
     lastUpload = {
@@ -635,61 +963,77 @@
       reusedChunks: ctx.reused || 0,
       ms: Math.round(((global.performance ? performance.now() : Date.now()) - started)),
     };
-    onProgress && onProgress(0.6, { phase: 'render', cached: ctx.cached, bytes: ctx.bytes });
+    prog.update('upload', 1);
+    emit('render', { cached: ctx.cached, bytes: ctx.bytes, pct: 0 });
 
     /* 1b) AI 누끼 — 마스크가 없는 클립/PIP 만 엔진에서 만든다 (rembg 없으면 안내만) */
     let aiWarnings = [];
     if (SE.ai && SE.ai.ensureMasks) {
       try {
         aiWarnings = await SE.ai.ensureMasks(project, media, (msg) => {
-          onProgress && onProgress(0.6, { phase: 'ai', message: msg });
+          prog.update('ai', 1);
+          emit('ai', { message: msg });
         });
       } catch (e) {
         aiWarnings = ['AI 누끼 준비 실패: ' + (e && e.message ? e.message : e)];
       }
     }
 
-    /* 2) 업로드된 mediaId 로 렌더 요청 */
+    /* 2) 업로드된 mediaId 로 렌더 요청.
+       v61 — 일시적 연결 끊김/5xx 는 한 번 더 시도한다. 그래도 안 되면 단계·HTTP 상태를 담아 던진다. */
     const payload = {
       project: S.toJSON(project),
       name: baseName(project),
       media,
       bgm: bgmId,
     };
-    const res = await fetch(`${base}/render?async=1`, {
+    const res = await fetchRetry(`${base}/render?async=1`, {
       method: 'POST',
       headers: engineHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(payload),
       signal,
-    });
+    }, { tries: 2, stage: 'render-start', label: '렌더 요청', onRetry: (n) => emit('render', { pct: 0, retry: n }) });
     const ctype = res.headers.get('Content-Type') || '';
     if (!res.ok) {
       let msg = `렌더 요청 실패 (HTTP ${res.status})`;
       try { const j = await res.json(); if (j.error) msg = j.error; } catch (e) { /* ignore */ }
       const hint = authHint(res.status);
-      throw new Error(hint ? `${msg} — ${hint}` : msg);
+      throw stageError('render-start', hint ? `${msg} — ${hint}` : msg, { httpStatus: res.status });
     }
     if (ctype.includes('video/')) {
-      onProgress && onProgress(1);
+      prog.update('render', 1);
+      emit('render', { pct: 1 });
       return { blob: await res.blob(), filename: `${baseName(project)}_${aspectTag(project)}.mp4`, warnings: aiWarnings };
     }
-    const first = await res.json();
+    const first = await res.json().catch(() => ({}));
     const jobId = first.job;
-    if (!jobId) throw new Error('렌더 작업을 시작하지 못했습니다.');
+    if (!jobId) throw stageError('render-start', '렌더 작업을 시작하지 못했습니다 — 서버가 작업 번호를 주지 않았습니다.');
 
     for (;;) {
       if (signal && signal.aborted) throw new DOMException('canceled', 'AbortError');
       await new Promise(r => setTimeout(r, 700));
-      const st = await fetch(`${base}/render?job=${jobId}`, { cache: 'no-store', signal, headers: engineHeaders() });
-      const data = await st.json();
-      if (data.state === 'error') throw new Error(data.message || data.error || '렌더링 실패');
+      const st = await fetchRetry(`${base}/render?job=${jobId}`, { cache: 'no-store', signal, headers: engineHeaders() },
+        { tries: 5, stage: 'render', label: '렌더 상태 확인', onRetry: (n) => emit('render', { pct: Number(prog.stagePct()) || 0, retry: n }) });
+      if (st.status === 404) {
+        throw stageError('render', '렌더 작업을 찾을 수 없습니다 — 엔진이 재시작되었거나 작업이 만료되었습니다. 다시 내보내 주세요.', { httpStatus: 404 });
+      }
+      let data;
+      try { data = await st.json(); } catch (e) {
+        throw stageError('render', `렌더 상태 응답을 읽지 못했습니다 (HTTP ${st.status})`, { httpStatus: st.status });
+      }
+      if (data.state === 'error') {
+        throw stageError('render', data.message || data.error || '렌더링 실패', { detail: data.detail || '' });
+      }
       const p = Math.max(0.02, Math.min(0.99, data.progress || 0));
-      onProgress && onProgress(0.6 + p * 0.39, { phase: 'render' });
+      prog.update('render', p);
+      emit('render', { pct: p });
       if (data.state === 'done') break;
     }
-    onProgress && onProgress(0.99, { phase: 'render' });
-    const dl = await fetch(`${base}/render?job=${jobId}&download=1`, { signal, headers: engineHeaders() });
-    if (!dl.ok) throw new Error(`결과 다운로드 실패 (HTTP ${dl.status})`);
+    prog.update('render', 1);
+    emit('render', { pct: 1 });
+    const dl = await fetchRetry(`${base}/render?job=${jobId}&download=1`, { signal, headers: engineHeaders() },
+      { tries: 4, stage: 'download', label: '결과 다운로드', onRetry: (n) => emit('render', { pct: 1, retry: n }) });
+    if (!dl.ok) throw stageError('download', `결과 다운로드 실패 (HTTP ${dl.status})`, { httpStatus: dl.status });
     return { blob: await dl.blob(), filename: `${baseName(project)}_${aspectTag(project)}.mp4`, warnings: aiWarnings };
   }
 
@@ -705,33 +1049,58 @@
     form.append('trackIds', (trackFiles || []).map(t => t.mediaId || '').join(','));
     if (bgmFile) form.append('bgm', bgmFile, bgmFile.name || 'bgm.mp3');
 
-    onProgress && onProgress(0.05, { phase: 'upload' });
-    const res = await fetch(`${base}/render?async=1`, { method: 'POST', body: form, signal, headers: engineHeaders() });
+    /* 업로드 API 가 없는 예전 엔진 — 한 요청으로 통째로 보내므로 전송 %를 알 수 없다.
+       v61: 준비 단계는 '진행 중(불확정)'으로 두고, 렌더 단계부터 실제 %를 보여 준다. */
+    const prog = createExportProgress();
+    const emit = (phase, extra) => {
+      if (!onProgress) return;
+      onProgress(prog.overall(), Object.assign({
+        phase, stage: prog.stage(), stagePct: prog.stagePct(), overall: prog.overall(),
+      }, extra || {}));
+    };
+    prog.update('upload', 0.4);
+    emit('upload', { indeterminate: true, cached: 0 });
+    const res = await fetchRetry(`${base}/render?async=1`, { method: 'POST', body: form, signal, headers: engineHeaders() },
+      { tries: 2, stage: 'render-start', label: '렌더 요청' });
     const ctype = res.headers.get('Content-Type') || '';
     if (!res.ok) {
       let msg = `렌더 요청 실패 (HTTP ${res.status})`;
       try { const j = await res.json(); if (j.error) msg = j.error; } catch (e) { /* ignore */ }
       const hint = authHint(res.status);
-      throw new Error(hint ? `${msg} — ${hint}` : msg);
+      throw stageError('render-start', hint ? `${msg} — ${hint}` : msg, { httpStatus: res.status });
     }
     if (ctype.includes('video/')) {
-      onProgress && onProgress(1);
+      prog.update('render', 1);
+      emit('render', { pct: 1 });
       return { blob: await res.blob(), filename: `${baseName(project)}_${aspectTag(project)}.mp4`, warnings: [] };
     }
-    const first = await res.json();
+    prog.update('upload', 1);
+    emit('render', { pct: 0 });
+    const first = await res.json().catch(() => ({}));
     const jobId = first.job;
-    if (!jobId) throw new Error('렌더 작업을 시작하지 못했습니다.');
+    if (!jobId) throw stageError('render-start', '렌더 작업을 시작하지 못했습니다 — 서버가 작업 번호를 주지 않았습니다.');
     for (;;) {
       if (signal && signal.aborted) throw new DOMException('canceled', 'AbortError');
       await new Promise(r => setTimeout(r, 700));
-      const st = await fetch(`${base}/render?job=${jobId}`, { cache: 'no-store', signal, headers: engineHeaders() });
-      const data = await st.json();
-      if (data.state === 'error') throw new Error(data.message || data.error || '렌더링 실패');
-      onProgress && onProgress(Math.max(0.05, Math.min(0.99, data.progress || 0)), { phase: 'render' });
+      const st = await fetchRetry(`${base}/render?job=${jobId}`, { cache: 'no-store', signal, headers: engineHeaders() },
+        { tries: 5, stage: 'render', label: '렌더 상태 확인' });
+      if (st.status === 404) {
+        throw stageError('render', '렌더 작업을 찾을 수 없습니다 — 엔진이 재시작되었거나 작업이 만료되었습니다. 다시 내보내 주세요.', { httpStatus: 404 });
+      }
+      let data;
+      try { data = await st.json(); } catch (e) {
+        throw stageError('render', `렌더 상태 응답을 읽지 못했습니다 (HTTP ${st.status})`, { httpStatus: st.status });
+      }
+      if (data.state === 'error') throw stageError('render', data.message || data.error || '렌더링 실패', { detail: data.detail || '' });
+      prog.update('render', Math.max(0.02, Math.min(0.99, data.progress || 0)));
+      emit('render', { pct: data.progress || 0 });
       if (data.state === 'done') break;
     }
-    const dl = await fetch(`${base}/render?job=${jobId}&download=1`, { signal, headers: engineHeaders() });
-    if (!dl.ok) throw new Error(`결과 다운로드 실패 (HTTP ${dl.status})`);
+    prog.update('render', 1);
+    emit('render', { pct: 1 });
+    const dl = await fetchRetry(`${base}/render?job=${jobId}&download=1`, { signal, headers: engineHeaders() },
+      { tries: 4, stage: 'download', label: '결과 다운로드' });
+    if (!dl.ok) throw stageError('download', `결과 다운로드 실패 (HTTP ${dl.status})`, { httpStatus: dl.status });
     return { blob: await dl.blob(), filename: `${baseName(project)}_${aspectTag(project)}.mp4` };
   }
 
@@ -810,6 +1179,8 @@
        내보내기는 요소의 소리를 그대로 탭해 섞으므로, 버퍼 재생(클립·분리 오디오·BGM)은 잠시 끄고
        오클루전으로 가려진 V1 <video> 도 멈추지 않게 한다(멈추면 탭할 소리가 사라진다). */
     if (player.setBufferPath) { try { player.setBufferPath(false); } catch (e) { /* ignore */ } }
+    /* v61 — BGM 볼륨·페이드는 아래 믹서 GainNode 가 맡는다(요소 volume 은 1 로 고정) */
+    if (player.bgm && player.bgm.setMixControlled) { try { player.bgm.setMixControlled(true); } catch (e) { /* ignore */ } }
     if (player.setOcclusionCull) { try { player.setOcclusionCull(false); } catch (e) { /* ignore */ } }
     if (player.mixer && player.mixer.prepare) { try { player.mixer.prepare(project); } catch (e) { /* ignore */ } }
     for (const track of (S.tracksOf ? S.tracksOf(project, 'audio') : [])) {
@@ -843,6 +1214,16 @@
       ? SE.media.sourceFor(pip, 'pip')
       : ((SE.library.get(pip && pip.mediaId) || {})[pip && pip.kind === 'video' ? 'video' : 'image'] || null));
     let sfxHandle = null;
+    /* v61 — 녹화 %는 'render'(녹화) 단계 바에만 적고, 전체 바는 단조 증가로 따로 쓴다 */
+    const prog = createExportProgress();
+    const emit = (phase, extra) => {
+      if (!onProgress) return;
+      onProgress(prog.overall(), Object.assign({
+        phase, stage: prog.stage(), stagePct: prog.stagePct(), overall: prog.overall(),
+      }, extra || {}));
+    };
+    prog.update('render', 0);
+    emit('record', { pct: 0 });
 
     const draw = () => {
       if (stopped) return;
@@ -880,9 +1261,14 @@
           }
         }
         const bgm = project.bgm || {};
-        mix.setBgmGain(bgm.muted ? 0 : (bgm.volume || 0));
+        /* v61 — BGM 페이드 인/아웃 (프리뷰와 같은 곡선: 블록 안 흐른 시간 기준) */
+        const bStart = Math.max(0, S.num(bgm.trackStart, 0));
+        const bLen = S.bgmLength ? S.bgmLength(bgm) : 0;
+        const bFade = S.fadeFactor ? S.fadeFactor(bgm.fadeIn, bgm.fadeOut, t - bStart, bLen) : 1;
+        mix.setBgmGain((bgm.muted ? 0 : (bgm.volume || 0)) * bFade);
       }
-      onProgress && onProgress(Math.min(0.98, t / total));
+      prog.update('record', t / Math.max(0.01, total));
+      emit('record', { pct: t / Math.max(0.01, total) });
       raf = requestAnimationFrame(draw);
     };
 
@@ -918,6 +1304,8 @@
       cancelAnimationFrame(raf);
       if (signal) signal.removeEventListener('abort', onAbort);
       if (player.setBufferPath) { try { player.setBufferPath(true); } catch (e) { /* ignore */ } }
+      if (player.bgm && player.bgm.setMixControlled) { try { player.bgm.setMixControlled(false); } catch (e) { /* ignore */ } }
+      if (player.bgm && player.bgm.apply) { try { player.bgm.apply(project); } catch (e) { /* ignore */ } }
       if (player.setOcclusionCull) { try { player.setOcclusionCull(true); } catch (e) { /* ignore */ } }
       if (sfxHandle) { try { sfxHandle.stop(); } catch (e) { /* ignore */ } }
       stream.getTracks().forEach(t => t.stop());
@@ -986,7 +1374,12 @@
     engineConfig, resolveEngineBase, checkEngine, checkBestEngine, processingPlan,
     activeEngine: () => ({ url: engineBase(), source: activeSource || 'none' }),
     renderLocal, renderLocalMultipart, extractAudioLocal, exportBrowser, pickMime,
-    uploadConfig, uploadFile, fileKey,
+    uploadConfig, uploadFile, fileKey, fetchRetry, stageError, RETRY_STATUS,
     lastUpload: () => lastUpload,
+    /* v61 — 단계별 진행 · 저장 위치(출력 폴더·다른 이름으로 저장) */
+    createExportProgress, PROGRESS_WEIGHT,
+    outSupported, outMode, setOutMode, outAsk, setOutAsk, outTargetInfo,
+    pickOutDir, resetOutTarget, prepareSaveTarget, saveResult, uniqueFileName,
+    lastSave: () => lastSave,
   };
 })(window);

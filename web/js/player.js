@@ -228,12 +228,12 @@
       const trackGain = (S.videoTrackGain && v1) ? S.videoTrackGain(p, v1) : 1;
       this._gainCtx = { master, trackGain };
       const fadeA = fadeFactor(map.clip, map.local) * trackGain;
-      const baseA = map.clip.muted ? 0 : clamp(map.clip.volume, 0, 1);
+      const baseA = map.clip.muted ? 0 : clamp(map.clip.volume, 0, 3);   /* v61 — 300% 까지 */
       if (map.transition && map.transition.type !== 'none') {
         const pr = clamp(map.transition.progress, 0, 1);
         out.set(clipKey(map.clip), master * baseA * (1 - pr) * fadeA);
         const nb = map.transition.nextClip;
-        out.set(clipKey(nb), master * trackGain * (nb.muted ? 0 : clamp(nb.volume, 0, 1)) * pr * fadeFactor(nb, map.transition.nextLocal));
+        out.set(clipKey(nb), master * trackGain * (nb.muted ? 0 : clamp(nb.volume, 0, 3)) * pr * fadeFactor(nb, map.transition.nextLocal));
       } else {
         out.set(clipKey(map.clip), master * baseA * fadeA);
       }
@@ -388,7 +388,7 @@
       const clips = [];
       const el = map.clip ? this.getSource(map.clip) : null;
       if (map.clip && el) {
-        const gain = clamp(map.clip.volume, 0, 1) * (p.audio.muted ? 0 : clamp(p.audio.volume, 0, 1)) * ctx.trackGain;
+        const gain = clamp(map.clip.volume, 0, 3) * (p.audio.muted ? 0 : clamp(p.audio.volume, 0, 1)) * ctx.trackGain;
         clips.push({
           id: map.clip.id, local: map.local,
           want: this._audible(map.clip, ctx.trackGain),

@@ -17,6 +17,8 @@
   let aiLang = 'auto';   /* AI 자동 자막 언어 (자동/한국어/영어) */
   let pendingTrack = { id: '', kind: '' };   /* 트랙에 파일을 놓을 때 대상 */
   let aiStatus = { text: '', kind: '' };   /* 시트를 다시 그려도 남는 AI 자막 상태 */
+  let lastExport = null;   /* v61 — 마지막 내보내기 결과(blob·저장 위치). [다시 저장]이 쓴다 */
+  let exportKind = 'local';  /* 지금 내보내기 경로('local'|'browser') — 모달 문구용 */
   /* 무음 구간 자동 컷 설정 — 시트를 닫았다 열어도 유지 (localStorage 에도 저장) */
   const AC_KEY = 'xynx_autocut_settings';
   const autoCut = { noiseDb: -35, minSilenceSec: 0.45, padSec: 0.08, scope: 'clip', autoCaption: false, status: '', kind: '', busy: false, candidates: [], detectBusy: false, preview: -1 };
@@ -292,6 +294,12 @@
     requestDraw();
     refreshToolbar();
     if (app.timeline) app.timeline.render();
+    /* v61 — 타임라인 클릭 말고 다른 경로(자막 목록·프리뷰 안내 등)로 선택이 바뀌어도
+       열려 있는 인스펙터 시트가 그 대상을 따라간다. */
+    if (app.sheet) {
+      followSheetSelection();
+      if (app.sheet && FOLLOW_SHEETS[app.sheet.kind]) refreshSheet();
+    }
   }
 
   /* ---------- 분할 직후 맥락 '삭제' 버튼 ----------
@@ -2748,10 +2756,15 @@
 
   /* ---------------------------------------------------------------- 시트 */
   /* 데스크톱(≥900px)에서 뒤쪽 타임라인·툴바를 가리지 않는 '인스팩터' 시트.
-     오디오 클립 시트는 값을 보며 다른 클릭을 골라야 하므로, 시트를 연 채로 타임라인을
-     누를 수 있어야 한다(백드롭이 클릭을 삼키면 시트만 닫히고 선택이 바뀌지 않았다 — v60).
-     좁은 화면에서는 종전처럼 모달(백드롭 탭 = 닫기) 그대로다 — CSS 가 뷰포트로 가른다. */
-  const INSPECTOR_SHEETS = { aitem: true };
+     v60 은 오디오 클립 시트만 인스팩터였다. v61: 프리뷰를 보며 값을 조절하는 편집 시트는 모두
+     인스팩터로 두어 백드롭의 blur 가 프리뷰를 흐리게 가리지 않고, 타임라인 클릭도 막지 않는다.
+     (내보내기·저장소·원본 연결·Suno·무음 자동 컷처럼 작업을 막는 대화상자만 모달로 남긴다.) */
+  const INSPECTOR_SHEETS = {
+    clip: true, sub: true, audio: true, pip: true, sfx: true, aitem: true,
+    transition: true, aspect: true, captions: true,
+  };
+  /* 선택을 따라가는 시트 — 한 대상(클립·자막·오디오…)을 편집하는 시트만 */
+  const FOLLOW_SHEETS = { clip: true, sub: true, pip: true, sfx: true, aitem: true, transition: true };
 
   function openSheet(kind, id, focus) {
     app.sheet = { kind, id: id || null, focus: focus || '' };
@@ -2776,16 +2789,32 @@
     if (app.sheet) renderSheet();
   }
 
-  /* 선택이 바뀌면 열려 있는 오디오 클립 시트가 그 클립을 따라간다.
-     (시트를 연 채 다른 오디오 클릭 → 시트 내용도 그 클립으로. 다른 종류를 고르면 시트를 닫는다) */
+  /* 선택이 바뀌면 열려 있는 인스팩터 시트가 그 대상을 따라간다.
+     (예: 클립 시트를 연 채 다른 클립을 클릭 → 시트 내용도 그 클립으로. 자막을 고르면 자막 시트로.
+      오디오 믹서·비율·자막 목록 같은 '도구' 시트는 선택과 무관하므로 건드리지 않는다.) */
+  function sheetTargetFor(sel) {
+    if (!sel || !sel.kind) return null;
+    if (sel.kind === 'clip' || sel.kind === 'layer') return { kind: 'clip', id: sel.id };
+    if (sel.kind === 'sub') return { kind: 'sub', id: sel.id };
+    if (sel.kind === 'pip') return { kind: 'pip', id: sel.id };
+    if (sel.kind === 'sfx') return { kind: 'sfx', id: sel.id };
+    if (sel.kind === 'aitem') return { kind: 'aitem', id: sel.id };
+    if (sel.kind === 'bgm') return { kind: 'audio', id: null };
+    return null;
+  }
   function followSheetSelection() {
     const s = app.sheet;
-    if (!s || s.kind !== 'aitem') return;
+    if (!s || !INSPECTOR_SHEETS[s.kind] || !FOLLOW_SHEETS[s.kind]) return;
     const sel = app.selection || {};
-    if (sel.kind !== 'aitem' || !sel.id) { closeSheet(); return; }
-    if (s.id === sel.id) return;
-    s.id = sel.id;
-    renderAudioItemSheet(sel.id);
+    if (!sel.kind) { closeSheet(); return; }
+    const target = sheetTargetFor(sel);
+    if (!target) return;                       /* 시트가 없는 선택(트랙 등)은 그대로 둔다 */
+    if (s.kind === target.kind && (s.id || null) === (target.id || null)) return;
+    s.kind = target.kind;
+    s.id = target.id;
+    s.focus = '';
+    $('sheetLayer').classList.toggle('inspector', !!INSPECTOR_SHEETS[target.kind]);
+    renderSheet();
   }
   function renderSheet() {
     const s = app.sheet;
@@ -2829,7 +2858,9 @@
   function openAudioSheet() {
     const ai = selectedAudioItem();
     if (ai) { openAudioItemSheet(ai.id); return; }
-    openSheet('audio');
+    /* BGM 블록을 고르고 열었으면 BGM(페이드) 자리로 바로 스크롤 */
+    const bgmSel = app.selection && app.selection.kind === 'bgm';
+    openSheet('audio', null, bgmSel ? 'bgm' : '');
   }
   /* Suno 로 만든 곡을 BGM(A1) 또는 자유 오디오 트랙(A2)에 넣는다 */
   function openSunoSheet(target) {
@@ -3376,7 +3407,7 @@
         <p class="section-title">소리</p>
         <div class="field">
           <div class="field-head"><label for="clipVol">클립 볼륨</label><output id="clipVolVal">${Math.round(c.volume * 100)}%</output></div>
-          <input type="range" id="clipVol" min="0" max="100" step="1" value="${Math.round(c.volume * 100)}">
+          <input type="range" id="clipVol" min="0" max="300" step="1" value="${Math.round(c.volume * 100)}">
         </div>
         <label class="switch"><input type="checkbox" id="clipMute" ${c.muted ? 'checked' : ''}><span>이 클립 음소거</span></label>
         <div class="grid2" style="margin-top:10px">
@@ -3689,7 +3720,7 @@
       $('fSatVal').textContent = Math.round(c.filter.saturation * 100);
     });
     liveRange($('clipVol'), '볼륨', (v) => {
-      c.volume = S.clamp(v / 100, 0, 1);
+      c.volume = S.clamp(v / 100, 0, 3);   /* v61 — 300% 까지 (작은 말소리 키우기) */
       $('clipVolVal').textContent = Math.round(c.volume * 100) + '%';
     });
     $('clipMute').addEventListener('change', (e) => {
@@ -3757,6 +3788,24 @@
         </div>
         <p class="hint">페이드·팝·슬라이드·타이핑 — 프리뷰와 FFmpeg(ASS) 렌더가 같은 곡선을 씁니다.</p>
       </div>
+      <div class="section" id="sec-sub-fade">
+        <p class="section-title">페이드 인 · 아웃</p>
+        <div class="field">
+          <div class="field-head"><label for="subFadeInRange">페이드 인 (초)</label><output id="subFadeInVal">${S.num(sub.fadeIn, 0).toFixed(1)}초</output></div>
+          <div class="range-num">
+            <input type="range" id="subFadeInRange" min="0" max="5" step="0.1" value="${S.num(sub.fadeIn, 0).toFixed(1)}">
+            <input type="number" id="subFadeIn" min="0" max="5" step="0.1" value="${S.num(sub.fadeIn, 0).toFixed(1)}" aria-label="자막 페이드 인 직접 입력">
+          </div>
+        </div>
+        <div class="field">
+          <div class="field-head"><label for="subFadeOutRange">페이드 아웃 (초)</label><output id="subFadeOutVal">${S.num(sub.fadeOut, 0).toFixed(1)}초</output></div>
+          <div class="range-num">
+            <input type="range" id="subFadeOutRange" min="0" max="5" step="0.1" value="${S.num(sub.fadeOut, 0).toFixed(1)}">
+            <input type="number" id="subFadeOut" min="0" max="5" step="0.1" value="${S.num(sub.fadeOut, 0).toFixed(1)}" aria-label="자막 페이드 아웃 직접 입력">
+          </div>
+        </div>
+        <p class="hint">자막이 나타나고 사라지는 시간입니다 — 애니메이션과 함께 적용되고, 프리뷰·브라우저 내보내기·FFmpeg(ASS \fad) 렌더가 같은 값을 씁니다.</p>
+      </div>
       <div class="section">
         <p class="section-title">모양</p>
         <div class="field">
@@ -3815,6 +3864,25 @@
       SE.history.before('자막 위치'); sub.x = 0.5; commit(); renderSubSheet(sub.id);
     });
     liveRange($('subSize'), '자막 크기', (v) => { sub.fontSize = Math.round(v); $('subSizeVal').textContent = v + 'px'; });
+    /* v61 — 자막 페이드 인/아웃 (프리뷰·내보내기 공통) */
+    const subFade = (key, sliderId, numId, outId) => {
+      const apply = (v) => {
+        sub[key] = S.round(S.clamp(v, 0, 5), 2);
+        if ($(numId)) $(numId).value = sub[key].toFixed(1);
+        if ($(outId)) $(outId).textContent = sub[key].toFixed(1) + '초';
+        if (app.timeline) app.timeline.render();
+        requestDraw();
+      };
+      liveRange($(sliderId), key === 'fadeIn' ? '자막 페이드 인' : '자막 페이드 아웃', apply);
+      $(numId).addEventListener('change', (e) => {
+        SE.history.before(key === 'fadeIn' ? '자막 페이드 인' : '자막 페이드 아웃');
+        apply(S.num(e.target.value, 0));
+        commit();
+        renderSubSheet(sub.id);
+      });
+    };
+    subFade('fadeIn', 'subFadeInRange', 'subFadeIn', 'subFadeInVal');
+    subFade('fadeOut', 'subFadeOutRange', 'subFadeOut', 'subFadeOutVal');
     $('subColor').addEventListener('input', (e) => { SE.history.begin('자막 색'); sub.color = e.target.value; touch(); });
     $('subColor').addEventListener('change', () => { SE.history.end(); commit(); });
     $('subBg').addEventListener('change', (e) => {
@@ -3872,7 +3940,7 @@
         <p class="section-title">선택한 클립 소리 (${esc(clip.name || '클립')})</p>
         <div class="field">
           <div class="field-head"><label for="audioClipVol">클립 볼륨</label><output id="audioClipVolVal">${Math.round((clip.volume ?? 1) * 100)}%</output></div>
-          <input type="range" id="audioClipVol" min="0" max="100" step="1" value="${Math.round((clip.volume ?? 1) * 100)}">
+          <input type="range" id="audioClipVol" min="0" max="300" step="1" value="${Math.round((clip.volume ?? 1) * 100)}">
         </div>
         <label class="switch"><input type="checkbox" id="audioClipMute" ${clip.muted ? 'checked' : ''}><span>이 클립만 음소거</span></label>
         <div class="row wrap" style="margin-top:10px">
@@ -3890,7 +3958,7 @@
         <label class="switch"><input type="checkbox" id="masterMute" ${p.audio.muted ? 'checked' : ''}><span>원본 소리 모두 음소거</span></label>
       </div>
 
-      <div class="section">
+      <div class="section" id="sec-bgm">
         <p class="section-title">BGM</p>
         <div class="sheet-note" style="margin-bottom:8px">${bgm.mediaId ? `${esc(bgm.name || 'BGM')} · ${S.fmtTime(bgm.trackStart)} 시작 · ${S.bgmLength(bgm).toFixed(1)}초 사용` : 'BGM 없음 — 아래에서 오디오 파일을 고르세요.'}</div>
         <div class="row wrap">
@@ -3903,7 +3971,22 @@
           <input type="range" id="bgmVol" min="0" max="100" step="1" value="${Math.round((bgm.volume || 0) * 100)}">
         </div>
         <label class="switch"><input type="checkbox" id="bgmLoop" ${bgm.loop !== false ? 'checked' : ''}><span>BGM 반복</span></label>
-        <p class="hint">타임라인 오디오 트랙에서 BGM 블록을 끌어 위치를 옮기고, 양끝을 끌어 쓸 구간을 정합니다.</p>
+        <div class="field" style="margin-top:10px">
+          <div class="field-head"><label for="bgmFadeInRange">페이드 인 (초)</label><output id="bgmFadeInVal">${S.num(bgm.fadeIn, 0).toFixed(1)}초</output></div>
+          <div class="range-num">
+            <input type="range" id="bgmFadeInRange" min="0" max="5" step="0.1" value="${S.num(bgm.fadeIn, 0).toFixed(1)}" ${bgm.mediaId ? '' : 'disabled'}>
+            <input type="number" id="bgmFadeIn" min="0" max="5" step="0.1" value="${S.num(bgm.fadeIn, 0).toFixed(1)}" ${bgm.mediaId ? '' : 'disabled'} aria-label="BGM 페이드 인 직접 입력">
+          </div>
+        </div>
+        <div class="field">
+          <div class="field-head"><label for="bgmFadeOutRange">페이드 아웃 (초)</label><output id="bgmFadeOutVal">${S.num(bgm.fadeOut, 0).toFixed(1)}초</output></div>
+          <div class="range-num">
+            <input type="range" id="bgmFadeOutRange" min="0" max="5" step="0.1" value="${S.num(bgm.fadeOut, 0).toFixed(1)}" ${bgm.mediaId ? '' : 'disabled'}>
+            <input type="number" id="bgmFadeOut" min="0" max="5" step="0.1" value="${S.num(bgm.fadeOut, 0).toFixed(1)}" ${bgm.mediaId ? '' : 'disabled'} aria-label="BGM 페이드 아웃 직접 입력">
+          </div>
+        </div>
+        <p class="hint">타임라인 오디오 트랙에서 BGM 블록을 끌어 위치를 옮기고, 양끝을 끌어 쓸 구간을 정합니다.
+          페이드는 블록 시작·끝에서 그대로 줄어듭니다 — 프리뷰와 내보내기(MP4)에 같은 값이 적용됩니다.</p>
       </div>
 
       <div class="section">
@@ -3933,7 +4016,7 @@
 
     if (clip && $('audioClipVol')) {
       liveRange($('audioClipVol'), '클립 볼륨', (v) => {
-        clip.volume = S.clamp(v / 100, 0, 1);
+        clip.volume = S.clamp(v / 100, 0, 3);   /* v61 — 300% 까지 */
         $('audioClipVolVal').textContent = Math.round(clip.volume * 100) + '%';
         if (app.player) app.player.sync(true);
       });
@@ -3965,6 +4048,25 @@
       $('bgmVolVal').textContent = Math.round(p.bgm.volume * 100) + '%';
       app.bgm.apply(p);
     });
+    /* v61 — BGM 페이드 인/아웃 (프리뷰·내보내기 공통) */
+    const bgmFade = (key, sliderId, numId, outId) => {
+      const apply = (v) => {
+        p.bgm[key] = S.round(S.clamp(v, 0, 5), 2);
+        if ($(numId)) $(numId).value = p.bgm[key].toFixed(1);
+        if ($(outId)) $(outId).textContent = p.bgm[key].toFixed(1) + '초';
+        if (app.timeline) app.timeline.render();
+        if (app.player) app.player.sync(true);
+      };
+      liveRange($(sliderId), key === 'fadeIn' ? 'BGM 페이드 인' : 'BGM 페이드 아웃', apply);
+      $(numId).addEventListener('change', (e) => {
+        SE.history.before(key === 'fadeIn' ? 'BGM 페이드 인' : 'BGM 페이드 아웃');
+        apply(S.num(e.target.value, 0));
+        commit();
+        renderAudioSheet();
+      });
+    };
+    if ($('bgmFadeInRange')) bgmFade('fadeIn', 'bgmFadeInRange', 'bgmFadeIn', 'bgmFadeInVal');
+    if ($('bgmFadeOutRange')) bgmFade('fadeOut', 'bgmFadeOutRange', 'bgmFadeOut', 'bgmFadeOutVal');
     $('bgmLoop').addEventListener('change', (e) => {
       SE.history.before('BGM 반복'); p.bgm.loop = e.target.checked; commit();
     });
@@ -4014,8 +4116,8 @@
         <div class="field">
           <div class="field-head"><label for="aitemVol">볼륨 (%)</label><output id="aitemVolVal">${volPct}%</output></div>
           <div class="range-num">
-            <input type="range" id="aitemVol" min="0" max="100" step="1" value="${volPct}">
-            <input type="number" id="aitemVolNum" min="0" max="100" step="1" value="${volPct}">
+            <input type="range" id="aitemVol" min="0" max="300" step="1" value="${volPct}">
+            <input type="number" id="aitemVolNum" min="0" max="300" step="1" value="${volPct}">
           </div>
         </div>
         <div class="field">
@@ -4070,7 +4172,7 @@
       commit(); renderAudioItemSheet(item.id);
     });
     liveRange($('aitemVol'), '오디오 볼륨', (v) => {
-      item.volume = S.clamp(v / 100, 0, 1);
+      item.volume = S.clamp(v / 100, 0, 3);   /* v61 — 300% 까지 */
       const pct = Math.round(item.volume * 100);
       $('aitemVolVal').textContent = pct + '%';
       $('aitemVolNum').value = pct;
@@ -4078,7 +4180,7 @@
     });
     $('aitemVolNum').addEventListener('change', (e) => {
       SE.history.before('오디오 볼륨');
-      item.volume = S.clamp(S.num(e.target.value, 80) / 100, 0, 1);
+      item.volume = S.clamp(S.num(e.target.value, 80) / 100, 0, 3);
       commit(); renderAudioItemSheet(item.id);
     });
     liveRange($('aitemFadeInRange'), '페이드 인', (v) => {
@@ -4349,9 +4451,24 @@
           <div class="field-head"><label for="sfxVol">볼륨</label><output id="sfxVolVal">${Math.round(block.volume * 100)}%</output></div>
           <input type="range" id="sfxVol" min="0" max="100" step="1" value="${Math.round(block.volume * 100)}">
         </div>
+        <div class="field">
+          <div class="field-head"><label for="sfxFadeInRange">페이드 인 (초)</label><output id="sfxFadeInVal">${S.num(block.fadeIn, 0).toFixed(1)}초</output></div>
+          <div class="range-num">
+            <input type="range" id="sfxFadeInRange" min="0" max="5" step="0.1" value="${S.num(block.fadeIn, 0).toFixed(1)}">
+            <input type="number" id="sfxFadeIn" min="0" max="5" step="0.1" value="${S.num(block.fadeIn, 0).toFixed(1)}" aria-label="효과음 페이드 인 직접 입력">
+          </div>
+        </div>
+        <div class="field">
+          <div class="field-head"><label for="sfxFadeOutRange">페이드 아웃 (초)</label><output id="sfxFadeOutVal">${S.num(block.fadeOut, 0).toFixed(1)}초</output></div>
+          <div class="range-num">
+            <input type="range" id="sfxFadeOutRange" min="0" max="5" step="0.1" value="${S.num(block.fadeOut, 0).toFixed(1)}">
+            <input type="number" id="sfxFadeOut" min="0" max="5" step="0.1" value="${S.num(block.fadeOut, 0).toFixed(1)}" aria-label="효과음 페이드 아웃 직접 입력">
+          </div>
+        </div>
         <button class="btn ghost small" id="sfxPreview" type="button">${SE.icons.icon('play', '', 12)}<span>미리 듣기</span></button>
       </div>` : ''}
-      <p class="hint">타임라인 효과음 트랙에서 블록을 끌어 위치를 옮기고, 양끝을 끌어 길이를 줄일 수 있습니다.</p>`;
+      <p class="hint">타임라인 효과음 트랙에서 블록을 끌어 위치를 옮기고, 양끝을 끌어 길이를 줄일 수 있습니다.
+        페이드 인/아웃은 블록 시작·끝에 적용됩니다.</p>`;
 
     $('sheetBody').querySelectorAll('[data-sfx]').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -4374,6 +4491,24 @@
         block.volume = S.round(S.clamp(v / 100, 0, 1), 3);
         $('sfxVolVal').textContent = Math.round(v) + '%';
       });
+      /* v61 — 효과음 페이드 인/아웃 */
+      const sfxFade = (key, sliderId, numId, outId) => {
+        const apply = (v) => {
+          block[key] = S.round(S.clamp(v, 0, 5), 2);
+          if ($(numId)) $(numId).value = block[key].toFixed(1);
+          if ($(outId)) $(outId).textContent = block[key].toFixed(1) + '초';
+          if (app.timeline) app.timeline.render();
+        };
+        liveRange($(sliderId), key === 'fadeIn' ? '효과음 페이드 인' : '효과음 페이드 아웃', apply);
+        $(numId).addEventListener('change', (e) => {
+          SE.history.before(key === 'fadeIn' ? '효과음 페이드 인' : '효과음 페이드 아웃');
+          apply(S.num(e.target.value, 0));
+          commit();
+          renderSfxSheet(block.id);
+        });
+      };
+      sfxFade('fadeIn', 'sfxFadeInRange', 'sfxFadeIn', 'sfxFadeInVal');
+      sfxFade('fadeOut', 'sfxFadeOutRange', 'sfxFadeOut', 'sfxFadeOutVal');
       $('sfxPreview').addEventListener('click', () => previewSfx(block));
     }
   }
@@ -4388,9 +4523,19 @@
       src.buffer = buf;
       src.loop = true;
       const gain = ctx.createGain();
-      gain.gain.value = block.volume;
+      const dur = Math.max(0.05, block.duration);
+      const vol = Math.max(0, Math.min(1, block.volume));
+      const fi = Math.min(dur, Math.max(0, S.num(block.fadeIn, 0)));
+      const fo = Math.min(dur, Math.max(0, S.num(block.fadeOut, 0)));
+      const t0 = ctx.currentTime;
+      gain.gain.setValueAtTime(fi > 0 ? 0 : vol, t0);
+      if (fi > 0) gain.gain.linearRampToValueAtTime(vol, t0 + fi);
+      if (fo > 0) {
+        gain.gain.setValueAtTime(vol, Math.max(t0, t0 + dur - fo));
+        gain.gain.linearRampToValueAtTime(0, t0 + dur);
+      }
       src.connect(gain); gain.connect(ctx.destination);
-      src.start(0, 0, Math.max(0.05, block.duration));
+      src.start(0, 0, dur);
     } catch (e) { /* ignore */ }
   }
 
@@ -5000,9 +5145,212 @@
     $('renderModalTitle').textContent = title;
     $('renderModalStatus').textContent = status;
     setProgress(0);
-    $('btnCancelExport').disabled = false;
+    const cancel = $('btnCancelExport');
+    if (cancel) cancel.disabled = false;
   }
-  function closeModal() { $('renderModal').hidden = true; setProgress(0); }
+  function closeModal() { $('renderModal').hidden = true; setProgress(0); lastExport = null; }
+
+  /* ---------------------------------------------------------------- 내보내기 모달 (v61)
+     · 단계 바: 1) 미디어 준비/전송  2) 렌더링(녹화)  3) 파일 저장 — 단계마다 자기 바만 움직인다
+     · 완료/실패해도 모달을 자동으로 닫지 않는다. 결과 배지(저장 경로·오류 원인)를 보여 주고
+       [다시 저장] [다른 폴더에 저장] [닫기] 를 제공한다. */
+  const EXP_ROWS = {
+    prep: { step: 'expStepPrep', bar: 'expPrepBar', val: 'expPrepVal' },
+    render: { step: 'expStepRender', bar: 'expRenderBar', val: 'expRenderVal' },
+    save: { step: 'expStepSave', bar: 'expSaveBar', val: 'expSaveVal' },
+  };
+
+  function expState(stage, state, pct, text) {
+    const r = EXP_ROWS[stage];
+    if (!r) return;
+    const step = $(r.step);
+    if (step) step.dataset.state = state;
+    const bar = $(r.bar);
+    if (bar) bar.style.width = (pct === null || pct === undefined) ? '0%'
+      : (Math.max(0, Math.min(1, Number(pct) || 0)) * 100).toFixed(1) + '%';
+    const val = $(r.val);
+    if (val && text !== undefined) val.textContent = text;
+  }
+
+  function expReset(kind) {
+    const steps = $('expSteps');
+    if (steps) steps.hidden = false;
+    const res = $('expResult');
+    if (res) { res.hidden = true; res.className = 'exp-result'; res.innerHTML = ''; }
+    expState('prep', kind === 'local' ? 'active' : 'done', kind === 'local' ? 0 : 1, kind === 'local' ? '0%' : '건너뜀');
+    expState('render', 'idle', 0, '대기');
+    expState('save', 'idle', 0, '대기');
+    const rn = $('expRenderName');
+    if (rn) rn.textContent = kind === 'local' ? '2단계 · FFmpeg 렌더링' : '2단계 · 녹화(실시간)';
+    expActions('running');
+    lastExport = null;
+  }
+
+  /* 오디오 추출처럼 단계가 없는 작업 — 단계 바·결과 배지를 감춘다 */
+  function expResetSimple() {
+    const steps = $('expSteps');
+    if (steps) steps.hidden = true;
+    const res = $('expResult');
+    if (res) { res.hidden = true; res.className = 'exp-result'; res.innerHTML = ''; }
+    expActions('running');
+  }
+
+  /* 버튼 영역 — 실행 중에는 '취소'만, 끝나면 결과에 맞는 버튼들 */
+  function expActions(mode) {
+    const wrap = $('expActions');
+    if (!wrap) return;
+    if (mode === 'running') {
+      wrap.innerHTML = '<button class="btn ghost" id="btnCancelExport" type="button">취소</button>';
+      return;
+    }
+    const btns = [];
+    btns.push('<button class="btn ghost" id="btnExportClose" type="button">닫기</button>');
+    if (lastExport && lastExport.blob) {
+      btns.push('<button class="btn ghost" id="btnExportSaveAgain" type="button">다시 저장</button>');
+      btns.push('<button class="btn" id="btnExportSaveOther" type="button">다른 폴더에 저장</button>');
+    }
+    if (mode === 'error') btns.push('<button class="btn ghost" id="btnExportRetry" type="button">다시 내보내기</button>');
+    wrap.innerHTML = btns.reverse().join('');
+  }
+
+  function expStageLabel(stage) {
+    return {
+      prep: '1단계 · 미디어 준비/전송', upload: '1단계 · 미디어 준비/전송',
+      'render-start': '2단계 · 렌더 시작', render: '2단계 · 렌더링', record: '2단계 · 녹화',
+      download: '3단계 · 결과 내려받기', save: '3단계 · 파일 저장',
+    }[stage] || '내보내기';
+  }
+
+  function expOnProgress(info) {
+    if (!info) return;
+    const stage = info.stage || 'render';
+    const pct = Number(info.stagePct);
+    const shown = Number.isFinite(pct) ? pct : 0;
+    const status = $('renderModalStatus');
+    if (stage === 'prep') {
+      if (info.phase === 'hash') {
+        expState('prep', 'active', shown, Math.round(shown * 100) + '%');
+        if (status) status.textContent = `1단계 · 미디어 확인(해시) 중… ${Math.round((info.pct || 0) * 100)}%`;
+      } else if (info.indeterminate) {
+        expState('prep', 'active', null, '전송 중…');
+        if (status) status.textContent = '1단계 · 미디어를 엔진으로 전송하는 중… (전송량은 엔진이 알려 주지 않습니다)';
+      } else {
+        const mb = ((info.bytes || 0) / 1048576).toFixed(1);
+        const totalMb = ((info.total || 0) / 1048576).toFixed(1);
+        const cache = info.cached ? ` · 캐시 재사용 ${info.cached}개` : '';
+        expState('prep', 'active', shown, `${mb}/${totalMb}MB`);
+        if (status) status.textContent = `1단계 · 업로드 ${Math.round(shown * 100)}% · ${mb}/${totalMb}MB`
+          + (info.speed ? ` · ${info.speed}` : '') + cache;
+      }
+      return;
+    }
+    if (stage === 'render') {
+      expState('prep', 'done', 1, '완료');
+      const p = Math.max(0.01, Math.min(1, shown || (info.pct || 0)));
+      expState('render', 'active', p, Math.round(p * 100) + '%');
+      if (status) {
+        const label = exportKind === 'local' ? 'FFmpeg 렌더링' : '녹화';
+        status.textContent = `2단계 · ${label} ${Math.round(p * 100)}%`
+          + (info.retry ? ` · 연결이 끊겨 다시 확인 중 (${info.retry}회)` : '')
+          + (info.cached ? ` · 캐시 재사용 ${info.cached}개` : '');
+      }
+      return;
+    }
+    if (stage === 'save') {
+      expState('save', 'active', shown, '저장 중…');
+      if (status) status.textContent = '3단계 · 파일을 저장하는 중…';
+    }
+  }
+
+  function fmtSize(bytes) {
+    const n = Number(bytes) || 0;
+    if (n >= 1024 * 1024 * 1024) return (n / 1073741824).toFixed(2) + 'GB';
+    if (n >= 1024 * 1024) return (n / 1048576).toFixed(2) + 'MB';
+    return Math.max(1, Math.round(n / 1024)) + 'KB';
+  }
+
+  function expShowResult(ok, data) {
+    const box = $('expResult');
+    if (!box) return;
+    box.hidden = false;
+    box.className = 'exp-result ' + (ok ? 'ok' : 'err');
+    const warns = (data.warnings || []).filter(Boolean);
+    const warnHtml = warns.length
+      ? `<span class="exp-warn">참고: ${esc(warns.slice(0, 3).join(' · '))}${warns.length > 3 ? ' 외 ' + (warns.length - 3) + '건' : ''}</span>`
+      : '';
+    if (!ok) {
+      const err = data.err || {};
+      const msg = (err && err.message) || '알 수 없는 오류';
+      const stage = (err && err.stage) || 'render';
+      const bits = [];
+      if (err && err.httpStatus) bits.push(`HTTP ${err.httpStatus}`);
+      if (err && err.detail && err.detail !== msg) bits.push(String(err.detail));
+      if (err && err.tries) bits.push(`${err.tries}회 시도`);
+      box.innerHTML = `<b>내보내기 실패</b> — ${esc(expStageLabel(stage))}<br>${esc(msg)}`
+        + (bits.length ? `<span class="exp-path">${esc(bits.join(' · '))}</span>` : '')
+        + `<span class="exp-warn">엔진 주소: ${esc((SE.exporters && SE.exporters.engineBase()) || '')} — 엔진이 켜져 있는지 확인한 뒤 [다시 내보내기]를 눌러 주세요.</span>`;
+      $('renderModalTitle').textContent = '내보내기 실패';
+      $('renderModalStatus').textContent = '실패 — 닫기를 누를 때까지 이 창을 열어 둡니다.';
+      expActions('error');
+      return;
+    }
+    const saved = data.saved || {};
+    const name = data.filename || saved.filename || '파일';
+    const size = fmtSize(data.size);
+    let where;
+    if (saved.method === 'folder' || saved.method === 'file') {
+      where = `<b>저장 완료</b> · ${esc(name)} (${size})`
+        + `<span class="exp-path">${esc(saved.path || name)}</span>`;
+    } else if (saved.method === 'download') {
+      where = `<b>내보내기 완료 — 다운로드 폴더로 저장을 요청했습니다</b> · ${esc(name)} (${size})`
+        + `<span class="exp-path">브라우저 다운로드 폴더</span>`
+        + `<span class="exp-warn">파일이 보이지 않으면 브라우저가 자동 다운로드를 막았을 수 있습니다 — [다시 저장]을 누르거나 [다른 폴더에 저장]으로 위치를 직접 고르세요.</span>`;
+    } else {
+      where = `<b>내보내기는 끝났지만 저장에 실패했습니다</b> · ${esc(name)} (${size})`
+        + `<span class="exp-path">${esc(saved.error || '저장 오류')}</span>`;
+    }
+    if (saved.fallback) {
+      where += `<span class="exp-warn">출력 폴더에 쓰지 못해 다운로드로 대신했습니다 (${esc(saved.error || '권한/경로 오류')})</span>`;
+    }
+    box.innerHTML = where + warnHtml;
+    $('renderModalTitle').textContent = '내보내기 결과';
+    $('renderModalStatus').textContent = (saved.method === 'download')
+      ? '완료 — [닫기]를 누르면 이 창을 닫습니다.' : '완료 — [닫기]를 누르면 이 창을 닫습니다.';
+    expActions('ok');
+  }
+
+  /* 결과 모달의 [다시 저장] — 같은 목적지에 한 번 더 쓴다(다른 폴더에서 실패했으면 다운로드) */
+  async function expSaveAgain() {
+    const token = lastExport;
+    if (!token || !token.blob) return;
+    let target = token.target;
+    if (!target || target.mode === 'download') target = { mode: 'download' };
+    const saved = await X.saveResult(target, token.blob, token.filename);
+    /* 그사이 새 내보내기가 시작됐거나 모달을 닫았으면 결과 화면을 건드리지 않는다 */
+    if (lastExport !== token) return;
+    token.saved = saved;
+    expShowResult(true, { kind: token.kind, filename: token.filename, size: token.blob.size, saved, warnings: [] });
+    toast(saved.ok !== false ? `저장했습니다: ${saved.path}` : '저장에 실패했습니다.', saved.ok !== false ? 'ok' : 'err', 4200);
+  }
+
+  /* [다른 폴더에 저장] — 폴더를 고르고 같은 blob 을 다시 쓴다 (제스처 안에서 권한 요청) */
+  async function expSaveToOther() {
+    const token = lastExport;
+    if (!token || !token.blob) return;
+    try {
+      const dir = await X.pickOutDir();
+      const saved = await X.saveResult({ mode: 'folder', dir }, token.blob, token.filename);
+      if (lastExport !== token) return;
+      token.saved = saved;
+      token.target = { mode: 'folder', dir };
+      expShowResult(true, { kind: token.kind, filename: token.filename, size: token.blob.size, saved, warnings: [] });
+      if (app.sheet && app.sheet.kind === 'export') renderExportSheet();
+      toast(saved.ok !== false ? `저장했습니다: ${saved.path}` : '저장에 실패했습니다.', saved.ok !== false ? 'ok' : 'err', 4200);
+    } catch (err) {
+      if (err && err.name === 'AbortError') { toast('폴더 선택을 취소했습니다.', '', 2600); return; }
+      toast('폴더에 저장하지 못했습니다: ' + ((err && err.message) || err), 'err', 5200);
+    }
+  }
   function setBusy(busy) {
     app.exporting = busy;
     ['btnExport', 'btnAddClip'].forEach(id => { if ($(id)) $(id).disabled = busy; });
@@ -5062,28 +5410,37 @@
       }
     }
 
+    /* v61 — 저장 목적지를 제스처 안에서 확정한다.
+       출력 폴더의 권한 요청과 '다른 이름으로 저장' 대화상자는 클릭 직후에만 열 수 있다. */
+    const ext = kind === 'local' ? 'mp4' : (((X.pickMime && X.pickMime()) || '').includes('mp4') ? 'mp4' : 'webm');
+    const guessName = `${X.baseName(app.project)}_${X.aspectTag(app.project)}.${ext}`;
+    let target = { mode: 'download' };
+    try {
+      target = await X.prepareSaveTarget(guessName);
+    } catch (err) {
+      if (err && err.name === 'AbortError') { toast('저장 위치 선택을 취소했습니다.', '', 2800); return; }
+      toast('저장 위치를 열지 못했습니다: ' + ((err && err.message) || err), 'err', 5200);
+      return;
+    }
+
+    if (target.mode === 'download' && X.outMode() === 'folder') {
+      toast('출력 폴더를 쓸 수 없어(권한 없음) 이번에는 브라우저 다운로드 폴더로 저장합니다.', '', 5200);
+    }
+
+    exportKind = kind === 'local' ? 'local' : 'browser';
     app.abortCtrl = new AbortController();
     setBusy(true);
     closeSheet();
     openModal(kind === 'local' ? 'FFmpeg 고화질 렌더' : '브라우저 내보내기',
       kind === 'local'
-        ? '미디어 캐시 확인 · 병렬 업로드 준비 중… · ' + exportRouteLine()
+        ? '1단계 · 미디어를 확인하고 엔진으로 보냅니다 · ' + exportRouteLine()
         : '이 기기 브라우저에서 실시간 녹화합니다 (길이만큼 걸립니다) · 기기 밖으로 보내지 않음');
+    expReset(kind);
 
     try {
       const onProgress = (p, info) => {
         setProgress(p);
-        const pct = Math.round((p || 0) * 100);
-        if (info && info.phase === 'upload') {
-          const mb = ((info.bytes || 0) / 1048576).toFixed(1);
-          const totalMb = ((info.total || 0) / 1048576).toFixed(1);
-          $('renderModalStatus').textContent =
-            `업로드 ${pct}% · ${mb}/${totalMb}MB${info.speed ? ' · ' + info.speed : ''}${info.cached ? ` · 캐시 재사용 ${info.cached}개` : ''}`;
-        } else if (info && info.cached) {
-          $('renderModalStatus').textContent = `캐시 재사용 ${info.cached}개 · 렌더링 중… ${pct}%`;
-        } else {
-          $('renderModalStatus').textContent = (kind === 'local' ? '렌더링 중… ' : '녹화 중… ') + pct + '%';
-        }
+        expOnProgress(info);
       };
 
       let result;
@@ -5099,30 +5456,65 @@
         result = await X.exportBrowser({ project: app.project, player: app.player, onProgress, signal: app.abortCtrl.signal });
         app.player.seek(0);
       }
+
+      /* 3단계 — 고른 출력 폴더에 직접 쓰거나 다운로드를 요청한다 (v61) */
+      expState('prep', 'done', 1, '완료');
+      expState('render', 'done', 1, '100%');
+      expState('save', 'active', 0, '저장 중…');
+      $('renderModalStatus').textContent = '3단계 · 파일을 저장하는 중…';
+      setProgress(0.995);
+      let saved;
+      try {
+        saved = await X.saveResult(target, result.blob, result.filename);
+      } catch (err) {
+        saved = { ok: false, method: 'none', path: '', error: (err && err.message) || String(err) };
+      }
+      lastExport = { blob: result.blob, filename: result.filename, target, saved, kind };
       setProgress(1);
-      X.downloadBlob(result.blob, result.filename);
-      const up = X.lastUpload ? X.lastUpload() : null;
-      const cacheNote = up && up.cached ? ` (캐시 재사용 ${up.cached}개)` : '';
-      $('renderModalStatus').textContent = `완료 · ${result.filename} (${(result.blob.size / 1048576).toFixed(2)}MB)${cacheNote}`;
-      toast(`내보내기 완료: ${result.filename}${cacheNote}`, 'ok', 4200);
+      const okSave = saved && saved.ok !== false;
+      expState('save', okSave ? 'done' : 'fail', 1, okSave ? '완료' : '실패');
+      expShowResult(true, {
+        kind, filename: result.filename, size: result.blob.size, saved,
+        warnings: result.warnings || [],
+      });
+      const where = saved ? saved.path : result.filename;
+      const cacheNote = (X.lastUpload && X.lastUpload() && X.lastUpload().cached) ? ` (캐시 재사용 ${X.lastUpload().cached}개)` : '';
+      toast(okSave
+        ? (saved.method === 'download' ? `내보내기 완료 — 다운로드 폴더로 저장을 요청했습니다${cacheNote}` : `저장 완료: ${where}${cacheNote}`)
+        : `내보내기는 끝났지만 저장에 실패했습니다 — 다시 저장을 눌러 주세요.`,
+      okSave ? 'ok' : 'err', 4600);
       /* 알림을 켜 둔 사용자에게는 백그라운드에서도 완료를 알린다(권한 없으면 조용히 넘어간다) */
       if (SE.notify) {
         SE.notify.notifyExportResult({
-          ok: true,
+          ok: okSave,
           filename: result.filename,
-          body: `내보내기 완료 · ${result.filename} (${(result.blob.size / 1048576).toFixed(2)}MB)${cacheNote}`,
+          body: okSave
+            ? `${result.filename} (${(result.blob.size / 1048576).toFixed(2)}MB)${cacheNote}`
+            : `파일 저장 실패: ${(saved && saved.error) || '알 수 없는 오류'}`,
         }).catch(() => {});
       }
       refreshExportCacheInfo();
-      setTimeout(closeModal, 1100);
     } catch (err) {
       const aborted = err && err.name === 'AbortError';
-      toast(aborted ? '내보내기를 취소했습니다.' : '오류: ' + err.message, aborted ? '' : 'err', 5200);
-      if (!aborted && SE.notify) {
-        SE.notify.notifyExportResult({ ok: false, error: (err && err.message) || '알 수 없는 오류' }).catch(() => {});
+      if (aborted) {
+        toast('내보내기를 취소했습니다.', '', 3200);
+        closeModal();
+      } else {
+        /* v61 — 모달을 닫지 않는다. 어느 단계에서 무엇이 났는지 그대로 보여 주고,
+           사용자가 '닫기'를 누를 때만 닫는다(예전에는 1.1초 뒤 자동으로 꺼져 실패를 못 봤다). */
+        const st = (err && err.stage) || 'render';
+        expState('prep', st === 'prep' || st === 'upload' ? 'fail' : 'done', null, st === 'prep' || st === 'upload' ? '실패' : '완료');
+        if (st !== 'render' && st !== 'render-start' && st !== 'download') expState('render', 'idle', 0, '대기');
+        else expState('render', 'fail', null, '실패');
+        expState('save', 'idle', 0, '대기');
+        lastExport = null;
+        expShowResult(false, { kind, err });
+        toast('내보내기 실패 — ' + ((err && err.message) || '알 수 없는 오류'), 'err', 7000);
+        if (SE.notify) {
+          SE.notify.notifyExportResult({ ok: false, error: (err && err.message) || '알 수 없는 오류' }).catch(() => {});
+        }
+        if (kind === 'local') refreshEngine(false);
       }
-      closeModal();
-      if (!aborted && kind === 'local') refreshEngine(false);
     } finally {
       setBusy(false);
       app.abortCtrl = null;
@@ -5147,6 +5539,7 @@
 
     app.abortCtrl = new AbortController();
     setBusy(true);
+    expResetSimple();
     openModal(kind === 'local' ? 'FFmpeg 오디오 추출' : '브라우저 오디오 추출',
       kind === 'local' ? '원본에서 오디오를 M4A 로 추출합니다…' : `${start.toFixed(1)}~${end.toFixed(1)}초를 WAV 로 디코딩합니다…`);
     setProgress(0.15);
@@ -5695,6 +6088,8 @@
       openAudio: () => openAudioSheet(),
       openPip: (id) => openPipSheet(id),
       openSfx: (id) => openSfxSheet(id),
+      /* v61 — 선택된 BGM 블록을 한 번 더 클릭 → 오디오 시트의 BGM 페이드 자리로 */
+      openBgm: () => openSheet('audio', null, 'bgm'),
       addPip: () => addPipFile(),
       splitAtTime,
       splitItemAtTime,
@@ -5917,11 +6312,26 @@
       });
     }
 
-    $('btnCancelExport').addEventListener('click', () => {
-      if (app.abortCtrl) app.abortCtrl.abort();
-      closeModal();
-      setBusy(false);
-    });
+    /* 모달 버튼 — 단계/결과에 따라 다시 그리므로 위임으로 한 번만 묶는다 */
+    if ($('expActions')) {
+      $('expActions').addEventListener('click', (e) => {
+        const id = e.target && e.target.id;
+        if (id === 'btnCancelExport') {
+          if (app.abortCtrl) app.abortCtrl.abort();
+          closeModal();
+          setBusy(false);
+        } else if (id === 'btnExportClose') {
+          closeModal();
+        } else if (id === 'btnExportSaveAgain') {
+          expSaveAgain().catch((err) => toast('다시 저장하지 못했습니다: ' + ((err && err.message) || err), 'err', 5000));
+        } else if (id === 'btnExportSaveOther') {
+          expSaveToOther();
+        } else if (id === 'btnExportRetry') {
+          closeModal();
+          openExportSheet();
+        }
+      });
+    }
 
     document.addEventListener('keydown', (e) => {
       if (!SE.shortcuts) return;

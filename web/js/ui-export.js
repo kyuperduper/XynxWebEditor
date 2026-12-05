@@ -70,6 +70,36 @@
       </div>`;
     }
 
+    /* v61 — 출력 폴더(저장 위치). File System Access 는 비동기(권한을 묻지 않고 확인)라
+       시트를 그린 뒤 따로 칠한다. */
+    let outInfo = null;
+    async function paintOutTarget() {
+      try { outInfo = await X.outTargetInfo(); }
+      catch (e) { outInfo = { supported: false, mode: 'download', ask: false, label: '브라우저 기본 다운로드 폴더' }; }
+      const note = $('outTargetNote');
+      if (!note) return;
+      const permWarn = (outInfo.mode === 'folder' && outInfo.dirName && outInfo.permission !== 'granted')
+        ? '<br><b style="color:#ffe0ab">다음 내보내기를 시작할 때 이 폴더의 접근을 한 번 허용해야 합니다.</b>' : '';
+      const askNote = outInfo.ask ? '<br>내보낼 때마다 파일 이름을 묻습니다.' : '';
+      note.innerHTML = `지금 저장 위치: <b>${esc(outInfo.label)}</b>${askNote}${permWarn}`;
+      document.querySelectorAll('#sec-output [data-outmode]').forEach((b) => {
+        b.classList.toggle('sel', b.dataset.outmode === outInfo.mode);
+      });
+      const pick = $('btnPickOutDir');
+      if (pick) pick.disabled = !outInfo.supported;
+    }
+
+    async function onPickOutDir() {
+      try {
+        const h = await X.pickOutDir();
+        toast(`출력 폴더를 정했습니다: ${h.name} — 완료된 파일이 이 폴더에 바로 저장됩니다.`, 'ok', 4200);
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+        toast('출력 폴더를 열지 못했습니다: ' + ((err && err.message) || err), 'err', 5200);
+      }
+      await paintOutTarget();
+    }
+
     function render() {
       const total = S.duration(app.project);
       const eng = app.engine || { ok: false, info: null };
@@ -103,6 +133,21 @@
           ${routeHtml(p, 'engine')}
           <p class="hint">업로드 중 <b>취소</b>를 누르면 진행 중인 요청이 끊기고 남은 청크는 보내지 않습니다. 다시 내보내면 이미 올린 조각부터 이어서 보냅니다.</p>
         </div>
+        <div class="section" id="sec-output">
+          <p class="section-title">저장 위치</p>
+          <div class="sheet-note" id="outTargetNote" style="margin-bottom:8px">지금 저장 위치: <b>확인 중…</b></div>
+          <div class="chip-row">
+            <button class="chip-btn" data-outmode="download" type="button">브라우저 다운로드</button>
+            <button class="chip-btn" data-outmode="folder" type="button" ${X.outSupported() ? '' : 'disabled title="이 브라우저는 폴더 지정을 지원하지 않습니다"'}>출력 폴더</button>
+          </div>
+          <div class="row wrap" style="margin-top:8px">
+            <button class="btn small" id="btnPickOutDir" type="button" ${X.outSupported() ? '' : 'disabled'}>${SE.icons.icon('folder', '', 13)}<span>출력 폴더 선택</span></button>
+            <button class="btn ghost small" id="btnDefaultOut" type="button">기본값으로</button>
+          </div>
+          <label class="switch" style="margin-top:8px"><input type="checkbox" id="chkOutAsk" ${X.outAsk() ? 'checked' : ''} ${X.outSupported() ? '' : 'disabled'}><span>내보낼 때마다 파일 이름 묻기 (다른 이름으로 저장)</span></label>
+          <p class="hint">폴더를 고르면 완성된 MP4 가 다운로드 폴더를 거치지 않고 그 폴더에 바로 저장됩니다.
+            Chrome·Edge 데스크톱에서 동작하며, 그 밖의 브라우저·폰은 기본 다운로드로 저장합니다.</p>
+        </div>
         <div class="section">
           <p class="section-title">완료 알림</p>
           <label class="switch"><input type="checkbox" id="chkNotifyExport" ${nf && nf.available && nf.enabled && nf.permission === 'granted' ? 'checked' : ''} ${nf && nf.available ? '' : 'disabled'}><span>내보내기 완료 시 알림 받기</span></label>
@@ -124,6 +169,28 @@
         </div>`;
       $('btnDoLocal').addEventListener('click', () => ctx.runExport('local'));
       $('btnDoBrowser').addEventListener('click', () => ctx.runExport('browser'));
+      /* v61 — 저장 위치 */
+      document.querySelectorAll('#sec-output [data-outmode]').forEach((b) => {
+        b.addEventListener('click', async () => {
+          if (b.dataset.outmode === 'folder' && X.outMode() !== 'folder') {
+            await onPickOutDir();
+            if (X.outMode() === 'folder') return;
+          }
+          X.setOutMode(b.dataset.outmode);
+          await paintOutTarget();
+        });
+      });
+      if ($('btnPickOutDir')) $('btnPickOutDir').addEventListener('click', onPickOutDir);
+      if ($('btnDefaultOut')) $('btnDefaultOut').addEventListener('click', async () => {
+        await X.resetOutTarget();
+        await paintOutTarget();
+        toast('저장 위치를 브라우저 기본 다운로드 폴더로 되돌렸습니다.', '', 3200);
+      });
+      if ($('chkOutAsk')) $('chkOutAsk').addEventListener('change', async (e) => {
+        X.setOutAsk(!!e.target.checked);
+        await paintOutTarget();
+      });
+      paintOutTarget();
       const chkNotify = $('chkNotifyExport');
       if (chkNotify) chkNotify.addEventListener('change', () => onNotifyToggle(chkNotify));
       $('btnSaveJson').addEventListener('click', () => {

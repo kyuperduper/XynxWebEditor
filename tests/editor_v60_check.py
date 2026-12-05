@@ -491,7 +491,9 @@ def sec_audio(page, base):
     page.screenshot(path=shot)
     check("스크린샷 저장", os.path.exists(shot) and os.path.getsize(shot) > 20000, shot)
 
-    # ⑥ 다른 종류(자막)를 고르면 오디오 시트는 닫힌다 — 엉뚱한 클립 값을 계속 보여 주지 않게
+    # ⑥ 다른 종류(자막)를 고르면 오디오 시트는 그 대상을 남기지 않는다
+    #    (v60: 닫힘 → v61: 데스크톱 편집 시트는 인스펙터라 '자막' 시트로 바뀐다. 의도는 같다 —
+    #     엉뚱한 클립 값을 계속 보여 주지 않는다)
     page.evaluate("""() => {
       const app = window.__shorts, S = SE.state;
       SE.history.before('자막 추가');
@@ -511,7 +513,9 @@ def sec_audio(page, base):
         page.wait_for_timeout(400)
         st = page.evaluate(PROBE)
         check("자막이 선택됐다", st["sel"]["kind"] == "sub", str(st["sel"]))
-        check("자막을 고르면 오디오 시트는 닫힌다", st["sheetHidden"] is True, str(st["sheet"]))
+        check("자막을 고르면 오디오 클립 값을 남기지 않는다 (오디오 시트 닫힘 또는 자막 시트로 전환)",
+              st["sheetHidden"] is True or (st["sheet"] and st["sheet"]["kind"] == "sub"),
+              str(st["sheet"]))
 
 
 def sec_cmds(page, base):

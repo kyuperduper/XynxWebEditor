@@ -642,10 +642,12 @@ select{appearance:none;padding-right:26px;
 .audio-block.sel{border-color:#8ff0cb;box-shadow:0 0 0 1px rgba(143,240,203,.45)}
 .audio-block canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
 .audio-block .fade-slope{position:absolute;top:0;bottom:0;height:100%;pointer-events:none;z-index:2}
-.audio-block .fade-slope.in{left:0}
-.audio-block .fade-slope.out{right:0}
-.audio-block .fade-slope polygon{fill:rgba(9,11,16,.58)}
-.audio-block .fade-slope line{stroke:rgba(255,255,255,.82);stroke-width:2.5;vector-effect:non-scaling-stroke}
+/* v61 — 효과음 블록에도 같은 페이드 슬로프를 그린다 */
+.sfx-block .fade-slope{position:absolute;top:0;bottom:0;height:100%;pointer-events:none;z-index:2}
+.audio-block .fade-slope.in,.sfx-block .fade-slope.in{left:0}
+.audio-block .fade-slope.out,.sfx-block .fade-slope.out{right:0}
+.audio-block .fade-slope polygon,.sfx-block .fade-slope polygon{fill:rgba(9,11,16,.58)}
+.audio-block .fade-slope line,.sfx-block .fade-slope line{stroke:rgba(255,255,255,.82);stroke-width:2.5;vector-effect:non-scaling-stroke}
 .audio-block .lbl{
   position:absolute;left:5px;top:1px;display:inline-flex;align-items:center;gap:3px;
   font-size:8.5px;color:#d3f5e8;text-shadow:0 1px 2px rgba(0,0,0,.85);pointer-events:none;
@@ -950,7 +952,26 @@ button.mi-card[hidden]{display:none}
 .modal-card{width:min(92vw,400px);background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px 20px;box-shadow:var(--shadow)}
 .modal-card h3{margin:0;font-size:13.5px;font-weight:700}
 .modal-status{font-size:11.5px;color:var(--muted);margin:0 0 12px;line-height:1.6;font-variant-numeric:tabular-nums}
-.modal-actions{display:flex;justify-content:flex-end}
+.modal-actions{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap}
+/* v61 — 내보내기 단계 바 · 결과 배지 */
+.progress.sm{height:5px;margin-top:6px}
+.exp-steps{display:flex;flex-direction:column;gap:9px;margin:14px 0 12px}
+.exp-step[data-state="idle"]{opacity:.55}
+.exp-step[data-state="active"] .exp-step-name{color:#cfe0ff}
+.exp-step[data-state="done"] .exp-step-val{color:#9ef0c0}
+.exp-step[data-state="fail"] .exp-step-name{color:#ff9db5}
+.exp-step[data-state="fail"] .exp-step-val{color:#ff9db5}
+.exp-step[data-state="done"] .progress .bar{background:linear-gradient(90deg,#2f9e6b,#63d9a2)}
+.exp-step[data-state="fail"] .progress .bar{background:linear-gradient(90deg,#a83a4e,#ff6b81)}
+.exp-step-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+.exp-step-name{font-size:10.5px;font-weight:650;letter-spacing:.01em;color:#8b95a7}
+.exp-step-val{font-size:10px;color:var(--muted);font-variant-numeric:tabular-nums}
+.exp-result{margin:12px 0 4px;border-radius:10px;padding:10px 11px;font-size:11.5px;line-height:1.65;border:1px solid var(--line);background:#0c0f15;word-break:break-word}
+.exp-result.ok{border-color:rgba(94,214,160,.45);background:rgba(35,160,110,.1);color:#c8f4dd}
+.exp-result.err{border-color:rgba(255,107,129,.5);background:rgba(255,107,129,.1);color:#ffd0d8}
+.exp-result b{color:#fff;font-weight:700}
+.exp-result .exp-path{display:block;margin-top:4px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10.5px;color:#dfe6f2;word-break:break-all}
+.exp-result .exp-warn{display:block;margin-top:5px;color:#ffe0ab}
 .progress{height:6px;background:#1c222d;border-radius:999px;overflow:hidden}
 .progress.big{height:8px;margin:14px 0 8px}
 .progress .bar{height:100%;width:0%;border-radius:999px;background:linear-gradient(90deg,#3d79e8,#6fa8ff);transition:width .2s}

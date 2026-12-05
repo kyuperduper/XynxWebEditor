@@ -280,11 +280,15 @@
     /* 화면 페이드 인/아웃 — 소리 afade 와 같은 곡선. 겹쳐 그리는 경로(크로마키·누끼·이펙트)는
        임시 캔버스에 알파를 굽지 않고 합성 단계(drawClipLayer)에서 곱한다(noFade). */
     const fade = noFade ? 1 : fadeAlpha(clip, local);
+    /* v61 — 겹쳐 그리는 호출자(디졸브)의 globalAlpha 를 덮어쓰지 않고 '곱한다'.
+       예전에는 여기서 globalAlpha = m.opacity*fade 로 값을 덮어써, dissolve 가 건
+       globalAlpha=p 가 사라져 들어오는 클립이 처음부터 100% 로 그려졌다(디졸브가 안 먹었다). */
+    const outer = Number.isFinite(ctx.globalAlpha) ? ctx.globalAlpha : 1;
     try {
       ctx.save();
       const css = filterCss(clip);
       if (css && 'filter' in ctx) ctx.filter = css;
-      ctx.globalAlpha = clamp(m.opacity * (alphaMul === undefined ? 1 : alphaMul) * fade, 0, 1);
+      ctx.globalAlpha = clamp(outer * m.opacity * (alphaMul === undefined ? 1 : alphaMul) * fade, 0, 1);
       if (visual.effect === 'shake') {
         const k = clamp(visual.intensity || 1, 0, 2);
         const t = local || 0;
@@ -449,6 +453,7 @@
     /* 페이드 인/아웃(화면) — 소리 afade 와 같은 곡선. 겸쳐 그리는 경로(크로마키·누끼·이펙트)에서도
        합성 알파에 똑같이 곱해진다 (내보내기 FFmpeg fade=t=in/out 과 일치). */
     const fade = fadeAlpha(clip, local);
+    const outer = Number.isFinite(ctx.globalAlpha) ? ctx.globalAlpha : 1;
     const base = (alphaMul === undefined ? 1 : alphaMul) * fade;
     if (!needScratch) {
       const ok = drawClipFrame(ctx, project, clip, src, W, H, local, alphaMul);
@@ -460,7 +465,7 @@
     if (!ok) return false;
     if (v.effect === 'mirror') mirrorCanvas(canvas, W, H);
     if (needKey) applyChromaKey(canvas, W, H, clip.chroma);
-    const a = clamp(base, 0, 1);
+    const a = clamp(outer * base, 0, 1);
     if (mask) {
       drawRemovedBackground(ctx, project, clip, canvas, mask, W, H, local, a, bg);
     } else {
@@ -887,6 +892,14 @@
     if (!String(sub.text || '').trim()) return;
     const st = subtitleAnim(sub, t);
     if (st.alpha <= 0.004) return;
+    /* v61 — 자막 페이드 인/아웃(초). 애니메이션 알파에 곱해 프리뷰와 내보내기가 같은 곡선을 쓴다.
+       FFmpeg(local/render.py)은 ASS \fad(ms,ms) 로 같은 값을 건다. */
+    const dur = Math.max(0.05, (sub.end || 0) - (sub.start || 0));
+    const local = (t === undefined ? (sub.start || 0) : t) - (sub.start || 0);
+    const fade = (SE.state && SE.state.fadeFactor)
+      ? SE.state.fadeFactor(sub.fadeIn, sub.fadeOut, local, dur) : 1;
+    const alpha = clamp(st.alpha * fade, 0, 1);
+    if (alpha <= 0.004) return;
     let shown = sub;
     let L;
     if (st.anim === 'typewriter' && st.reveal < String(sub.text || '').length) {
@@ -896,7 +909,7 @@
       L = layout || layoutSubtitle(ctx, sub, W, H);
     }
     ctx.save();
-    ctx.globalAlpha = clamp(st.alpha, 0, 1);
+    ctx.globalAlpha = alpha;
     const ox = L.cx, oy = L.cy + st.dy * H;
     if (st.scale !== 1) {
       ctx.translate(ox, oy);

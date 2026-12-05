@@ -56,7 +56,15 @@ DEFAULT_TRANSITION_DURATION = 0.4
 # 화면 맞춤 줌(크롭) 허용 범위 — 1 미만은 화면보다 작게 축소 (web/js/state.js · render-core.js 와 같은 값)
 CROP_ZOOM_MIN = 0.2
 CROP_ZOOM_MAX = 4.0
-XFADE_NAMES = {"fade": "fadeblack", "dissolve": "dissolve", "wipeleft": "wipeleft"}
+XFADE_NAMES = {
+    "fade": "fadeblack",
+    # v61 — 디졸브는 xfade 의 'dissolve' 가 아니라 'fade'(선형 크로스페이드)로 건다.
+    #  이 빌드(ffmpeg 9.x)의 dissolve 는 프레임마다 임의 패턴으로 섞여 블렛딩 비율이 들쭉날쭉했다
+    #  (실측: 1.4~2.0초 구간의 빨간값이 0→38→17→…→253 로 튐). 'fade' 는 0→13→26→…→253 로
+    #  선형이라 프리뷰(canvas globalAlpha=p)와 같다. "완전 겹쳐지며 넘어간다"는 뜻은 그대로다.
+    "dissolve": "fade",
+    "wipeleft": "wipeleft",
+}
 
 DEFAULT_BGM = {"volume": 0.35, "loop": True, "muted": False, "trackStart": 0.0,
                "trimStart": 0.0, "trimEnd": 0.0}
@@ -489,8 +497,41 @@ def _rotation_of(stream: dict) -> int:
         return 0
 
 
+def _color_info_from(space: str, transfer: str, primaries: str, pix_fmt: str) -> dict:
+    """스트림의 색공간 정보 → HDR 여부\u00b7비트 깊이 (아이폰 HDR .MOV 대응)"""
+    space = str(space or "").lower()
+    transfer = str(transfer or "").lower()
+    primaries = str(primaries or "").lower()
+    pix = str(pix_fmt or "").lower()
+    hdr = (transfer in ("arib-std-b67", "smpte2084")
+           or primaries in ("bt2020",) or space in ("bt2020nc", "bt2020c"))
+    depth = 10 if ("10le" in pix or "10be" in pix or "p010" in pix) else (12 if "12" in pix else 8)
+    return {"space": space, "transfer": transfer, "primaries": primaries,
+            "pix_fmt": pix, "hdr": hdr, "depth": depth,
+            "convert": bool(hdr or depth > 8)}
+
+
+def _color_info_line(vline: str) -> dict:
+    """ffmpeg -i 의 스트림 한 줄에서 색 태그를 읽는다.
+    ffmpeg 는 `pix_fmt(range, primaries/space/transfer, ...)` 순서로 인쇄한다.
+    예) h264 (High), yuv420p10le(tv, bt2020/bt2020nc/arib-std-b67), 1080x1920"""
+    m = re.search(r"([a-z0-9_]+)\(([^)]*)\)", vline or "")
+    if not m:
+        return _color_info_from("", "", "", "")
+    pix = m.group(1)
+    inside = m.group(2)
+    # 괄호 안은 "range, primaries/space/transfer, flags" 형태 — '/' 가 들어 있는 조각만 본다
+    seg = next((s.strip() for s in inside.split(",") if "/" in s), "")
+    tags = [t.strip() for t in seg.split("/")] if seg else []
+    # ffmpeg 인쇄 순서: space(행렬)/primaries/transfer
+    space = tags[0] if len(tags) > 0 else ""
+    primaries = tags[1] if len(tags) > 1 else ""
+    transfer = tags[2] if len(tags) > 2 else ""
+    return _color_info_from(space, transfer, primaries, pix)
+
+
 def probe_media(path: str, ffmpeg: str, kind_hint: str | None = None) -> dict:
-    """영상/사진 메타데이터(width·height·duration·fps·has_audio)를 구한다."""
+    """영상/사진 메타데이터(width·height·duration·fps·has_audio·색공간)를 구한다."""
     if not os.path.isfile(path):
         raise RenderError(f"미디어 파일을 찾을 수 없습니다: {path}")
     ext = os.path.splitext(path)[1].lower()
@@ -536,6 +577,8 @@ def probe_media(path: str, ffmpeg: str, kind_hint: str | None = None) -> dict:
                     "fps": round(fps or DEFAULT_FPS, 3),
                     "has_audio": a is not None,
                     "rotation": _rotation_of(v),
+                    "color": _color_info_from(v.get("color_space"), v.get("color_transfer"),
+                                               v.get("color_primaries"), v.get("pix_fmt")),
                 }
             if a:
                 # 오디오 전용 파일 (BGM·자유 오디오 트랙)
@@ -579,6 +622,7 @@ def probe_media(path: str, ffmpeg: str, kind_hint: str | None = None) -> dict:
         "fps": float(fps_m.group(1)) if fps_m else float(DEFAULT_FPS),
         "has_audio": " Audio:" in text,
         "rotation": 0,
+        "color": _color_info_line(vline),
     }
 
 
@@ -666,6 +710,37 @@ def design_scale(ow: int, oh: int) -> float:
     return short / 1080.0 if short > 0 else 1.0
 
 
+# ---------------------------------------------------------------------------
+# HDR → SDR 색 정규화 (v61)
+# 아이폰 HLG/PQ·bt2020·10bit 클립을 bt709 yuv420p 로 맞춘다. 섞어 놓으면
+# 렌더 결과에서 특정 클립만 얼굴이 붉거나 채도가 터지는 문제를 막는다.
+# ---------------------------------------------------------------------------
+_SDR_CACHE: dict[str, str] = {}
+_ACTIVE_FFMPEG = ""
+
+
+def sdr_chain(ffmpeg: str | None = None) -> str:
+    """이 ffmpeg 빌드에서 쓸 수 있는 HDR→SDR 체인.
+    zscale+tonemap(제일 좋음) → colorspace(변환·태그만) → format(비트뎌만 낮춤) 순서로 물러난다."""
+    key = str(ffmpeg or _ACTIVE_FFMPEG or "")
+    if key in _SDR_CACHE:
+        return _SDR_CACHE[key]
+    try:
+        have = available_filters(key) if key else set()
+    except Exception:
+        have = set()
+    if {"zscale", "tonemap"} <= have:
+        chain = ("zscale=t=linear:npl=100,format=gbrpf32le,"
+                 "zscale=p=bt709,tonemap=tonemap=hable:desat=0,"
+                 "zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
+    elif "colorspace" in have:
+        chain = "colorspace=all=bt709:fast=1,format=yuv420p"
+    else:
+        chain = "format=yuv420p"
+    _SDR_CACHE[key] = chain
+    return chain
+
+
 def compute_crop(vw: int, vh: int, ow: int, oh: int, zoom: float,
                  pan_x: float, pan_y: float) -> dict:
     """cover 로 채운 뒤 zoom/pan 을 적용한 그리기 사각형 (웹 render-core.js 와 동일).
@@ -735,7 +810,7 @@ def _normalize_filter(raw) -> dict:
 
 
 VISUAL_EFFECTS = ("none", "vignette", "blur", "glitch", "grain", "shake", "retro", "mirror")
-VOICE_PRESETS = ("none", "high", "low", "robot")
+VOICE_PRESETS = ("none", "speech", "high", "low", "robot")
 SUB_ANIMS = ("none", "fade", "pop", "slideUp", "typewriter")
 SFX_KINDS = ("whoosh", "pop", "click", "dingdong", "boing", "dun",
              "glitch", "sparkle", "ring", "thud", "swish", "notify")
@@ -931,8 +1006,10 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
                 "height": int(meta.get("height") or raw.get("height") or 0),
                 "has_audio": bool(meta.get("has_audio")) and kind == "video",
                 "start": start, "end": end, "speed": _num(raw.get("speed"), 1.0, 0.25, 4.0),
-                "volume": _num(raw.get("volume"), 1.0, 0.0, 1.0),
+                "volume": _num(raw.get("volume"), 1.0, 0.0, 3.0),
                 "muted": bool(raw.get("muted")),
+                # v61 — HDR(HLG/PQ·bt2020·10bit) 클립을 클립별로 SDR 로 맞춘다
+                "color": meta.get("color") or {},
                 "zoom": _num(crop.get("zoom"), 1.0, CROP_ZOOM_MIN, CROP_ZOOM_MAX),
                 "pan_x": _num(crop.get("panX"), 0.0, -1.0, 1.0),
                 "pan_y": _num(crop.get("panY"), 0.0, -1.0, 1.0),
@@ -1025,6 +1102,8 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
         "trim_start": max(0.0, _num(bgm_raw.get("trimStart"), 0.0)),
         "trim_end": max(0.0, _num(bgm_raw.get("trimEnd"), 0.0)),
         "duration": max(0.0, _num(bgm_raw.get("duration"), 0.0)),
+        "fade_in": _num(bgm_raw.get("fadeIn"), 0.0, 0.0, 5.0),
+        "fade_out": _num(bgm_raw.get("fadeOut"), 0.0, 0.0, 5.0),
     }
     if bgm["trim_end"] <= bgm["trim_start"]:
         bgm["trim_end"] = 0.0
@@ -1055,6 +1134,14 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
         bg = str(raw.get("background") or "box").lower()
         if bg not in ("none", "box", "outline"):
             bg = "box"
+        # v61 — 자막 페이드 인/아웃(초). 두 값의 합이 자막 길이를 넘지 않게 비율로 줄인다.
+        span = max(0.05, en - st)
+        fi = min(span, _num(raw.get("fadeIn"), 0.0, 0.0, 5.0))
+        fo = min(span, _num(raw.get("fadeOut"), 0.0, 0.0, 5.0))
+        if fi + fo > span and fi + fo > 0:
+            k = span / (fi + fo)
+            fi *= k
+            fo *= k
         subs.append({
             "id": str(raw.get("id") or f"sub{idx}"),
             "start": round(st, 3),
@@ -1069,6 +1156,8 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
             "bgColor": _hex_color(raw.get("bgColor"), "#000000"),
             "bgOpacity": _num(raw.get("bgOpacity"), 0.55, 0.0, 1.0),
             "anim": str(raw.get("anim") or "none").lower() if str(raw.get("anim") or "none").lower() in SUB_ANIMS else "none",
+            "fade_in": round(fi, 3),
+            "fade_out": round(fo, 3),
         })
 
     # S1(project.subtitles) — 숨김 트랙이면 렌더에서 제외한다
@@ -1120,12 +1209,10 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
                 audio_raw.append({"raw": it, "start": start, "duration": dur,
                                   "audible": bool(fl.get("audible", True))})
 
-    # V1 트랙 음소거 · 다른 오디오 트랙 솔로 → 클립 소리 끄기
-    # (web/js/state.js trackAudible·videoTrackGain 과 같은 규칙: 오디오 트랙 중 하나라도 솔로면
-    #  솔로가 아닌 트랙과 V1 클립 소리는 들리지 않는다)
-    audio_solo = any(fl.get("type") == "audio" and fl.get("solo") for fl in flags.values())
+    # V1 트랙 음소거 · (오디오/비디오) 다른 트랙 솔로 → V1 클립 소리 끄기
+    # (web/js/state.js videoTrackGain 과 같은 규칙 — 트랙 flags 의 audible 하나로 판단한다)
     for tid, fl in flags.items():
-        if fl.get("legacy") == "clips" and (fl.get("muted") or (audio_solo and not fl.get("solo"))):
+        if fl.get("legacy") == "clips" and not fl.get("audible", True):
             for c in clips:
                 c["volume"] = 0.0
 
@@ -1172,6 +1259,8 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
             "start": round(max(0.0, _num(b.get("start"), 0.0)), 3),
             "duration": round(dur, 3),
             "volume": _num(b.get("volume"), 0.8, 0.0, 1.0),
+            "fade_in": min(dur, _num(b.get("fadeIn"), 0.0, 0.0, 5.0)),
+            "fade_out": min(dur, _num(b.get("fadeOut"), 0.0, 0.0, 5.0)),
         })
 
     # 표시되는 모든 트랙의 마지막 시각까지가 결과 길이다 —
@@ -1253,8 +1342,9 @@ def _norm_video_item(raw: dict, meta: dict, path: str) -> dict | None:
         "height": int(meta.get("height") or raw.get("height") or 0),
         "has_audio": bool(meta.get("has_audio")) and kind == "video",
         "start": start, "end": end, "speed": speed, "duration": duration,
-        "volume": _num(raw.get("volume"), 1.0, 0.0, 1.0),
+        "volume": _num(raw.get("volume"), 1.0, 0.0, 3.0),
         "muted": bool(raw.get("muted")),
+        "color": meta.get("color") or {},
         "zoom": _num(crop.get("zoom"), 1.0, CROP_ZOOM_MIN, CROP_ZOOM_MAX),
         "pan_x": _num(crop.get("panX"), 0.0, -1.0, 1.0),
         "pan_y": _num(crop.get("panY"), 0.0, -1.0, 1.0),
@@ -1302,7 +1392,7 @@ def _norm_audio_item(raw: dict, meta: dict, path: str) -> dict | None:
         "trim_start": round(trim_start, 3),
         "trim_end": round(trim_end, 3),
         "loop": bool(raw.get("loop")) and duration > one_pass + 0.05,
-        "volume": _num(raw.get("volume"), 0.8, 0.0, 1.0),
+        "volume": _num(raw.get("volume"), 0.8, 0.0, 3.0),
         "muted": bool(raw.get("muted")),
         "fade_in": _num(raw.get("fadeIn"), 0.0, 0.0, 5.0),
         "fade_out": _num(raw.get("fadeOut"), 0.0, 0.0, 5.0),
@@ -1311,9 +1401,15 @@ def _norm_audio_item(raw: dict, meta: dict, path: str) -> dict | None:
 
 
 def _track_flags(project: dict) -> dict:
-    """트랙별 음소거·숨김·잠금 + 솔로 상태."""
+    """트랙별 음소거·숨김·잠금 + 솔로 상태.
+
+    v61 — 솔로는 프리뷰(web/js/state.js soloActive·videoSoloActive·videoTrackGain)와 같은 규칙:
+      · 오디오 트랙 중 하나라도 솔로 → 오디오 트랙·V1·V2… 의 소리는 솔로된 트랙만
+      · 비디오 트랙 중 하나라도 솔로 → 영상 트랙(V1 포함)의 소리는 솔로된 트랙만
+    """
     out: dict[str, dict] = {}
-    any_solo = False
+    any_audio_solo = False
+    any_video_solo = False
     for t in project.get("tracks") or []:
         if not isinstance(t, dict):
             continue
@@ -1326,10 +1422,21 @@ def _track_flags(project: dict) -> dict:
             "locked": bool(t.get("locked")),
         }
         if flags["type"] == "audio" and flags["solo"]:
-            any_solo = True
+            any_audio_solo = True
+        if flags["type"] == "video" and flags["solo"]:
+            any_video_solo = True
         out[str(t.get("id") or "")] = flags
     for flags in out.values():
-        flags["audible"] = (not flags["muted"]) and (flags["solo"] if any_solo else True)
+        solo_ok = True
+        if flags["type"] == "video":
+            if any_video_solo and not flags["solo"]:
+                solo_ok = False
+            if any_audio_solo and not flags["solo"]:
+                solo_ok = False
+        elif flags["type"] == "audio":
+            if any_audio_solo and not flags["solo"]:
+                solo_ok = False
+        flags["audible"] = (not flags["muted"]) and solo_ok
     return out
 
 
@@ -1534,16 +1641,26 @@ def build_ass(subtitles: list[dict], ow: int, oh: int, font_family: str) -> str:
             return (f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},{style},,0,0,0,,"
                     f"{{{tags}}}{body}")
 
+        # v61 — 자막 페이드 인/아웃: 애니메이션 기본 페이드와 사용자가 정한 초를 합쳐
+        # (더 긴 쪽으로) \fad(in_ms,out_ms) 하나로 건다. 웹(range-core.js)은 알파를 곱해 같은 곡선을 낸다.
+        fi_ms = int(round(max(0.0, sub.get("fade_in", 0.0)) * 1000))
+        fo_ms = int(round(max(0.0, sub.get("fade_out", 0.0)) * 1000))
+
+        def fade_tags(in_ms: int, out_ms: int) -> str:
+            i = max(int(in_ms), fi_ms)
+            o = max(int(out_ms), fo_ms)
+            return f"\\fad({i},{o})" if (i or o) else ""
+
         base = f"\\an5\\pos({px},{py})"
         if anim == "fade":
-            events.append(ev(st, en, text, base + "\\fad(300,240)"))
+            events.append(ev(st, en, text, base + fade_tags(300, 240)))
         elif anim == "pop":
-            tags = (base + "\\fad(100,0)\\fscx66\\fscy66"
+            tags = (base + fade_tags(100, 0) + "\\fscx66\\fscy66"
                     "\\t(0,180,\\fscx108\\fscy108)\\t(180,320,\\fscx100\\fscy100)")
             events.append(ev(st, en, text, tags))
         elif anim == "slideUp":
             dy = round(oh * 0.055)
-            tags = base + f"\\move({px},{py + dy},{px},{py},0,300)\\fad(240,200)"
+            tags = base + f"\\move({px},{py + dy},{px},{py},0,300)" + fade_tags(240, 200)
             events.append(ev(st, en, text, tags))
         elif anim == "typewriter":
             plain = sub["text"]
@@ -1555,13 +1672,14 @@ def build_ass(subtitles: list[dict], ow: int, oh: int, font_family: str) -> str:
                 shown = "".join(chars[:min(len(chars), k)])
                 nxt = min(en, t + per)
                 body = _ass_escape(shown + ("▌" if k < len(chars) else ""))
+                # 글자마다 \fad 를 다시 걸면 매 글자가 깜빡인다 — 타이핑 자막은 페이드 없이
                 events.append(ev(t, nxt, body, base))
                 t = nxt
                 k += 1
                 if k > len(chars) + 1:
                     break
         else:
-            events.append(ev(st, en, text, base))
+            events.append(ev(st, en, text, base + fade_tags(0, 0)))
 
     tail = ["", "[Events]",
             "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
@@ -1771,7 +1889,16 @@ def _clip_video_stage(clip: dict, ow: int, oh: int, fps: float, pfx: str,
     parts.append(f"trim=duration={dur:.4f}")
     parts.append("setpts=PTS-STARTPTS")
     # setpts 뒤에 프레임레이트가 비워진다 — xfade(전환)는 CFR 입력만 받으므로 fps 로 다시 박아 둔다
+    # v61 — settb=AVTB: xfade 는 두 입력의 timebase 가 같아야 한다. 클립마다 timebase 가 달라
+    #  전환 구간의 블렌딩 비율이 시간에 대해 선형으로 가지 않고 들쭉날쭉해졌다(디졸브가 '중간에 멈췄다 튐').
     parts.append(f"fps={fps:g}")
+    parts.append("settb=AVTB")
+    # v61 — HDR/10bit 원본은 여기서 SDR(bt709, yuv420p)로 정규화해, 같은 프로젝트에 섞인
+    # SDR 클립과 색이 따로 놀지 않게 한다(아이폰 HDR .MOV 는 프리뷰와 달리 붉게 나왔다).
+    color = clip.get("color") or {}
+    if color.get("convert") and not clip.get("_sdr_done"):
+        parts.append(sdr_chain())
+    clip["_sdr_done"] = True
     flush("t")
 
     bg = clip.get("bg_remove") or {}
@@ -1895,7 +2022,14 @@ def _clip_audio_stage(clip: dict, pfx: str, src_label: str | None) -> tuple[list
     parts.append(f"volume={0.0 if clip.get('muted') else clip['volume']:.4f}")
 
     voice = clip.get("voice") or "none"
-    if voice == "high":
+    if voice == "speech":
+        # v61 — 음성 보정: 고역 노이즈(웅웅·바람) 컷 → FFT 노이즈 감쇄 → 자동 레벨 → 컴프레서.
+        # 작은 말소리는 올리고 배경 잡음은 올리지 않는다(숨소리·키보드 소리를 같이 키우지 않게).
+        parts.append("highpass=f=90")
+        parts.append("afftdn=nr=20:nf=-30")
+        parts.append("dynaudnorm=f=250:g=9:p=0.9:m=8")
+        parts.append("acompressor=threshold=-20dB:ratio=3:attack=10:release=200")
+    elif voice == "high":
         parts.append("highpass=f=260")
         parts.append("equalizer=f=3000:t=q:w=1.0:g=7")
         parts.append("lowpass=f=12000")
@@ -1924,10 +2058,20 @@ def _clip_audio_stage(clip: dict, pfx: str, src_label: str | None) -> tuple[list
 
 def _sfx_filter(block: dict, in_label: str, total: float, out_label: str) -> str:
     delay = int(round(block["start"] * 1000))
+    dur = max(0.05, block["duration"])
+    # v61 — 효과음 페이드 인/아웃 (웹 프리뷰·브라우저 녹화와 같은 곡선)
+    fi = min(dur, _num(block.get("fade_in"), 0.0, 0.0, 5.0))
+    fo = min(dur, _num(block.get("fade_out"), 0.0, 0.0, 5.0))
+    fade = ""
+    if fi > 0.02:
+        fade += f"afade=t=in:st=0:d={fi:.3f},"
+    if fo > 0.02:
+        fade += f"afade=t=out:st={max(0.0, dur - fo):.3f}:d={fo:.3f},"
     return (
         f"[{in_label}:a]atrim=duration={block['duration']:.3f},asetpts=PTS-STARTPTS,"
         f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
         f"volume={block['volume']:.4f},"
+        + fade
         + (f"adelay=delays={delay}:all=1," if delay > 0 else "")
         + f"apad,atrim=duration={total:.4f}[{out_label}]"
     )
@@ -1967,6 +2111,9 @@ def _pip_stage(pip: dict, meta: dict, ow: int, oh: int, fps: float, pfx: str,
         parts.append(f"setpts=PTS-STARTPTS+{pip['start']:.3f}/TB")
     else:
         parts.append("setpts=PTS-STARTPTS")
+    # v61 — PIP 원본이 HDR/10bit 면 여기서 SDR 로 맞춘다 (프리뷰와 같은 색)
+    if (meta.get("color") or {}).get("convert"):
+        parts.append(sdr_chain())
     parts.append(scale_part)
     parts.append("setsar=1")
     prot = normalize_rotation(pip.get("rotation"))
@@ -2092,6 +2239,8 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
     ow = project["output"]["width"]
     oh = project["output"]["height"]
     fps = project["output"]["fps"]
+    global _ACTIVE_FFMPEG
+    _ACTIVE_FFMPEG = ffmpeg        # sdr_chain() 이 이 빌드의 필터 가용성을 보고 고른다
     clips = project["clips"]
     total = _num(project.get("total"), 0.0) or timeline_duration(project)
     total = max(0.05, total)
@@ -2336,10 +2485,20 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
         t_start = bgm["trim_start"]
         t_end = bgm["trim_end"] if bgm["trim_end"] > bgm["trim_start"] else total + t_start
         delay_ms = int(round(bgm["track_start"] * 1000))
+        # v61 — BGM 페이드 인/아웃 (웹 프리뷰와 같은 규칙: 블록 시작·끝 기준)
+        block_len = max(0.01, t_end - t_start)
+        bfi = min(block_len, _num(bgm.get("fade_in"), 0.0, 0.0, 5.0))
+        bfo = min(block_len, _num(bgm.get("fade_out"), 0.0, 0.0, 5.0))
+        bgm_fade = ""
+        if bfi > 0.02:
+            bgm_fade += f"afade=t=in:st=0:d={bfi:.3f},"
+        if bfo > 0.02:
+            bgm_fade += f"afade=t=out:st={max(0.0, block_len - bfo):.3f}:d={bfo:.3f},"
         parts.append(
             f"[{bi}:a]atrim=start={t_start:.3f}:end={t_end:.3f},asetpts=PTS-STARTPTS,"
             f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
             f"volume={bgm['volume']:.4f},"
+            + bgm_fade
             + (f"adelay=delays={delay_ms}:all=1," if delay_ms > 0 else "")
             + f"apad,atrim=duration={total:.4f}[bgm]"
         )
@@ -2414,6 +2573,9 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
            "-crf", str(project["output"]["crf"]),
            "-profile:v", "high", "-level", "4.1",
            "-pix_fmt", "yuv420p", "-g", str(int(fps) * 2),
+           # v61 — 결과는 항상 SDR(bt709) 로 태그한다. HDR 클립이 섞여도 플레이어가
+           # 다른 색공간으로 해석해 얼굴이 붉거나 하지 않게.
+           "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
            "-r", f"{fps:g}", *fps_sync,
            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
            "-t", f"{total:.3f}",

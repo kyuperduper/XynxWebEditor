@@ -189,6 +189,7 @@
       this.project = null;
       this.volume = 0.35;
       this.bufferPathEnabled = true;  /* 내보내기(요소 탭) 중에는 끈다 — BGM 은 늘 요소 경로다 */
+      this.mixControlled = false;     /* true 면 요소 volume 대신 믹서 GainNode 가 볼륨·페이드를 맡는다(내보내기) */
       if (this.el) {
         this.el.preload = 'auto';
         this.el.loop = false;                 /* 트림 구간 반복은 직접 계산한다 */
@@ -208,7 +209,7 @@
       this.volume = b.muted ? 0 : clamp(num(b.volume, 0.35), 0, 1);
       this.name = String(b.name || this.name || '');
       /* apply() 는 player.sync 에서 매 프레임 불린다 — 같은 값을 다시 쓰지 않는다(불필요한 요소 쓰기 방지) */
-      if (this.el && Math.abs((Number(this.el.volume) || 0) - this.volume) > 0.001) this.el.volume = this.volume;
+      if (this.el && !this.mixControlled && Math.abs((Number(this.el.volume) || 0) - this.volume) > 0.001) this.el.volume = this.volume;
     }
 
     load(file, mediaId) {
@@ -252,9 +253,20 @@
     setBufferPath(on) {
       this.bufferPathEnabled = on !== false;
       if (!this.bufferPathEnabled && this.el) {
-        try { this.el.muted = false; this.el.volume = this.volume; } catch (e) { /* ignore */ }
+        try { this.el.muted = false; this.el.volume = this.mixControlled ? 1 : this.volume; } catch (e) { /* ignore */ }
       }
       return this.bufferPathEnabled;
+    }
+
+    /* v61 — 브라우저 내보내기는 BGM 요소를 GainNode 로 섞으면서 volume·페이드를 그쪽에서 준다.
+       그때는 요소 자체 볼륨을 1 로 고정해 같은 값을 두 번 곱하지 않게 한다(페이드가 제곱이 되어
+       들리는 곡선이 어긋나던 문제). 프리뷰는 종전처럼 요소 volume 으로 직접 준다. */
+    setMixControlled(on) {
+      this.mixControlled = on !== false;
+      if (this.el) {
+        try { this.el.volume = this.mixControlled ? 1 : this.volume; } catch (e) { /* ignore */ }
+      }
+      return this.mixControlled;
     }
 
     /* 타임라인 시각 t 에 맞춰 BGM 위치를 계산한다 */
@@ -278,11 +290,21 @@
       const target = this._target(t, bgm);
       if (target.paused) { this.pause(); return; }
 
+      /* v61 — BGM 페이드 인/아웃. 블록 안에서 흐른 시간 기준으로 볼륨을 깎는다:
+         페이드 인은 블록 시작부터, 페이드 아웃은 블록 끝(bgmLength)에서 뒤로. */
+      const start = Math.max(0, num(bgm.trackStart, 0));
+      const len = Math.max(0, num(bgm.trimEnd, 0) - num(bgm.trimStart, 0));
+      const local = (t || 0) - start;
+      const fade = (SE.state && SE.state.fadeFactor)
+        ? SE.state.fadeFactor(bgm.fadeIn, bgm.fadeOut, local, len)
+        : 1;
+      const shown = clamp(gain * fade, 0, 1);
+
       /* 요소 경로 하나 — 볼륨은 el.volume 으로 (iOS 는 1.0 으로 고정될 수 있다).
          매 프레임 불리므로 같은 값은 다시 쓰지 않는다. */
       try {
         if (this.el.muted) this.el.muted = false;
-        if (Math.abs((Number(this.el.volume) || 0) - gain) > 0.001) this.el.volume = gain;
+        if (!this.mixControlled && Math.abs((Number(this.el.volume) || 0) - shown) > 0.001) this.el.volume = shown;
       } catch (e) { /* ignore */ }
       const dur = this.el.duration > 0 ? this.el.duration : this.duration;
       const at = dur > 0 ? Math.min(target.time, Math.max(0, dur - 0.05)) : target.time;
@@ -359,6 +381,8 @@
     _needsBuffer(item) {
       if (!item || !item.mediaId) return false;
       if (item.kind && item.kind !== 'audio') return false;
+      /* v61 — 100% 초과 증폭은 <audio>.volume 으로 낼 수 없다(최대 1). 버퍼+GainNode 로 보낸다. */
+      if (num(item.volume, 0.8) > 1.001) return true;
       return num(item.fadeIn, 0) > 0 || num(item.fadeOut, 0) > 0;
     }
 
@@ -544,14 +568,14 @@
       const want = S.audioItemSourceAt ? S.audioItemSourceAt(item, entry.local) : trimStart + num(entry.local, 0);
       const rate = clamp(num(item.speed, 1), 0.25, 4);   /* 클립 속도(playbackRate) 반영 */
       const audible = S.trackAudible ? S.trackAudible(this.project, entry.track) : true;
-      const gain = clamp(master * clamp(num(item.volume, 0.8), 0, 1) * this.fade(item, entry.local)
+      const gain = clamp(master * clamp(num(item.volume, 0.8), 0, 3) * this.fade(item, entry.local)
         * (item.muted ? 0 : 1) * (audible ? 1 : 0), 0, 1);
       const loop = !!(item.loop && itemDur > (trimEnd - trimStart) + 0.05);
       const bufDur = Math.max(0, num(buf.duration, 0));
       const now = Number(ctx.currentTime) || 0;
       /* 소리를 내야 하는 상태인가 — 페이드 인 시작(gain 0)과 음소거를 구분한다.
          페이드 인 시작에도 보이스를 걸어 두어야 GainNode 가 0 에서 올라오며 소리가 이어진다. */
-      const intent = !item.muted && audible && master > 0.0001 && clamp(num(item.volume, 0.8), 0, 1) > 0.0001;
+      const intent = !item.muted && audible && master > 0.0001 && clamp(num(item.volume, 0.8), 0, 3) > 0.0001;
       /* 원본 버퍼가 요구 위치를 덮지 못한다(짧은 오디오 트랙·잘린 원본·원본보다 길게 늘인 블록).
          예전에는 at 을 버퍼 끝으로 잘라 걸어 두고 '재생 중'으로 간주해, 걸자마자 끝난 보이스를
          계속 살아 있는 것으로 보고 요소까지 세워 그 아이템이 통째로 무음이 됐다(v58).
@@ -763,12 +787,12 @@
           try { el.load(); } catch (e) { /* ignore */ }
         }
         const audible = SE.state.trackAudible ? SE.state.trackAudible(project, entry.track) : true;
-        const gain = master * clamp(num(item.volume, 0.8), 0, 1) * this.fade(item, entry.local) * (item.muted ? 0 : 1) * (audible ? 1 : 0);
+        const gain = master * clamp(num(item.volume, 0.8), 0, 3) * this.fade(item, entry.local) * (item.muted ? 0 : 1) * (audible ? 1 : 0);
         /* 소리 낼 '의도' — 페이드 인 시작(gain 0)은 무음이 아니라 작은 소리다.
            muted 는 의도(음소거·볼륨 0·트랙/마스터 음소거)로만 정하고, 페이드는 volume 으로 만든다
            (플레이어의 _audible 과 같은 규칙). */
         const intent = !item.muted && audible && master > 0.0001
-          && clamp(num(item.volume, 0.8), 0, 1) > 0.001;
+          && clamp(num(item.volume, 0.8), 0, 3) > 0.001;
         const at = SE.state.audioItemSourceAt(item, entry.local);
         const dur = Number.isFinite(el.duration) ? el.duration : 0;
         const target = dur > 0 ? Math.min(at, Math.max(0, dur - 0.03)) : at;
@@ -989,13 +1013,13 @@
       hasAudio: dest.stream.getAudioTracks().length > 0,
       setClipGain(id, value) {
         const g = gains.get(id);
-        if (g) g.gain.value = clamp(value, 0, 1);
+        if (g) g.gain.value = clamp(value, 0, 4);
       },
       setAudioGain(id, value) {
         const g = audioGains.get(id);
-        if (g) g.gain.value = clamp(value, 0, 1);
+        if (g) g.gain.value = clamp(value, 0, 4);
       },
-      setBgmGain(value) { if (bgmGain) bgmGain.gain.value = clamp(value, 0, 1); },
+      setBgmGain(value) { if (bgmGain) bgmGain.gain.value = clamp(value, 0, 4); },
       /* 효과음은 녹화 시작 시점의 ctx 시간을 기준으로 한 번에 예약한다 */
       scheduleSfx(project, at) {
         if (!SE.sfx || !project) return { stop() {} };

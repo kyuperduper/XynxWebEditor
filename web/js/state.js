@@ -40,6 +40,8 @@
   /* x, y 는 화면 기준 정규화 좌표(0~1)로, 자막 블록의 '중심'이다.
      position(top/middle/bottom)은 예전 프로젝트 호환용이며 y 로 변환된다. */
   const POSITION_Y = { top: 0.16, middle: 0.5, bottom: 0.82 };
+  /* fadeIn / fadeOut: 자막이 나타나고(초) 사라지는(초) 시간. 0 이면 즉시.
+     애니메이션(anim)과 별개로 곱해진다 — v61 은 프리뷰(render-core)와 FFmpeg(ASS \fad)에 같은 값을 쓴다. */
   const DEFAULT_SUBTITLE = {
     text: '',
     position: 'bottom',
@@ -51,7 +53,10 @@
     background: 'box',
     bgColor: '#000000',
     bgOpacity: 0.55,
+    fadeIn: 0,
+    fadeOut: 0,
   };
+  const SUB_FADE_MAX = 5;
 
   /* ---------- 색감(필터) ----------
      프리셋은 밝기·대비·채도 세 값의 묶음이다. 프리뷰는 Canvas ctx.filter,
@@ -83,10 +88,15 @@
   /* ---------- 음성 변조 프리셋 (웹 필터 + FFmpeg equalizer/tremolo) ---------- */
   const VOICE_PRESETS = [
     { id: 'none', label: '기본' },
+    /* v61 — 작은 말소리를 또렷하게: 고역 노이즈 억제(highpass) + FFT 노이즈 감쇄(afftdn)
+       + 자동 레벨(dynaudnorm) + 컴프레서로 작은 소리만 올린다(노이즈를 함께 키우지 않는다). */
+    { id: 'speech', label: '음성 보정' },
     { id: 'high', label: '높은톤' },
     { id: 'low', label: '저음' },
     { id: 'robot', label: '로봇' },
   ];
+  /* 볼륨 상한 — 작은 말소리를 키울 수 있게 300%(약 +9.5dB)까지 */
+  const VOLUME_MAX = 3;
   const VOICE_IDS = VOICE_PRESETS.map(v => v.id);
 
   /* ---------- 자막 애니메이션 ---------- */
@@ -156,6 +166,7 @@
   const DEFAULT_BGM = {
     volume: 0.35, loop: true, muted: false, name: '',
     mediaId: '', duration: 0, trackStart: 0, trimStart: 0, trimEnd: 0,
+    fadeIn: 0, fadeOut: 0,
   };
 
   const DEFAULT_AUDIO = { volume: 1, muted: false };
@@ -285,7 +296,7 @@
       start: round(start, 3),
       end: round(end, 3),
       speed: round(speed, 3),
-      volume: clamp(num(raw && raw.volume, 1), 0, 1),
+      volume: clamp(num(raw && raw.volume, 1), 0, VOLUME_MAX),
       muted: !!(raw && raw.muted),
       crop: {
         /* 1 미만도 허용 — 화면보다 작게 줄여 자유롭게 배치(핀치 축소). render-core.js·render.py 와 같은 범위 */
@@ -788,7 +799,7 @@
       sourceDuration: round(srcDur, 3),
       sourceKind: a.sourceKind === 'video' ? 'video' : String(a.sourceKind || ''),
       loop: !!a.loop && duration > onePass + 0.05,
-      volume: round(clamp(num(a.volume, 0.8), 0, 1), 3),
+      volume: round(clamp(num(a.volume, 0.8), 0, VOLUME_MAX), 3),
       muted: !!a.muted,
       fadeIn: round(clamp(num(a.fadeIn, 0), 0, 5), 2),
       fadeOut: round(clamp(num(a.fadeOut, 0), 0, 5), 2),
@@ -925,6 +936,11 @@
   function soloActive(project) {
     return ((project && project.tracks) || []).some(t => t.type === 'audio' && t.solo);
   }
+  /* 비디오 트랙 솔로 — 영상 트랙 하나를 솔로로 두면 다른 영상 트랙의 소리는 빠진다(v61:
+     트랙 헤더의 '솔로 — 이 트랙만 듣기' 가 영상 트랙에서도 약속대로 동작하게). */
+  function videoSoloActive(project) {
+    return ((project && project.tracks) || []).some(t => t.type === 'video' && t.solo);
+  }
 
   function trackAudible(project, track) {
     if (!track || track.muted) return false;
@@ -934,6 +950,7 @@
   /* 비디오 트랙 하나의 오디오 계수 (음소거·솔로 반영) */
   function videoTrackGain(project, track) {
     if (!track || track.muted) return 0;
+    if (videoSoloActive(project) && !track.solo) return 0;
     return (!soloActive(project) || track.solo) ? 1 : 0;
   }
 
@@ -1107,6 +1124,8 @@
       bgColor: hex(raw && raw.bgColor, '#000000'),
       bgOpacity: clamp(num(raw && raw.bgOpacity, 0.55), 0, 1),
       anim: SUB_ANIM_IDS.includes(raw && raw.anim) ? raw.anim : 'none',
+      fadeIn: round(clamp(num(raw && raw.fadeIn, 0), 0, SUB_FADE_MAX), 2),
+      fadeOut: round(clamp(num(raw && raw.fadeOut, 0), 0, SUB_FADE_MAX), 2),
     };
   }
 
@@ -1164,7 +1183,7 @@
     let trimEnd = clamp(num(b.trimEnd, duration), 0, duration || 0);
     if (duration > 0 && trimEnd - trimStart < 0.1) { trimStart = 0; trimEnd = duration; }
     return {
-      volume: clamp(num(b.volume, DEFAULT_BGM.volume), 0, 1),
+      volume: clamp(num(b.volume, DEFAULT_BGM.volume), 0, VOLUME_MAX),
       loop: b.loop !== false,
       muted: !!b.muted,
       name: String(b.name || '').slice(0, 160),
@@ -1173,11 +1192,27 @@
       trackStart: Math.max(0, num(b.trackStart, 0)),
       trimStart: round(trimStart, 3),
       trimEnd: round(trimEnd, 3),
+      fadeIn: round(clamp(num(b.fadeIn, 0), 0, CLIP_FADE_MAX), 2),
+      fadeOut: round(clamp(num(b.fadeOut, 0), 0, CLIP_FADE_MAX), 2),
     };
   }
 
   function bgmLength(bgm) {
     return Math.max(0, (bgm.trimEnd || 0) - (bgm.trimStart || 0));
+  }
+
+  /* 페이드 곡선 — 프리뷰(audio.js) · 브라우저 내보내기(export.js) · FFmpeg(local/render.py afade)가
+     같은 값을 쓴다. local: 블록 안에서 흐른 시간(초), dur: 블록 길이(초).
+     페이드 인과 아웃이 겹치면 작은 쪽을 쓴다(양끝에서 서로 깎지 않게). */
+  function fadeFactor(fadeIn, fadeOut, local, dur) {
+    const d = Math.max(0.001, num(dur, 0));
+    const l = clamp(num(local, 0), 0, d);
+    let g = 1;
+    const fi = Math.max(0, num(fadeIn, 0));
+    const fo = Math.max(0, num(fadeOut, 0));
+    if (fi > 0) g = Math.min(g, clamp(l / fi, 0, 1));
+    if (fo > 0) g = Math.min(g, clamp((d - l) / fo, 0, 1));
+    return clamp(g, 0, 1);
   }
 
   function normalizeAudio(raw) {
@@ -1240,7 +1275,9 @@
       name: String(s.name || kind.label).slice(0, 60),
       start: round(Math.max(0, num(s.start, 0)), 3),
       duration: round(duration, 3),
-      volume: round(clamp(num(s.volume, 0.8), 0, 1), 3),
+      volume: round(clamp(num(s.volume, 0.8), 0, VOLUME_MAX), 3),
+      fadeIn: round(clamp(num(s.fadeIn, 0), 0, CLIP_FADE_MAX), 2),
+      fadeOut: round(clamp(num(s.fadeOut, 0), 0, CLIP_FADE_MAX), 2),
     };
   }
 
@@ -1399,6 +1436,7 @@
       fontSize: s.fontSize, color: s.color, bold: s.bold,
       background: s.background, bgColor: s.bgColor, bgOpacity: s.bgOpacity,
       anim: s.anim || 'none',
+      fadeIn: num(s.fadeIn, 0), fadeOut: num(s.fadeOut, 0),
     };
   }
 
@@ -1423,7 +1461,7 @@
       trimStart: num(b.trimStart, 0), trimEnd: num(b.trimEnd, 0),
       sourceDuration: num(b.duration, 0),
       loop: !!b.loop, volume: num(b.volume, DEFAULT_BGM.volume), muted: !!b.muted,
-      fadeIn: 0, fadeOut: 0, trackId: '',
+      fadeIn: num(b.fadeIn, 0), fadeOut: num(b.fadeOut, 0), trackId: '',
     };
   }
 
@@ -1434,6 +1472,7 @@
     else if (track.legacy === 'bgm') items = (project.bgm && project.bgm.mediaId) ? [bgmItemJSON(project.bgm)] : [];
     else if (track.legacy === 'sfx') items = (project.sfx || []).map(s => ({
       id: s.id, kind: s.kind, name: s.name, start: s.start, duration: s.duration, volume: s.volume,
+      fadeIn: num(s.fadeIn, 0), fadeOut: num(s.fadeOut, 0),
     }));
     else if (track.type === 'video') items = trackItems(project, track).map(layerJSON);
     else if (track.type === 'audio') items = trackItems(project, track).map(audioItemJSON);
@@ -1479,6 +1518,17 @@
             subFilled = true;
           } else if (legacy === 'sfx' && !base.sfx.length) {
             base.sfx = items.map(s => normalizeSfx(s));
+          } else if (legacy === 'bgm' && !audioFilled) {
+            /* v61 — tracks 에만 A1 항목이 있는 JSON 도 project.bgm 으로 살린다(페이드 포함). */
+            const first = items[0];
+            base.bgm = normalizeBgm({
+              volume: num(first.volume, DEFAULT_BGM.volume), loop: first.loop !== false,
+              muted: !!first.muted, name: first.name, mediaId: first.mediaId,
+              duration: num(first.sourceDuration, num(first.trimEnd, 0)),
+              trackStart: num(first.start, 0), trimStart: num(first.trimStart, 0), trimEnd: num(first.trimEnd, 0),
+              fadeIn: num(first.fadeIn, 0), fadeOut: num(first.fadeOut, 0),
+            });
+            audioFilled = true;
           }
         }
         continue;
@@ -1508,6 +1558,7 @@
             muted: !!first.muted, name: first.name, mediaId: first.mediaId,
             duration: num(first.sourceDuration, num(first.trimEnd, 0)),
             trackStart: num(first.start, 0), trimStart: num(first.trimStart, 0), trimEnd: num(first.trimEnd, 0),
+            fadeIn: num(first.fadeIn, 0), fadeOut: num(first.fadeOut, 0),
           });
           audioFilled = true;
           const a1 = coreOf('bgm'); if (a1) Object.assign(a1, flagsOf(rt));
@@ -1567,6 +1618,7 @@
       })),
       sfx: (project.sfx || []).map(s => ({
         id: s.id, kind: s.kind, name: s.name, start: s.start, duration: s.duration, volume: s.volume,
+        fadeIn: num(s.fadeIn, 0), fadeOut: num(s.fadeOut, 0),
       })),
       subtitles: (project.subtitles || []).map(subtitleJSON),
       /* 예전 도구가 읽기 쉽도록 첫 클립 정보를 source 로도 남긴다 */
@@ -1619,7 +1671,7 @@
     FILTER_PRESETS, DEFAULT_FILTER, filterPreset, filterValues,
     POSITION_Y, DEFAULT_SUBTITLE, DEFAULT_BGM, DEFAULT_AUDIO,
     VISUAL_EFFECTS, VISUAL_IDS, DEFAULT_VISUAL,
-    VOICE_PRESETS, VOICE_IDS, SUB_ANIMS, SUB_ANIM_IDS,
+    VOICE_PRESETS, VOICE_IDS, VOLUME_MAX, SUB_ANIMS, SUB_ANIM_IDS,
     SPEED_CURVES, SPEED_CURVE_IDS,
     SFX_KINDS, SFX_IDS, sfxKind,
     DEFAULT_CHROMA, CLIP_FADE_MAX, CROP_ZOOM_MIN, CROP_ZOOM_MAX, PIP_MIN, PIP_MAX,
@@ -1634,7 +1686,7 @@
     normalizeSubtitle, fitSubtitles, prepareSubtitles, activeSubtitles, hasContent,
     normalizePip, preparePips, activePips, pipEnd,
     normalizeSfx, prepareSfx, activeSfx,
-    normalizeBgm, bgmLength, normalizeAudio,
+    normalizeBgm, bgmLength, normalizeAudio, fadeFactor, SUB_FADE_MAX,
     /* v3 트랙 */
     TRACK_TYPES, TRACK_PREFIX, TRACK_NAMES, MAX_TRACKS, trackLabel,
     createTrack, syncTracks, trackById, trackItems, tracksOf, addTrack, removeTrack,
@@ -1642,7 +1694,7 @@
     normalizeRotation, rotationOf,
     normalizeAudioItem, audioItemDuration, audioItemSourceAt, activeAudioItems,
     detachedItemFor, detachClipAudio, freeAudioTrack, clipTimelineStart, findLayerItem, audioTrackList,
-    soloActive, trackAudible, videoTrackGain, allSubtitles, distributeTracks,
+    soloActive, videoSoloActive, trackAudible, videoTrackGain, allSubtitles, distributeTracks,
     bgmItemJSON, audioItemJSON, layerJSON, clipJSON, subtitleJSON, serializeTrack,
     clamp, num, round, uid, fmtTime,
   };

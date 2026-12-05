@@ -734,6 +734,153 @@ def main() -> int:
         else:
             check("전환 경계 프레임 추출", False)
 
+    # v61 — 디졸브 실측: 두 단색 클립(파랑 → 빨강)을 겹쳐 50% 블렌딩되는가, 길이가 정확한가
+    # (사용자 제보: "영상 디졸브가 전혀 안먹고 디졸브를 걸면 비디오 길이가 바뀌는 느낌")
+    print("\n· 디졸브 실측 (단색 클립 2개 · 0.6초 전환 · 프리뷰와 같은 겹침 모델)")
+    try:
+        from PIL import Image
+        blue_png = os.path.join(OUT_DIR, "dis-blue.png")
+        red_png = os.path.join(OUT_DIR, "dis-red.png")
+        if not os.path.isfile(blue_png):
+            Image.new("RGB", (320, 568), (0, 0, 255)).save(blue_png)
+        if not os.path.isfile(red_png):
+            Image.new("RGB", (320, 568), (255, 0, 0)).save(red_png)
+        dis_proj = {
+            "app": "shorts-editor", "version": 3, "aspect": "9:16",
+            "output": {"width": 540, "height": 960, "fps": 30, "crf": 28, "preset": "veryfast"},
+            "audio": {"volume": 1, "muted": True},
+            "bgm": {"volume": 0, "loop": False, "muted": True, "mediaId": "",
+                    "duration": 0, "trackStart": 0, "trimStart": 0, "trimEnd": 0},
+            "clips": [
+                {"id": "b1", "kind": "image", "mediaId": "d1", "name": "dis-blue.png",
+                 "start": 0, "end": 2, "speed": 1,
+                 "crop": {"zoom": 1, "panX": 0, "panY": 0},
+                 "filter": {"preset": "none", "brightness": 0, "contrast": 1, "saturation": 1},
+                 "transition": {"type": "dissolve", "duration": 0.6}},
+                {"id": "r1", "kind": "image", "mediaId": "d2", "name": "dis-red.png",
+                 "start": 0, "end": 2, "speed": 1,
+                 "crop": {"zoom": 1, "panX": 0, "panY": 0},
+                 "filter": {"preset": "none", "brightness": 0, "contrast": 1, "saturation": 1},
+                 "transition": {"type": "none", "duration": 0.4}},
+            ],
+            "subtitles": [], "pips": [], "sfx": [],
+            "tracks": [
+                {"id": "v1", "type": "video", "name": "V1", "order": 1, "legacy": "clips", "items": []},
+                {"id": "s1", "type": "subtitle", "name": "S1", "order": 1, "legacy": "subtitles", "items": []},
+                {"id": "a1", "type": "audio", "name": "A1", "order": 1, "legacy": "bgm", "items": []},
+                {"id": "sfx", "type": "audio", "name": "SFX", "order": 3, "legacy": "sfx", "items": []},
+            ],
+        }
+        pj_dis = os.path.join(OUT_DIR, "render-dissolve.json")
+        with open(pj_dis, "w", encoding="utf-8") as fh:
+            json.dump(dis_proj, fh, ensure_ascii=False)
+        out_dis = os.path.join(OUT_DIR, "render-dissolve.mp4")
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "local", "render.py"),
+                            "--clip", blue_png, "--clip", red_png,
+                            "--project", pj_dis, "--out", out_dis, "--json"],
+                           capture_output=True, text=True)
+        ok_dis = r.returncode == 0 and os.path.isfile(out_dis)
+        check("디졸브 프로젝트 렌더 성공", ok_dis, "" if ok_dis else r.stderr[-400:])
+        if ok_dis:
+            # web/js/state.js timeline(): 2 + 2 - 0.6 = 3.4초 (겹침 모델)
+            check_exact_frames("디졸브 뒤 길이가 겹침만큼 줄어 정확하다 (3.40초)", out_dis, 3.4)
+            f_before = frame_at(out_dis, 1.0, os.path.join(OUT_DIR, "dis-before.png"))
+            f_mid = frame_at(out_dis, 1.7, os.path.join(OUT_DIR, "dis-mid.png"))
+            f_after = frame_at(out_dis, 2.6, os.path.join(OUT_DIR, "dis-after.png"))
+            if f_before and f_mid and f_after:
+                pb = px(f_before, 270, 480)
+                pm = px(f_mid, 270, 480)
+                pa = px(f_after, 270, 480)
+                check("디졸브 전은 파랑", pb[2] > 180 and pb[0] < 80, str(pb))
+                check("디졸브 뒤는 빨강", pa[0] > 180 and pa[2] < 80, str(pa))
+                check("디졸브 중간(50%)은 두 색이 섞인다", pm[0] > 90 and pm[2] > 90
+                      and abs(pm[0] - pm[2]) < 60, str(pm))
+            else:
+                check("디졸브 프레임 추출", False)
+    except ImportError:
+        print("     (PIL 없음 — 디졸브 픽셀 검사 생략)")
+
+    # v61 — HDR(HLG·bt2020·10bit) 클립이 섞여도 클립별로 색이 튀지 않는가
+    print("\n· HDR → SDR 색 정규화 (아이폰 HLG 10bit + bt709 섞기)")
+    try:
+        from PIL import Image
+        skin = os.path.join(OUT_DIR, "hdr-skin.png")
+        if not os.path.isfile(skin):
+            Image.new("RGB", (320, 568), (200, 150, 130)).save(skin)
+        sdr_m = os.path.join(OUT_DIR, "hdr-sdr.mp4")
+        hdr_m = os.path.join(OUT_DIR, "hdr-hlg.mp4")
+        if not os.path.isfile(sdr_m):
+            subprocess.run([ffmpeg_bin(), "-y", "-hide_banner", "-loop", "1", "-i", skin, "-t", "2", "-r", "30",
+                            "-vf", "scale=320:568,format=yuv420p",
+                            "-c:v", "libx264", "-crf", "16", "-preset", "veryfast",
+                            "-pix_fmt", "yuv420p", sdr_m], capture_output=True)
+        if not os.path.isfile(hdr_m):
+            subprocess.run([ffmpeg_bin(), "-y", "-hide_banner", "-loop", "1", "-i", skin, "-t", "2", "-r", "30",
+                            "-vf", ("scale=320:568,format=yuv420p,"
+                                    "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709,"
+                                    "zscale=t=linear:npl=100,format=gbrpf32le,"
+                                    "zscale=p=bt2020:t=arib-std-b67:m=bt2020nc:r=tv,format=yuv420p10le"),
+                            "-c:v", "libx264", "-profile:v", "high10", "-crf", "16", "-preset", "veryfast",
+                            "-x264-params", "colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc",
+                            "-colorspace", "bt2020nc", "-color_primaries", "bt2020",
+                            "-color_trc", "arib-std-b67", hdr_m], capture_output=True)
+        sys.path.insert(0, os.path.join(ROOT, "local"))
+        import render as REND2  # noqa: E402
+        c_sdr = REND2.probe_media(sdr_m, REND2.find_ffmpeg()).get("color") or {}
+        c_hdr = REND2.probe_media(hdr_m, REND2.find_ffmpeg()).get("color") or {}
+        check("프로브가 HDR(HLG·bt2020·10bit) 을 알아본다", c_hdr.get("hdr") is True and c_hdr.get("depth") == 10,
+              str(c_hdr))
+        check("프로브가 SDR 은 변환 대상으로 보지 않는다", c_sdr.get("convert") is False, str(c_sdr))
+        mix_proj = {
+            "app": "shorts-editor", "version": 3, "aspect": "9:16",
+            "output": {"width": 540, "height": 960, "fps": 30, "crf": 26, "preset": "veryfast"},
+            "audio": {"volume": 1, "muted": True},
+            "bgm": {"volume": 0, "loop": False, "muted": True, "mediaId": "",
+                    "duration": 0, "trackStart": 0, "trimStart": 0, "trimEnd": 0},
+            "clips": [
+                {"id": "s1", "kind": "video", "mediaId": "h1", "name": "sdr", "start": 0, "end": 1.5,
+                 "speed": 1, "crop": {"zoom": 1, "panX": 0, "panY": 0},
+                 "filter": {"preset": "none", "brightness": 0, "contrast": 1, "saturation": 1},
+                 "transition": {"type": "none", "duration": 0.4}},
+                {"id": "s2", "kind": "video", "mediaId": "h2", "name": "hdr", "start": 0, "end": 1.5,
+                 "speed": 1, "crop": {"zoom": 1, "panX": 0, "panY": 0},
+                 "filter": {"preset": "none", "brightness": 0, "contrast": 1, "saturation": 1},
+                 "transition": {"type": "none", "duration": 0.4}},
+            ],
+            "subtitles": [], "pips": [], "sfx": [],
+            "tracks": [
+                {"id": "v1", "type": "video", "name": "V1", "order": 1, "legacy": "clips", "items": []},
+                {"id": "a1", "type": "audio", "name": "A1", "order": 1, "legacy": "bgm", "items": []},
+            ],
+        }
+        pj_mix = os.path.join(OUT_DIR, "render-hdr-mix.json")
+        with open(pj_mix, "w", encoding="utf-8") as fh:
+            json.dump(mix_proj, fh, ensure_ascii=False)
+        out_mix = os.path.join(OUT_DIR, "render-hdr-mix.mp4")
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "local", "render.py"),
+                            "--clip", sdr_m, "--clip", hdr_m,
+                            "--project", pj_mix, "--out", out_mix, "--json"],
+                           capture_output=True, text=True)
+        ok_mix = r.returncode == 0 and os.path.isfile(out_mix)
+        check("SDR + HDR 섞인 프로젝트 렌더 성공", ok_mix, "" if ok_mix else r.stderr[-400:])
+        if ok_mix:
+            f_sdr = frame_at(out_mix, 0.7, os.path.join(OUT_DIR, "hdr-a.png"))
+            f_hdr = frame_at(out_mix, 2.2, os.path.join(OUT_DIR, "hdr-b.png"))
+            if f_sdr and f_hdr:
+                pa = px(f_sdr, 270, 480)
+                pb = px(f_hdr, 270, 480)
+                ra = (pa[0] / max(1, sum(pa)), pa[1] / max(1, sum(pa)), pa[2] / max(1, sum(pa)))
+                rb = (pb[0] / max(1, sum(pb)), pb[1] / max(1, sum(pb)), pb[2] / max(1, sum(pb)))
+                diff = max(abs(x - y) for x, y in zip(ra, rb))
+                print(f"     SDR {pa} · HDR {pb} · 색 비율 차 {diff * 100:.1f}%")
+                check("HDR 클립도 피부톤 순서(R>G>B) 유지", pb[0] > pb[1] > pb[2], str(pb))
+                check("SDR·HDR 클립의 색 비율이 거의 같다 (붉어짐 없음)", diff < 0.05,
+                      f"{diff * 100:.1f}% ( {pa} vs {pb} )")
+            else:
+                check("HDR 혼합 프레임 추출", False)
+    except ImportError:
+        print("     (PIL 없음 — HDR 색 검사 생략)")
+
     # 한글 자막 안전영역 — 검은 화면 위 흰 글자가 3% 안전영역 안에 있다
     safe = {
         "app": "shorts-editor", "version": 3, "aspect": "9:16",
@@ -918,6 +1065,114 @@ def main() -> int:
     if peak_nosolo is not None and peak_solo is not None:
         check("A2 솔로 → V1 소리가 빠지고 A2(작은 소리)만 들린다", peak_solo < -18 < peak_nosolo,
               f"일반 {peak_nosolo} dB · 솔로 {peak_solo} dB")
+
+    # v61 — 영상 트랙 음소거·솔로가 '최종 출력'에서도 프리뷰와 같이 먹는가
+    # (사용자 제보: "렌더링에 비디오 음소거 트랙이 작동하지 않는거같아 ... 최종 출력에 오디오가 다 섞이네")
+    def video_track_case(name, v1_muted=False, v1_solo=False, v2_muted=False, v2_solo=False,
+                         master_muted=False, clip_muted=False):
+        proj = {
+            "app": "shorts-editor", "version": 3, "aspect": "9:16",
+            "output": {"width": 320, "height": 240, "fps": 30, "crf": 30, "preset": "veryfast"},
+            "audio": {"volume": 1, "muted": master_muted},
+            "bgm": {"volume": 0, "loop": False, "muted": True, "mediaId": "",
+                    "duration": 0, "trackStart": 0, "trimStart": 0, "trimEnd": 0},
+            "clips": [{"id": "v1c", "kind": "video", "mediaId": "m1", "name": "clip_landscape.mp4",
+                       "start": 0, "end": 2, "speed": 1, "volume": 1, "muted": clip_muted,
+                       "crop": {"zoom": 1, "panX": 0, "panY": 0},
+                       "filter": {"preset": "none", "brightness": 0, "contrast": 1, "saturation": 1},
+                       "transition": {"type": "none", "duration": 0}}],
+            "subtitles": [], "pips": [], "sfx": [],
+            "tracks": [
+                {"id": "v1", "type": "video", "name": "V1", "order": 1, "legacy": "clips",
+                 "muted": v1_muted, "solo": v1_solo, "items": []},
+                {"id": "v2", "type": "video", "name": "V2", "order": 2, "legacy": None,
+                 "muted": v2_muted, "solo": v2_solo,
+                 "items": [{"id": "v2i", "kind": "video", "mediaId": "m2", "name": "clip_portrait.mp4",
+                            "start": 0, "end": 2, "tlStart": 0, "trackId": "v2",
+                            "x": 0.5, "y": 0.5, "scale": 0.4, "volume": 1, "muted": False,
+                            "opacity": 1, "keyframes": []}]},
+                {"id": "s1", "type": "subtitle", "name": "S1", "order": 1, "legacy": "subtitles", "items": []},
+                {"id": "a1", "type": "audio", "name": "A1", "order": 1, "legacy": "bgm", "items": []},
+                {"id": "sfx", "type": "audio", "name": "SFX", "order": 3, "legacy": "sfx", "items": []},
+            ],
+        }
+        path_json = os.path.join(OUT_DIR, f"render-vtrack-{name}.json")
+        with open(path_json, "w", encoding="utf-8") as fh:
+            json.dump(proj, fh, ensure_ascii=False)
+        path_out = os.path.join(OUT_DIR, f"render-vtrack-{name}.mp4")
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "local", "render.py"),
+                            "--clip", CLIP_L, "--project", path_json,
+                            "--track", "m2=" + CLIP_P, "--out", path_out, "--json"],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            check(f"영상 트랙 케이스({name}) 렌더", False, r.stderr[-400:])
+            return None
+        return audio_peak_db(path_out)
+
+    op = video_track_case("plain")
+    om1 = video_track_case("v1-muted", v1_muted=True)
+    om2 = video_track_case("v2-muted", v2_muted=True)
+    oboth = video_track_case("both-muted", v1_muted=True, v2_muted=True)
+    osolo2 = video_track_case("v2-solo", v2_solo=True)
+    osolo1 = video_track_case("v1-solo", v1_solo=True)
+    oclip = video_track_case("clip-muted", clip_muted=True)
+    omaster = video_track_case("master-muted", master_muted=True)
+    print(f"     V1만 {om2} dB · V2만 {om1} dB · 둘 다 {op} dB")
+    if None not in (op, om1, om2):
+        check("V1 음소거 → V1 소리가 빠진다 (출력 피크가 줄어든다)", om1 < op - 1.0, f"{op} → {om1} dB")
+        check("V2 트랙 음소거 → V2 레이어 소리가 빠진다", om2 < op - 1.0, f"{op} → {om2} dB")
+        check("V1·V2 음소거가 서로 다른 소리를 끈다", abs(om1 - om2) > 0.3, f"{om1} vs {om2} dB")
+    if oboth is not None:
+        check("V1·V2 모두 음소거 → 완전 무음", oboth < -40 or oboth == -999, f"{oboth} dB")
+    if osolo2 is not None and om1 is not None:
+        check("V2 솔로 → 비솔로 V1 소리가 빠진다 (V1 음소거와 같은 결과)",
+              abs(osolo2 - om1) < 2.0, f"솔로 {osolo2} dB vs V1음소거 {om1} dB")
+    if osolo1 is not None and om2 is not None:
+        check("V1 솔로 → 비솔로 V2 레이어 소리가 빠진다",
+              abs(osolo1 - om2) < 2.0, f"솔로 {osolo1} dB vs V2음소거 {om2} dB")
+    if oclip is not None:
+        check("클립 하나만 음소거(clip.muted) → V1 소리만 빠진다",
+              abs(oclip - om1) < 1.0, f"clips {oclip} dB vs V1트랙 {om1} dB")
+    if omaster is not None:
+        check("전체 음소거(p.audio.muted) → 무음", omaster < -40 or omaster == -999, f"{omaster} dB")
+
+    # v61 — 볼륨 300% 증폭 · 음성 보정(노이즈 억제 + 자동 레벨)
+    def vol_case(name, volume, voice="none"):
+        proj = {
+            "app": "shorts-editor", "version": 3, "aspect": "9:16",
+            "output": {"width": 320, "height": 240, "fps": 30, "crf": 30, "preset": "veryfast"},
+            "audio": {"volume": 1, "muted": False},
+            "bgm": {"volume": 0, "loop": False, "muted": True, "mediaId": "",
+                    "duration": 0, "trackStart": 0, "trimStart": 0, "trimEnd": 0},
+            "clips": [{"id": "s1", "kind": "video", "mediaId": "m1", "name": "clip_landscape.mp4",
+                       "start": 0, "end": 2, "speed": 1, "volume": volume, "muted": False,
+                       "voice": voice,
+                       "crop": {"zoom": 1, "panX": 0, "panY": 0},
+                       "filter": {"preset": "none", "brightness": 0, "contrast": 1, "saturation": 1},
+                       "transition": {"type": "none", "duration": 0}}],
+            "subtitles": [], "pips": [], "sfx": [],
+            "tracks": [{"id": "v1", "type": "video", "name": "V1", "order": 1, "legacy": "clips", "items": []},
+                       {"id": "a1", "type": "audio", "name": "A1", "order": 1, "legacy": "bgm", "items": []}],
+        }
+        path_json = os.path.join(OUT_DIR, f"render-vol-{name}.json")
+        with open(path_json, "w", encoding="utf-8") as fh:
+            json.dump(proj, fh, ensure_ascii=False)
+        path_out = os.path.join(OUT_DIR, f"render-vol-{name}.mp4")
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "local", "render.py"),
+                            "--clip", CLIP_L, "--project", path_json,
+                            "--out", path_out, "--json"], capture_output=True, text=True)
+        if r.returncode != 0:
+            check(f"볼륨/음성 케이스({name}) 렌더", False, r.stderr[-400:])
+            return None
+        return audio_peak_db(path_out)
+
+    vq = vol_case("quiet", 0.1)
+    v3 = vol_case("loud300", 3.0)
+    vs = vol_case("speech", 0.1, voice="speech")
+    if vq is not None and v3 is not None:
+        check("클립 볼륨 300% 가 실제로 ~9.5dB 키운다", v3 > vq + 7, f"{vq} dB → {v3} dB")
+    if vq is not None and vs is not None:
+        check("음성 보정(speech)이 작은 소리를 올린다", vs > vq + 2, f"{vq} dB → {vs} dB")
 
     # ------------------------------------------------------------------ 7) 오디오 분리(J·L 컷) — 영상에서 떼어 낸 소리도 FFmpeg 에서 난다
     print("\n· 오디오 분리 렌더 (V1 음소거 + A2 = 같은 영상 파일에서 떼어 낸 소리)")

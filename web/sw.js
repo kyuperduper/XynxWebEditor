@@ -9,6 +9,41 @@
    ============================================================ */
 'use strict';
 
+/* v61 (2026-12-05): 맥 실사용 제보 4건 + 내보내기 진행/결과 표시.
+     · js/ui.js · css/style.css — 데스크톱에서 편집 시트(클립·자막·PIP·효과음·오디오 클립·전환·비율·자막 목록)를
+       열면 백드롭의 blur 가 프리뷰를 통째로 흐리게 가리고 클릭까지 막았다. 프리뷰를 보며 조절하는 시트는
+       모두 인스펙터(.sheet-layer.inspector, 백드롭 transparent·pointer-events:none)로 두고, 선택이 바뀌면
+       그 대상의 시트로 따라간다(클립→클립, 자막→자막…). 내보내기·저장소·원본 연결·Suno·무음 자동 컷만 모달.
+     · js/export.js · js/ui-export.js — 내보내기 '저장 위치': File System Access(showDirectoryPicker)로 출력 폴더를
+       골라 핸들을 IndexedDB 에 기억하고 완료 시 그 폴더에 직접 쓴다(같은 이름은 '이름 (2)'). '내보낼 때마다
+       파일 이름 묻기(showSaveFilePicker)'도 지원. 미지원 브라우저는 다운로드 폴더로, URL 회수 시간을 4초→120초로 늘려
+       큰 파일이 시작 전에 끊기는 일을 막는다.
+     · js/state.js · js/audio.js · js/sfx.js · js/render-core.js · js/export.js · js/timeline.js · local/render.py —
+       오디오 페이드 누락/불일치: BGM 시트에 페이드 인/아웃이 없었고(프리뷰·FFmpeg 에는 반영되지 않았다),
+       효과음·자막에는 페이드 필드 자체가 없었다. BGM·효과음·자막에 fadeIn/fadeOut(초)을 추가해 프리뷰(요소 volume·
+       GainNode·캔버스 알파)·브라우저 내보내기(믹서 GainNode·SFX 예약)·FFmpeg(afade·ASS \fad)가 같은 곡선을 쓰고,
+       타임라인 블록(BGM·효과음 포함)에 페이드 슬로프를 그린다. 저장·복원·분할·복사·복제에 값이 유지된다.
+     · js/export.js · js/ui.js · index.html · css — 내보내기 진행을 1) 미디어 준비/전송 2) 렌더링(녹화) 3) 파일 저장
+       단계로 나눠 단계마다 자기 바를 쓰고 전체 바는 단조 증가(해시가 파일마다 0%로 돌아가던 꿀렁임 제거).
+       원격 엔진 폴링·결과 다운로드·청크 업로드에 짧은 재시도(네트워크/408/5xx, 최대 5회)와 단계·HTTP 상태를 담은 오류.
+       완료·실패해도 모달을 자동으로 닫지 않고(예전: 1.1초 뒤 자동 종료) 결과 배지에 저장 경로/오류 원인을 보여 주며
+       [다시 저장][다른 폴더에 저장][닫기]를 제공한다. 원격 TX2 가 60%대에서 말없이 꺼지던 문제의 원인 표시.
+     · js/state.js · js/player.js · js/audio.js · index.html·js/ui.js · local/render.py — 영상 트랙 음소거·솔로가
+       최종 출력에도 그대로: `_track_flags` 의 audible 하나로 V1·V2 레이어·오디오 블록을 모두 판단하고(비디오 트랙
+       솔로도 다른 영상 트랙을 끈다 — 프리뷰 videoTrackGain 과 같은 규칙), 클립/레이어 단위 음소거(clip.muted)도 유지.
+     · js/render-core.js — 디졸브가 실제로 겹쳐 보이게: drawClipFrame 이 호출자의 globalAlpha(전환 진행률)를 덮어쓰던
+       버그를 '곱하기'로 고쳤다(프리뷰·브라우저 내보내기·FFmpeg 공통). local/render.py 는 xfade 의 dissolve 대신
+       'fade'(선형 크로스페이드)로 걸고 입력 timebase 를 AVTB 로 맞춰 전환 구간 블렌딩이 프레임마다 튀지 않게 했다.
+       결과 길이는 프리뷰·타임라인·FFmpeg 모두 (겹침 모델) 정확히 같다.
+     · local/render.py — HDR→SDR: 아이폰 HLG/PQ·bt2020·10bit 클립을 클립별로 zscale+tonemap(없으면 colorspace,
+       그다음 format)으로 bt709 yuv420p 로 맞추고 결과에 bt709 태그를 붙인다(섞인 프로젝트에서 특정 클립만 붉어지던 문제).
+     · 볼륨 300% · 음성 보정: 클립·오디오 클립 볼륨 상한을 300%(+9.5dB)로 올리고(프리뷰 GainNode·브라우저 믹서·
+       FFmpeg volume 모두 3.0), 음성 프리셋에 '음성 보정'(highpass+afftdn+dynaudnorm+acompressor)을 추가했다.
+     · tests: state-fade.test.js · export-progress.test.js · editor_v61_check.py(실제 브라우저: 인스펙터 비블러·
+       선택 따라가기, 출력 폴더 선택 UI·저장, BGM/효과음/자막 페이드 UI·프리뷰 픽셀, 단계 진행 단조성,
+       성공/실패 모달 유지·다시 저장, 디졸브 50% 블렌딩·길이, 볼륨 300%·음성 보정) · render_check.py(v61 페이드·
+       영상 트랙 음소거/솔로 RMS·디졸브 실측·HDR 색·볼륨/음성) · v61_fade_render_check.py · v61_export_live_check.py.
+   */
 /* v60 (2026-12-05): 사용자 맥(데스크톱) 제보 2건 + 타임라인 스크롤 따라가기 2건.
      · js/timeline.js — 오디오·자막·효과음·BGM·PIP 블록을 마우스로 클릭하면 app.selection 만 바뀌고
        타임라인을 다시 그리지 않아 이전 블록의 .sel 이 그대로 남았다(오디오 B 를 눌러도 A 가 선택된
@@ -332,7 +367,7 @@
    v10 (2026-12-01): 모바일 390px 가로 넘침 수정 · 정적 호스팅 /health 404 제거
    (js/engine-config.js 추가) — 설치된 사용자도 바로 받도록 캐시 이름을 올린다.
    v9 (2026-11-30): iOS 홈 화면 PWA 전체화면 — 상단바 safe-area·100dvh 셸. */
-const CACHE_NAME = 'xynx-studio-shell-v60';
+const CACHE_NAME = 'xynx-studio-shell-v61';
 /* 이 제품이 소유한 캐시 접두사 — 같은 오리진의 다른 앱 캐시는 건드리지 않는다 */
 const CACHE_PREFIX = 'xynx-';
 

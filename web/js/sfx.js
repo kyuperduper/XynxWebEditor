@@ -246,6 +246,12 @@
         const want = Math.max(0, t - b.start);
         const cur = this.playing.get(b.id);
         if (cur) {
+          /* 페이드는 매 프레임 따라가야 한다 — 볼륨만 다시 쓴다(보이스는 그대로) */
+          if (SE.state && SE.state.fadeFactor) {
+            const now = Math.max(0, t - b.start);
+            const f = SE.state.fadeFactor(b.fadeIn, b.fadeOut, now, Math.max(0.05, b.duration));
+            cur.gain.gain.value = cur.base * f;
+          }
           const drift = (ctx.currentTime - cur.at) - (want - cur.offset);
           if (Math.abs(drift) < 0.2) continue;
           this._stop(b.id);
@@ -256,11 +262,16 @@
         src.buffer = buf;
         src.loop = true;
         const gain = ctx.createGain();
-        gain.gain.value = Math.max(0, Math.min(1, (b.volume === undefined ? 0.8 : b.volume) * master));
+        /* v61 — 효과음도 페이드 인/아웃 (블록 안 흐른 시간 기준) */
+        const base = Math.max(0, Math.min(1, (b.volume === undefined ? 0.8 : b.volume) * master));
+        const fade = (SE.state && SE.state.fadeFactor)
+          ? SE.state.fadeFactor(b.fadeIn, b.fadeOut, want, Math.max(0.05, b.duration))
+          : 1;
+        gain.gain.value = base * fade;
         src.connect(gain);
         gain.connect(ctx.destination);
         try { src.start(0, want % Math.max(0.05, buf.duration)); } catch (e) { continue; }
-        this.playing.set(b.id, { src, gain, at: ctx.currentTime, offset: want });
+        this.playing.set(b.id, { src, gain, at: ctx.currentTime, offset: want, block: b, base });
       }
       /* 사라진 블록 정리 */
       Array.from(this.playing.keys()).forEach(k => { if (!live.has(k)) this._stop(k); });
@@ -275,14 +286,27 @@
       const buf = buffer(b.kind, ctx);
       if (!buf) continue;
       const when = t0 + b.start;
+      const dur = Math.max(0.05, b.duration);
       const src = ctx.createBufferSource();
       src.buffer = buf;
       src.loop = true;
       const gain = ctx.createGain();
-      gain.gain.value = Math.max(0, Math.min(1, (b.volume === undefined ? 0.8 : b.volume)));
+      const base = Math.max(0, Math.min(1, (b.volume === undefined ? 0.8 : b.volume)));
+      const fi = Math.min(dur, Math.max(0, Number(b.fadeIn) || 0));
+      const fo = Math.min(dur, Math.max(0, Number(b.fadeOut) || 0));
+      gain.gain.value = base;
+      /* v61 — 효과음 페이드 인/아웃을 녹화 타임라인에 그대로 예약한다 */
+      if (fi > 0 || fo > 0) {
+        gain.gain.setValueAtTime(fi > 0 ? 0 : base, when);
+        if (fi > 0) gain.gain.linearRampToValueAtTime(base, when + fi);
+        if (fo > 0) {
+          gain.gain.setValueAtTime(base, Math.max(when, when + dur - fo));
+          gain.gain.linearRampToValueAtTime(0, when + dur);
+        }
+      }
       src.connect(gain);
       gain.connect(dest);
-      try { src.start(when, 0, Math.max(0.05, b.duration)); } catch (e) { continue; }
+      try { src.start(when, 0, dur); } catch (e) { continue; }
       nodes.push(src, gain);
     }
     return {

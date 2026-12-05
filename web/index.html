@@ -462,13 +462,28 @@
   </section>
 </div>
 
-<!-- ── 진행 모달 ────────────────────────────────────────────── -->
+<!-- ── 진행 모달 (v61: 단계별 바 + 결과 배지) ──────────────── -->
 <div class="modal" id="renderModal" hidden>
   <div class="modal-card">
     <h3 id="renderModalTitle">내보내는 중…</h3>
+    <div class="exp-steps" id="expSteps">
+      <div class="exp-step" id="expStepPrep" data-stage="prep">
+        <div class="exp-step-head"><span class="exp-step-name">1단계 · 미디어 준비/전송</span><span class="exp-step-val" id="expPrepVal">0%</span></div>
+        <div class="progress sm"><div class="bar" id="expPrepBar"></div></div>
+      </div>
+      <div class="exp-step" id="expStepRender" data-stage="render">
+        <div class="exp-step-head"><span class="exp-step-name" id="expRenderName">2단계 · 렌더링</span><span class="exp-step-val" id="expRenderVal">대기</span></div>
+        <div class="progress sm"><div class="bar" id="expRenderBar"></div></div>
+      </div>
+      <div class="exp-step" id="expStepSave" data-stage="save">
+        <div class="exp-step-head"><span class="exp-step-name">3단계 · 파일 저장</span><span class="exp-step-val" id="expSaveVal">대기</span></div>
+        <div class="progress sm"><div class="bar" id="expSaveBar"></div></div>
+      </div>
+    </div>
     <div class="progress big"><div class="bar" id="modalBar"></div></div>
     <p class="modal-status" id="renderModalStatus">잠시만 기다려 주세요.</p>
-    <div class="modal-actions">
+    <div class="exp-result" id="expResult" hidden></div>
+    <div class="modal-actions" id="expActions">
       <button class="btn ghost" id="btnCancelExport" type="button">취소</button>
     </div>
   </div>

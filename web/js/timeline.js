@@ -592,7 +592,10 @@
         this.opts.select('sfx', id);
         if (this.opts.onSelect) this.opts.onSelect();
         const mode = handle ? (handle.dataset.h === 'l' ? 'trim-l' : 'trim-r') : 'move';
-        this._beginDrag(e, { kind, id, mode, block, trackId, orig: { start: b.start, duration: b.duration } });
+        this._beginDrag(e, {
+          kind, id, mode, block, trackId, wasSelected: block.classList.contains('sel'),
+          orig: { start: b.start, duration: b.duration },
+        });
         return;
       }
       if (kind === 'bgm') {
@@ -600,7 +603,10 @@
         this.opts.select('bgm', 'bgm');
         if (this.opts.onSelect) this.opts.onSelect();
         const mode = handle ? (handle.dataset.h === 'l' ? 'trim-l' : 'trim-r') : 'move';
-        this._beginDrag(e, { kind, id, mode, block, trackId, orig: { trackStart: bgm.trackStart, trimStart: bgm.trimStart, trimEnd: bgm.trimEnd } });
+        this._beginDrag(e, {
+          kind, id, mode, block, trackId, wasSelected: block.classList.contains('sel'),
+          orig: { trackStart: bgm.trackStart, trimStart: bgm.trimStart, trimEnd: bgm.trimEnd },
+        });
       }
     }
 
@@ -1232,11 +1238,17 @@
            app.selection 만 바뀌고 이전 블록의 .sel 이 그대로 남았다(오디오 B 를 눌러도 A 가
            선택된 것처럼 보이던 데스크톱 제어 — v60). */
         const repaint = () => { this.render(); this.updatePlayhead(); };
-        if (d.kind === 'aitem' && d.mode === 'move' && d.wasSelected && this.opts.openAudioItem) {
-          repaint();
-          if (this.opts.onSelect) this.opts.onSelect();
-          this.opts.openAudioItem(d.id);
-          return;
+        /* 이미 선택된 블록을 한 번 더 누르면 그 대상을 편집하는 시트를 연다.
+           v61 — 오디오 클립 말고 효과음·BGM 도 같게 (맨 끝에 놓인 블록의 페이드를 바로 찾는다). */
+        if (d.mode === 'move' && d.wasSelected) {
+          const open = d.kind === 'aitem' ? this.opts.openAudioItem
+            : (d.kind === 'sfx' ? this.opts.openSfx : (d.kind === 'bgm' ? this.opts.openBgm : null));
+          if (open) {
+            repaint();
+            if (this.opts.onSelect) this.opts.onSelect();
+            open(d.kind === 'bgm' ? undefined : d.id);
+            return;
+          }
         }
         repaint();
         if (this.opts.onSelect) this.opts.onSelect();
@@ -1579,15 +1591,33 @@
         </div>`;
     }
 
+    _fadeSlopes(fadeIn, fadeOut, w, dur) {
+      const fi = Math.min(dur, Math.max(0, Number(fadeIn) || 0));
+      const fo = Math.min(dur, Math.max(0, Number(fadeOut) || 0));
+      const fiW = Math.min(w, fi * this.pps);
+      const foW = Math.min(w, fo * this.pps);
+      const inSvg = fiW > 1
+        ? `<svg class="fade-slope in" style="width:${fiW.toFixed(1)}px" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><polygon points="0,0 100,0 0,100"/><line x1="0" y1="100" x2="100" y2="0"/></svg>`
+        : '';
+      const outSvg = foW > 1
+        ? `<svg class="fade-slope out" style="width:${foW.toFixed(1)}px" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><polygon points="0,0 100,0 100,100"/><line x1="0" y1="0" x2="100" y2="100"/></svg>`
+        : '';
+      return { html: inSvg + outSvg, fi, fo };
+    }
+
     _bgmBlockHtml(project, track, sel) {
       const bgm = project.bgm || {};
       if (!bgm.mediaId || S.bgmLength(bgm) <= 0) return '';
       const x = Math.max(0, bgm.trackStart) * this.pps;
-      const w = Math.max(18, S.bgmLength(bgm) * this.pps);
+      const len = S.bgmLength(bgm);
+      const w = Math.max(18, len * this.pps);
       const isSel = sel.kind === 'bgm';
+      const sl = this._fadeSlopes(bgm.fadeIn, bgm.fadeOut, w, len);
+      const fadeTitle = (sl.fi > 0 || sl.fo > 0) ? ` · 페이드 ${sl.fi > 0 ? '인 ' + sl.fi.toFixed(1) + 's' : ''}${sl.fi > 0 && sl.fo > 0 ? '/' : ''}${sl.fo > 0 ? '아웃 ' + sl.fo.toFixed(1) + 's' : ''}` : '';
       return `<div class="audio-block${isSel ? ' sel' : ''}" data-block="bgm" data-id="bgm" data-track="${esc(track ? track.id : '')}"
-          style="left:${x.toFixed(1)}px;width:${w.toFixed(1)}px" title="${esc(bgm.name || 'BGM')}">
+          style="left:${x.toFixed(1)}px;width:${w.toFixed(1)}px" title="${esc(bgm.name || 'BGM')} · ${len.toFixed(2)}초${fadeTitle}">
           <canvas></canvas>
+          ${sl.html}
           <span class="lbl">${SE.icons.icon('music', '', 9)} ${esc(bgm.name || 'BGM')}${bgm.loop ? ' ' + SE.icons.icon('repeat', '', 9) : ''}</span>
           <div class="h l" data-h="l"></div><div class="h r" data-h="r"></div>
         </div>`;
@@ -1599,21 +1629,13 @@
       const dur = S.audioItemDuration(item);
       const w = Math.max(16, dur * this.pps);
       const isSel = sel.kind === 'aitem' && sel.id === item.id;
-      const fi = Math.min(dur, Math.max(0, Number(item.fadeIn) || 0));
-      const fo = Math.min(dur, Math.max(0, Number(item.fadeOut) || 0));
-      const fiW = Math.min(w, fi * this.pps);
-      const foW = Math.min(w, fo * this.pps);
-      const fadeInSvg = fiW > 1
-        ? `<svg class="fade-slope in" style="width:${fiW.toFixed(1)}px" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><polygon points="0,0 100,0 0,100"/><line x1="0" y1="100" x2="100" y2="0"/></svg>`
-        : '';
-      const fadeOutSvg = foW > 1
-        ? `<svg class="fade-slope out" style="width:${foW.toFixed(1)}px" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><polygon points="0,0 100,0 100,100"/><line x1="0" y1="0" x2="100" y2="100"/></svg>`
-        : '';
+      const sl = this._fadeSlopes(item.fadeIn, item.fadeOut, w, dur);
+      const fi = sl.fi, fo = sl.fo;
       const fadeTitle = (fi > 0 || fo > 0) ? ` · 페이드 ${fi > 0 ? '인 ' + fi.toFixed(1) + 's' : ''}${fi > 0 && fo > 0 ? '/' : ''}${fo > 0 ? '아웃 ' + fo.toFixed(1) + 's' : ''}` : '';
       return `<div class="audio-block aitem-block${isSel ? ' sel' : ''}" data-block="aitem" data-id="${esc(item.id)}" data-track="${esc(track.id)}"
           style="left:${x.toFixed(1)}px;width:${w.toFixed(1)}px" title="${esc(item.name || '오디오')} · ${dur.toFixed(2)}초${fadeTitle}">
           <canvas data-trim-start="${item.trimStart}" data-trim-end="${item.trimEnd}"></canvas>
-          ${fadeInSvg}${fadeOutSvg}
+          ${sl.html}
           <span class="lbl">${SE.icons.icon('music', '', 9)} ${esc(item.name || track.name)}${item.loop ? ' ' + SE.icons.icon('repeat', '', 9) : ''}</span>
           <div class="h l" data-h="l"></div><div class="h r" data-h="r"></div>
         </div>`;
@@ -1637,8 +1659,11 @@
       const x = b.start * this.pps;
       const w = Math.max(16, b.duration * this.pps);
       const isSel = sel.kind === 'sfx' && sel.id === b.id;
+      const sl = this._fadeSlopes(b.fadeIn, b.fadeOut, w, b.duration);
+      const fadeTitle = (sl.fi > 0 || sl.fo > 0) ? ` · 페이드 ${sl.fi > 0 ? '인 ' + sl.fi.toFixed(1) + 's' : ''}${sl.fi > 0 && sl.fo > 0 ? '/' : ''}${sl.fo > 0 ? '아웃 ' + sl.fo.toFixed(1) + 's' : ''}` : '';
       return `<div class="sfx-block${isSel ? ' sel' : ''}" data-block="sfx" data-id="${esc(b.id)}"
-          style="left:${x.toFixed(1)}px;width:${w.toFixed(1)}px" title="${esc(b.name)} · ${b.duration.toFixed(2)}초">
+          style="left:${x.toFixed(1)}px;width:${w.toFixed(1)}px" title="${esc(b.name)} · ${b.duration.toFixed(2)}초${fadeTitle}">
+          ${sl.html}
           <span class="sfx-lbl">${SE.icons.icon('sparkle', '', 9)} ${esc(b.name)}</span>
           <div class="h l" data-h="l"></div><div class="h r" data-h="r"></div>
         </div>`;
