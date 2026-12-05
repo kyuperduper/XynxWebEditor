@@ -91,11 +91,24 @@ BUILD_AUDIO = r"""async () => {
   const p = S.createProject();
   p.output = Object.assign({}, p.output, { width: 1920, height: 1080 });
   p.aspect = '16:9';
-  const res = await fetch('bgm.m4a');
-  const blob = await res.blob();
+  /* 테스트 오디오는 브라우저에서 만든다 — 로컬 서버·라이브 주소 어디서든 같은 파일이 필요 없게 */
+  const makeWav = (seconds) => {
+    const rate = 8000, n = Math.round(rate * seconds);
+    const buf = new ArrayBuffer(44 + n * 2);
+    const dv = new DataView(buf);
+    const str = (off, t) => { for (let i = 0; i < t.length; i++) dv.setUint8(off + i, t.charCodeAt(i)); };
+    str(0, 'RIFF'); dv.setUint32(4, 36 + n * 2, true); str(8, 'WAVE'); str(12, 'fmt ');
+    dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+    dv.setUint32(24, rate, true); dv.setUint32(28, rate * 2, true);
+    dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
+    str(36, 'data'); dv.setUint32(40, n * 2, true);
+    for (let i = 0; i < n; i++) dv.setInt16(44 + i * 2, Math.round(Math.sin(i / rate * 440 * 2 * Math.PI) * 8000), true);
+    return new Blob([buf], { type: 'audio/wav' });
+  };
+  const blob = makeWav(6);
   const libs = [];
-  for (const name of ['a1.m4a', 'b1.m4a']) {
-    libs.push(await SE.library.add(new File([blob], name, { type: 'audio/mp4' })));
+  for (const name of ['a1.wav', 'b1.wav']) {
+    libs.push(await SE.library.add(new File([blob], name, { type: 'audio/wav' })));
   }
   const tr = S.addTrack(p, 'audio');
   libs.forEach((it, i) => {
@@ -273,8 +286,13 @@ BUILD_ROT = r"""async () => {
   const p = S.createProject();
   p.output = Object.assign({}, p.output, { width: 960, height: 720 });
   p.aspect = '4:3';
-  const res = await fetch('twotone.png');
-  const blob = await res.blob();
+  /* 두 색 이미지도 캔버스로 만든다 (왼쪽 파랑 · 오른쪽 빨강) — 로컬·라이브 공통 */
+  const cv = document.createElement('canvas');
+  cv.width = 320; cv.height = 240;
+  const cx2 = cv.getContext('2d');
+  cx2.fillStyle = '#0000ff'; cx2.fillRect(0, 0, 160, 240);
+  cx2.fillStyle = '#ff0000'; cx2.fillRect(160, 0, 160, 240);
+  const blob = await new Promise(res => cv.toBlob(res, 'image/png'));
   const it = await SE.library.add(new File([blob], 'twotone.png', { type: 'image/png' }));
   p.clips.push(S.createClip({ id: 'rc1', kind: 'image', mediaId: it.id, name: 'twotone.png',
     start: 0, end: 8 }));
