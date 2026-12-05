@@ -734,6 +734,10 @@ def resolve_uploads(project: dict, media_map: dict) -> tuple[list[str], str | No
     clips = project.get("clips") or []
     paths: list[str] = []
     for i, clip in enumerate(clips):
+        # v63 — 모션 카드는 업로드할 원본이 없다. 자리만 '' 로 남겨 클립 순서를 지킨다.
+        if str((clip or {}).get("kind") or "") == "motion":
+            paths.append("")
+            continue
         mid = str((clip or {}).get("mediaId") or "")
         up_id = media_map.get(mid) or media_map.get(str(i)) or mid
         entry = cache_by_media_id(str(up_id)) if up_id else None
@@ -1777,9 +1781,15 @@ class Handler(BaseHTTPRequestHandler):
                 raise RenderError(f"project JSON 해석 실패: {exc}") from exc
 
             count = int(fields.get("clipCount") or 0)
+            # v63 — 모션 카드 자리는 파일이 없다: 클라이언트가 인덱스를 알려 준다
+            motion_idx = {int(x) for x in str(fields.get("motionIndices") or "").split(",")
+                          if x.strip().isdigit()}
             paths: list[str] = []
             if count > 0:
                 for i in range(count):
+                    if i in motion_idx:
+                        paths.append("")
+                        continue
                     key = f"clip_{i}"
                     if key not in files:
                         raise RenderError(f"{key} 파일이 없습니다.")
@@ -1805,7 +1815,8 @@ class Handler(BaseHTTPRequestHandler):
                 key = f"track_{i}"
                 if mid and key in files:
                     track_paths[mid] = files[key][1]
-            self._start_render(query, paths, project, os.path.basename(paths[0]), workdir=workdir,
+            first_p = next((p for p in paths if p), "")
+            self._start_render(query, paths, project, os.path.basename(first_p) or "shorts", workdir=workdir,
                                bgm_path=bgm_path, pip_paths=pip_paths,
                                track_paths=track_paths)
         except Exception:

@@ -4,6 +4,23 @@
    · 헤어라인 보더 rgba(255,255,255,.08) · 절제된 강조색 --accent
    · 타임코드·배율·길이 tabular-nums · 1.5~1.75px 벡터 아이콘
    ============================================================ */
+/* v63 — Pretendard 를 앱이 직접 싣는다 (OFL). 시스템 폰트에 기대지 않으므로
+   프리뷰(캔버스)·브라우저 내보내기·FFmpeg 렌더(local/motion.py · 자막 ASS)가 같은 글꼴로 나온다.
+   모션 카드의 글자 폭·줄바꿈이 프리뷰와 결과에서 같아지는 근거다. */
+@font-face{
+  font-family:"Pretendard";
+  src:url("../fonts/Pretendard-Regular.otf") format("opentype");
+  font-weight:400 600;
+  font-style:normal;
+  font-display:swap;
+}
+@font-face{
+  font-family:"Pretendard";
+  src:url("../fonts/Pretendard-Bold.otf") format("opentype");
+  font-weight:700 900;
+  font-style:normal;
+  font-display:swap;
+}
 :root{
   /* 표면 */
   --bg:#090b10;

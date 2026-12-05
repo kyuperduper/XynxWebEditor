@@ -1184,7 +1184,8 @@
 
   function unboundClips() {
     /* mediaId 가 없거나, 이 기기에 그 미디어가 없는 클립 */
-    return (app.project.clips || []).filter(c => !c.mediaId || !SE.library.get(c.mediaId));
+    /* 모션 카드는 원본 미디어가 없는 것이 정상이다 — 다시 연결 대상이 아니다 */
+    return (app.project.clips || []).filter(c => c && c.kind !== 'motion' && (!c.mediaId || !SE.library.get(c.mediaId)));
   }
 
   function bindMediaToUnbound(item) {
@@ -1430,7 +1431,7 @@
     const idx = map.index;
     const first = clip;
     let second;
-    if (clip.kind === 'image' || clip.kind === 'freeze') {
+    if (S.isStill(clip)) {
       const dur = it.dur;
       second = S.normalizeClip({ ...S.toJSON(app.project).clips[idx], id: null, start: 0, end: S.round(dur - local, 3) });
       first.start = 0;
@@ -1486,7 +1487,7 @@
     if (local <= 0.02) { toast('이미 클립 시작점입니다.', '', 1400); return false; }
     if (it.dur - local < S.CLIP_MIN) { toast('남는 클립 길이가 너무 짧습니다.', 'err'); return false; }
     SE.history.before('앞부분 리플 트림');
-    if (clip.kind === 'image' || clip.kind === 'freeze') {
+    if (S.isStill(clip)) {
       clip.start = 0;
       clip.end = S.round(it.dur - local, 3);
     } else {
@@ -1510,7 +1511,7 @@
     if (it.dur - local <= 0.02) { toast('이미 클립 끝점입니다.', '', 1400); return false; }
     if (local < S.CLIP_MIN) { toast('남는 클립 길이가 너무 짧습니다.', 'err'); return false; }
     SE.history.before('뒷부분 리플 트림');
-    if (clip.kind === 'image' || clip.kind === 'freeze') {
+    if (S.isStill(clip)) {
       clip.start = 0;
       clip.end = S.round(local, 3);
     } else {
@@ -2833,6 +2834,7 @@
     else if (s.kind === 'storage') renderStorageSheet();
     else if (s.kind === 'relink') { if (importUi) importUi.renderRelink(); }
     else if (s.kind === 'suno') { if (SE.suno) SE.suno.renderSheet(); }
+    else if (s.kind === 'motion') { if (SE.motionUi) SE.motionUi.renderSheet(); }
   }
 
   function openClipSheet(id, focus) {
@@ -3184,7 +3186,7 @@
       SE.history.before('레이어 분할');
       const raw = S.layerJSON(item);
       const second = S.normalizeLayerItem({ ...raw, id: null, tlStart: S.round(t, 3), trackId: track.id });
-      if (item.kind === 'image' || item.kind === 'freeze') {
+      if (S.isStill(item)) {
         second.start = 0; second.end = S.round(dur - local, 3);
         item.start = 0; item.end = S.round(local, 3);
       } else {
@@ -3332,6 +3334,8 @@
     const isLayer = idx < 0;
     const c = isLayer ? findLayer(id) : p.clips[idx];
     if (!c) { closeSheet(); return; }
+    /* v63 — 모션 카드는 클립 시트 대신 카드 전용 인스팩터 */
+    if (c.kind === 'motion' && SE.motionUi) { SE.motionUi.renderClipSheet(c, isLayer, idx); return; }
     const item = SE.library.get(c.mediaId);
     const f = c.filter || S.DEFAULT_FILTER;
     const detachInfo = detachInfoFor(c);
@@ -4663,6 +4667,7 @@
     /* 맨 끝 '삭제' 는 id 로 콕 집는다 — 분할 직후 '삭제'(#btnSplitDelete)와 같은 data-cmd 를 쓴다 */
     if ($('btnCtxDelete')) $('btnCtxDelete').disabled = !app.selection.kind;
     set('filter', !(clip || activeClip()));
+    set('motion', false);
     set('left', !clip || i <= 0);
     set('right', !clip || i < 0 || i >= app.project.clips.length - 1);
     set('duplicate', !clip);
@@ -4721,6 +4726,7 @@
       case 'subtitle': addSubtitleAtPlayhead(); break;
       case 'audio': openAudioSheet(); break;
       case 'ratio': openAspectSheet(); break;
+      case 'motion': openSheet('motion'); break;
       case 'delete': deleteSelection(); break;
       case 'filter': openClipSheet((activeClip() || {}).id, 'color'); break;
       case 'left': moveClip(-1); break;
@@ -5367,7 +5373,8 @@
   async function runExport(kind) {
     if (app.exporting) return;
     if (S.duration(app.project) <= 0.05) { toast('먼저 미디어를 추가하세요.', 'err'); return; }
-    const files = app.project.clips.map(c => ({ mediaId: c.mediaId, file: (SE.library.get(c.mediaId) || {}).file, name: c.name }));
+    /* v63 — 모션 카드는 파일이 없다(정상). kind 를 함께 넘겨 아래 검사들이 건너뛴다 */
+    const files = app.project.clips.map(c => ({ mediaId: c.mediaId, file: (SE.library.get(c.mediaId) || {}).file, name: c.name, kind: c.kind }));
     const bgmItem = app.project.bgm.mediaId ? SE.library.get(app.project.bgm.mediaId) : null;
     const pipFiles = (app.project.pips || []).map(p => ({ mediaId: p.mediaId, file: (SE.library.get(p.mediaId) || {}).file, name: p.name }));
     const trackFiles = [];
@@ -5393,15 +5400,16 @@
       /* V1 클립이 비어 있어도 V2·V3 레이어나 PIP 만 있으면 검정 캔버스 위에 합쳐 내보낸다 */
       const hasPipMedia = pipFiles.some(f => f && f.file);
       const hasTrackMedia = trackFiles.some(f => f && f.file);
+      const mediaFiles = files.filter(f => f && f.kind !== 'motion');
       if (!files.length && !hasPipMedia && !hasTrackMedia) { toast('내보낼 미디어가 없습니다. V1 클립이나 V2 레이어·PIP 를 먼저 추가해 주세요.', 'err', 5200); return; }
-      if (files.some(f => !f.file)) { toast('원본 파일이 없는 클립이 있습니다. 미디어를 다시 추가해 주세요.', 'err', 4800); return; }
+      if (mediaFiles.some(f => !f.file)) { toast('원본 파일이 없는 클립이 있습니다. 미디어를 다시 추가해 주세요.', 'err', 4800); return; }
       if (pipFiles.some(f => !f.file)) { toast('원본 파일이 없는 PIP 가 있습니다. 다시 추가해 주세요.', 'err', 4800); return; }
       if (trackFiles.some(f => !f.file)) { toast('원본 파일이 없는 트랙 클립이 있습니다. 미디어를 다시 추가해 주세요.', 'err', 4800); return; }
       if (!app.engine.ok) {
         const eng = await refreshEngine(true);
         if (!eng.ok) { toast('FFmpeg 엔진에 연결할 수 없습니다. 엔진 배지에서 주소를 확인하세요.', 'err', 5000); return; }
       }
-      if (files.some(f => !f.file)) { toast('업로드할 파일이 없습니다.', 'err'); return; }
+      if (mediaFiles.some(f => !f.file)) { toast('업로드할 파일이 없습니다.', 'err'); return; }
       /* 엔진이 libass 자막 필터를 못 쓰면 자막 있는 프로젝트는 렌더가 실패한다 — 먼저 막고 안내 */
       const libass = subtitleSupport(app.engine && app.engine.info);
       if (!libass.ok && (app.project.subtitles || []).length) {
@@ -6500,6 +6508,8 @@
     /* v3 트랙 */
     toggleTrack, addTrack, removeTrack, moveItemToTrack, splitItemAtTime,
     openAudioItemSheet, openSunoSheet, insertSunoAudio, findLayer, layerTrackOf, selectedAudioItem,
+    /* v63 — 모션 카드 · Motion.md 시트 */
+    openSheet, openMotionSheet: () => openSheet('motion'),
     beginAddToTrack, addTrackMediaFiles,
     /* 오디오 분리 (J·L 컷) */
     detachClipAudio, detachInfoFor,

@@ -159,7 +159,7 @@
     const idx = clips.findIndex(c => c && c.id === clipId);
     if (idx < 0) return { ok: false, reason: 'clip-not-found', count: 0, removedSec: 0, changed: false };
     const clip = clips[idx];
-    if (clip.kind === 'image' || clip.kind === 'freeze') {
+    if (S.isStill(clip)) {
       return { ok: false, reason: 'static', count: 0, removedSec: 0, changed: false };
     }
     const pieces = planPieces(clip, keepSegments);

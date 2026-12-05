@@ -564,6 +564,29 @@
     ctx.fillText(text || '미디어를 추가하세요', W / 2, H / 2);
   }
 
+  /* ---------------------------------------------------------------- 모션 카드 (v63)
+     미디어 없이 배경·글자로만 그리는 장면. 그리는 규칙은 web/js/motion.js 가 갖고 있고,
+     local/motion.py(FFmpeg)가 같은 기하식으로 프레임을 만든다. */
+  function isMotionClip(clip) { return !!(clip && clip.kind === 'motion'); }
+
+  function drawMotionClip(ctx, project, clip, W, H, local, alphaMul) {
+    if (!SE.motion || !SE.motion.drawCard) return false;
+    const card = (SE.state && SE.state.motionOf) ? (SE.state.motionOf(clip) || clip.motion) : clip.motion;
+    if (!card) return false;
+    const dur = (SE.state && SE.state.clipDuration) ? SE.state.clipDuration(clip) : undefined;
+    /* 클립 페이드 인/아웃은 화면 전체 알파에 곱한다 (영상 클립과 같은 곡선) */
+    const fade = fadeAlpha(clip, local, dur);
+    const outer = Number.isFinite(ctx.globalAlpha) ? ctx.globalAlpha : 1;
+    const a = clamp(outer * fade * (alphaMul === undefined ? 1 : alphaMul), 0, 1);
+    return SE.motion.drawCard(ctx, card, W, H, local, { alpha: a, duration: dur });
+  }
+
+  /* 한 쪽(나가는/들어오는) 클립 그리기 — 모션 카드는 미디어가 없어도 그린다 */
+  function drawSideClip(ctx, project, clip, src, W, H, local, alphaMul) {
+    if (isMotionClip(clip)) return drawMotionClip(ctx, project, clip, W, H, local, alphaMul);
+    return drawClipLayer(ctx, project, clip, src, W, H, local, alphaMul);
+  }
+
   /* 전환 프레임: 나가는 클립(from)과 들어오는 클립(to)을 progress 만큼 섞는다.
      v62 — 전환은 클립 경계 양쪽 td/2 씩에 걸친다. 두 클립은 각자의 소스 시각
      (fromElTime / toElTime, 여유 핸들·정지 프레임 포함)으로 이미 <video> 가 맞춰져 있으므로
@@ -576,11 +599,12 @@
     const clipB = tr.toClip || tr.nextClip;
     const localA = tr.fromLocal === undefined ? tr.from && tr.from.local : tr.fromLocal;
     const localB = tr.toLocal === undefined ? tr.nextLocal : tr.toLocal;
-    /* 들어오는/나가는 <video> 가 아직 준비되지 않았으면(seeking·readyState<2) 미완성 프레임을 그리지 않는다 */
-    const hasA = sourceDrawable(srcA);
-    const hasB = sourceDrawable(srcB);
+    /* 들어오는/나가는 <video> 가 아직 준비되지 않았으면(seeking·readyState<2) 미완성 프레임을 그리지 않는다.
+       모션 카드는 미디어가 필요 없다 */
+    const hasA = isMotionClip(clipA) || sourceDrawable(srcA);
+    const hasB = isMotionClip(clipB) || sourceDrawable(srcB);
     const drawA = () => {
-      if (hasA) drawClipLayer(ctx, project, clipA, srcA, W, H, localA);
+      if (hasA) drawSideClip(ctx, project, clipA, srcA, W, H, localA);
       else if (!drawHold(ctx, project, W, H)) drawPlaceholder(ctx, W, H);
     };
 
@@ -589,7 +613,7 @@
         drawA();
         fillBlack(ctx, W, H, Math.min(1, p * 2));
       } else {
-        drawClipLayer(ctx, project, clipB, srcB, W, H, localB);
+        drawSideClip(ctx, project, clipB, srcB, W, H, localB);
         fillBlack(ctx, W, H, Math.max(0, (1 - p) * 2));
       }
       return;
@@ -605,7 +629,7 @@
       ctx.beginPath();
       ctx.rect(W - w, 0, w, H);
       ctx.clip();
-      drawClipLayer(ctx, project, clipB, srcB, W, H, localB);
+      drawSideClip(ctx, project, clipB, srcB, W, H, localB);
       ctx.restore();
       return;
     }
@@ -613,7 +637,7 @@
     /* dissolve */
     ctx.save();
     ctx.globalAlpha = p;
-    drawClipLayer(ctx, project, clipB, srcB, W, H, localB);
+    drawSideClip(ctx, project, clipB, srcB, W, H, localB);
     ctx.restore();
   }
 
@@ -1038,6 +1062,10 @@
         const tr = map.transition;
         drawTransitionFrame(ctx, project, map,
           getSource(tr.fromClip || map.clip), getSource(tr.toClip || tr.nextClip), W, H);
+      } else if (isMotionClip(map.clip)) {
+        /* v63 — 모션 카드: 미디어 대신 배경·글자를 직접 그린다 */
+        drawMotionClip(ctx, project, map.clip, W, H, map.local);
+        captureHold(ctx, project, W, H);
       } else {
         const shown = drawMainClip(ctx, project, map.clip, getSource(map.clip), W, H, map.local);
         if (shown === 'nosrc' && !layers.length) {
@@ -1068,6 +1096,7 @@
     SAFE_ZONES, safeZoneFor, designScale, CROP_ZOOM_MIN, CROP_ZOOM_MAX,
     computeCrop, sourceRect, clipRect, fadeAlpha, frameSize,
     drawFrame, drawClipFrame, drawClipLayer, drawTransitionFrame, drawSubtitle, drawSafeZone,
+    drawMotionClip, drawSideClip, isMotionClip,
     layoutSubtitle, wrapLines, hexToRgba, fillBackground, drawPlaceholder,
     applyChromaKey, drawPips, pipRect, pipMotion, subtitleAnim, clipMotion, filterCss,
     rotationOf: (item) => ((SE.state && SE.state.rotationOf) ? SE.state.rotationOf(item) : 0),

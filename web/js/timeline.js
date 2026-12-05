@@ -806,7 +806,7 @@
       if (d.kind === 'clip') {
         const clip = (p.clips || []).find(c => c.id === d.id);
         if (!clip) return '';
-        const name = this._gName(clip.name, clip.kind === 'image' ? '사진' : (clip.kind === 'freeze' ? '프리즈' : '영상'));
+        const name = this._gName(clip.name, S.clipKindLabel(clip));
         const dur = S.clipDuration(clip);
         if (d.mode === 'move') {
           if (d.dropTrackId) {
@@ -816,7 +816,7 @@
           return d.targetIndex === undefined ? '' : `순서 이동 · ${name} → ${d.targetIndex + 1}번째`;
         }
         /* 사진·프리즈는 원본 인점이 없다 — 앞을 당겨도 길이만 줄어든다 */
-        if (clip.kind === 'image' || clip.kind === 'freeze') return `${d.mode === 'trim-l' ? '앞' : '뒤'} 다듬기 · 길이 ${dur.toFixed(1)}s`;
+        if (S.isStill(clip)) return `${d.mode === 'trim-l' ? '앞' : '뒤'} 다듬기 · 길이 ${dur.toFixed(1)}s`;
         return d.mode === 'trim-l'
           ? `앞 다듬기 · ${this._gSec(clip.start)} (길이 ${dur.toFixed(1)}s)`
           : `뒤 다듬기 · ${this._gSec(clip.end)} (길이 ${dur.toFixed(1)}s)`;
@@ -950,7 +950,7 @@
       if (!clip) return null;
       const item = (SE.library && SE.library.get) ? SE.library.get(clip.mediaId) : null;
       const thumb = item ? (item.thumb || item.strip || '') : '';
-      const name = clip.name || (clip.kind === 'image' ? '사진' : (clip.kind === 'freeze' ? '프리즈' : '영상'));
+      const name = clip.name || S.clipKindLabel(clip);
       const layer = document.createElement('div');
       layer.className = 'tl-drag-layer';
       const ghost = document.createElement('div');
@@ -1089,7 +1089,7 @@
         const clip = (p.clips || []).find(c => c.id === d.id);
         if (!clip) return;
         if (d.mode === 'trim-l') {
-          if (clip.kind === 'image' || clip.kind === 'freeze') {
+          if (S.isStill(clip)) {
             const dur = clamp((d.orig.end - d.orig.start) - dt, S.CLIP_MIN, S.IMAGE_MAX_DURATION);
             clip.start = 0;
             clip.end = S.round(dur, 3);
@@ -1098,7 +1098,7 @@
             clip.start = S.round(clamp(d.orig.start + ds, 0, d.orig.end - S.CLIP_MIN * (clip.speed || 1)), 3);
           }
         } else if (d.mode === 'trim-r') {
-          if (clip.kind === 'image' || clip.kind === 'freeze') {
+          if (S.isStill(clip)) {
             clip.end = S.round(clamp((d.orig.end - d.orig.start) + dt, S.CLIP_MIN, S.IMAGE_MAX_DURATION), 3);
           } else {
             const ds = dt * (clip.speed || 1);
@@ -1523,7 +1523,7 @@
       const w = Math.max(16, it.dur * this.pps);
       const isSel = (sel.kind === 'clip' || sel.kind === 'layer') && sel.id === it.clip.id;
       const strip = item && item.strip ? `background-image:url('${item.strip}')` : '';
-      const name = it.clip.name || (it.clip.kind === 'image' ? '사진' : (it.clip.kind === 'freeze' ? '프리즈' : '영상'));
+      const name = it.clip.name || S.clipKindLabel(it.clip);
       const missing = !item ? ' · 미디어 필요' : '';
       const badges = [];
       if (it.clip.speed !== 1) badges.push(it.clip.speed + '×');
@@ -1532,6 +1532,7 @@
       if (it.clip.reverse) badges.push(SE.icons.icon('reverse', 'mini', 8));
       if ((it.clip.keyframes || []).length) badges.push(SE.icons.icon('keyframe', 'mini', 8));
       if (it.clip.kind === 'freeze') badges.push(SE.icons.icon('freeze', 'mini', 8));
+      if (it.clip.kind === 'motion') badges.push(SE.icons.icon('sparkle', 'mini', 8));
       /* 타임라인 맨 앞·맨 뒤 입구 — 첫 클립 왼쪽 끝의 페이드 인, 마지막 클립 오른쪽 끝의 페이드 아웃 */
       const n = count || 1;
       const fi = Number(it.clip.fadeIn) || 0;
@@ -1550,7 +1551,7 @@
           data-track="${esc(track ? track.id : '')}"
           style="left:${x.toFixed(1)}px;width:${w.toFixed(1)}px" title="${esc(name)} · ${it.dur.toFixed(2)}초${missing}">
           <div class="clip-strip" style="${strip}"></div>
-          <span class="clip-kind">${SE.icons.icon(it.clip.kind === 'image' ? 'image' : 'film', '', 11)}</span>
+          <span class="clip-kind">${SE.icons.icon(it.clip.kind === 'image' ? 'image' : (it.clip.kind === 'motion' ? 'sparkle' : 'film'), '', 11)}</span>
           <div class="clip-meta"><span class="nm">${i + 1}·${esc(name)}</span><span class="badge">${it.dur.toFixed(1)}s${badges.length ? ' ' + badges.join('') : ''}</span></div>
           <div class="h l" data-h="l"></div><div class="h r" data-h="r"></div>
           ${fadeInBtn}${fadeOutBtn}
@@ -1564,7 +1565,7 @@
       const w = Math.max(16, dur * this.pps);
       const isSel = sel.kind === 'layer' && sel.id === item.id;
       const strip = lib && lib.strip ? `background-image:url('${lib.strip}')` : '';
-      const name = item.name || (item.kind === 'image' ? '사진' : '영상');
+      const name = item.name || S.clipKindLabel(item);
       const badges = [];
       if (item.opacity !== undefined && item.opacity < 0.999) badges.push('α' + Math.round(item.opacity * 100));
       if (item.scale !== undefined && Math.abs(item.scale - 1) > 0.001) badges.push(Math.round(item.scale * 100) + '%');
@@ -1573,7 +1574,7 @@
       return `<div class="clip-block layer-block${isSel ? ' sel' : ''}" data-block="layer" data-id="${esc(item.id)}" data-track="${esc(track.id)}"
           style="left:${x.toFixed(1)}px;width:${w.toFixed(1)}px" title="${esc(name)} · ${dur.toFixed(2)}초 · ${esc(track.name)}">
           <div class="clip-strip" style="${strip}"></div>
-          <span class="clip-kind">${SE.icons.icon(item.kind === 'image' ? 'image' : 'film', '', 11)}</span>
+          <span class="clip-kind">${SE.icons.icon(item.kind === 'image' ? 'image' : (item.kind === 'motion' ? 'sparkle' : 'film'), '', 11)}</span>
           <div class="clip-meta"><span class="nm">${esc(track.name)}·${esc(name)}</span><span class="badge">${dur.toFixed(1)}s${badges.length ? ' ' + badges.join('') : ''}</span></div>
           <div class="h l" data-h="l"></div><div class="h r" data-h="r"></div>
         </div>`;

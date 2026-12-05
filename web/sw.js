@@ -9,7 +9,10 @@
    ============================================================ */
 'use strict';
 
-/* v62 (2026-12-05): 사용자 제보 2건 — ①커팅한 경계에 디졸브를 넣으면 화면이 튀고 길이가 줄어들던 문제
+/* v63 (2026-12-05): 모션 그래픽 카드(오프닝 타이틀·핵심 문구·CTA·하단 카드·단색 카드)와
+     Motion.md 내보내기/적용. 카드 텍스트가 프리뷰·FFmpeg 에서 같게 나오도록 Pretendard 를
+     앱이 직접 싣는다(web/fonts). 카드 프레임은 FFmpeg 렌더가 local/motion.py 로 만든다.
+   v62 (2026-12-05): 사용자 제보 2건 — ①커팅한 경계에 디졸브를 넣으면 화면이 튀고 길이가 줄어들던 문제
      ②볼륨을 100% 넘게 올려도 프리뷰에서 소리가 커지지 않던 문제.
      · js/state.js — 타임라인이 전환 길이 td 만큼 다음 클립을 앞으로 당기지 않는다(길이 = Σ 클립 길이 고정).
        전환은 경계(boundary = 앞 클립 outEnd) 양쪽 td/2 에 걸쳐 놓이고, mapOutputTime 이 나가는/들어오는
@@ -391,7 +394,7 @@
    v10 (2026-12-01): 모바일 390px 가로 넘침 수정 · 정적 호스팅 /health 404 제거
    (js/engine-config.js 추가) — 설치된 사용자도 바로 받도록 캐시 이름을 올린다.
    v9 (2026-11-30): iOS 홈 화면 PWA 전체화면 — 상단바 safe-area·100dvh 셸. */
-const CACHE_NAME = 'xynx-studio-shell-v62';
+const CACHE_NAME = 'xynx-studio-shell-v63';
 /* 이 제품이 소유한 캐시 접두사 — 같은 오리진의 다른 앱 캐시는 건드리지 않는다 */
 const CACHE_PREFIX = 'xynx-';
 
@@ -427,6 +430,8 @@ const SHELL = [
   './js/ui-import.js',
   './js/ui-export.js',
   './js/ui-captions.js',
+  './js/motion.js',
+  './js/ui-motion.js',
   './js/ui.js',
   './js/main.js',
   './js/pwa.js',
@@ -437,6 +442,8 @@ const SHELL = [
   './icons/icon-maskable-512.png?v=17',
   './icons/apple-touch-icon.png?v=17',
   './icons/favicon-32.png?v=17',
+  './fonts/Pretendard-Regular.otf',
+  './fonts/Pretendard-Bold.otf',
 ];
 
 /* 이 경로들은 API 이므로 절대 캐시하지 않는다 */

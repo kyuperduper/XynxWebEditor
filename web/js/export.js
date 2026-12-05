@@ -888,11 +888,14 @@
   /* ---------- FFmpeg 렌더 (멀티 클립) ---------- */
   /* files: [{file, name}] (클립 순서) · bgmFile · onProgress(p, info) */
   async function renderLocal({ files, project, onProgress, signal, bgmFile, pipFiles, trackFiles }) {
-    const list = (files || []).filter(Boolean);
+    /* v63 — 모션 카드는 원본 파일이 없다 (배경·글자를 엔진이 직접 그린다). 업로드·검사에서 뺀다 */
+    const all = (files || []).filter(Boolean);
+    const motionCount = all.filter(f => f.kind === 'motion').length;
+    const list = all.filter(f => f.kind !== 'motion');
     const tracks = (trackFiles || []).filter(f => f && f.file);
     const pips = (pipFiles || []).filter(p => p && p.file);
-    /* V1 클립이 없어도 V2·V3 레이어나 PIP 가 있으면 검정 베이스 위에 합쳐 렌더한다 */
-    if (!list.length && !tracks.length && !pips.length) throw new Error('내보낼 클립의 미디어가 없습니다.');
+    /* V1 클립이 없어도 모션 카드·V2·V3 레이어나 PIP 가 있으면 검정 베이스 위에 합쳐 렌더한다 */
+    if (!list.length && !motionCount && !tracks.length && !pips.length) throw new Error('내보낼 클립의 미디어가 없습니다.');
     if (list.some(f => !f.file)) throw new Error('일부 클립의 원본 파일이 없습니다. 미디어를 다시 추가해 주세요.');
 
     const base = engineBase();
@@ -1043,7 +1046,13 @@
     form.append('project', JSON.stringify(S.toJSON(project)));
     form.append('name', baseName(project));
     form.append('clipCount', String(files.length));
-    files.forEach((f, i) => form.append(`clip_${i}`, f.file, f.file.name || `clip_${i}.mp4`));
+    /* v63 — 모션 카드는 보낼 파일이 없다. 자리(index)만 알려 주고 파일은 건너뛴다 */
+    const motionIdx = [];
+    files.forEach((f, i) => {
+      if (f.kind === 'motion' || !f.file) { motionIdx.push(i); return; }
+      form.append(`clip_${i}`, f.file, f.file.name || `clip_${i}.mp4`);
+    });
+    form.append('motionIndices', motionIdx.join(','));
     (pipFiles || []).forEach((p, i) => form.append(`pip_${i}`, p.file, p.file.name || `pip_${i}.png`));
     (trackFiles || []).forEach((t, i) => form.append(`track_${i}`, t.file, t.file.name || `track_${i}.bin`));
     form.append('trackIds', (trackFiles || []).map(t => t.mediaId || '').join(','));

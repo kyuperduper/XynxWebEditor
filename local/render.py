@@ -980,6 +980,30 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
                 continue
             meta = metas[i] if i < len(metas) else {}
             clip_path = paths[i] if i < len(paths) else meta.get("path", "")
+            # v63 — 모션 카드: 원본 파일이 없다. 배경·글자를 local/motion.py 가 프레임으로 그린다.
+            if str(raw.get("kind") or "") == "motion":
+                dur = _num(raw.get("end"), 3.0, 0.2, 60.0) - _num(raw.get("start"), 0.0, 0.0, 60.0)
+                dur = max(0.2, min(60.0, dur))
+                clips.append({
+                    "index": len(clips), "kind": "motion", "path": "",
+                    "width": ow, "height": oh, "has_audio": False,
+                    "start": 0.0, "end": dur, "speed": 1.0, "source_duration": dur,
+                    "volume": 0.0, "muted": True, "color": {},
+                    "zoom": 1.0, "pan_x": 0.0, "pan_y": 0.0,
+                    "filter": _normalize_filter(None),
+                    "transition_raw": raw.get("transition"),
+                    "visual": _normalize_visual(None),
+                    "chroma": _normalize_chroma(None),
+                    "bg_remove": _normalize_bg_remove(None, ""),
+                    "fade_in": _num(raw.get("fadeIn"), 0.0, 0.0, 5.0),
+                    "fade_out": _num(raw.get("fadeOut"), 0.0, 0.0, 5.0),
+                    "voice": "none", "denoise": False, "reverse": False, "freeze_at": 0.0,
+                    "opacity": _num(raw.get("opacity"), 1.0, 0.0, 1.0),
+                    "keyframes": [],
+                    "rotation": normalize_rotation(raw.get("rotation")),
+                    "motion": raw.get("motion") or {},
+                })
+                continue
             is_image_file = os.path.splitext(clip_path)[1].lower() in IMAGE_EXT
             kind = "image" if (str(raw.get("kind") or meta.get("kind")) == "image" or is_image_file) else "video"
             if str(raw.get("kind")) == "freeze" and not is_image_file:
@@ -1938,6 +1962,9 @@ def _clip_video_stage(clip: dict, ow: int, oh: int, fps: float, pfx: str,
     ext_dur = dur + pad_in + pad_out
     if kind == "image":
         parts.append("setpts=PTS-STARTPTS")
+    elif kind == "motion":
+        # v63 — 카드 프레임이 이미 [로컬 -pad_in, 끝+pad_out] 구간을 덮는다 (자르지 않는다)
+        parts.append("setpts=PTS-STARTPTS")
     elif kind == "freeze":
         at = clip.get("freeze_at", 0.0)
         parts.append(f"trim=start={at:.3f}:end={at + 0.12:.3f}")
@@ -2465,6 +2492,23 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
         ext_dur = c["duration"] + c["_pad_in"] + c["_pad_out"]
         if c["kind"] == "image":
             inputs += ["-loop", "1", "-framerate", f"{fps:g}", "-t", f"{ext_dur + 0.6:.3f}", "-i", c["path"]]
+        elif c["kind"] == "motion":
+            # v63 — 모션 카드: local/motion.py 가 만든 PNG 프레임 묶음을 연속 영상으로 넣는다.
+            #   프레임 0 이 로컬 -pad_in 시각이다 (단계의 t0=pad_in 과 같은 기준).
+            try:
+                from motion import render_card_frames  # 같은 폴더의 모듈
+            except Exception:  # noqa: BLE001
+                import importlib.util
+                _spec = importlib.util.spec_from_file_location(
+                    "xynx_motion", os.path.join(os.path.dirname(os.path.abspath(__file__)), "motion.py"))
+                _mod = importlib.util.module_from_spec(_spec)
+                _spec.loader.exec_module(_mod)  # type: ignore[union-attr]
+                render_card_frames = _mod.render_card_frames
+            card_root = workdir or tempfile.mkdtemp(prefix="xynx_card_")
+            card_dir = os.path.join(card_root, f"motion{i}")
+            frames = render_card_frames(c, card_dir, ow, oh, fps, pad_in=c["_pad_in"], total_dur=ext_dur)
+            inputs += ["-framerate", f"{fps:g}", "-start_number", "0", "-i",
+                       os.path.abspath(frames["pattern"])]
         else:
             inputs += ["-i", c["path"]]
         vi = next_input
@@ -2825,8 +2869,11 @@ def render(media_paths: list[str], project: dict, out_path: str | None = None,
     bgm: 배경음 파일 경로(선택).
     """
     ffmpeg = ffmpeg or find_ffmpeg()
-    paths = [os.path.abspath(p) for p in (media_paths or []) if p]
-    if not paths and not (track_paths or {}) and not (pip_paths or {}):
+    # v63 — 클립 순서를 지키려고 빈 자리(모션 카드)를 '' 로 남긴다. 아래에서 걸러 쓰지 않는다.
+    paths = [os.path.abspath(p) if p else "" for p in (media_paths or [])]
+    raw_clips_all = project.get("clips") or []
+    has_motion = any(isinstance(c, dict) and str(c.get("kind")) == "motion" for c in raw_clips_all)
+    if not any(paths) and not (track_paths or {}) and not (pip_paths or {}) and not has_motion:
         raise RenderError("미디어 파일이 없습니다.")
     if bgm:
         bgm = os.path.abspath(bgm)
@@ -2859,6 +2906,9 @@ def render(media_paths: list[str], project: dict, out_path: str | None = None,
     raw_clips = project.get("clips") or []
     metas: list[dict] = []
     for i, p in enumerate(paths):
+        if not p:
+            metas.append({})
+            continue
         hint = None
         if i < len(raw_clips) and isinstance(raw_clips[i], dict):
             hint = "image" if str(raw_clips[i].get("kind")) == "image" else "video"
@@ -2867,9 +2917,10 @@ def render(media_paths: list[str], project: dict, out_path: str | None = None,
     norm = normalize_project(project, metas, paths)
     total = _num(norm.get("total"), 0.0) or timeline_duration(norm)
 
+    first_path = next((p for p in paths if p), "")
     if out_path is None:
-        base = (os.path.splitext(os.path.basename(paths[0]))[0] if paths else "") or "shorts"
-        folder = os.path.dirname(paths[0]) if paths else os.getcwd()
+        base = (os.path.splitext(os.path.basename(first_path))[0] if first_path else "") or "shorts"
+        folder = os.path.dirname(first_path) if first_path else os.getcwd()
         out_path = os.path.join(folder, f"{base}_shorts.mp4")
     out_path = os.path.abspath(out_path)
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)

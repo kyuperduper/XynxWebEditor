@@ -476,7 +476,7 @@
     if (local < S.CLIP_MIN || dur - local < S.CLIP_MIN) return null;
     const raw = Object.assign(S.clipJSON(clip), { id: null });
     let second;
-    if (clip.kind === 'image' || clip.kind === 'freeze') {
+    if (S.isStill(clip)) {
       second = S.normalizeClip(Object.assign(raw, { start: 0, end: round(dur - local, 3) }));
       clip.start = 0;
       clip.end = round(local, 3);

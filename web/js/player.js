@@ -636,7 +636,7 @@
       const items = S.timeline(p).items;
       const nextItem = items[map.index + 1];
       const nc = nextItem && nextItem.clip;
-      if (!nc || nc.kind === 'image' || nc.kind === 'freeze') { this._prerollClear(); return; }
+      if (!nc || nc.kind === 'image' || nc.kind === 'freeze' || nc.kind === 'motion') { this._prerollClear(); return; }
       /* v62 — 전환 경계도 미리 데워 둔다. 전환이 시작되면 반대편 요소가 바로 필요하고,
          같은 요소를 이어 쓰는 경계(연속 컷·같은 그림 전환)는 아래 el === cur 에서 걸러진다. */
       const cur = this.getSource(map.clip);

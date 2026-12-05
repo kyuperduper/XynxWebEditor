@@ -99,6 +99,50 @@
   const VOLUME_MAX = 3;
   const VOICE_IDS = VOICE_PRESETS.map(v => v.id);
 
+  /* ---------- 모션 그래픽 카드 (v63) ----------
+     오프닝 타이틀·핵심 문구·CTA 엔드카드처럼 미디어 없이 배경과 글자만으로 만드는 장면.
+     클립 종류 kind:'motion' 으로 V1 시퀀스에 들어가 전환·길이 규칙을 그대로 따른다.
+     그리는 규칙은 web/js/motion.js(프리뷰·브라우저 내보내기)와 local/motion.py(FFmpeg)가
+     같은 값·같은 식을 쓴다 — 두 곳의 숫자를 바꾸면 반드시 함께 바꾼다. */
+  const MOTION_LAYOUTS = [
+    { id: 'title', label: '오프닝 타이틀', note: '작은 키커 + 큰 제목 + 포인트 라인 + 부제' },
+    { id: 'center', label: '핵심 문구', note: '화면 가운데 큰 문장' },
+    { id: 'cta', label: 'CTA 엔드카드', note: '제목 + 포인트 색 버튼' },
+    { id: 'lower', label: '하단 자막 카드', note: '왼쪽 정렬 · 화면 아래쪽' },
+    { id: 'color', label: '단색 카드', note: '글자 없이 색만 (내용은 직접 입력)' },
+  ];
+  const MOTION_LAYOUT_IDS = MOTION_LAYOUTS.map(m => m.id);
+  const MOTION_ANIMS = [
+    { id: 'fadeUp', label: '페이드 업' },
+    { id: 'slideLeft', label: '슬라이드' },
+    { id: 'zoomIn', label: '줌 인' },
+    { id: 'typewriter', label: '타이핑' },
+    { id: 'none', label: '없음(정지)' },
+  ];
+  const MOTION_ANIM_IDS = MOTION_ANIMS.map(m => m.id);
+  const MOTION_BGS = ['gradient', 'solid'];
+  const MOTION_PATTERNS = ['grid', 'none'];
+  const MOTION_MIN = 0.5;
+  const MOTION_MAX = 30;
+  const DEFAULT_MOTION = {
+    layout: 'title',
+    eyebrow: '',
+    title: '',
+    subtitle: '',
+    bg: 'gradient',
+    bgColor: '#0B0F18',
+    bgColor2: '#23324A',
+    angle: 160,
+    accent: '#FFD34E',
+    textColor: '#FFFFFF',
+    subColor: '#C9D2E0',
+    align: 'center',
+    anim: 'fadeUp',
+    intro: 0.7,
+    pattern: 'grid',
+  };
+  const MOTION_TEXT_MAX = 240;
+
   /* ---------- 자막 애니메이션 ---------- */
   const SUB_ANIMS = [
     { id: 'none', label: '없음' },
@@ -252,7 +296,7 @@
      빈 캔버스에서는 안전영역 가이드를 그리지 않는다. */
   function hasVisualMedia(project) {
     if (!project) return false;
-    if ((project.clips || []).some(c => c && (c.mediaId || c.kind === 'freeze'))) return true;
+    if ((project.clips || []).some(c => c && (c.mediaId || c.kind === 'freeze' || c.kind === 'motion'))) return true;
     if ((project.pips || []).length) return true;
     for (const tr of (project.tracks || [])) {
       if (!tr || tr.type !== 'video' || tr.legacy) continue;
@@ -264,10 +308,11 @@
   /* ---------------------------------------------------------------- 클립 */
   function normalizeClip(raw) {
     const rawKind = String((raw && raw.kind) || 'video');
-    const kind = rawKind === 'image' ? 'image' : (rawKind === 'freeze' ? 'freeze' : 'video');
+    const kind = rawKind === 'image' ? 'image'
+      : (rawKind === 'freeze' ? 'freeze' : (rawKind === 'motion' ? 'motion' : 'video'));
     const srcDur = Math.max(0, num(raw && raw.sourceDuration, 0));
     let start = Math.max(0, num(raw && raw.start, 0));
-    const stillKind = kind === 'image' || kind === 'freeze';
+    const stillKind = kind === 'image' || kind === 'freeze' || kind === 'motion';
     let end = num(raw && raw.end, stillKind ? (kind === 'freeze' ? 1.5 : IMAGE_DEFAULT_DURATION) : (srcDur || 1));
     if (kind === 'video') {
       if (srcDur > 0) {
@@ -284,8 +329,8 @@
     const crop = (raw && raw.crop) || {};
     const f = (raw && raw.filter) || {};
     const preset = FILTER_PRESETS.some(x => x.id === f.preset) ? f.preset : 'none';
-    const durForClip = kind === 'image' || kind === 'freeze' ? end : Math.max(0.01, (end - start) / speed);
-    return {
+    const durForClip = stillKind ? end : Math.max(0.01, (end - start) / speed);
+    const out = {
       id: (raw && raw.id) || uid('clip'),
       kind,
       mediaId: String((raw && raw.mediaId) || ''),
@@ -326,6 +371,57 @@
       /* 화면 회전 각도(도) — 시계 방향이 +. 중심(프레임/레이어) 기준으로 돌린다 (v60) */
       rotation: round(normalizeRotation(raw && raw.rotation), 2),
     };
+    /* 모션 카드만 카드 명세를 들고 다닌다 — 다른 클립 JSON 에 빈 객체를 남기지 않는다 */
+    if (kind === 'motion') out.motion = normalizeMotion(raw && raw.motion);
+    return out;
+  }
+
+  /* 모션 카드 명세 정규화 — 모든 값은 이 함수를 거쳐야 프리뷰·FFmpeg 가 같은 것을 그린다 */
+  function normalizeMotion(raw) {
+    const m = raw && typeof raw === 'object' ? raw : {};
+    const layout = MOTION_LAYOUT_IDS.includes(m.layout) ? m.layout : DEFAULT_MOTION.layout;
+    const anim = MOTION_ANIM_IDS.includes(m.anim) ? m.anim : DEFAULT_MOTION.anim;
+    const bg = MOTION_BGS.includes(m.bg) ? m.bg : DEFAULT_MOTION.bg;
+    const pattern = MOTION_PATTERNS.includes(m.pattern) ? m.pattern : DEFAULT_MOTION.pattern;
+    /* 배경색은 카드의 '브랜드 색'이다 — #RRGGBB 만 받는다 */
+    return {
+      layout,
+      eyebrow: String(m.eyebrow || '').replace(/\s+/g, ' ').trim().slice(0, 60),
+      title: String(m.title || '').slice(0, MOTION_TEXT_MAX),
+      subtitle: String(m.subtitle || '').slice(0, MOTION_TEXT_MAX),
+      bg,
+      bgColor: hex(m.bgColor, DEFAULT_MOTION.bgColor),
+      bgColor2: hex(m.bgColor2, DEFAULT_MOTION.bgColor2),
+      angle: ((Math.round(num(m.angle, DEFAULT_MOTION.angle)) % 360) + 360) % 360,
+      accent: hex(m.accent, DEFAULT_MOTION.accent),
+      textColor: hex(m.textColor, DEFAULT_MOTION.textColor),
+      subColor: hex(m.subColor, DEFAULT_MOTION.subColor),
+      align: m.align === 'left' ? 'left' : (m.align === 'center' ? 'center' : (layout === 'lower' ? 'left' : 'center')),
+      anim,
+      intro: round(clamp(num(m.intro, DEFAULT_MOTION.intro), 0.1, 3), 2),
+      pattern,
+    };
+  }
+
+  function motionOf(clip) {
+    if (!clip || clip.kind !== 'motion') return null;
+    if (!clip.motion) clip.motion = normalizeMotion(null);
+    return clip.motion;
+  }
+  function isMotion(clip) { return !!(clip && clip.kind === 'motion'); }
+  /* 타임라인·시트에 보이는 클립 종류 이름 */
+  function clipKindLabel(clip) {
+    const k = (clip && clip.kind) || 'video';
+    if (k === 'image') return '사진';
+    if (k === 'freeze') return '프리즈';
+    if (k === 'motion') return '모션';
+    return '영상';
+  }
+  /* 시간축이 없는(정지) 클립 — 다듬기·분할·길이 규칙이 영상과 다르다 */
+  function isStill(clip) {
+    if (!clip) return false;
+    const k = clip.kind || 'video';
+    return k === 'image' || k === 'freeze' || k === 'motion';
   }
 
   /* ---------- 이펙트 · 크로마키 · 키프레임 ---------- */
@@ -451,6 +547,8 @@
 
   function clipDuration(clip) {
     if (!clip) return 0;
+    /* 정지 클립(사진·프리즈·모션 카드)은 시간축이 없어 배속이 길이를 바꾸지 않는다 (v63) */
+    if (isStill(clip)) return Math.max(0, clip.end - clip.start);
     return Math.max(0, (clip.end - clip.start) / Math.max(0.01, clip.speed || 1));
   }
 
@@ -1502,6 +1600,8 @@
       keyframes: (c.keyframes || []).map(k => ({ t: k.t, x: k.x, y: k.y, scale: k.scale, opacity: k.opacity })),
       speedCurve: c.speedCurve ? { ...c.speedCurve } : null,
       rotation: round(normalizeRotation(c.rotation), 2),
+      /* v63 — 모션 카드 명세 (kind:'motion' 일 때만) */
+      ...(c.kind === 'motion' ? { motion: { ...normalizeMotion(c.motion) } } : {}),
     };
   }
 
@@ -1772,6 +1872,9 @@
     VISUAL_EFFECTS, VISUAL_IDS, DEFAULT_VISUAL,
     VOICE_PRESETS, VOICE_IDS, VOLUME_MAX, SUB_ANIMS, SUB_ANIM_IDS,
     SPEED_CURVES, SPEED_CURVE_IDS,
+    MOTION_LAYOUTS, MOTION_LAYOUT_IDS, MOTION_ANIMS, MOTION_ANIM_IDS, MOTION_BGS,
+    MOTION_PATTERNS, DEFAULT_MOTION, MOTION_MIN, MOTION_MAX, MOTION_TEXT_MAX,
+    normalizeMotion, motionOf, isMotion, isStill, clipKindLabel,
     SFX_KINDS, SFX_IDS, sfxKind,
     DEFAULT_CHROMA, CLIP_FADE_MAX, CROP_ZOOM_MIN, CROP_ZOOM_MAX, PIP_MIN, PIP_MAX,
     BG_MODES, BG_IDS, DEFAULT_BG_REMOVE, normalizeBgRemove,
