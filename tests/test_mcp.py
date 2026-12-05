@@ -340,7 +340,7 @@ def run_stdio(tmp: str) -> dict:
         video_meta = cli.call("inspect_media", {"path": CLIP_P}, timeout=120)
         vp = video_meta["payload"]
         check("영상 메타", vp.get("kind") == "video" and vp.get("width") == 720
-              and vp.get("height") == 1280 and 3.5 <= float(vp.get("duration") or 0) <= 4.5,
+              and vp.get("height") == 1280 and 4.0 <= float(vp.get("duration") or 0) <= 5.0,
               f"{vp.get('width')}x{vp.get('height')} {vp.get('duration')}s audio={vp.get('has_audio')}")
         check("영상 오디오 유무", vp.get("has_audio") is True)
         photo_meta = cli.call("inspect_media", {"path": PHOTO}, timeout=120)["payload"]
@@ -431,7 +431,8 @@ def run_stdio(tmp: str) -> dict:
         check("set_transition", tr.get("ok") is True and tr.get("transition", {}).get("type") == "dissolve"
               and abs(float(tr.get("effectiveDuration") or 0) - 0.5) < 0.01,
               str(tr.get("error", "")))
-        check("전환 반영 총 길이 3.5s", abs(float(tr.get("duration") or 0) - 3.5) < 0.01,
+        # v62 규칙 — 전환은 경계에 걸치고 길이를 바꾸지 않는다 (Σdur = 4.0초)
+        check("전환 반영 총 길이 4.0s (길이 불변)", abs(float(tr.get("duration") or 0) - 4.0) < 0.01,
               str(tr.get("duration")))
 
         sub = cli.call("add_subtitle", {"project_path": project_path, "text": "MCP 자동 테스트 자막",
@@ -450,7 +451,7 @@ def run_stdio(tmp: str) -> dict:
 
         summary = cli.call("get_project", {"project_path": project_path}, timeout=60)["payload"]
         check("get_project 요약", summary.get("clipCount") == 2 and summary.get("subtitleCount") == 1
-              and summary.get("hasBgm") is True and abs(float(summary.get("duration") or 0) - 3.5) < 0.01,
+              and summary.get("hasBgm") is True and abs(float(summary.get("duration") or 0) - 4.0) < 0.01,
               f"clips={summary.get('clipCount')} subs={summary.get('subtitleCount')} "
               f"dur={summary.get('duration')} bgm={summary.get('hasBgm')}")
         check("get_project 경고 없음", not summary.get("warnings"), " / ".join(summary.get("warnings") or []))
@@ -468,14 +469,14 @@ def run_stdio(tmp: str) -> dict:
               f"{os.path.getsize(out_mp4) if os.path.isfile(out_mp4) else 0} bytes, {took:.1f}s")
         check("결과 해상도 1080×1920", rendered.get("width") == 1080 and rendered.get("height") == 1920,
               f"{rendered.get('width')}x{rendered.get('height')}")
-        check("결과 길이 ≈3.5s", abs(float(rendered.get("duration") or 0) - 3.5) <= 0.2,
+        check("결과 길이 ≈4.0s", abs(float(rendered.get("duration") or 0) - 4.0) <= 0.2,
               str(rendered.get("duration")))
         check("전환/자막/BGM 반영", rendered.get("transitions") == 1
               and rendered.get("subtitles") == 1 and rendered.get("bgm") is True,
               f"transitions={rendered.get('transitions')} subs={rendered.get('subtitles')} bgm={rendered.get('bgm')}")
         disk = probe(out_mp4) if os.path.isfile(out_mp4) else {}
         check("ffmpeg 재확인 해상도/길이/오디오", disk.get("width") == 1080 and disk.get("height") == 1920
-              and abs(float(disk.get("duration") or 0) - 3.5) <= 0.3 and disk.get("audio") is True,
+              and abs(float(disk.get("duration") or 0) - 4.0) <= 0.3 and disk.get("audio") is True,
               f"{disk.get('width')}x{disk.get('height')} {disk.get('duration')}s audio={disk.get('audio')}")
         check("검증 메타 함께 반환", (rendered.get("verified") or {}).get("width") == 1080)
 

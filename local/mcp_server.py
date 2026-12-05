@@ -303,17 +303,17 @@ def _item_duration(item: dict) -> float:
     speed = _num(item.get("speed"), 1.0, 0.25, 4.0)
     start = _num(item.get("start"), 0.0)
     end = _num(item.get("end"), start + 1.0)
-    if kind in ("image", "freeze"):
+    if kind in ("image", "freeze", "motion"):
         return max(0.05, end - start)
     return max(0.05, (end - start) / speed)
 
 def _timeline_total(project: dict) -> float:
+    """프로젝트 총 길이 — v62 규칙: 전환은 경계에 걸치고 **길이를 바꾸지 않는다**.
+    (예전에는 전환 길이만큼 빼서 render.py 결과(Σdur)와 0.5초씩 어긋났다)"""
     clips = [c for c in (project.get("clips") or []) if isinstance(c, dict)]
     total = 0.0
-    for i, clip in enumerate(clips):
+    for clip in clips:
         total += _clip_duration(clip)
-        if i > 0:
-            total -= _transition_effective(clips, i - 1)
     for t in project.get("tracks") or []:
         if not isinstance(t, dict) or str(t.get("type")) not in ("video", "audio"):
             continue
