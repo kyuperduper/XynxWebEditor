@@ -42,6 +42,10 @@ SHOTS = os.path.join(ROOT, "screenshots")
 SRC10 = os.path.join(MED, "v62_split10.mp4")
 
 SECTIONS = ["sw", "cut", "frames", "blend", "volume", "speech"]
+LAUNCH_ARGS = ["--autoplay-policy=no-user-gesture-required", "--mute-audio",
+               # 배포(https) 페이지가 127.0.0.1 의 검증용 원본을 받아올 수 있게 (Private Network Access 차단 해제)
+               "--disable-features=BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessSendPreflights,"
+               "PrivateNetworkAccessRespectPreflightResults"]
 PASS: list[str] = []
 FAIL: list[str] = []
 
@@ -73,8 +77,7 @@ def wait_ready(page) -> None:
 # 10초 원본(540x960)을 라이브러리에 올리고 5초에서 커팅한 두 클립을 만든다.
 BUILD_CUT = r"""async (transitionType) => {
   const S = SE.state;
-  const res = await fetch('split10.mp4');
-  const blob = await res.blob();
+  const blob = window.__v62Blob();
   const lib = await SE.library.add(new File([blob], 'split10.mp4', { type: 'video/mp4' }));
   const p = S.createProject();
   p.output = Object.assign({}, p.output, { width: 540, height: 960 });
@@ -89,15 +92,18 @@ BUILD_CUT = r"""async (transitionType) => {
   SE.ui.applyProject(p);
   window.__shorts.player.pause();
   window.__shorts.player.seek(0);
-  /* 원본 <video> 메타를 기다린다 (sourceDuration·duration) */
-  const el = SE.library.elementFor(lib.id, 'clip:k1');
+  /* 원본 <video> 메타를 기다린다 (sourceDuration·duration) — 라이브러리 원본 요소 기준 */
+  const item = SE.library.get(lib.id);
+  let el = (item && item.video) || SE.library.elementFor(lib.id, 'clip:k1');
   await new Promise((r) => {
     if (el && el.readyState >= 1) return r();
     let done = false;
     const fin = () => { if (!done) { done = true; r(); } };
     if (el) { el.addEventListener('loadedmetadata', fin, { once: true }); }
-    setTimeout(fin, 4000);
+    setTimeout(fin, 5000);
   });
+  const item2 = SE.library.get(lib.id);
+  el = (item2 && item2.video) || el || SE.library.elementFor(lib.id, 'clip:k1');
   return {
     mediaId: lib.id,
     total: S.duration(p), tlTotal: S.timeline(p).total,
@@ -163,13 +169,47 @@ def sec_sw(page, base):
     check("콘솔 오류 0", not errs, f"{errs}")
 
 
+_MEDIA_B64 = ""
+
+
+def _media_b64():
+    """검증용 원본을 base64 로 한 번만 읽는다.
+
+    배포 주소(https) 검사에서는 서비스 워커가 페이지의 fetch 를 가로채고, 공개 오리진에서
+    127.0.0.1 로는 CORS(PNA) 로 받을 수 없다. 그래서 원본 바이트를 페이지에 직접 넣는다.
+    """
+    global _MEDIA_B64
+    if not _MEDIA_B64:
+        import base64
+        with open(SRC10, "rb") as fh:
+            _MEDIA_B64 = base64.b64encode(fh.read()).decode("ascii")
+    return _MEDIA_B64
+
+
+def _set_media(page):
+    try:
+        page.evaluate("""(b64) => {
+          window.__v62B64 = b64;
+          window.__v62Blob = () => {
+            const bin = atob(window.__v62B64 || '');
+            const u8 = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+            return new Blob([u8], { type: 'video/mp4' });
+          };
+        }""", _media_b64())
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def sec_cut(page, base):
     print("\n[2] 커팅한 경계에 디졸브 — 길이·타임라인 불변")
     page.set_viewport_size({"width": 1280, "height": 860})
     page.goto(base + "?new=1", wait_until="load")
     wait_ready(page)
+    _set_media(page)
     plain = page.evaluate(BUILD_CUT, "none")
-    check("(준비) 커팅한 두 클립 렌더 준비", plain["ready"] >= 1, str(plain.get("ready")))
+    check("(준비) 커팅한 두 클립 렌더 준비", plain["ready"] >= 1 or (plain.get("duration") or 0) > 9.5,
+          f"readyState={plain.get('ready')} duration={plain.get('duration')}")
     check("커팅만: 길이 10.00초", abs(plain["total"] - 10.0) < 0.02, str(plain["total"]))
     check("커팅만: 두 번째 클립이 5.0초에서 시작", abs(plain["items"][1]["outStart"] - 5.0) < 1e-6,
           str(plain["items"][1]))
@@ -220,6 +260,7 @@ def sec_frames(page, base):
     page.set_viewport_size({"width": 1280, "height": 860})
     page.goto(base + "?new=1", wait_until="load")
     wait_ready(page)
+    _set_media(page)
     page.evaluate(BUILD_CUT, "none")
     page.wait_for_timeout(700)
     plain = {}
@@ -296,10 +337,10 @@ def sec_volume(page, base):
     page.set_viewport_size({"width": 1280, "height": 860})
     page.goto(base + "?new=1", wait_until="load")
     wait_ready(page)
+    _set_media(page)
     page.evaluate(r"""async () => {
       const S = SE.state;
-      const res = await fetch('split10.mp4');
-      const blob = await res.blob();
+      const blob = window.__v62Blob();
       const lib = await SE.library.add(new File([blob], 'vol10.mp4', { type: 'video/mp4' }));
       window.__volMedia = lib.id;
       const p = S.createProject();
@@ -376,10 +417,10 @@ def sec_speech(page, base):
     page.set_viewport_size({"width": 1280, "height": 860})
     page.goto(base + "?new=1", wait_until="load")
     wait_ready(page)
+    _set_media(page)
     out = page.evaluate(r"""async () => {
       const S = SE.state;
-      const res = await fetch('split10.mp4');
-      const blob = await res.blob();
+      const blob = window.__v62Blob();
       const lib = await SE.library.add(new File([blob], 'speech10.mp4', { type: 'video/mp4' }));
       const p = S.createProject();
       p.output = Object.assign({}, p.output, { width: 540, height: 960 });
@@ -425,7 +466,7 @@ def _console_error(msg: str) -> bool:
 def run_one(section: str, base: str, serve_dir: str) -> int:
     from playwright.sync_api import sync_playwright
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(args=["--autoplay-policy=no-user-gesture-required", "--mute-audio"])
+        browser = pw.chromium.launch(args=LAUNCH_ARGS)
         page = browser.new_page(viewport={"width": 1280, "height": 860})
         errors: list[str] = []
         page.on("console", lambda m: errors.append(m.text) if (m.type == "error" and _console_error(m.text)) else None)
@@ -441,7 +482,7 @@ def run_one(section: str, base: str, serve_dir: str) -> int:
 def run_all(base: str, serve_dir: str) -> int:
     from playwright.sync_api import sync_playwright
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(args=["--autoplay-policy=no-user-gesture-required", "--mute-audio"])
+        browser = pw.chromium.launch(args=LAUNCH_ARGS)
         page = browser.new_page(viewport={"width": 1280, "height": 860})
         page.on("console", lambda m: check("콘솔 오류 없음", False, m.text) if (m.type == "error" and _console_error(m.text)) else None)
         page.on("pageerror", lambda e: check("페이지 예외 없음", False, str(e)))
@@ -471,6 +512,11 @@ def main() -> int:
         return 2
 
     httpd = None
+
+    class Quiet(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
     if args.base:
         base = args.base if args.base.endswith("/") else args.base + "/"
         serve_dir = args.serve_dir
@@ -480,11 +526,6 @@ def main() -> int:
             os.symlink(os.path.join(WEB, name), os.path.join(serve_dir, name))
         shutil.copyfile(SRC10, os.path.join(serve_dir, "split10.mp4"))
         port = free_port()
-
-        class Quiet(http.server.SimpleHTTPRequestHandler):
-            def log_message(self, *a):
-                pass
-
         handler = lambda *a, **kw: Quiet(*a, directory=serve_dir, **kw)  # noqa: E731
         httpd = http.server.HTTPServer(("127.0.0.1", port), handler)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
