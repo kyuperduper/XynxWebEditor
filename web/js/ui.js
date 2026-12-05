@@ -4574,7 +4574,7 @@
         <div class="field-head"><label for="trDur">전환 길이</label><output id="trDurVal">${(eff || tr.duration).toFixed(2)}초</output></div>
         <input type="range" id="trDur" min="10" max="100" step="5" value="${Math.round(tr.duration * 100)}" ${tr.type === 'none' ? 'disabled' : ''}>
       </div>
-      <p class="hint">페이드는 검정을 거쳐 넘어가고, 디졸브는 겹쳐지며, 와이프는 오른쪽에서 밀려옵니다. 두 클립 길이의 절반을 넘지 않게 자동으로 줄어듭니다.</p>
+      <p class="hint">페이드는 검정을 거쳐 넘어가고, 디졸브는 겹쳐지며, 와이프는 오른쪽에서 밀려옵니다. 전환은 클립 경계 양쪽에 반씩 걸치므로 <b>영상 길이는 그대로</b>입니다(두 클립 길이의 절반을 넘지 않게 자동으로 줄어듭니다). 커팅한 경계에 넣으면 같은 장면이 이어져 화면이 튀지 않습니다.</p>
       <div class="row" style="margin-top:12px">
         <button class="btn ghost small" id="btnTrClear" type="button">전환 없음</button>
       </div>`;

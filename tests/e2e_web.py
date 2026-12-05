@@ -566,7 +566,14 @@ def main() -> int:
             tr = page.evaluate("window.__shorts.project.clips[0].transition")
             check("디졸브 전환 설정", tr["type"] == "dissolve" and tr["duration"] > 0, str(tr))
             page.evaluate("SE.ui.closeSheet()")
-            page.evaluate("window.__shorts.player.seek(5.65); window.__shorts.player.play()")
+            page.evaluate("""() => {
+              /* v62 — 전환은 경계 양쪽에 걸린다: 경계(outStart)에서 0.1초 앞으로 */
+              const p = window.__shorts.project;
+              const tl = SE.state.timeline(p);
+              const b = tl.items[1] ? tl.items[1].outStart : 5;
+              window.__shorts.player.seek(Math.max(0, b - 0.1));
+              window.__shorts.player.play();
+            }""")
             page.wait_for_timeout(180)
             # 보관함의 원본 <video> 가 아니라 재생 코드가 클립마다 만드는 요소
             # (SE.media.sourceFor(clip, 'clip'))를 관찰하고, 두 클립의 크로스페이드 게인도 확인한다.
@@ -604,7 +611,7 @@ def main() -> int:
               p.clips[0].transition = { type: 'dissolve', duration: 0.4 };
               SE.ui.commit();
             }""")
-            page.evaluate("window.__shorts.player.seek(2.75); window.__shorts.player.play()")
+            page.evaluate("window.__shorts.player.seek(2.9); window.__shorts.player.play()")
             page.wait_for_timeout(160)
             both2 = page.evaluate("""() => {
               const p = window.__shorts.project, t = window.__shorts.player.currentTime();
@@ -615,6 +622,7 @@ def main() -> int:
               const b = nb ? elFor(nb) : null;
               const gains = Array.from(window.__shorts.player.gains(map).values());
               return {t: +t.toFixed(2), tr: map.transition && map.transition.type,
+                      identity: !!(map.transition && map.transition.identity),
                       a: !!(a && a.tagName === 'VIDEO' && !a.paused),
                       b: !!(b && b.tagName === 'VIDEO' && !b.paused),
                       aTime: a && a.tagName === 'VIDEO' ? +a.currentTime.toFixed(2) : null,
@@ -622,13 +630,19 @@ def main() -> int:
                       aSrc: a && a.tagName === 'VIDEO' ? (a.dataset.xynxSlot || '') : '',
                       bSrc: b && b.tagName === 'VIDEO' ? (b.dataset.xynxSlot || '') : '',
                       crossfade: gains.filter((g) => g > 0.001 && g < 0.999).length,
-                      prog: map.transition && +map.transition.progress.toFixed(2)};
+                      gainCount: gains.length,
+                      prog: map.transition && +map.transition.progress.toFixed(2),
+                      fromEl: map.transition && map.transition.fromEl,
+                      toEl: map.transition && map.transition.toEl};
             }""")
             page.evaluate("window.__shorts.player.pause()")
-            check("영상→영상 전환 두 클립 동시 재생(클립별 요소가 서로 다른 슬롯)",
-                  both2["tr"] == "dissolve" and both2["a"] and both2["b"] and both2["crossfade"] == 2
-                  and both2["aSrc"] != both2["bSrc"] and both2["aTime"] is not None
-                  and both2["bTime"] is not None, str(both2))
+            # v62 — 커팅한 경계(같은 원본·같은 구도)의 디졸브는 '같은 그림'이라 한 <video> 를 이어 쓰고
+            #       두 요소를 섞지 않는다 (화면이 튀지 않고 길이도 그대로).
+            check("커팅 경계 디졸브 — 같은 <video> 이어 쓰기(identity) · 소스 시각 동일",
+                  both2["tr"] == "dissolve" and both2["identity"] and both2["a"]
+                  and both2["aSrc"] == both2["bSrc"] and both2["crossfade"] == 0
+                  and both2["fromEl"] is not None
+                  and abs((both2["fromEl"] or 0) - (both2["toEl"] or 0)) < 0.02, str(both2))
             page.click("#btnUndo")
             page.wait_for_timeout(200)
             page.click("#btnUndo")

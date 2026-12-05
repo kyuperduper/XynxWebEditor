@@ -322,7 +322,8 @@ def sec_sw(page, base):
         wait_ready(page)
         page.wait_for_timeout(1400)
         names = page.evaluate("""async () => { try { return await caches.keys(); } catch (e) { return []; } }""")
-    check("서비스 워커 캐시 xynx-studio-shell-v61", any("v61" in n for n in names), f"{names}")
+    # v62 이후에도 이 검사는 의미가 있다 — 셸 캐시가 버전 이름을 달고 있는지만 본다
+    check("서비스 워커 셸 캐시 이름 (xynx-studio-shell-v6x)", any("xynx-studio-shell-v6" in n for n in names), f"{names}")
     errors = page.evaluate("() => (window.__errors || []).slice(0, 3)")
     check("콘솔 오류 0", not errors, f"{errors}")
 
@@ -737,7 +738,7 @@ def sec_subfade(page, base):
 
 
 def sec_dissolve(page, base):
-    print("\n[8] 디졸브 — 프리뷰 50% 블렌딩 · 길이(겹침 모델)")
+    print("\n[8] 디졸브 — 프리뷰 50% 블렌딩 · 길이(경계 중심 모델)")
     page.set_viewport_size({"width": 1280, "height": 860})
     page.evaluate("() => window.dispatchEvent(new Event('resize'))")
     page.wait_for_timeout(200)
@@ -764,7 +765,8 @@ def sec_dissolve(page, base):
       return { total: S.duration(p), tl: S.timeline(p).total };
     }""")
     page.wait_for_timeout(700)
-    check("(준비) 2클립 + 디졸브 0.6 — 길이 3.40초", abs(info["total"] - 3.4) < 0.02, str(info))
+    # v62 — 전환은 경계 양쪽에 걸칠 뿐 길이를 줄이지 않는다 (2 + 2 = 4.00초)
+    check("(준비) 2클립 + 디졸브 0.6 — 길이 4.00초", abs(info["total"] - 4.0) < 0.02, str(info))
     check("타임라인 계산과 프로젝트 길이가 같다", abs(info["total"] - info["tl"]) < 1e-6, str(info))
 
     def pixel_at(t):
@@ -778,8 +780,8 @@ def sec_dissolve(page, base):
         }""")
 
     before = pixel_at(1.0)
-    mid = pixel_at(1.7)
-    after = pixel_at(2.6)
+    mid = pixel_at(2.0)      # v62 — 경계(2.0초) 정각 = 50%
+    after = pixel_at(3.0)
     print(f"     픽셀: 전 {before} · 중간 {mid} · 후 {after}")
     check("디졸브 전 — 파랑", before[2] > 150 and before[0] < 90, str(before))
     check("디졸브 후 — 빨강", after[0] > 150 and after[2] < 90, str(after))

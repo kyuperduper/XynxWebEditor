@@ -948,6 +948,173 @@
     if (chain) chain.apply(voice || 'none', !!denoise);
   }
 
+  /* ---------------------------------------------------------------- v62 비디오 클립 목소리 */
+  /* V1·V2 비디오 클립에 붙은 소리를 WebAudio 버퍼로 낸다 — **볼륨 100% 초과(최대 300% = +9.5dB)나
+     음성 보정(speech)** 일 때만 쓴다.
+
+     <video>/<audio>.volume 은 1.0 이 상한이라 요소 경로로는 100% 를 넘는 증폭을 낼 수 없다
+     (사용자 제보: "볼륨 키우는 게 프리뷰에선 확인이 안 돼"). 그런 클립만 원본 오디오를 한 번 디코딩해
+     AudioBufferSourceNode → GainNode(→ highpass+compressor) 로 재생하고 <video> 는 무음으로 둔다.
+     createMediaElementSource 는 쓰지 않는다 — iOS Safari 에서 버벅임·무음의 원인이었다(v53).
+     모든 클립을 디코딩하지 않는다(그 경로는 iPhone 메모리를 폭주시켰다, v51→v52). */
+  const CLIP_VOICE_MAX_SEC = 180;   /* 이보다 긴 원본은 요소 경로로 둔다 (RAM 보호 — 볼륨은 100% 로) */
+
+  class ClipVoiceMixer {
+    constructor() {
+      this.voices = new Map();    /* key → { src, gain, hp, comp, mediaId, startedAt, offset, rate } */
+      this.buffers = new Map();   /* mediaId → AudioBuffer */
+      this.pending = new Map();
+      this.failed = new Set();
+      this.gen = 0;
+    }
+
+    ctx() {
+      if (!SE.sfx || typeof SE.sfx.sharedContext !== 'function') return null;
+      let c = null;
+      try { c = SE.sfx.sharedContext(); } catch (e) { c = null; }
+      return (c && c.state === 'running') ? c : null;
+    }
+
+    /* 이 원본을 버퍼 목소리로 낼 수 있는가. 준비 중이면 디코딩을 걸어 두고 false 를 돌려준다
+       (호출하는 쪽은 false 면 <video> 요소로 소리를 낸다 — 무음이 되지 않는다). */
+    ready(mediaId, sourceDuration) {
+      const id = String(mediaId || '');
+      if (!id) return false;
+      if (!this.ctx()) return false;
+      if (this.buffers.has(id)) return true;
+      if (this.failed.has(id)) return false;
+      this._decode(id, sourceDuration);
+      return false;
+    }
+
+    _decode(id, sourceDuration) {
+      if (this.pending.has(id) || this.buffers.has(id) || this.failed.has(id)) return;
+      const ctx = this.ctx();
+      if (!ctx || !SE.library || !SE.library.get) return;
+      const lib = SE.library.get(id);
+      const file = (lib && lib.file) || urlFile(lib);
+      if (!file) return;
+      const secs = Math.max(num(sourceDuration, 0), num(lib && lib.duration, 0));
+      if (secs > CLIP_VOICE_MAX_SEC) { this.failed.add(id); return; }
+      const gen = this.gen;
+      const job = decodeFile(file).then((buf) => {
+        if (gen !== this.gen) return null;
+        if (buf && buf.length && num(buf.duration, 0) > 0.02) {
+          this.buffers.set(id, buf);
+          return buf;
+        }
+        this.failed.add(id);
+        return null;
+      }).catch(() => {
+        if (gen === this.gen) this.failed.add(id);
+        return null;
+      }).then((buf) => {
+        this.pending.delete(id);
+        return buf;
+      });
+      this.pending.set(id, job);
+    }
+
+    stop(key) {
+      const cur = this.voices.get(String(key || ''));
+      if (!cur) return;
+      this.voices.delete(String(key || ''));
+      try { cur.src.onended = null; } catch (e) { /* ignore */ }
+      try { cur.src.stop(); } catch (e) { /* 이미 끝났다 */ }
+      [cur.src, cur.hp, cur.comp, cur.gain].forEach((n) => { try { if (n) n.disconnect(); } catch (e) { /* ignore */ } });
+    }
+
+    stopAll() { Array.from(this.voices.keys()).forEach((k) => this.stop(k)); }
+
+    /* 원본이 바뀌었을 때 — 디코딩해 둔 버퍼를 걷어낸다 */
+    clearBuffers(mediaId) {
+      if (mediaId === undefined) {
+        this.gen += 1;
+        this.buffers.clear(); this.pending.clear(); this.failed.clear();
+        this.stopAll();
+        return;
+      }
+      const id = String(mediaId || '');
+      this.buffers.delete(id); this.failed.delete(id); this.pending.delete(id);
+      Array.from(this.voices.entries()).forEach(([k, v]) => { if (v.mediaId === id) this.stop(k); });
+    }
+
+    /* 이번 프레임에 소리를 내야 하는 클립들 → 실제로 소리를 내고 있는 key 의 Set
+       list: [{ key, mediaId, at(미디어 시각), rate, gain, speech }] */
+    syncAll(list, playing) {
+      const live = new Set();
+      const items = Array.isArray(list) ? list : [];
+      const ctx = this.ctx();
+      if (!ctx || !playing) { this.stopAll(); return live; }
+      const now = Number(ctx.currentTime) || 0;
+      for (const it of items) {
+        const key = String(it.key || '');
+        const id = String(it.mediaId || '');
+        const buf = this.buffers.get(id);
+        if (!key || !buf || !num(buf.duration, 0)) continue;
+        const dur = num(buf.duration, 0);
+        const rate = clamp(num(it.rate, 1), 0.25, 4);
+        const want = clamp(num(it.at, 0), 0, Math.max(0, dur - 0.01));
+        const gain = clamp(num(it.gain, 0), 0, 4);
+        let cur = this.voices.get(key);
+        if (cur && (cur.mediaId !== id || Math.abs(cur.rate - rate) > 0.001)) { this.stop(key); cur = null; }
+        if (cur) {
+          const played = cur.offset + (now - cur.startedAt) * cur.rate;
+          if (played > dur + 0.02 || Math.abs(played - want) > 0.25) { this.stop(key); cur = null; }
+        }
+        if (!cur) {
+          if (!(gain > 0.0001)) continue;   /* 소리를 낼 의도가 없다 — 보이스를 걸지 않는다 */
+          let src = null, node = null, hp = null, comp = null;
+          try {
+            src = ctx.createBufferSource();
+            src.buffer = buf;
+            if (src.playbackRate) src.playbackRate.value = rate;
+            node = ctx.createGain();
+            node.gain.value = gain;
+            if (it.speech) {
+              /* 음성 보정 — 저역 웅웅(highpass 90Hz) 컷 + 컴프레서로 작은 말소리를 끌어올린다
+                 (FFmpeg 쪽 highpass=f=90 + acompressor 와 같은 방향) */
+              hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 90;
+              comp = ctx.createDynamicsCompressor();
+              comp.threshold.value = -20; comp.knee.value = 12; comp.ratio.value = 3;
+              comp.attack.value = 0.01; comp.release.value = 0.2;
+              src.connect(hp); hp.connect(comp); comp.connect(node);
+            } else {
+              src.connect(node);
+            }
+            node.connect(ctx.destination);
+            const when = now + 0.008;
+            src.start(when, want);
+            cur = { src, gain: node, hp, comp, mediaId: id, startedAt: when, offset: want, rate };
+            this.voices.set(key, cur);
+          } catch (e) {
+            try { if (src) src.disconnect(); } catch (e2) { /* ignore */ }
+            try { if (node) node.disconnect(); } catch (e2) { /* ignore */ }
+            this.failed.add(id);
+            continue;
+          }
+        }
+        try {
+          const g = cur.gain.gain;
+          if (g.setTargetAtTime) g.setTargetAtTime(gain, now, 0.008);
+          else g.value = gain;
+        } catch (e) { /* ignore */ }
+        live.add(key);
+      }
+      Array.from(this.voices.keys()).forEach((k) => { if (!live.has(k)) this.stop(k); });
+      return live;
+    }
+
+    /* 진단 — 지금 살아 있는 보이스의 GainNode 값(테스트·기기 확인용) */
+    state() {
+      return Array.from(this.voices.entries()).map(([key, v]) => ({
+        key, mediaId: v.mediaId,
+        gain: v.gain && v.gain.gain ? Number(v.gain.gain.value) : null,
+        rate: v.rate, offset: v.offset,
+      }));
+    }
+  }
+
   /* ---------------------------------------------------------------- 내보내기 믹싱 */
   /* 영상 요소 여러 개 + BGM 을 WebAudio 로 섞어 MediaRecorder 용 트랙 하나를 만든다.
      클립 볼륨·전환 크로스페이드는 export 루프가 setClipGain 으로 매 프레임 갱신한다. */
@@ -1051,6 +1218,7 @@
   SE.audio = {
     audioContext, encodeWav, decodeFile, extractRangeToWav, computePeaks, ensureRunning,
     MAX_BUFFER_SEC,
-    BgmController, TrackMixer, createExportMix, voiceApply, ensureGainChain, setElementGain, elementContextState,
+    BgmController, TrackMixer, ClipVoiceMixer, createExportMix, voiceApply, ensureGainChain,
+    setElementGain, elementContextState,
   };
 })(window);

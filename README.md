@@ -119,6 +119,8 @@ GitHub Pages 라이브(14·15) · 엔진 동봉 앱(16) · **비주얼 이펙트
   앞 클립 끝과 뒤 클립 시작에 같이 넣어 **경계에서 100%로 풀리지 않고** 그대로 이어집니다.
   UI 분할·레이저·AI `split_clip` 이 같은 규칙을 씁니다.
 - **전환**: 클립 사이 `⚡` → `없음 / 페이드 / 디졸브 / 와이프`, 길이 0.1~1.0초(클립 길이의 절반으로 자동 제한).
+  **v62 — 전환은 클립 경계 양쪽에 반씩 걸치고 영상 길이는 그대로**입니다(클립이 겹쳐 줄어들지 않음).
+  커팅한 경계(같은 원본·같은 구도)에 넣으면 같은 장면이 이어지므로 화면이 한 프레임도 튀지 않습니다.
 - **자막**: 프리뷰에서 탭하면 편집 시트, 끌면 자유 좌표(x·y) 이동(중앙 스냅), 시간축 블록 이동/트림, 크기·색·박스/외곽선·굵게.
 - **색감/필터**: `기본 / 선명 / 시네마 / 흑백 / 소프트 / 강렬` 프리셋 + 밝기·대비·채도 미세 조절.
   프리뷰는 Canvas `ctx.filter`, 렌더는 FFmpeg `eq` 로 **같은 값**을 적용합니다.
@@ -278,6 +280,20 @@ tailscale serve --bg --https=9443 http://127.0.0.1:19443
 | **짧은 간격 2연속 조작** | 같은 포인터가 `pointerup` 없이 다시 눌리면 남은 스크럽을 정리하고 새로 시작하고, `play()` 의 `AbortError`(seek·pause 가 끊은 것)는 **자동재생 차단으로 기록하지 않습니다** — 재생/이동을 빠르게 반복해도 상태·아이콘·루프가 깨지지 않습니다 |
 | **오디오 분리 (J·L 컷)** | 클립 시트·오디오 시트의 **오디오 분리** 버튼: 클립의 소리만 A1·A2 블록으로 떼어 내고 원본 영상은 음소거합니다(Undo 1회). 블록은 원본 영상 전체 길이(`sourceDuration`)까지 양끝을 늘일 수 있고, 이후 영상을 더 자르거나 지워도 남아 재생·내보내기 됩니다. 비디오에서 떼어 낸 소리는 `<video>` 요소로 재생하고, FFmpeg 렌더도 `mediaId`=영상 경로로 그대로 믹싱합니다(원본 클립 음소거도 렌더에 반영) |
 | **코드** | `web/js/player.js` · `web/js/media.js` · `web/js/timeline.js` · `web/js/audio.js` · `web/js/state.js`(`detachClipAudio`) · `web/js/ui.js` · `local/render.py` |
+
+### 경계 중심 전환(길이 불변) · 커팅 경계 무튐 · 비디오 클립 볼륨 300% 프리뷰 (v62)
+| 항목 | 내용 |
+|---|---|
+| **증상 ①** | `"디졸브를 하면 비디오 길이가 바뀌진 말아야 하는데, 하나의 클립을 커팅하고 디졸브만 넣었는데 왜 화면이 튀게 나오는 거야"` — 10초 영상을 5초에서 자르고 0.6초 디졸브를 넣으면 길이가 9.4초로 줄고 4.4~5.6초가 겹쳐 점프했습니다 |
+| **원인 ①** | `state.js timeline()` 이 다음 클립의 `outStart` 를 `total - tdIn` 으로 당겨 **클립을 겹쳐 배치**했고(FFmpeg 는 `timeline_duration = Σdur − Σtd`, `xfade offset = 누적 − td`), `mapOutputTime()` 은 겹친 구간에서 앞 클립의 `local` 을 `dur` 로 잘라 **B 의 시작(5.0초)으로 되감았습니다** → 같은 원본을 이어 붙인 경계에서 0.6초가 다시 재생되며 튐 |
+| **수정 ①** | 클립은 **절대 겹치지 않게** 배치하고(길이 = Σ 클립 길이 고정) 전환은 경계(`boundary = A.outEnd`) **양쪽 td/2** 에 걸칩니다. 나가는 클립은 자기 끝을 지나도 소스 여유 핸들을 계속 재생(소스 끝이면 마지막 프레임 홀드), 들어오는 클립은 시작 앞 여유 핸들을 미리 재생(0초면 첫 프레임 홀드) — `sideAt()` 이 두 갈래를 계산합니다. 커팅한 경계(같은 원본·이어지는 시점·같은 색감/구도·페이드 없음)는 양쪽이 같은 소스 시각을 가리키므로 `identityBoundary()` 로 **한 `<video>` 를 이어 쓰고**(연속 컷 체인) 전환이 화면·소리를 건드리지 않습니다 → 길이 10.00초·무튐 |
+| **수정 ①-FFmpeg** | `local/render.py` 도 같은 규칙: `timeline_duration = Σdur`, 전환이 있는 경계는 앞 클립을 td/2 뒤로·뒤 클립을 td/2 앞으로 트림 확장(소스 밖은 `tpad=clone`), `xfade offset = 누적길이 − td/2` → 출력 길이 **Σdur 와 정확히 일치**. 키프레임·페이드 식은 확장된 시간축(`pad_in`)만큼 옮겨서 겁니다. 오디오는 같은 원본 경계 `acrossfade tri`(합=1, 에코 없음)·다른 클립 `qsin`(등출력, 가운데가 꺼지지 않음)·같은 그림 경계 `concat` |
+| **증상 ②** | `"볼륨 키우는 게 일단 프리뷰에선 확인이 안 돼. 키워도 그대로네. 비디오랑 합쳐진 오디오에 해봤는데"` — 클립 볼륨을 300% 로 올려도 프리뷰 소리가 그대로 |
+| **원인 ②** | V1·V2 비디오 클립의 소리는 `<video>.volume` 으로 내는데 **volume 은 1.0(100%)이 상한**이라 100% 초과 증폭이 아예 전달되지 않았습니다 (내보내기 믹서는 `GainNode` 로 4.0 까지 가능했고 FFmpeg 도 `volume=3.0` 로 키웠으니 프리뷰만 어긋난 상태) |
+| **수정 ②** | `audio.js ClipVoiceMixer` — **볼륨 100% 초과(최대 300% = +9.5dB) 또는 음성 보정(speech)** 클립만 원본 오디오를 한 번 디코딩해 `AudioBufferSourceNode → GainNode` 로 재생하고 `<video>` 는 무음으로 둡니다(같은 소리가 두 번 들리지 않음). speech 는 `BiquadFilter(highpass 90Hz) → DynamicsCompressor` 를 거칩니다. `createMediaElementSource` 는 쓰지 않습니다(iOS Safari 버벅임·무음). 모든 클립을 디코딩하지 않고(그 경로가 iPhone 메모리를 폭주시킨 v51→v52 교훈) 180초 이하 원본만, 준비 전에는 요소가 100% 로 소리를 내다가 준비되면 넘깁니다. 내보내기(요소 탭)에서는 종전대로 요소 경로 |
+| **확인** | `npm test` **427 통과**(+`clip-volume.test.js` 9: 100% 요소·300% GainNode 3.0·150% 1.5·페이드 곱·볼륨 0 제외·speech 필터·역재생 제외·정지 시 stop·내보내기 제외, `seamless-cut`·`duration-parity`·`folder-open` 을 v62 규칙으로) · `tests/v62_transition_render_check.py`(**FFmpeg 실측 18** — 10초 원본 5초 커팅 + 0.6초 디졸브 → **300프레임 10.00초**, 4.7~5.3초 프레임이 원본과 평균차 0.66, 섞어 넘기는(xfade) 경로도 0.66, 3+3초 디졸브 → 6.00초, 사진 2+2 → 4.00초·경계 (125,0,124), 자막 위치 불변, 전환 3개 연속 8.00초·오디오 8.00초, V1 숨김 6.00초·오디오 6.00초) · `tests/editor_v62_check.py`(**실제 Chromium 30** — 길이·겹침 없음·전환 아이콘 경계 위치·4.7/5.0/5.2초 매핑(양쪽 소스 시각 동일)·디졸브 유무 캔버스 프레임 0.00 차이·사진 50% 블렌딩·300% GainNode 3.0·speech) · `render_check.py` 87 · `v61_fade_render_check.py` 16 · `editor_v61_check.py` dissolve |
+| **캐시** | 서비스 워커 셸 `xynx-studio-shell-v62` |
+| **코드** | `web/js/state.js`(`timeline`·`mapOutputTime`·`sideAt`·`transitionAt`·`identityBoundary`·`boundaryContiguous`) · `web/js/player.js`(`gains` 등출력 크로스페이드·전환 양쪽 요소·`_wantClipVoice`/`clipVoice`) · `web/js/audio.js`(`ClipVoiceMixer`) · `web/js/render-core.js`(`drawTransitionFrame` from/to) · `local/render.py`(`timeline_duration`·`_v1_transitions`·`_v1_bounds`·xfade offset) · `web/sw.js` · `tests/clip-volume.test.js` · `tests/v62_transition_render_check.py` · `tests/editor_v62_check.py` |
 
 ### 오디오 선택 전환 · Cmd+S · 타임라인 스크롤 따라가기 · 화면 회전 (v60)
 | 항목 | 내용 |

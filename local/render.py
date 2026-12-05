@@ -1006,6 +1006,7 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
                 "height": int(meta.get("height") or raw.get("height") or 0),
                 "has_audio": bool(meta.get("has_audio")) and kind == "video",
                 "start": start, "end": end, "speed": _num(raw.get("speed"), 1.0, 0.25, 4.0),
+                "source_duration": src_dur,
                 "volume": _num(raw.get("volume"), 1.0, 0.0, 3.0),
                 "muted": bool(raw.get("muted")),
                 # v61 — HDR(HLG/PQ·bt2020·10bit) 클립을 클립별로 SDR 로 맞춘다
@@ -1441,14 +1442,12 @@ def _track_flags(project: dict) -> dict:
 
 
 def timeline_duration(project: dict) -> float:
-    """결과 길이 = Σ 클립 길이 - Σ 전환 길이 (겹치는 만큼 짧아진다)."""
-    total = 0.0
-    clips = project.get("clips") or []
-    for i, c in enumerate(clips):
-        total += c["duration"]
-        if i > 0:
-            total -= clips[i - 1]["transition"]["duration"]
-    return max(0.0, total)
+    """결과 길이 = Σ 클립 길이.
+
+    v62 — 전환은 클립 경계 양쪽으로 td/2 씩 '걸쳐' 놓일 뿐 길이를 줄이지 않는다.
+    (web/js/state.js timeline() 과 같은 규칙 — 전환을 넣고 빼도 후속 클립·자막·오디오 싱크가 그대로다)
+    """
+    return max(0.0, sum(float(c.get("duration") or 0.0) for c in (project.get("clips") or [])))
 
 
 # ---------------------------------------------------------------------------
@@ -1705,39 +1704,130 @@ def _escape_filter_path(path: str) -> str:
     return p
 
 
-def _transition_groups(clips: list[dict]) -> list[list[int]]:
+def _v1_bounds(clip: dict) -> tuple[float, float, float, float]:
+    """클립이 실제로 쓰는 소스 구간 (s0, s1) + 소스가 모자라 붙잡아야 하는 시간 (hold_in, hold_out).
+
+    경계 중심 전환의 여유 핸들(pad_in/pad_out)을 포함한다. 초 단위는 모두 '결과 시간'이다.
+    """
+    speed = max(0.001, _num(clip.get("speed"), 1.0))
+    pad_in = _num(clip.get("_pad_in"), 0.0, 0.0, 5.0)
+    pad_out = _num(clip.get("_pad_out"), 0.0, 0.0, 5.0)
+    start = _num(clip.get("start"), 0.0)
+    end = _num(clip.get("end"), start)
+    src_dur = _num(clip.get("source_duration"), 0.0)
+    if clip.get("reverse"):
+        return start, end, pad_in, pad_out
+    s0 = start - pad_in * speed
+    s1 = end + pad_out * speed
+    hold_in = max(0.0, -s0) / speed
+    hold_out = max(0.0, s1 - src_dur) / speed if src_dur > 0 else 0.0
+    s0 = max(0.0, s0)
+    if src_dur > 0:
+        s1 = min(s1, src_dur)
+    if s1 - s0 < 0.04:
+        s1 = s0 + 0.04
+    return s0, s1, hold_in, hold_out
+
+
+def _v1_src(clip: dict, which: str) -> float:
+    s0, s1, _h_in, _h_out = _v1_bounds(clip)
+    return s0 if which == "in" else s1
+
+
+def _v1_hold(clip: dict, which: str) -> float:
+    _s0, _s1, h_in, h_out = _v1_bounds(clip)
+    return h_in if which == "in" else h_out
+
+
+def _identity_boundary(a: dict, b: dict) -> bool:
+    """커팅한 두 클립이 화면상 '같은 그림'으로 이어지는 경계인가.
+
+    web/js/state.js identityBoundary 와 같은 규칙 — 같은 원본·이어지는 시점·같은 속도·
+    같은 색감/구도·페이드 없음. 이 경계에 전환을 넣으면 양쪽이 같은 소스 시각을 가리키므로
+    섞어도 결과가 같고, 한 프레임도 튀지 않는다 (concat 으로 잇는다).
+    """
+    if a.get("kind") != "video" or b.get("kind") != "video":
+        return False
+    if a.get("reverse") or b.get("reverse"):
+        return False
+    if not a.get("path") or a.get("path") != b.get("path"):
+        return False
+    if abs(_num(a.get("speed"), 1.0) - _num(b.get("speed"), 1.0)) > 1e-6:
+        return False
+    if abs(_num(a.get("end"), 0.0) - _num(b.get("start"), 0.0)) > 0.05:
+        return False
+    for c in (a, b):
+        if _num(c.get("fade_in"), 0.0) > 0.01 or _num(c.get("fade_out"), 0.0) > 0.01:
+            return False
+        if c.get("keyframes"):
+            return False
+    look = ("filter", "visual", "chroma", "bg_remove", "zoom", "pan_x", "pan_y",
+            "opacity", "rotation", "muted", "volume", "voice", "denoise")
+    return all(a.get(k) == b.get(k) for k in look)
+
+
+def _v1_transitions(clips: list[dict]) -> tuple[list[dict], list[bool]]:
+    """경계별 전환 배치 → (클립별 여유 핸들 pad_in/pad_out, 경계별 identity 여부).
+
+    전환이 있는 경계는 앞 클립이 뒤로 td/2, 뒤 클립이 앞으로 td/2 만큼 소스를 더 쓴다.
+    같은 그림이 이어지는 경계(identity)는 아무것도 섞지 않고 그대로 잇는다.
+    """
+    pads = [{"in": 0.0, "out": 0.0} for _ in clips]
+    ident = [False] * len(clips)
+    for i in range(1, len(clips)):
+        td = float((clips[i - 1].get("transition") or {}).get("duration") or 0.0)
+        if td <= 0:
+            continue
+        if _identity_boundary(clips[i - 1], clips[i]):
+            ident[i] = True
+            continue
+        half = td / 2.0
+        pads[i - 1]["out"] = max(pads[i - 1]["out"], half)
+        pads[i]["in"] = max(pads[i]["in"], half)
+    return pads, ident
+
+
+def _transition_groups(clips: list[dict], ident: list[bool] | None = None) -> list[list[int]]:
+    """xfade 로 이어 붙일 클립 묶음. 전환이 없는 경계(또는 같은 그림이 이어지는 경계)에서 끊긴다."""
     groups: list[list[int]] = [[0]]
     for i in range(1, len(clips)):
         td = clips[i - 1]["transition"]["duration"] if i - 1 < len(clips) else 0.0
-        if td > 0:
+        same_shot = bool(ident[i]) if (ident and i < len(ident)) else False
+        if td > 0 and not same_shot:
             groups[-1].append(i)
         else:
             groups.append([i])
     return groups
 
 
-def _alpha_expr(clip: dict) -> str:
+def _alpha_expr(clip: dict, t0: float = 0.0) -> str:
     """클립 불투명도 식 (T = 로컬 초). 키프레임 opacity 가 있으면 보간식."""
     kfs = clip.get("keyframes") or []
     base = clip.get("opacity", 1.0)
     if not kfs:
         return f"{base:.4f}"
+    var = f"(T-{t0:.4f})" if t0 > 0.0005 else "T"
     pts = [(0.0, _num(kfs[0].get("opacity"), 1.0) * base)]
     pts += [(k["t"], _num(k.get("opacity"), 1.0) * base) for k in kfs]
     pts.append((clip["duration"], _num(kfs[-1].get("opacity"), 1.0) * base))
-    return _piecewise_expr(pts, "T")
+    return _piecewise_expr(pts, var)
 
 
-def _motion_exprs(clip: dict) -> tuple[str, str, str]:
-    """키프레임 → (zoom, panx, pany) ffmpeg 식 (변수 t)"""
+def _motion_exprs(clip: dict, t0: float = 0.0) -> tuple[str, str, str]:
+    """키프레임 → (zoom, panx, pany) ffmpeg 식 (변수 t)
+
+    t0 — 시간축 이돌(초). 경계 중심 전환으로 클립 앞뒤에 여유 핸들이 붙으면 필터 시간 0초가
+    긴이름상 시작보다 t0 만큼 앞이므로, 키프레임을 그만큼 옮긴다.
+    """
+    var = f"(t-{t0:.4f})" if t0 > 0.0005 else "t"
     kfs = clip.get("keyframes") or []
     zs = [(0.0, kfs[0]["scale"])] + [(k["t"], k["scale"]) for k in kfs] + [(clip["duration"], kfs[-1]["scale"])]
     xs = [(0.0, kfs[0]["x"])] + [(k["t"], k["x"]) for k in kfs] + [(clip["duration"], kfs[-1]["x"])]
     ys = [(0.0, kfs[0]["y"])] + [(k["t"], k["y"]) for k in kfs] + [(clip["duration"], kfs[-1]["y"])]
-    return _piecewise_expr(zs, "t"), _piecewise_expr(xs, "t"), _piecewise_expr(ys, "t")
+    return _piecewise_expr(zs, var), _piecewise_expr(xs, var), _piecewise_expr(ys, var)
 
 
-def _geometry_filters(clip: dict, ow: int, oh: int) -> tuple[list[str], dict | None]:
+def _geometry_filters(clip: dict, ow: int, oh: int, t0: float = 0.0) -> tuple[list[str], dict | None]:
     """cover 크롭 + 줌/팬 (키프레임이 있으면 시간에 따라 변한다).
 
     반환값 = (필터 목록, overlay 정보 또는 None)
@@ -1759,7 +1849,7 @@ def _geometry_filters(clip: dict, ow: int, oh: int) -> tuple[list[str], dict | N
             parts.append(f"crop={ow}:{oh}:{crop['cx']}:{crop['cy']}")
         return parts, None
 
-    zexpr, px, py = _motion_exprs(clip)
+    zexpr, px, py = _motion_exprs(clip, t0)
     shrink = any(float(k.get("scale", 1.0)) < 0.999 for k in kfs)
     if shrink:
         # 크기가 프레임마다 바뀌므로 overlay 로 배치한다 — x = (ow-w)/2 + panx*abs(ow-w)/2
@@ -1840,24 +1930,50 @@ def _clip_video_stage(clip: dict, ow: int, oh: int, fps: float, pfx: str,
 
     dur = clip["duration"]
     kind = clip["kind"]
+    # v62 — 경계 중심 전환: 이 클립은 자기 앞뒤로 pad_in/pad_out 만큼 '바깥'까지 그린다.
+    # 긴이름상 시작점은 시간축 pad_in 초 지점이다 → 페이드·키프레임 식은 pad_in(t0) 만큼 옮겨서 건다.
+    pad_in = _num(clip.get("_pad_in"), 0.0, 0.0, 5.0)
+    pad_out = _num(clip.get("_pad_out"), 0.0, 0.0, 5.0)
+    t0 = pad_in
+    ext_dur = dur + pad_in + pad_out
     if kind == "image":
         parts.append("setpts=PTS-STARTPTS")
     elif kind == "freeze":
         at = clip.get("freeze_at", 0.0)
         parts.append(f"trim=start={at:.3f}:end={at + 0.12:.3f}")
         parts.append("setpts=PTS-STARTPTS")
-        parts.append(f"tpad=stop_mode=clone:stop_duration={dur + 0.3:.3f}")
-        parts.append(f"trim=duration={dur:.4f}")
+        if pad_in > 0.001:
+            # 정지 화면이라 앞쪽 여유는 같은 프레임을 더 붙잡는 것과 같다
+            parts.append(f"tpad=start_mode=clone:start_duration={pad_in + 0.05:.3f}")
+            parts.append("setpts=PTS-STARTPTS")
+        parts.append(f"tpad=stop_mode=clone:stop_duration={ext_dur + 0.3:.3f}")
+        parts.append(f"trim=duration={ext_dur:.4f}")
         parts.append("setpts=PTS-STARTPTS")
     else:
-        parts.append(f"trim=start={clip['start']:.3f}:end={clip['end']:.3f}")
+        parts.append(f"trim=start={_v1_src(clip, 'in'):.3f}:end={_v1_src(clip, 'out'):.3f}")
         parts.append("setpts=PTS-STARTPTS")
         if clip.get("reverse"):
+            # 역재생은 소스 구간을 넓히면 방향이 뒤집혀 엉뚱한 프레임이 앞뒤에 붙는다 —
+            # 첫/끝 프레임을 붙잡아 길이만 맞춘다 (프리 sideAt 의 hold 와 같은 결과)
+            if pad_in > 0.001:
+                parts.append(f"tpad=start_mode=clone:start_duration={pad_in:.3f}")
+            if pad_out > 0.001:
+                parts.append(f"tpad=stop_mode=clone:stop_duration={pad_out:.3f}")
+            parts.append("setpts=PTS-STARTPTS")
             parts.append("reverse")
+        else:
+            # 여유 핸들이 소스 끝/처음에 닿으면 그 부분만 첫/끝 프레임을 붙잡는다
+            hold_in = _v1_hold(clip, "in")
+            hold_out = _v1_hold(clip, "out")
+            if hold_in > 0.001:
+                parts.append(f"tpad=start_mode=clone:start_duration={hold_in:.3f}")
+                parts.append("setpts=PTS-STARTPTS")
+            if hold_out > 0.001:
+                parts.append(f"tpad=stop_mode=clone:stop_duration={hold_out + 0.3:.3f}")
         parts.append(f"setpts=(PTS-STARTPTS)/{clip['speed']:.4f}")
 
     parts.append(f"fps={fps:g}")
-    geo, geo_overlay = _geometry_filters(clip, ow, oh)
+    geo, geo_overlay = _geometry_filters(clip, ow, oh, t0=t0)
     parts.extend(geo)
     rot = normalize_rotation(clip.get("rotation")) if rotate else 0.0
     if abs(rot) > 0.01:
@@ -1866,7 +1982,7 @@ def _clip_video_stage(clip: dict, ow: int, oh: int, fps: float, pfx: str,
     if geo_overlay:
         # 키프레임으로 크기가 변하는 축소 클립 — 투명 캔버스 위에 원하는 위치로 앉힌다
         flush("g0")
-        stmts.append(f"color=c=black@0.0:s={ow}x{oh}:r={fps:g}:d={dur + 0.5:.3f},format=rgba[{pfx}gbase]")
+        stmts.append(f"color=c=black@0.0:s={ow}x{oh}:r={fps:g}:d={ext_dur + 0.5:.3f},format=rgba[{pfx}gbase]")
         stmts.append(f"[{pfx}gbase][{cur}]overlay=x='{geo_overlay['x']}':y='{geo_overlay['y']}'"
                      f":eval=frame:shortest=1:format=auto[{pfx}go]")
         cur = f"{pfx}go"
@@ -1886,7 +2002,7 @@ def _clip_video_stage(clip: dict, ow: int, oh: int, fps: float, pfx: str,
         stmts.append(f"[{pfx}mL][{pfx}mRh]hstack=inputs=2[{pfx}m]")
         cur = f"{pfx}m"
 
-    parts.append(f"trim=duration={dur:.4f}")
+    parts.append(f"trim=duration={ext_dur:.4f}")
     parts.append("setpts=PTS-STARTPTS")
     # setpts 뒤에 프레임레이트가 비워진다 — xfade(전환)는 CFR 입력만 받으므로 fps 로 다시 박아 둔다
     # v61 — settb=AVTB: xfade 는 두 입력의 timebase 가 같아야 한다. 클립마다 timebase 가 달라
@@ -1920,30 +2036,44 @@ def _clip_video_stage(clip: dict, ow: int, oh: int, fps: float, pfx: str,
         elif kind == "freeze":
             at = clip.get("freeze_at", 0.0)
             mp += [f"trim=start={at:.3f}:end={at + 0.12:.3f}", "setpts=PTS-STARTPTS",
-                   f"tpad=stop_mode=clone:stop_duration={dur + 0.3:.3f}",
-                   f"trim=duration={dur:.4f}", "setpts=PTS-STARTPTS"]
+                   f"tpad=start_mode=clone:start_duration={pad_in + 0.05:.3f}" if pad_in > 0.001 else "null",
+                   f"tpad=stop_mode=clone:stop_duration={ext_dur + 0.3:.3f}",
+                   f"trim=duration={ext_dur:.4f}", "setpts=PTS-STARTPTS"]
         else:
-            mp += [f"trim=start={clip['start']:.3f}:end={clip['end']:.3f}", "setpts=PTS-STARTPTS"]
+            # 영상과 같은 구간·같은 여유 핸들로 맞춘다 (시간축을 어긋내면 누끼 경계가 흘러간다)
+            mp += [f"trim=start={_v1_src(clip, 'in'):.3f}:end={_v1_src(clip, 'out'):.3f}", "setpts=PTS-STARTPTS"]
             if clip.get("reverse"):
+                if pad_in > 0.001:
+                    mp.append(f"tpad=start_mode=clone:start_duration={pad_in:.3f}")
+                if pad_out > 0.001:
+                    mp.append(f"tpad=stop_mode=clone:stop_duration={pad_out:.3f}")
+                mp.append("setpts=PTS-STARTPTS")
                 mp.append("reverse")
+            else:
+                hold_in = _v1_hold(clip, "in")
+                hold_out = _v1_hold(clip, "out")
+                if hold_in > 0.001:
+                    mp += [f"tpad=start_mode=clone:start_duration={hold_in:.3f}", "setpts=PTS-STARTPTS"]
+                if hold_out > 0.001:
+                    mp.append(f"tpad=stop_mode=clone:stop_duration={hold_out + 0.3:.3f}")
             mp.append(f"setpts=(PTS-STARTPTS)/{clip['speed']:.4f}")
         mp.append(f"fps={fps:g}")
         mover = None
         if clip.get("width") and clip.get("height"):
             mp.append(f"scale={clip['width']}:{clip['height']}:flags=bilinear")
-            mgeo, mover = _geometry_filters(clip, ow, oh)
+            mgeo, mover = _geometry_filters(clip, ow, oh, t0=t0)
             mp.extend(mgeo)
         else:
             mp.append(f"scale={ow}:{oh}:flags=bilinear")
         if mover:
             # 마스크도 영상과 똑같이 축소·배치한다 (투명 자리는 가린 곳 = 검정)
-            mp += ["format=gray", f"trim=duration={dur:.4f}", "setpts=PTS-STARTPTS"]
+            mp += ["format=gray", f"trim=duration={ext_dur:.4f}", "setpts=PTS-STARTPTS"]
             stmts.append(f"[{mask_label}]{','.join(mp)}[{pfx}maskraw]")
-            stmts.append(f"color=c=black:s={ow}x{oh}:r={fps:g}:d={dur + 0.5:.3f}[{pfx}mb]")
+            stmts.append(f"color=c=black:s={ow}x{oh}:r={fps:g}:d={ext_dur + 0.5:.3f}[{pfx}mb]")
             stmts.append(f"[{pfx}mb][{pfx}maskraw]overlay=x='{mover['x']}':y='{mover['y']}'"
                          f":eval=frame:shortest=1:format=auto,format=gray[{pfx}mask]")
         else:
-            mp += ["format=gray", f"trim=duration={dur:.4f}", "setpts=PTS-STARTPTS"]
+            mp += ["format=gray", f"trim=duration={ext_dur:.4f}", "setpts=PTS-STARTPTS"]
             stmts.append(f"[{mask_label}]{','.join(mp)}[{pfx}mask]")
         stmts.append(f"[{pfx}fgs]format=rgba[{pfx}fgr]")
         stmts.append(f"[{pfx}fgr][{pfx}mask]alphamerge[{pfx}fgm]")
@@ -1954,14 +2084,14 @@ def _clip_video_stage(clip: dict, ow: int, oh: int, fps: float, pfx: str,
     fi = _num(clip.get("fade_in"), 0.0, 0.0, 5.0)
     fo = _num(clip.get("fade_out"), 0.0, 0.0, 5.0)
     if fi > 0.02:
-        parts.append(f"fade=t=in:st=0:d={min(fi, dur):.3f}:color=black")
+        parts.append(f"fade=t=in:st={t0:.3f}:d={min(fi, dur):.3f}:color=black")
     if fo > 0.02:
-        parts.append(f"fade=t=out:st={max(0.0, dur - min(fo, dur)):.4f}:d={min(fo, dur):.3f}:color=black")
+        parts.append(f"fade=t=out:st={max(0.0, t0 + dur - min(fo, dur)):.4f}:d={min(fo, dur):.3f}:color=black")
     if fi > 0.02 or fo > 0.02:
         flush("fd")
 
     chroma = clip.get("chroma") or {}
-    alpha = _alpha_expr(clip)
+    alpha = _alpha_expr(clip, t0)
     const_alpha = (not clip.get("keyframes")) and clip.get("opacity", 1.0) < 0.999
 
     if chroma.get("enabled"):
@@ -2007,15 +2137,33 @@ def _clip_video_stage(clip: dict, ow: int, oh: int, fps: float, pfx: str,
 
 
 def _clip_audio_stage(clip: dict, pfx: str, src_label: str | None) -> tuple[list[str], str | None]:
-    """클립 하나의 오디오 체인. src_label 이 None 이면 무음."""
+    """클립 하나의 오디오 체인. src_label 이 None 이면 무음.
+
+    v62 — 경계 중심 전환: 영상과 같은 길이(앞뒤 여유 핸들 포함)로 자르고,
+    핸들이 소스 밖으로 나가면 그 자리는 무음으로 채운다 (영상은 첫/끝 프레임을 붙잡는다).
+    """
     dur = clip["duration"]
     if src_label is None:
         return [], None
 
-    parts = [f"atrim=start={clip['start']:.3f}:end={clip['end']:.3f}", "asetpts=PTS-STARTPTS"]
+    pad_in = _num(clip.get("_pad_in"), 0.0, 0.0, 5.0)
+    pad_out = _num(clip.get("_pad_out"), 0.0, 0.0, 5.0)
+    t0 = pad_in
+    ext_dur = dur + pad_in + pad_out
+    s0 = _v1_src(clip, "in")
+    s1 = _v1_src(clip, "out")
+    hold_in = 0.0 if clip.get("reverse") else _v1_hold(clip, "in")
+    hold_out = 0.0 if clip.get("reverse") else _v1_hold(clip, "out")
+    if clip.get("reverse"):
+        hold_in, hold_out = pad_in, pad_out
+
+    parts = [f"atrim=start={s0:.3f}:end={s1:.3f}", "asetpts=PTS-STARTPTS"]
     if clip.get("reverse"):
         parts.append("areverse")
     parts.append(atempo_chain(clip["speed"]))
+    if hold_in > 0.001:
+        # 소스 앞 여유가 없으면 그만큼 무음으로 미룬다 (영상의 첫 프레임 홀드와 같은 시간)
+        parts.append(f"adelay=delays={int(round(hold_in * 1000))}:all=1")
     parts.append("aresample=48000")
     parts.append("aformat=sample_fmts=fltp:channel_layouts=stereo")
     # 클립 음소거(오디오 분리 뒤 원본 클립, 수동 음소거) — 프리뷰(player.js _audible)와 같은 규칙으로 0
@@ -2046,10 +2194,12 @@ def _clip_audio_stage(clip: dict, pfx: str, src_label: str | None) -> tuple[list
     fi = _num(clip.get("fade_in"), 0.0, 0.0, 5.0)
     fo = _num(clip.get("fade_out"), 0.0, 0.0, 5.0)
     if fi > 0.02:
-        parts.append(f"afade=t=in:st=0:d={min(fi, dur):.3f}")
+        parts.append(f"afade=t=in:st={t0:.3f}:d={min(fi, dur):.3f}")
     if fo > 0.02:
-        parts.append(f"afade=t=out:st={max(0.0, dur - fo):.4f}:d={min(fo, dur):.3f}")
-    parts.append(f"atrim=duration={dur:.4f}")
+        parts.append(f"afade=t=out:st={max(0.0, t0 + dur - fo):.4f}:d={min(fo, dur):.3f}")
+    if hold_out > 0.001:
+        parts.append(f"apad=pad_dur={hold_out + 0.2:.3f}")
+    parts.append(f"atrim=duration={ext_dur:.4f}")
     parts.append("asetpts=PTS-STARTPTS")
 
     outp = f"{pfx}a"
@@ -2279,7 +2429,7 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
             return None
         if os.path.splitext(path)[1].lower() in IMAGE_EXT:
             inputs.extend(["-loop", "1", "-framerate", f"{fps:g}",
-                           "-t", f"{clip['duration'] + 0.6:.3f}", "-i", path])
+                           "-t", f"{clip['duration'] + _num(clip.get('_pad_in'), 0.0) + _num(clip.get('_pad_out'), 0.0) + 0.6:.3f}", "-i", path])
         else:
             inputs.extend(["-i", path])
         label = f"{next_input}:v"
@@ -2289,9 +2439,32 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
     video_labels: list[str] = []
     audio_labels: list[str | None] = []
 
+    # v62 — 경계 중심 전환 배치: 클립별 앞뒤 여유 핸들(pad)과 '같은 그림' 경계(identity)
+    pads, ident = _v1_transitions(clips)
+    # 같은 원본이 이어지는 경계(연속)는 선형 크로스페이드(합=1)로 정확히 이어지고,
+    # 서로 다른 소리는 등출력(cos/sin)으로 섞어야 가운데가 꺼지지 않는다.
+    contiguous = [False] * len(clips)
+    for i in range(1, len(clips)):
+        a, b = clips[i - 1], clips[i]
+        contiguous[i] = (a.get("kind") == "video" and b.get("kind") == "video"
+                         and not a.get("reverse") and not b.get("reverse")
+                         and bool(a.get("path")) and a.get("path") == b.get("path")
+                         and abs(_num(a.get("speed"), 1.0) - _num(b.get("speed"), 1.0)) <= 1e-6
+                         and abs(_num(a.get("end"), 0.0) - _num(b.get("start"), 0.0)) <= 0.05)
+
+    def _across(i: int) -> str:
+        curve = "tri" if contiguous[i] else "qsin"
+        return f"c1={curve}:c2={curve}"
+
     for i, c in enumerate(clips):
+        # v62 — 여유 핸들은 '소리'에도 필요하다 (V1 을 숨겨 영상만 안 그려도 클립 소리는 길이를 지키다).
+        #   요청한 경계 중심 전환은 영상·소리 모두 경계에서 td 만큼 겹쳐 섞이므로,
+        #   양쪽 오디오가 td/2 씩 더 있어야 acrossfade 뒤에도 전체 길이가 Σdur 이 된다.
+        c["_pad_in"] = pads[i]["in"]
+        c["_pad_out"] = pads[i]["out"]
+        ext_dur = c["duration"] + c["_pad_in"] + c["_pad_out"]
         if c["kind"] == "image":
-            inputs += ["-loop", "1", "-framerate", f"{fps:g}", "-t", f"{c['duration'] + 0.6:.3f}", "-i", c["path"]]
+            inputs += ["-loop", "1", "-framerate", f"{fps:g}", "-t", f"{ext_dur + 0.6:.3f}", "-i", c["path"]]
         else:
             inputs += ["-i", c["path"]]
         vi = next_input
@@ -2310,17 +2483,17 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
             parts.extend(ast)
             audio_labels.append(alabel)
         else:
-            inputs += ["-f", "lavfi", "-t", f"{c['duration'] + 0.3:.3f}", "-i",
+            inputs += ["-f", "lavfi", "-t", f"{ext_dur + 0.3:.3f}", "-i",
                        "anullsrc=channel_layout=stereo:sample_rate=48000"]
             si = next_input
             next_input += 1
             parts.append(
-                f"[{si}:a]atrim=duration={c['duration']:.4f},asetpts=PTS-STARTPTS,"
+                f"[{si}:a]atrim=duration={ext_dur:.4f},asetpts=PTS-STARTPTS,"
                 f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0[{pfx}a]"
             )
             audio_labels.append(f"{pfx}a")
 
-    groups = _transition_groups(clips)
+    groups = _transition_groups(clips, ident)
     group_v: list[str] = []
     group_a: list[str] = []
     if clips and v1_hidden:
@@ -2330,8 +2503,8 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
             td = clips[i - 1]["transition"]["duration"]
             nxt = audio_labels[i]
             label = f"ah{i}"
-            if td > 0:
-                parts.append(f"[{cur_a}][{nxt}]acrossfade=d={td:.3f}:c1=tri:c2=tri[{label}]")
+            if td > 0 and not ident[i]:
+                parts.append(f"[{cur_a}][{nxt}]acrossfade=d={td:.3f}:{_across(i)}[{label}]")
             else:
                 parts.append(f"[{cur_a}][{nxt}]concat=n=2:v=0:a=1[{label}]")
             cur_a = label
@@ -2344,12 +2517,13 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
             tr = clips[idx - 1]["transition"]
             td = tr["duration"]
             xname = XFADE_NAMES.get(tr["type"], "fadeblack")
-            offset = max(0.0, acc - td)
+            # v62 — 전환은 경계에 걸친다: 앞 클립은 td/2 더 길고, 겹침은 정확히 td → 결과 길이는 Σ dur
+            offset = max(0.0, acc - td / 2.0)
             nv, na = f"vx{gi}_{k}", f"ax{gi}_{k}"
             parts.append(f"[{cur_v}][{video_labels[idx]}]xfade=transition={xname}:duration={td:.3f}:offset={offset:.3f}[{nv}]")
-            parts.append(f"[{cur_a}][{audio_labels[idx]}]acrossfade=d={td:.3f}:c1=tri:c2=tri[{na}]")
+            parts.append(f"[{cur_a}][{audio_labels[idx]}]acrossfade=d={td:.3f}:{_across(idx)}[{na}]")
             cur_v, cur_a = nv, na
-            acc = acc + clips[idx]["duration"] - td
+            acc += clips[idx]["duration"]
         group_v.append(cur_v)
         group_a.append(cur_a)
 

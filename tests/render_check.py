@@ -236,9 +236,10 @@ def main() -> int:
     check("자막 2개(자유 좌표)", result.get("subtitles") == 2, str(result.get("subtitles")))
     check("BGM 믹싱", result.get("bgm") is True)
     pr = probe(out)
-    expected = 2.5 + (2 / 1.5) + 3 - 0.4 - 0.3
+    # v62 — 전환은 경계 양쪽에 걸칠 뿐 길이를 줄이지 않는다 (Σ 클립 길이 그대로)
+    expected = 2.5 + (2 / 1.5) + 3
     check("해상도 1080×1920", pr["width"] == 1080 and pr["height"] == 1920, f"{pr['width']}x{pr['height']}")
-    check_exact_frames("길이 정확 일치 (클립 합 6.133초 = 184프레임)", out, expected)
+    check_exact_frames("길이 정확 일치 (클립 합 6.833초 · 전환 2개를 넣어도 그대로 = 205프레임)", out, expected)
     check("오디오 트랙", pr["audio"])
     check("파일 크기 > 0", os.path.getsize(out) > 10000, f"{os.path.getsize(out) / 1048576:.2f}MB")
 
@@ -715,15 +716,15 @@ def main() -> int:
         rp = json.loads(proc.stdout[proc.stdout.index("{"):])
         check("기준 프로젝트 렌더 성공", rp.get("ok") is True)
         # web/js/state.js duration() 도 6.00 이다 (tests/duration-parity.test.js)
-        check_exact_frames("기준 프로젝트 종료 6.00초 (영상 5.8 + 자막 끝, 180프레임)", out_par, 6.0)
+        check_exact_frames("기준 프로젝트 종료 6.00초 (영상 6.0 + 자막 끝, 180프레임)", out_par, 6.0)
         # 자막이 영상보다 긴 마지막 0.2초에도 프레임이 있다 (검은 프레임으로 끊기지 않는다)
         last = frame_at(out_par, 5.93, os.path.join(OUT_DIR, "parity-last.png"))
         gb = gray_bytes(last) if last else b""
         check("마지막 0.2초(영상 끝 뒤 자막 구간) 프레임 존재", bool(gb) and len(gb) > 1000, f"{len(gb)} bytes")
 
-        # 전환 경계: fade 0.2초의 중간 프레임은 앞·뒤 클립 어느 쪽과도 다르다
+        # 전환 경계(v62 — 경계 정각 = 50%): fade 0.2초의 중간 프레임은 앞·뒤 클립 어느 쪽과도 다르다
         fa = frame_at(out_par, 1.0, os.path.join(OUT_DIR, "par-a.png"))
-        fm = frame_at(out_par, 2.9, os.path.join(OUT_DIR, "par-mid.png"))
+        fm = frame_at(out_par, 3.0, os.path.join(OUT_DIR, "par-mid.png"))
         fb = frame_at(out_par, 3.5, os.path.join(OUT_DIR, "par-b.png"))
         if fa and fm and fb:
             ga, gm, gbb = (gray_bytes(x, size=(64, 64)) for x in (fa, fm, fb))
@@ -736,7 +737,7 @@ def main() -> int:
 
     # v61 — 디졸브 실측: 두 단색 클립(파랑 → 빨강)을 겹쳐 50% 블렌딩되는가, 길이가 정확한가
     # (사용자 제보: "영상 디졸브가 전혀 안먹고 디졸브를 걸면 비디오 길이가 바뀌는 느낌")
-    print("\n· 디졸브 실측 (단색 클립 2개 · 0.6초 전환 · 프리뷰와 같은 겹침 모델)")
+    print("\n· 디졸브 실측 (단색 클립 2개 · 0.6초 전환 · 경계 중심 모델)")
     try:
         from PIL import Image
         blue_png = os.path.join(OUT_DIR, "dis-blue.png")
@@ -782,11 +783,11 @@ def main() -> int:
         ok_dis = r.returncode == 0 and os.path.isfile(out_dis)
         check("디졸브 프로젝트 렌더 성공", ok_dis, "" if ok_dis else r.stderr[-400:])
         if ok_dis:
-            # web/js/state.js timeline(): 2 + 2 - 0.6 = 3.4초 (겹침 모델)
-            check_exact_frames("디졸브 뒤 길이가 겹침만큼 줄어 정확하다 (3.40초)", out_dis, 3.4)
+            # v62 — 전환은 경계 양쪽에 걸칠 뿐 길이를 줄이지 않는다: 2 + 2 = 4.00초
+            check_exact_frames("디졸브를 넣어도 길이가 그대로 정확하다 (4.00초 · 120프레임)", out_dis, 4.0)
             f_before = frame_at(out_dis, 1.0, os.path.join(OUT_DIR, "dis-before.png"))
-            f_mid = frame_at(out_dis, 1.7, os.path.join(OUT_DIR, "dis-mid.png"))
-            f_after = frame_at(out_dis, 2.6, os.path.join(OUT_DIR, "dis-after.png"))
+            f_mid = frame_at(out_dis, 2.0, os.path.join(OUT_DIR, "dis-mid.png"))
+            f_after = frame_at(out_dis, 3.0, os.path.join(OUT_DIR, "dis-after.png"))
             if f_before and f_mid and f_after:
                 pb = px(f_before, 270, 480)
                 pm = px(f_mid, 270, 480)

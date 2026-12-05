@@ -44,7 +44,7 @@
 |---|---|---|
 | 크롭(cover+zoom/pan) | `render-core.computeCrop` | `render.compute_crop` |
 | 클립 시간축 | `state.timeline` | `render.timeline_duration` |
-| 전환(겹침) | `drawTransitionFrame` | `xfade` + `acrossfade` / `concat` |
+| 전환(경계 중심·길이 불변) | `drawTransitionFrame` · `state.sideAt` | `xfade`(offset=누적−td/2) + `acrossfade` / `concat` |
 | 색감 | `ctx.filter brightness/contrast/saturate` | `eq=brightness:contrast:saturation` |
 | 자막 위치 | `drawSubtitle` (`x*W`, `y*H` 중심) | ASS `\an5\pos(x*W, y*H)` |
 | 자막 크기 | `fontSize * min(W,H)/1080` | `Fontsize = fontSize * s * 1.4645` |
@@ -137,7 +137,7 @@ total       = outEnd[last]
 
 - **마스터 클록**: `requestAnimationFrame` + `performance.now()` 델타. 사진 클립·전환·BGM 이
   모두 같은 시계를 쓰므로 클립 종류와 무관하게 결과 타임라인이 일정합니다.
-- **요소 동기화**: 활성 클립(과 전환 중 다음 클립)의 `<video>` 에 `playbackRate=clip.speed`,
+- **요소 동기화**: 활성 클립(과 전환 중 반대편 클립)의 `<video>` 에 `playbackRate=clip.speed`,
   기대 시각과 0.22초(재생)/0.04초(정지) 이상 벌어지면 `currentTime` 보정.
   클립이 막 바뀐 첫 프레임만 0.05초까지 맞추고, 그 보정은 클립당 한 번입니다(반복 시크 금지).
   화면에 없는 클립은 `pause()` 하고 `volume=0`.
@@ -146,7 +146,11 @@ total       = outEnd[last]
   같은 원본을 쓰는 비연속 구간(중간 컷 삭제)도 클립마다 별도 슬롯이라 동시에 준비됩니다.
   준비 상태는 `player.prerollState()`, 보호 목록은 `player.prerollElements()`.
 - **소리**: `gains(map)` 이 `masterVolume × clip.volume` 을 계산하고, 전환 중에는
-  `(1−progress)`/`progress` 로 크로스페이드합니다. 내보내기(WebAudio)도 같은 함수를 씁니다.
+  같은 원본이 이어지는 경계면 `progress 0.5` 에서 바통만 터치(합=1, 에코 없음), 다른 클립이면
+  등출력 `cos`/`sin` 으로 크로스페이드합니다. 내보내기(WebAudio)도 같은 함수를 씁니다.
+  **v62 — 볼륨 100% 초과(최대 300%)·음성 보정(speech) 클립**은 `<video>.volume`(상한 1.0)으로 낼 수
+  없어 `audio.js ClipVoiceMixer` 가 원본 오디오를 디코딩해 `AudioBufferSourceNode → GainNode`(speech 는
+  highpass 90Hz → 컴프레서)로 내고 요소는 무음으로 둡니다(`createMediaElementSource` 금지).
   재생 시작은 항상 `muted` 로 걸고(자동재생 정책) 재생이 시작된 뒤 폴니다 — 언뮤트가 늦는
   기기는 0.6초 동안 다시 걸고, 그래도 멈춰 있으면 `currentTime` 을 다시 써서 오디오를 깨웁니다.
   음성 변조·노이즈 감소로 WebAudio 그래프를 타는 요소는 `clipGain` GainNode 가 출력을 쥡니다.
@@ -286,9 +290,12 @@ history.undo()/redo()   // apply → state.fromJSON(snapshot)
      fps=FPS,trim=duration=D,setpts=PTS-STARTPTS,format=yuv420p [vi]
 [i:a]atrim=start=S:end=E,asetpts=PTS-STARTPTS,atempo…,aresample=48000,
      aformat=fltp:stereo,volume=V,atrim=duration=D [ai]
-# 전환이 이어진 그룹: xfade + acrossfade (fade→fadeblack)
-[v0][v1]xfade=transition=dissolve:duration=TD:offset=ACC-TD [vx]
-[a0][a1]acrossfade=d=TD:c1=tri:c2=tri [ax]
+# 전환이 이어진 그룹: xfade + acrossfade
+#  v62 — 클립마다 앞뒤 여유 핸들을 TD/2 씩 트림으로 늘리고(소스 밖은 tpad=clone),
+#  offset = 누적길이 − TD/2 → 출력 길이는 Σ 클립 길이 그대로.
+#  오디오는 같은 원본 경계 tri(합=1) · 다른 클립 qsin(등출력) · 같은 그림 경계 concat
+[v0][v1]xfade=transition=fade:duration=TD:offset=ACC-TD/2 [vx]
+[a0][a1]acrossfade=d=TD:c1=qsin:c2=qsin [ax]
 # 효과 없는 경계: concat
 [vxA][axA][v2][a2]concat=n=2:v=1:a=1 [vcat][acat]
 [vcat]ass=subs.ass:fontsdir=fonts,format=yuv420p [vout]

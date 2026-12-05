@@ -564,17 +564,23 @@
     ctx.fillText(text || '미디어를 추가하세요', W / 2, H / 2);
   }
 
-  /* 전환 프레임: 나가는 클립(a)과 들어오는 클립(b)을 progress 만큼 섞는다 */
+  /* 전환 프레임: 나가는 클립(from)과 들어오는 클립(to)을 progress 만큼 섞는다.
+     v62 — 전환은 클립 경계 양쪽 td/2 씩에 걸친다. 두 클립은 각자의 소스 시각
+     (fromElTime / toElTime, 여유 핸들·정지 프레임 포함)으로 이미 <video> 가 맞춰져 있으므로
+     여기서는 그 프레임을 progress 비율로 섞기만 한다. 같은 그림이 이어지는 경계(identity)는
+     섞을 것이 없어 호출되지 않는다. */
   function drawTransitionFrame(ctx, project, map, srcA, srcB, W, H) {
     const tr = map.transition;
     const p = clamp(tr.progress, 0, 1);
-    const clipA = map.clip;
-    const clipB = tr.nextClip;
+    const clipA = tr.fromClip || map.clip;
+    const clipB = tr.toClip || tr.nextClip;
+    const localA = tr.fromLocal === undefined ? tr.from && tr.from.local : tr.fromLocal;
+    const localB = tr.toLocal === undefined ? tr.nextLocal : tr.toLocal;
     /* 들어오는/나가는 <video> 가 아직 준비되지 않았으면(seeking·readyState<2) 미완성 프레임을 그리지 않는다 */
     const hasA = sourceDrawable(srcA);
     const hasB = sourceDrawable(srcB);
     const drawA = () => {
-      if (hasA) drawClipLayer(ctx, project, clipA, srcA, W, H, map.local);
+      if (hasA) drawClipLayer(ctx, project, clipA, srcA, W, H, localA);
       else if (!drawHold(ctx, project, W, H)) drawPlaceholder(ctx, W, H);
     };
 
@@ -583,7 +589,7 @@
         drawA();
         fillBlack(ctx, W, H, Math.min(1, p * 2));
       } else {
-        drawClipLayer(ctx, project, clipB, srcB, W, H, tr.nextLocal);
+        drawClipLayer(ctx, project, clipB, srcB, W, H, localB);
         fillBlack(ctx, W, H, Math.max(0, (1 - p) * 2));
       }
       return;
@@ -599,7 +605,7 @@
       ctx.beginPath();
       ctx.rect(W - w, 0, w, H);
       ctx.clip();
-      drawClipLayer(ctx, project, clipB, srcB, W, H, tr.nextLocal);
+      drawClipLayer(ctx, project, clipB, srcB, W, H, localB);
       ctx.restore();
       return;
     }
@@ -607,7 +613,7 @@
     /* dissolve */
     ctx.save();
     ctx.globalAlpha = p;
-    drawClipLayer(ctx, project, clipB, srcB, W, H, tr.nextLocal);
+    drawClipLayer(ctx, project, clipB, srcB, W, H, localB);
     ctx.restore();
   }
 
@@ -1028,8 +1034,10 @@
       if (!map.clip) {
         resetHold();
         if (!layers.length) drawPlaceholder(ctx, W, H, opts.placeholder);
-      } else if (map.transition && map.transition.type !== 'none') {
-        drawTransitionFrame(ctx, project, map, getSource(map.clip), getSource(map.transition.nextClip), W, H);
+      } else if (map.transition && map.transition.type !== 'none' && !map.transition.identity) {
+        const tr = map.transition;
+        drawTransitionFrame(ctx, project, map,
+          getSource(tr.fromClip || map.clip), getSource(tr.toClip || tr.nextClip), W, H);
       } else {
         const shown = drawMainClip(ctx, project, map.clip, getSource(map.clip), W, H, map.local);
         if (shown === 'nosrc' && !layers.length) {

@@ -1,7 +1,8 @@
 'use strict';
 
 /* 프로젝트 종료 시각(프리뷰 ↔ FFmpeg) 회귀 테스트
-   · 영상 클립 합(5.8s)보다 마지막 자막(6.0s)이 길면 프로젝트 길이는 6.0s
+   · 영상 클립 합(6.0s)보다 마지막 자막(6.0s)이 길지 않으면 프로젝트 길이는 6.0s
+   · v62 — 전환(dissolve/fade/와이프)은 경계 양쪽에 걸칠 뿐 길이를 줄이지 않는다
    · V2 레이어·A2 오디오·PIP·효과음·BGM 도 종료 시각에 포함된다
    · tests/fixtures/duration-parity.json 은 render_check.py 도 같은 파일로 렌더해
      '같은 입력 → 같은 길이' 를 확인하는 기준 프로젝트다.
@@ -25,10 +26,10 @@ function loadState() {
 const S = loadState();
 const fixture = JSON.parse(fs.readFileSync(FIXTURE, 'utf8'));
 
-test('기준 프로젝트 — 영상 5.8s + 마지막 자막 6.0s → 프로젝트 길이 6.0s', () => {
+test('기준 프로젝트 — 영상 6.0s(전환 1개 포함) + 마지막 자막 6.0s → 프로젝트 길이 6.0s', () => {
   const p = S.fromJSON(JSON.parse(JSON.stringify(fixture)));
   const clipTotal = S.timeline(p).total;
-  assert.ok(Math.abs(clipTotal - 5.8) < 1e-6, '클립 합 ' + clipTotal);
+  assert.ok(Math.abs(clipTotal - 6.0) < 1e-6, '클립 합 ' + clipTotal);
   assert.ok(Math.abs(S.duration(p) - 6.0) < 1e-6, '프로젝트 길이 ' + S.duration(p));
 });
 

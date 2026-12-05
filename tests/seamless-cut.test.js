@@ -143,9 +143,21 @@ test('1) seamlessJoin — 커팅으로 이어진 같은 원본 클립만 연속 
   const near = S.normalizeClip({ id: 'A2n', kind: 'video', mediaId: 'm1', start: 2.02, end: 5 });
   assert.equal(S.seamlessJoin(a, near), true, '0.03초 이내 오차는 이어진 것으로 본다');
 
+  /* v62 — 커팅한 경계에 전환을 넣으면 같은 그림이 이어지므로 한 요소를 그대로 이어 쓴다
+     (같은 원본·같은 구도·페이드 없음 → identityBoundary) */
   const pa = projectWith([{ id: 'T1', kind: 'video', mediaId: 'm1', start: 0, end: 2, transition: { type: 'fade', duration: 0.5 } },
     { id: 'T2', kind: 'video', mediaId: 'm1', start: 2, end: 5 }]);
-  assert.equal(S.seamlessChains(pa).headOf.get('T2'), 'T2', '전환이 걸린 경계는 각자 슬롯을 쓴다');
+  assert.equal(S.seamlessChains(pa).headOf.get('T2'), 'T1', '같은 그림이 이어지는 전환 경계는 한 슬롯을 이어 쓴다');
+  /* 다른 원본으로 넘어가는 전환은 두 요소를 동시에 돌려야 한다 */
+  const pb = projectWith([{ id: 'U1', kind: 'video', mediaId: 'm1', start: 0, end: 2, transition: { type: 'fade', duration: 0.5 } },
+    { id: 'U2', kind: 'video', mediaId: 'm2', start: 0, end: 5 }]);
+  assert.equal(S.seamlessChains(pb).headOf.get('U2'), 'U2', '다른 원본으로 넘어가는 전환 경계는 각자 슬롯을 쓴다');
+  /* 같은 원본이라도 구도(색감·확대)가 다르면 섞어 넘겨야 한다 */
+  const pc = projectWith([{ id: 'V1', kind: 'video', mediaId: 'm1', start: 0, end: 2, transition: { type: 'dissolve', duration: 0.4 },
+    filter: { preset: 'none', brightness: 0, contrast: 1, saturation: 1 } },
+  { id: 'V2', kind: 'video', mediaId: 'm1', start: 2, end: 5,
+    filter: { preset: 'mono', brightness: 0, contrast: 1, saturation: 0 } }]);
+  assert.equal(S.seamlessChains(pc).headOf.get('V2'), 'V2', '구도가 다른 전환은 두 요소로 섞는다');
 });
 
 test('1) seamlessChains — 커팅 3조각은 첫 조각의 체인 하나로 묶인다', () => {
@@ -355,10 +367,12 @@ test('3) 체인 뒤에 전환이 붙어도 — 체인 요소와 다음 클립 �
   assert.notEqual(elK2, elK3, '전환 상대는 자기 <video>');
 
   player.playing = true;
-  player.t = 4.8;                       /* K2 꼬리, 페이드 진행 중 */
+  player.t = 5.0;                       /* v62 — 경계(5.0초) 정각 = 페이드 50% */
   const map = player.sync(false);
-  assert.equal(map.clip.id, 'K2');
   assert.ok(map.transition && map.transition.type === 'fade');
+  assert.equal(map.transition.fromClip.id, 'K2', '나가는 쪽');
+  assert.equal(map.transition.toClip.id, 'K3', '들어오는 쪽');
+  assert.ok(Math.abs(map.transition.progress - 0.5) < 1e-6, '경계 정각은 50%: ' + map.transition.progress);
   assert.equal(elK2.paused, false, '체인 요소는 계속 재생');
   assert.equal(elK3.paused, false, '들어오는 클립도 재생');
   assert.ok(elK2.volume > 0.2 && elK2.volume < 0.8, '크로스페이드 중간 볼륨: ' + elK2.volume);

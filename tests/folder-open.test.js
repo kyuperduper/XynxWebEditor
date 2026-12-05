@@ -183,7 +183,7 @@ test('3c) openFilesAsProject — 이름이 하나도 안 맞으면 연결하지 
   assert.ok(toasts.some((t) => t.kind === 'err'), JSON.stringify(toasts));
 });
 
-test('4) clipEnd — 클립 삭제 뒤 플레이헤드가 갈 앞 클립의 끝 (전환 겹침 반영)', () => {
+test('4) clipEnd — 클립 삭제 뒤 플레이헤드가 갈 앞 클립의 끝 (v62 — 전환은 길이를 바꾸지 않는다)', () => {
   const { SE } = load();
   const S = SE.state;
   const p = S.createProject();
@@ -193,12 +193,12 @@ test('4) clipEnd — 클립 삭제 뒤 플레이헤드가 갈 앞 클립의 끝 
   assert.equal(S.clipEnd(p, p.clips[0]), 2);
   assert.equal(S.clipEnd(p, p.clips[1]), 5);
   assert.equal(S.clipEnd(p, p.clips[2]), 9);
-  /* 전환이 있으면 다음 클립이 앞 클립 꼬리와 겹친다 → clipEnd 도 그 결과 시각 */
+  /* v62 — 전환은 경계 양쪽에 걸칠 뿐 클립 배치를 당기지 않는다 (타임라인 길이 불변) */
   p.clips[0].transition = { type: 'fade', duration: 0.5 };
   assert.equal(S.clipDuration(p.clips[0]), 2);
-  const endA = S.clipEnd(p, p.clips[0]);
-  assert.equal(endA, 2, '클립 자체의 끝은 그대로');
-  assert.equal(S.clipEnd(p, p.clips[1]), 2 + 3 - 0.5, 'B 는 A 끝에서 0.5 겹쳐 시작');
+  assert.equal(S.clipEnd(p, p.clips[0]), 2, '클립 자체의 끝은 그대로');
+  assert.equal(S.clipEnd(p, p.clips[1]), 5, 'B 는 A 끝(2초)에서 정확히 시작한다');
+  assert.equal(S.timeline(p).total, 9, '전환을 넣어도 전체 길이는 그대로');
 });
 
 test('4b) timeline 캐시 — 클립을 고치면 새 배치를 돌려준다', () => {

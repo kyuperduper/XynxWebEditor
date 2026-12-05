@@ -9,6 +9,30 @@
    ============================================================ */
 'use strict';
 
+/* v62 (2026-12-05): 사용자 제보 2건 — ①커팅한 경계에 디졸브를 넣으면 화면이 튀고 길이가 줄어들던 문제
+     ②볼륨을 100% 넘게 올려도 프리뷰에서 소리가 커지지 않던 문제.
+     · js/state.js — 타임라인이 전환 길이 td 만큼 다음 클립을 앞으로 당기지 않는다(길이 = Σ 클립 길이 고정).
+       전환은 경계(boundary = 앞 클립 outEnd) 양쪽 td/2 에 걸쳐 놓이고, mapOutputTime 이 나가는/들어오는
+       클립의 소스 시각을 따로 준다(여유 핸들 확장 재생, 소스 끝/선두에서는 첫·끝 프레임 홀드).
+       커팅한 경계(같은 원본·같은 구도)는 양쪽이 같은 소스 시각을 가리키므로 한 <video> 를 이어 써
+       전환이 화면·소리를 건드리지 않는다(identityBoundary).
+     · js/render-core.js · js/player.js — 전환은 from/to 두 클립을 각자의 소스 시각으로 그려 progress 만큼 섞고,
+       오디오는 같은 원본 경계면 경계에서 정확히 바톤 터치(에코 없음), 다른 클립이면 등출력(cos/sin) 크로스페이드.
+       클립 끝의 10ms 마이크로 페이드가 크로스페이드 한가운데를 뚝 끊던 것도 전환 중에는 끕니다.
+     · local/render.py — timeline_duration = Σ 클립 길이. 전환이 있는 경계는 앞 클립을 td/2 뒤로, 뒤 클립을
+       td/2 앞으로 트림 확장(소스 밖은 tpad=clone)하고 xfade offset = 누적길이 − td/2 → 출력 길이가 프리뷰와
+       정확히 같다. 오디오는 acrossfade tri(같은 원본)·qsin(다른 클립). 같은 그림 경계는 concat.
+       키프레임·페이드 식은 확장된 시간축(pad_in)만큼 옮겨서 건다.
+     · js/audio.js · js/player.js — 비디오 클립 볼륨 100% 초과(최대 300%)·음성 보정(speech)은 <video>.volume
+       (상한 1.0)으로 낼 수 없어 프리뷰에서 아무 변화가 없었다. 그런 클립만 원본 오디오를 디코딩해
+       AudioBufferSourceNode → GainNode 로 내고(+speech 는 highpass 90Hz·컴프레서) <video> 는 무음으로 둔다
+       (ClipVoiceMixer). createMediaElementSource 는 쓰지 않는다(iOS Safari 버벅임·무음). 모든 클립을 디코딩하지
+       않는다 — 볼륨 100% 초과·음성 보정 클립만, 180초 이하만. 내보내기(요소 탭)는 종전대로 요소 경로.
+     · tests: v62_transition_render_check.py(10초 원본 5초 커팅 + 0.6초 디졸브 → 10.00초 유지·4.7~5.3초
+       원본과 동일, 3+3초 디졸브 → 6.00초, 사진 2+2 → 4.00초 50% 블렌딩, 전환 유무와 무관한 자막 위치) ·
+       clip-volume.test.js(100% vs 300% GainNode 1.0 vs 3.0·페이드·speech 필터·역재생 제외·내보내기 제외) ·
+       render_check.py(전환 길이 기대값을 v62 규칙으로) · seamless-cut·duration-parity·folder-open 테스트 갱신.
+   */
 /* v61 (2026-12-05): 맥 실사용 제보 4건 + 내보내기 진행/결과 표시.
      · js/ui.js · css/style.css — 데스크톱에서 편집 시트(클립·자막·PIP·효과음·오디오 클립·전환·비율·자막 목록)를
        열면 백드롭의 blur 가 프리뷰를 통째로 흐리게 가리고 클릭까지 막았다. 프리뷰를 보며 조절하는 시트는
@@ -367,7 +391,7 @@
    v10 (2026-12-01): 모바일 390px 가로 넘침 수정 · 정적 호스팅 /health 404 제거
    (js/engine-config.js 추가) — 설치된 사용자도 바로 받도록 캐시 이름을 올린다.
    v9 (2026-11-30): iOS 홈 화면 PWA 전체화면 — 상단바 safe-area·100dvh 셸. */
-const CACHE_NAME = 'xynx-studio-shell-v61';
+const CACHE_NAME = 'xynx-studio-shell-v62';
 /* 이 제품이 소유한 캐시 접두사 — 같은 오리진의 다른 앱 캐시는 건드리지 않는다 */
 const CACHE_PREFIX = 'xynx-';
 

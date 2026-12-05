@@ -461,7 +461,9 @@
     return { type, duration: round(duration, 3) };
   }
 
-  /* 클립 A→B 전환의 실제 길이. 짧은 클립의 절반을 넘지 않고, 0.1초 미만이면 쓰지 않는다. */
+  /* 클립 A→B 전환의 실제 길이. 짧은 클립의 절반을 넘지 않고, 0.1초 미만이면 쓰지 않는다.
+     v62 — 전환은 경계 '양쪽으로 td/2 씩' 걸치므로, 두 클립의 앞/뒤 절반 안에서만 움직인다.
+     이 클램핑 덕분에 인접한 두 전환이 서로 겹치지 않는다. */
   function transitionDuration(clipA, clipB, tr) {
     if (!clipA || !clipB || !tr) return 0;
     const type = TRANSITION_TYPES.includes(tr.type) ? tr.type : 'none';
@@ -471,6 +473,45 @@
     return round(clamp(num(tr.duration, DEFAULT_TRANSITION.duration), TRANSITION_MIN, limit), 3);
   }
   function transitionLabel(type) { return TRANSITION_LABELS[type] || TRANSITION_LABELS.none; }
+
+  /* ---------------------------------------------------------------- 전환의 두 가지 특별한 경계
+     seamlessJoin 과 전환 처리에서 함께 쓴다. */
+  /* 같은 원본을 이어 붙인 경계 — 화면·소리가 '같은 소스 시각'을 가리킨다. */
+  function boundaryContiguous(clipA, clipB) {
+    if (!isPlainVideoClip(clipA) || !isPlainVideoClip(clipB)) return false;
+    if (clipA.reverse || clipB.reverse) return false;
+    if (!clipA.mediaId || clipA.mediaId !== clipB.mediaId) return false;
+    if (Math.abs(num(clipA.speed, 1) - num(clipB.speed, 1)) > 1e-6) return false;
+    return Math.abs(num(clipA.end, 0) - num(clipB.start, 0)) <= 0.05;
+  }
+
+  /* 화면에 보이는 결과가 같은지 — 커팅한 두 클립이 같은 색감·이펙트·구도로 이어지는가 */
+  function lookSig(clip) {
+    const f = (clip && clip.filter) || {};
+    const v = (clip && clip.visual) || {};
+    const ch = (clip && clip.chroma) || {};
+    const bg = (clip && clip.bgRemove) || {};
+    const cr = (clip && clip.crop) || {};
+    return [
+      f.preset, num(f.brightness, 0), num(f.contrast, 1), num(f.saturation, 1),
+      v.effect || 'none', num(v.intensity, 1),
+      ch.enabled ? 1 : 0, ch.color || '', num(ch.similarity, 0), num(ch.blend, 0),
+      bg.enabled ? 1 : 0, bg.mode || '', bg.color || '', num(bg.feather, 0),
+      num(cr.zoom, 1), num(cr.panX, 0), num(cr.panY, 0),
+      num(clip && clip.opacity, 1), num(clip && clip.rotation, 0),
+      num(clip && clip.fadeIn, 0), num(clip && clip.fadeOut, 0),
+    ].join('|');
+  }
+
+  /* '같은 그림이 이어지는' 경계 — 커팅한 두 클립에 전환을 넣어도 화면이 한 프레임도 튀지 않는다.
+     이 경우 두 클립은 같은 <video> 를 이어 쓰고(연속 컷 체인), 전환은 화면·소리를 건드리지 않는다. */
+  function identityBoundary(clipA, clipB) {
+    if (!boundaryContiguous(clipA, clipB)) return false;
+    if (num(clipA.fadeIn, 0) > 0.01 || num(clipA.fadeOut, 0) > 0.01) return false;
+    if (num(clipB.fadeIn, 0) > 0.01 || num(clipB.fadeOut, 0) > 0.01) return false;
+    if (((clipA.keyframes || []).length) || ((clipB.keyframes || []).length)) return false;
+    return lookSig(clipA) === lookSig(clipB);
+  }
 
   /* ================================================================ 연속 컷 체인
      하나의 클립을 커팅하면 V1 에 같은 원본·이어진 시점의 클립 두 개가 나란히 선다.
@@ -494,11 +535,13 @@
     return !!clip && !clip.reverse && (clip.kind || 'video') === 'video';
   }
 
-  /* A 바로 뒤에 B 가 이어져 한 <video> 로 재생될 수 있는가 */
+  /* A 바로 뒤에 B 가 이어져 한 <video> 로 재생될 수 있는가.
+     v62 — 같은 그림이 이어지는 경계에 전환을 넣은 경우(identityBoundary)도 한 요소로 이어 쓴다.
+     두 클립이 같은 소스 시각을 가리키므로 전환을 넣어도 화면이 튀지 않는다. */
   function seamlessJoin(clipA, clipB) {
     if (!isPlainVideoClip(clipA) || !isPlainVideoClip(clipB)) return false;
     if (!clipA.mediaId || clipA.mediaId !== clipB.mediaId) return false;
-    if (transitionDuration(clipA, clipB, clipA.transition) > 0) return false;
+    if (transitionDuration(clipA, clipB, clipA.transition) > 0 && !identityBoundary(clipA, clipB)) return false;
     return Math.abs(num(clipA.end, 0) - num(clipB.start, 0)) <= SEAMLESS_EPS;
   }
 
@@ -965,8 +1008,9 @@
   }
 
   /* ---------------------------------------------------------------- 타임라인 */
-  /* 클립을 순서대로 배치한다. 전환이 있으면 앞 클립 꼬리와 다음 클립 머리가
-     전환 길이만큼 겹친다 (FFmpeg xfade 와 같은 규칙). */
+  /* 클립을 순서대로 배치한다. 클립은 서로 겹치지 않는다 — 결과 길이는 언제나 Σ 클립 길이이고,
+     전환은 경계(boundary = 앞 클립의 outEnd) 양쪽 td/2 씩에 걸쳐 놓인다 (v62).
+     전환을 넣고 빼고 길이를 바꿔도 후속 클립·자막·오디오의 타임라인 위치는 그대로다. */
   /* timeline() 은 재생 루프에서 프레임마다 여러 번(플레이어 동기화·프리롤·전송 표시·그리기) 불린다.
      클립 수가 많은 2분+ 프로젝트에서는 매번 아이템 객체를 새로 만들며 GC 압력을 키웠으므로,
      타이밍에 영향을 주는 필드만 해시한 서명으로 결과를 재사용한다 (같은 서명 = 같은 배치).
@@ -985,7 +1029,7 @@
       const clip = clips[i];
       const dur = clipDuration(clip);
       const tdIn = i > 0 ? transitionDuration(clips[i - 1], clip, clips[i - 1].transition) : 0;
-      const outStart = i === 0 ? 0 : Math.max(0, total - tdIn);
+      const outStart = total;
       const outEnd = outStart + dur;
       items.push({ index: i, clip, dur, tdIn, outStart, outEnd });
       total = outEnd;
@@ -1031,6 +1075,69 @@
     return total;
   }
 
+  /* ---------------------------------------------------------------- 경계 중심 전환 (v62)
+     전환 구간 [boundary - td/2, boundary + td/2] 에서 양쪽 클립이 '각자의 소스 시각'을 가리킨다.
+     · 나가는 클립 A — 자기 끝을 지나서도 소스 여유 핸들을 계속 재생하고, 소스 끝에 닿으면 마지막
+       프레임을 붙잡는다(fromHold).
+     · 들어오는 클립 B — 자기 시작보다 앞선 소스 여유 핸들을 미리 재생하고, 소스 선두(0초)에 닿으면
+       첫 프레임을 붙잡는다(toHold).
+     이 덕분에 커팅한 경계(같은 원본)에서는 A·B 가 같은 소스 시각을 가리켜 화면이 한 프레임도 튀지 않고,
+     서로 다른 클립이면 여유분만큼 자연스럽게 녹아든다. 타임라인 길이는 변하지 않는다.
+     side.elTime 은 <video> 요소에 그대로 넣을 미디어 시각(역재생 반영), side.hold 는 정지 여부다. */
+  function sideAt(item, t) {
+    const clip = item.clip;
+    const speed = clip.speed || 1;
+    const local = t - item.outStart;          /* 들어오는 쪽이면 음수일 수 있다 */
+    const srcTime = clip.start + local * speed;
+    const srcDur = num(clip.sourceDuration, 0);
+    let elTime = srcTime;
+    let hold = false;
+    if (clip.kind !== 'video') {
+      /* 사진·프리즈 — 시간축이 없는 정지 화면이라 붙잡아 둔다 */
+      hold = true;
+      elTime = 0;
+    } else if (clip.reverse) {
+      /* 역재생: 결과 시각이 늘면 소스는 뒤로 간다 (player._sourceAt 과 같은 식) */
+      elTime = num(clip.end, 0) - (srcTime - num(clip.start, 0));
+      if (elTime < 0) { elTime = 0; hold = true; }
+      else if (srcDur > 0 && elTime > srcDur) { elTime = srcDur; hold = true; }
+    } else {
+      if (elTime < 0) { elTime = 0; hold = true; }
+      else if (srcDur > 0 && elTime > srcDur - 0.02) { elTime = Math.max(0, srcDur - 0.02); hold = true; }
+    }
+    return {
+      item, clip, index: item.index, local, srcTime,
+      elTime: round(elTime, 4), hold,
+    };
+  }
+
+  /* from→to 경계에 t 가 걸쳐 있으면 전환 정보를, 아니면 null 을 준다. */
+  function transitionAt(fromItem, toItem, t) {
+    const td = toItem ? toItem.tdIn : 0;
+    if (!(td > 0)) return null;
+    const type = (fromItem.clip.transition && fromItem.clip.transition.type) || 'none';
+    if (type === 'none') return null;
+    const boundary = toItem.outStart;
+    const half = td / 2;
+    if (t < boundary - half - 1e-6 || t > boundary + half + 1e-6) return null;
+    const from = sideAt(fromItem, t);
+    const to = sideAt(toItem, t);
+    return {
+      type, duration: td, half, boundary,
+      progress: clamp((t - (boundary - half)) / td, 0, 1),
+      /* 커팅한 경계 — 양쪽이 같은 그림·같은 소리를 가리킨다 (화면·소리를 섞지 않아도 된다) */
+      identity: identityBoundary(fromItem.clip, toItem.clip),
+      contiguous: boundaryContiguous(fromItem.clip, toItem.clip),
+      from, to,
+      fromIndex: fromItem.index, fromClip: fromItem.clip, fromLocal: from.local,
+      fromSrcTime: from.srcTime, fromElTime: from.elTime,
+      toIndex: toItem.index, toClip: toItem.clip, toLocal: to.local,
+      toSrcTime: to.srcTime, toElTime: to.elTime,
+      /* 예전 이름(플레이어·렌더러의 기존 호출부) — 들어오는 클립을 가리킨다 */
+      nextIndex: toItem.index, nextClip: toItem.clip, nextLocal: to.local, nextSrcTime: to.srcTime,
+    };
+  }
+
   /* 출력 시각 → V1 클립 매핑.
      v59 — `pastEnd`: V1 이 이미 끝나고(V1 클립 합 tl.total 뒤) 오디오·BGM·V2·자막만 남은 구간.
      이 구간에서 예전에는 `clamp` 때문에 마지막 클립이 그대로 활성으로 남아, 프리뷰·내보내기가
@@ -1056,23 +1163,15 @@
       outStart: item.outStart, transition: null,
       pastEnd: Number(tOut) > tl.total + 1e-4,
     };
-    const next = tl.items[item.index + 1];
-    if (next && next.tdIn > 0) {
-      const td = next.tdIn;
-      const startTrans = item.dur - td;
-      if (local >= startTrans - 1e-6) {
-        const nextLocal = clamp(t - next.outStart, 0, next.dur);
-        map.transition = {
-          type: (item.clip.transition && item.clip.transition.type) || 'none',
-          duration: td,
-          progress: clamp((local - startTrans) / td, 0, 1),
-          nextIndex: next.index,
-          nextClip: next.clip,
-          nextLocal,
-          nextSrcTime: next.clip.start + nextLocal * (next.clip.speed || 1),
-        };
-      }
+    /* 경계 중심 전환 — 이 클립의 앞 경계와 뒤 경계 두 곳만 본다.
+       앞 경계가 우선이다 (경계 정각은 앞 전환의 50% 지점). */
+    let tr = null;
+    if (item.index > 0) tr = transitionAt(tl.items[item.index - 1], item, t);
+    if (!tr) {
+      const next = tl.items[item.index + 1];
+      if (next) tr = transitionAt(item, next, t);
     }
+    if (tr) map.transition = tr;
     return map;
   }
 
@@ -1680,6 +1779,7 @@
     fromJSON, toJSON,
     aspectById, aspectByRatio, applyAspect, aspectForMedia, hasVisualMedia,
     normalizeClip, clipDuration, normalizeTransition, transitionDuration, transitionLabel,
+    boundaryContiguous, identityBoundary, sideAt, transitionAt,
     SEAMLESS_EPS, seamlessJoin, seamlessChains, seamlessInfo, seamlessHeadId, seamlessEdge,
     normalizeVisual, normalizeChroma, normalizeKeyframes, normalizeSpeedCurve, keyframeAt, splitClipKeyframes,
     timeline, duration, mapOutputTime, clipStart, clipEnd,
