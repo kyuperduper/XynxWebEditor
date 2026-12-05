@@ -2,6 +2,7 @@
    shortcuts.js — 프리미어 프로 스타일 키보드 단축키 매핑 · 순수 로직
    · 물리 키(e.code) 기준 매칭 → 한글 입력(IME) 상태에서도 C/V/J/K/L/Q/W/S 정상 동작
    · 입력창(input/textarea/select/contentEditable) 포커스 시 Esc 외 단축키 차단
+     (Ctrl/Cmd+S 저장만 예외 — 브라우저의 '페이지 저장' 창을 어디서든 막는다)
    · 브라우저/Node 양쪽에서 실행 가능 (node --test 단위 테스트 지원)
    ============================================================ */
 (function (root) {
@@ -57,6 +58,7 @@
         { keys: ['Ctrl', 'Shift', 'D'], label: '선택 클립 복제' },
         { keys: ['Ctrl', 'Z/Y'], label: '실행취소 / 다시실행 (Ctrl+Shift+Z)' },
         { keys: ['Ctrl', 'I'], label: '미디어 파일 가져오기' },
+        { keys: ['Ctrl', 'S'], label: '지금 저장 (브라우저 페이지 저장 대신)' },
         { keys: ['Ctrl', 'M'], label: '내보내기 열기' },
         { keys: ['?'], label: '단축키 안내 열기 / 닫기 (Esc 닫기)' },
       ],
@@ -103,6 +105,12 @@
     const hasTextSelection = !!(ctx && ctx.hasTextSelection);
 
     if (code === 'Escape' || key === 'Escape') return 'escape';
+
+    /* Ctrl / Cmd + S — 브라우저의 '웹페이지 저장(HTML)' 창을 띄우지 않고 프로젝트를 저장한다.
+       입력칸에 포커스가 있어도 액션을 돌려야 preventDefault 가 걸려 브라우저 창이 뜨지 않는다 —
+       그래서 타이핑 차단(아래 typing)보다 먼저 처리한다. */
+    if (mod && !alt && (code === 'KeyS' || key.toLowerCase() === 's')) return 'saveProject';
+
     if (typing) return null;
 
     /* Ctrl / Cmd 조합 단축키 */

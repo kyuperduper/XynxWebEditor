@@ -312,6 +312,8 @@
       opacity: round(clamp(num(raw && raw.opacity, 1), 0, 1), 3),
       keyframes: normalizeKeyframes(raw && raw.keyframes, durForClip),
       speedCurve: normalizeSpeedCurve(raw && raw.speedCurve),
+      /* 화면 회전 각도(도) — 시계 방향이 +. 중심(프레임/레이어) 기준으로 돌린다 (v60) */
+      rotation: round(normalizeRotation(raw && raw.rotation), 2),
     };
   }
 
@@ -1203,6 +1205,7 @@
       chroma: normalizeChroma(p.chroma),
       bgRemove: normalizeBgRemove(p.bgRemove),
       keyframes: normalizeKeyframes(p.keyframes, duration),
+      rotation: round(normalizeRotation(p.rotation), 2),
     };
   }
 
@@ -1362,7 +1365,23 @@
       opacity: c.opacity === undefined ? 1 : c.opacity,
       keyframes: (c.keyframes || []).map(k => ({ t: k.t, x: k.x, y: k.y, scale: k.scale, opacity: k.opacity })),
       speedCurve: c.speedCurve ? { ...c.speedCurve } : null,
+      rotation: round(normalizeRotation(c.rotation), 2),
     };
+  }
+
+  /* 회전 각도 정규화 — -180 ~ +180 도, 숫자가 아니면 0 */
+  function normalizeRotation(raw) {
+    const v = num(raw, 0);
+    if (!Number.isFinite(v)) return 0;
+    /* 360 이 넘는 값도 한 바퀴로 접어 넣는다 (−270 → 90) */
+    let a = ((v + 180) % 360 + 360) % 360 - 180;
+    if (Math.abs(a + 180) < 1e-9) a = 180;
+    return round(clamp(a, -180, 180), 2);
+  }
+
+  /* 항목(클립·레이어·PIP)의 회전 각도 — 없으면 0 */
+  function rotationOf(item) {
+    return normalizeRotation(item && item.rotation);
   }
 
   function layerJSON(c) {
@@ -1541,6 +1560,7 @@
         id: p.id, mediaId: p.mediaId, name: p.name, kind: p.kind,
         start: p.start, duration: p.duration, x: p.x, y: p.y,
         scale: p.scale, opacity: p.opacity,
+        rotation: round(normalizeRotation(p.rotation), 2),
         chroma: { ...(p.chroma || DEFAULT_CHROMA) },
         bgRemove: normalizeBgRemove(p.bgRemove),
         keyframes: (p.keyframes || []).map(k => ({ t: k.t, x: k.x, y: k.y, scale: k.scale, opacity: k.opacity })),
@@ -1619,6 +1639,7 @@
     TRACK_TYPES, TRACK_PREFIX, TRACK_NAMES, MAX_TRACKS, trackLabel,
     createTrack, syncTracks, trackById, trackItems, tracksOf, addTrack, removeTrack,
     normalizeLayerItem, layerEnd, videoLayers,
+    normalizeRotation, rotationOf,
     normalizeAudioItem, audioItemDuration, audioItemSourceAt, activeAudioItems,
     detachedItemFor, detachClipAudio, freeAudioTrack, clipTimelineStart, findLayerItem, audioTrackList,
     soloActive, trackAudible, videoTrackGain, allSubtitles, distributeTracks,

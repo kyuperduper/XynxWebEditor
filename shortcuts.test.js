@@ -107,6 +107,24 @@ test('체크박스·슬라이더에 포커스가 남아도 Space 재생과 V/C/S
   assert.equal(shortcuts.resolveAction({ code: 'Escape', key: 'Escape' }, { typing: inText }), 'escape');
 });
 
+test('resolveAction maps Ctrl/Cmd+S to saveProject instead of the browser page save (v60)', () => {
+  /* 브라우저 기본 '웹페이지 저장(HTML)' 창을 막아야 하므로 preventDefault 가 걸리는 액션이어야 한다 */
+  assert.equal(shortcuts.resolveAction({ code: 'KeyS', key: 's', ctrlKey: true }), 'saveProject');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyS', key: 's', metaKey: true }), 'saveProject');
+  /* 한글 IME 상태에서도 물리 키(code)로 같다 */
+  assert.equal(shortcuts.resolveAction({ code: 'KeyS', key: 'ㄴ', metaKey: true }), 'saveProject');
+  /* 글자 입력칸에 포커스가 있어도(타이핑 중) 브라우저 저장 창은 뜨지 않아야 한다 */
+  assert.equal(shortcuts.resolveAction({ code: 'KeyS', key: 's', metaKey: true }, { typing: true }), 'saveProject');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyS', key: 's', ctrlKey: true }, { typing: true }), 'saveProject');
+  /* 수정키 없는 S 는 종전대로 자석 스냅 */
+  assert.equal(shortcuts.resolveAction({ code: 'KeyS', key: 's' }), 'toggleSnap');
+  assert.equal(shortcuts.resolveAction({ code: 'KeyS', key: 's' }, { typing: true }), null);
+  /* 도움말 목록에도 나온다 */
+  const items = shortcuts.SHORTCUT_GROUPS.flatMap(g => g.items);
+  assert.ok(items.some(it => it.keys.join('+') === 'Ctrl+S' && /저장/.test(it.label)),
+    '단축키 도움말에 Ctrl+S 저장 항목이 없다');
+});
+
 test('nextShuttleRate steps J/K/L like Premiere Pro', () => {
   assert.deepEqual(shortcuts.nextShuttleRate(1, false, 1), { playing: true, rate: 1 });
   assert.deepEqual(shortcuts.nextShuttleRate(1, true, 1), { playing: true, rate: 2 });

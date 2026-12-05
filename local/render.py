@@ -586,6 +586,25 @@ def probe_media(path: str, ffmpeg: str, kind_hint: str | None = None) -> dict:
 # 정규화 유틸
 # ---------------------------------------------------------------------------
 
+def normalize_rotation(raw) -> float:
+    """화면 회전 각도(도) — -180 ~ +180, 시계 방향이 +. 숫자가 아니면 0 (state.js 와 같은 규칙)."""
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    if v != v or v in (float("inf"), float("-inf")):
+        return 0.0
+    a = ((v + 180.0) % 360.0 + 360.0) % 360.0 - 180.0
+    if abs(a + 180.0) < 1e-9:
+        a = 180.0
+    return round(a, 2)
+
+
+def _rotate_part(deg: float, fill: str = "black") -> str:
+    """FFmpeg rotate 필터 — 프레임 크기는 그대로 두고 중심을 축으로 돌린다 (웹 drawFrame 과 같은 규칙)."""
+    return (f"rotate=a='{deg:.4f}*PI/180':ow=iw:oh=ih:c={fill}")
+
+
 def _num(value, default: float, lo: float | None = None, hi: float | None = None) -> float:
     try:
         v = float(value)
@@ -931,6 +950,7 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
                 "freeze_at": _num(raw.get("freezeAt"), start, 0.0),
                 "opacity": _num(raw.get("opacity"), 1.0, 0.0, 1.0),
                 "keyframes": _normalize_keyframes(raw.get("keyframes"), kf_dur),
+                "rotation": normalize_rotation(raw.get("rotation")),
             })
 
     if not clips:
@@ -1135,6 +1155,7 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
             "chroma": _normalize_chroma(p.get("chroma")),
             "bg_remove": _normalize_bg_remove(p.get("bgRemove") or p.get("bg_remove")),
             "keyframes": _normalize_keyframes(p.get("keyframes"), dur),
+            "rotation": normalize_rotation(p.get("rotation")),
         })
 
     sfx: list[dict] = []
@@ -1249,6 +1270,7 @@ def _norm_video_item(raw: dict, meta: dict, path: str) -> dict | None:
         "freeze_at": _num(raw.get("freezeAt"), start, 0.0),
         "opacity": _num(raw.get("opacity"), 1.0, 0.0, 1.0),
         "keyframes": _normalize_keyframes(raw.get("keyframes"), duration),
+        "rotation": normalize_rotation(raw.get("rotation")),
         "transition": {"type": "none", "duration": 0.0},
         "tl_start": tl_start,
         "scale": _num(raw.get("scale"), 1.0, 0.05, 2.0),
@@ -1679,7 +1701,7 @@ def _visual_filters(clip: dict, ow: int, oh: int) -> list[str]:
 
 def _clip_video_stage(clip: dict, ow: int, oh: int, fps: float, pfx: str,
                       add_black, src_label: str, mask_label: str | None = None,
-                      add_solid=None) -> tuple[list[str], str]:
+                      add_solid=None, rotate: bool = True) -> tuple[list[str], str]:
     """클립 하나의 비디오 체인 → (필터 문장들, 출력 라벨)
 
     트림/역재생/배속 → fps → 크롭·줌·팬(키프레임) → 색감 → 비주얼 이펙트
@@ -1719,6 +1741,10 @@ def _clip_video_stage(clip: dict, ow: int, oh: int, fps: float, pfx: str,
     parts.append(f"fps={fps:g}")
     geo, geo_overlay = _geometry_filters(clip, ow, oh)
     parts.extend(geo)
+    rot = normalize_rotation(clip.get("rotation")) if rotate else 0.0
+    if abs(rot) > 0.01:
+        # 화면 회전 — ow×oh 프레임의 중심 기준. 남는 모서리는 검정(아래 트랙이 비칠 자리)
+        parts.append(_rotate_part(rot, "black"))
     if geo_overlay:
         # 키프레임으로 크기가 변하는 축소 클립 — 투명 캔버스 위에 원하는 위치로 앉힌다
         flush("g0")
@@ -1943,6 +1969,8 @@ def _pip_stage(pip: dict, meta: dict, ow: int, oh: int, fps: float, pfx: str,
         parts.append("setpts=PTS-STARTPTS")
     parts.append(scale_part)
     parts.append("setsar=1")
+    prot = normalize_rotation(pip.get("rotation"))
+    prot_part = _rotate_part(prot, "black@0") if abs(prot) > 0.01 else ""
 
     stmts: list[str] = []
     bg = pip.get("bg_remove") or {}
@@ -1963,7 +1991,11 @@ def _pip_stage(pip: dict, meta: dict, ow: int, oh: int, fps: float, pfx: str,
             shift = f",setpts=PTS+{pip['start']:.3f}/TB" if pip["kind"] == "video" else ""
             stmts.append(f"[{src}]{tail},setsar=1,format=yuv420p{shift}[{pfx}bg]")
         mp = [f"trim=duration={dur:.3f}", "setpts=PTS-STARTPTS", f"fps={fps:g}",
-              scale_part, "setsar=1", "format=gray"]
+              scale_part, "setsar=1"]
+        if prot_part:
+            # 마스크도 영상과 같은 각도로 돌려야 오려낸 자리가 어긋나지 않는다 (검정 = 가린 자리)
+            mp.append(_rotate_part(prot, "black"))
+        mp.append("format=gray")
         stmts.append(f"[{mask_label}]{','.join(mp)}[{pfx}mask]")
         stmts.append(f"[{pfx}fgs]format=rgba[{pfx}fgr]")
         stmts.append(f"[{pfx}fgr][{pfx}mask]alphamerge[{pfx}fgm]")
@@ -1971,6 +2003,8 @@ def _pip_stage(pip: dict, meta: dict, ow: int, oh: int, fps: float, pfx: str,
         cur = f"{pfx}pbg"
     else:
         parts.append("format=rgba")
+        if prot_part:
+            parts.append(prot_part)
         stmts.append(f"[{in_label}:v]{','.join(parts)}[{pfx}p]")
         cur = f"{pfx}p"
 
@@ -2009,7 +2043,7 @@ def _layer_stage(layer: dict, meta: dict, ow: int, oh: int, fps: float, pfx: str
     clip["keyframes"] = [dict(k, opacity=1.0) for k in (clip.get("keyframes") or [])]
     opacity = _num(layer.get("opacity"), 1.0, 0.0, 1.0)
     stmts, cur = _clip_video_stage(clip, ow, oh, fps, pfx + "c", add_black, in_label,
-                                   mask_label=mask_label, add_solid=add_solid)
+                                   mask_label=mask_label, add_solid=add_solid, rotate=False)
     parts = ["format=rgba"]
     if chroma.get("enabled"):
         color = str(chroma.get("color") or "#00FF00").lstrip("#").upper()
@@ -2031,6 +2065,11 @@ def _layer_stage(layer: dict, meta: dict, ow: int, oh: int, fps: float, pfx: str
         sh = max(8, int(round(sw * ratio)))
         parts.append(f"scale={sw}:{sh}:flags=lanczos")
         parts.append("setsar=1")
+    lrot = normalize_rotation(layer.get("rotation"))
+    if abs(lrot) > 0.01:
+        # 레이어 회전 — 레이어 상자(sw×sh)의 중심 기준, 남는 모서리는 투명 (웹 drawLayerItem 과 같다)
+        parts.append("format=rgba")
+        parts.append(_rotate_part(lrot, "black@0"))
     parts.append(f"setpts=PTS+{layer['tl_start']:.3f}/TB")
     stmts.append(f"[{cur}]{','.join(parts)}[{pfx}L]")
 

@@ -250,6 +250,8 @@
       panY: kf ? kf.y : crop.panY,
       opacity: clamp(opacity, 0, 1),
       keyed: !!kf,
+      /* 화면 회전(도) — 키프레임과 무관한 기본 변환. 프리뷰·브라우저 내보내기·FFmpeg 가 같은 값 */
+      rotation: (SE.state && SE.state.rotationOf) ? SE.state.rotationOf(clip) : clamp(Number(clip && clip.rotation) || 0, -180, 180),
     };
   }
 
@@ -287,6 +289,13 @@
         const k = clamp(visual.intensity || 1, 0, 2);
         const t = local || 0;
         ctx.translate(Math.sin(t * 41.3) * 9 * k, Math.cos(t * 37.7) * 9 * k);
+      }
+      /* 화면 회전 — 캔버스(프레임) 중심을 축으로 시계 방향 +. 남는 모서리는 배경색이 비친다.
+         (FFmpeg render.py 의 rotate=...:ow=iw:oh=ih 와 같은 규칙) */
+      if (m.rotation) {
+        ctx.translate(W / 2, H / 2);
+        ctx.rotate(m.rotation * Math.PI / 180);
+        ctx.translate(-W / 2, -H / 2);
       }
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = smoothing;
@@ -741,6 +750,13 @@
         : null;
       ctx.save();
       ctx.globalAlpha = r.opacity;
+      /* PIP 회전 — PIP 상자(pipRect)의 중심을 축으로 시계 방향 + (render.py _pip_stage 와 같다) */
+      const prot = (SE.state && SE.state.rotationOf) ? SE.state.rotationOf(pip) : 0;
+      if (prot) {
+        ctx.translate(r.x + r.w / 2, r.y + r.h / 2);
+        ctx.rotate(prot * Math.PI / 180);
+        ctx.translate(-(r.x + r.w / 2), -(r.y + r.h / 2));
+      }
       if (pip.chroma && pip.chroma.enabled || mask) {
         /* PIP 크로마키/누끼: PIP 크기의 임시 캔버스에서 처리한다 (최대 720px) */
         const cw = Math.round(Math.min(720, r.w));
@@ -1033,6 +1049,7 @@
     drawFrame, drawClipFrame, drawClipLayer, drawTransitionFrame, drawSubtitle, drawSafeZone,
     layoutSubtitle, wrapLines, hexToRgba, fillBackground, drawPlaceholder,
     applyChromaKey, drawPips, pipRect, pipMotion, subtitleAnim, clipMotion, filterCss,
+    rotationOf: (item) => ((SE.state && SE.state.rotationOf) ? SE.state.rotationOf(item) : 0),
     drawLayerItem, layerRect, layerRectOf,
     layerOpaqueCover, opaqueCoverIndex, occlusionAt,
     setSmoothing, smoothingQuality,

@@ -314,6 +314,30 @@
     SE.storage.flushProject(() => app.project);
   }
 
+  /* Ctrl / Cmd + S — 디바운스를 기다리지 않고 지금 편집을 기기에 바로 저장한다.
+     브라우저의 '페이지 저장(HTML)' 창은 shortcuts.js 가 saveProject 액션으로 돌려주고
+     키 핸들러가 preventDefault 하므로 뜨지 않는다(v60). 결과는 저장 상태 배지·토스트로 알린다. */
+  function saveNow() {
+    if (!SE.storage) return;
+    if (!app.sessionReady || saveSuspended || app.restoring) { toast('아직 저장할 편집이 없습니다.', '', 1600); return; }
+    flushSave();
+    Promise.resolve(SE.storage.saveProjectNow(app.project)).then(() => {
+      refreshSaveChip();
+      const info = SE.storage.saveStatus ? SE.storage.saveStatus() : {};
+      if (info.status === 'error') {
+        toast('저장하지 못했습니다 — ' + (info.error || '저장 오류'), 'err', 3600);
+        return;
+      }
+      if (info.status === 'conflict') {
+        toast('다른 탭이 먼저 저장해 이 탭의 편집을 사본으로 보관했습니다 — 프로젝트 보관함에서 열 수 있습니다.', '', 4200);
+        return;
+      }
+      const when = info.at ? new Date(info.at) : new Date();
+      const hhmm = String(when.getHours()).padStart(2, '0') + ':' + String(when.getMinutes()).padStart(2, '0');
+      toast(`저장했습니다. (${hhmm})`, 'ok', 1400);
+    }).catch(() => { toast('저장하지 못했습니다.', 'err', 3000); });
+  }
+
   /* ---------- 저장 상태 배지 · 저장 경고 시트 ----------
      · 변경됨 → 저장 중 → 저장됨 / 오류 / 충돌(다른 탭이 먼저 저장)
      · 기기에 저장하지 못한 미디어 파일명을 보여 주고, 즉시 project.json 백업을 제공한다. */
@@ -913,6 +937,56 @@
     updateOverlay();
   }
 
+  /* 회전할 수 있는 선택 항목 — 클립(V1)·자유 레이어(V2)·PIP. 자막은 회전하지 않는다. */
+  function rotatableSelection() {
+    const sel = app.selection || {};
+    if (sel.kind === 'clip') return selectedClip();
+    if (sel.kind === 'layer') return findLayer(sel.id);
+    if (sel.kind === 'pip') return (app.project.pips || []).find(p => p.id === sel.id) || selectedPip();
+    return null;
+  }
+
+  /* 프리뷰 회전 손잡이 드래그 — 박스 중심에서 손가락까지의 각도 변화를 그대로 각도로 쓴다.
+     0°/±90°/180° 근처(4°)는 가볍게 붙고, 도는 동안 각도를 토스트로 보여 준다. */
+  const ROT_SNAP = [0, 90, -90, 180, -180];
+  function startRotationDrag(e) {
+    const item = rotatableSelection();
+    if (!item || !$('pvSel')) return;
+    const box = $('pvSel').getBoundingClientRect();
+    const cx = box.left + box.width / 2;
+    const cy = box.top + box.height / 2;
+    const startDeg = S.rotationOf(item);
+    const startAng = Math.atan2(e.clientY - cy, e.clientX - cx);
+    const pid = e.pointerId;
+    SE.history.begin('화면 회전');
+    const move = (ev) => {
+      if (ev.pointerId !== undefined && pid !== undefined && ev.pointerId !== pid) return;
+      const ang = Math.atan2(ev.clientY - cy, ev.clientX - cx);
+      let deg = S.normalizeRotation(startDeg + (ang - startAng) * 180 / Math.PI);
+      for (const t of ROT_SNAP) if (Math.abs(deg - t) <= 4) deg = t;
+      item.rotation = S.round(deg, 1);
+      touch();
+      pushRotToast(item.rotation);
+    };
+    const up = () => {
+      document.removeEventListener('pointermove', move);
+      document.removeEventListener('pointerup', up);
+      document.removeEventListener('pointercancel', up);
+      SE.history.end();
+      commit();
+      if (app.timeline) app.timeline.render();
+      pushRotToast(S.rotationOf(item));
+    };
+    document.addEventListener('pointermove', move);
+    document.addEventListener('pointerup', up);
+    document.addEventListener('pointercancel', up);
+  }
+
+  /* 회전 각도 토스트 — 같은 자리에서 계속 바뀐다 (쌓이지 않는다) */
+  function pushRotToast(deg) {
+    toast(`화면 회전 ${Math.round(deg)}°`, '', 1100, { key: 'pv-rot' });
+  }
+
   /* 선택한 자막/PIP/클립의 점선 박스 + 중앙 스냅 가이드 (캔버스 위 좌표 → 화면 좌표)
      · 클립(V1)·PIP·자유 레이어는 하늘색 바운딩 박스 + 모서리 핸들로 "지금 화면에서 차지한 영역"을 보여 준다.
      · 이 박스는 DOM 오버레이(.pv-sel)라 프리뷰에만 보이고 영상 내보내기/렌더에는 절대 들어가지 않는다. */
@@ -998,6 +1072,17 @@
         }
       }
     }
+    /* 선택 항목의 회전 각도 — 박스 자체를 같은 각도로 돌리고(안쪽 손잡이도 함께 돈다) 회전 손잡이를 보인다.
+       자막은 회전 대상이 아니다. */
+    const rotItem = show ? rotatableSelection() : null;
+    const rotDeg = rotItem ? S.rotationOf(rotItem) : 0;
+    pvSel.style.transform = rotDeg ? `rotate(${rotDeg}deg)` : '';
+    pvSel.dataset.rotatable = rotItem ? '1' : '0';
+    /* 박스가 위쪽에 붙어 있으면 손잡이가 프리뷰 밖으로 나간다 — 박스 안으로 들인다 */
+    const boxTop = parseFloat(pvSel.style.top || '0') || 0;
+    pvSel.classList.toggle('knob-in', boxTop < 48);
+    if ($('pvRot')) $('pvRot').hidden = !rotItem;
+    if ($('pvRotLine')) $('pvRotLine').hidden = !rotItem;
     pvSel.hidden = !show;
     pvSel.classList.toggle('clip', boxKind === 'clip');
     pvSel.classList.toggle('pip', boxKind === 'pip');
@@ -1582,6 +1667,8 @@
     const cur = app.player.currentTime();
     const target = dir < 0 ? SE.shortcuts.prevEditPoint(pts, cur) : SE.shortcuts.nextEditPoint(pts, cur);
     app.player.seek(target);
+    /* 편집점이 보이는 구간을 넘어갔으면 타임라인이 플레이헤드를 따라간다 (v60) */
+    if (app.timeline) app.timeline.ensurePlayheadVisible();
     requestDraw();
     updateTransport();
   }
@@ -1626,14 +1713,14 @@
       case 'shuttleReverse': shuttle(-1); return;
       case 'shuttleStop': shuttle(0); return;
       case 'shuttleForward': shuttle(1); return;
-      case 'stepPrevFrame': app.player.pause(); app.player.seek(app.player.currentTime() - frame); return;
-      case 'stepNextFrame': app.player.pause(); app.player.seek(app.player.currentTime() + frame); return;
-      case 'stepPrev5Frames': app.player.pause(); app.player.seek(app.player.currentTime() - frame * 5); return;
-      case 'stepNext5Frames': app.player.pause(); app.player.seek(app.player.currentTime() + frame * 5); return;
+      case 'stepPrevFrame': app.player.pause(); app.player.seek(app.player.currentTime() - frame); if (app.timeline) app.timeline.ensurePlayheadVisible(); return;
+      case 'stepNextFrame': app.player.pause(); app.player.seek(app.player.currentTime() + frame); if (app.timeline) app.timeline.ensurePlayheadVisible(); return;
+      case 'stepPrev5Frames': app.player.pause(); app.player.seek(app.player.currentTime() - frame * 5); if (app.timeline) app.timeline.ensurePlayheadVisible(); return;
+      case 'stepNext5Frames': app.player.pause(); app.player.seek(app.player.currentTime() + frame * 5); if (app.timeline) app.timeline.ensurePlayheadVisible(); return;
       case 'prevEditPoint': stepEditPoint(-1); return;
       case 'nextEditPoint': stepEditPoint(1); return;
-      case 'seekStart': app.player.seek(0); requestDraw(); return;
-      case 'seekEnd': app.player.seek(app.player.duration()); requestDraw(); return;
+      case 'seekStart': app.player.seek(0); if (app.timeline) app.timeline.ensurePlayheadVisible(); requestDraw(); return;
+      case 'seekEnd': app.player.seek(app.player.duration()); if (app.timeline) app.timeline.ensurePlayheadVisible(); requestDraw(); return;
       case 'zoomIn': if (app.timeline) app.timeline.zoomBy(1.35, true); return;
       case 'zoomOut': if (app.timeline) app.timeline.zoomBy(1 / 1.35, true); return;
       case 'zoomFit': if (app.timeline) app.timeline.fitToView(true); return;
@@ -1663,6 +1750,7 @@
       case 'duplicateClip': duplicateClip(); return;
       case 'importMedia': openMediaImport(); return;
       case 'openExport': openExportSheet(); return;
+      case 'saveProject': saveNow(); return;
       default: return;
     }
   }
@@ -1670,12 +1758,21 @@
   function deleteSelection() {
     showSplitDelete(false);   /* 맥락 삭제는 한 번 쓰고 거둔다 */
     const sel = app.selection;
+    const t0 = app.player ? app.player.currentTime() : 0;
     const deleted = deleteSelectionInner(sel);
     /* 삭제한 클립·레이어·PIP 의 <video> 슬롯을 곧바로 멈추고 걷어낸다 */
     if (deleted) {
       pruneSurfaces(app.project);
       /* PIP 등 삭제가 새로고침으로 되살아나지 않게 디바운스를 건너뛰고 즉시 저장 */
       flushSave();
+      /* 삭제 뒤 타임라인 스크롤이 플레이헤드를 따라간다 (v60).
+         · 클립을 지우면 플레이헤드가 그 자리(앞 클립 끝·0초)로 옮겨 간다 → 화면 밖이면 따라간다
+         · 오디오·자막처럼 플레이헤드가 그대로인 삭제는, 보이는 구간이 비었을 때만 따라간다
+           (다른 곳을 보고 지우는 중에 사용자가 맞춘 스크롤을 빼앗지 않는다) */
+      if (app.timeline) {
+        const moved = app.player && Math.abs(app.player.currentTime() - t0) > 0.05;
+        app.timeline.ensurePlayheadVisible({ onlyWhenEmpty: !moved });
+      }
     }
     return deleted;
   }
@@ -2650,9 +2747,17 @@
   }
 
   /* ---------------------------------------------------------------- 시트 */
+  /* 데스크톱(≥900px)에서 뒤쪽 타임라인·툴바를 가리지 않는 '인스팩터' 시트.
+     오디오 클립 시트는 값을 보며 다른 클릭을 골라야 하므로, 시트를 연 채로 타임라인을
+     누를 수 있어야 한다(백드롭이 클릭을 삼키면 시트만 닫히고 선택이 바뀌지 않았다 — v60).
+     좁은 화면에서는 종전처럼 모달(백드롭 탭 = 닫기) 그대로다 — CSS 가 뷰포트로 가른다. */
+  const INSPECTOR_SHEETS = { aitem: true };
+
   function openSheet(kind, id, focus) {
     app.sheet = { kind, id: id || null, focus: focus || '' };
-    $('sheetLayer').hidden = false;
+    const layer = $('sheetLayer');
+    layer.hidden = false;
+    layer.classList.toggle('inspector', !!INSPECTOR_SHEETS[kind]);
     renderSheet();
     if (focus) {
       const node = document.getElementById('sec-' + focus);
@@ -2662,11 +2767,25 @@
   function closeSheet() {
     try { stopSilencePreview(); } catch (e) { /* 아직 정의 전이면 무시 */ }
     app.sheet = null;
-    $('sheetLayer').hidden = true;
+    const layer = $('sheetLayer');
+    layer.hidden = true;
+    layer.classList.remove('inspector');
     $('sheetBody').innerHTML = '';
   }
   function refreshSheet() {
     if (app.sheet) renderSheet();
+  }
+
+  /* 선택이 바뀌면 열려 있는 오디오 클립 시트가 그 클립을 따라간다.
+     (시트를 연 채 다른 오디오 클릭 → 시트 내용도 그 클립으로. 다른 종류를 고르면 시트를 닫는다) */
+  function followSheetSelection() {
+    const s = app.sheet;
+    if (!s || s.kind !== 'aitem') return;
+    const sel = app.selection || {};
+    if (sel.kind !== 'aitem' || !sel.id) { closeSheet(); return; }
+    if (s.id === sel.id) return;
+    s.id = sel.id;
+    renderAudioItemSheet(sel.id);
   }
   function renderSheet() {
     const s = app.sheet;
@@ -3193,6 +3312,25 @@
         원본 ${c.width || '?'}×${c.height || '?'} · 소스 ${c.start.toFixed(1)}~${c.end.toFixed(1)}초 · 타임라인 <b>${S.clipDuration(c).toFixed(2)}초</b>
         ${item ? '' : ' · <b style="color:#ff9db5">미디어를 다시 열 수 없습니다</b>'}</div>
 
+      <div class="section" id="sec-rotate">
+        <p class="section-title">화면 회전</p>
+        <div class="row wrap">
+          <button class="btn ghost small" id="btnRotCCW" type="button" aria-label="반시계 90도">↺ 90°</button>
+          <button class="btn ghost small" id="btnRotCW" type="button" aria-label="시계 90도">↻ 90°</button>
+          <span class="spacer"></span>
+          <button class="btn ghost small" id="btnRotReset" type="button">0° 초기화</button>
+        </div>
+        <div class="field" style="margin-top:8px">
+          <div class="field-head"><label for="clipRotRange">기울임 각도</label><output id="clipRotVal">${S.rotationOf(c).toFixed(0)}°</output></div>
+          <div class="range-num">
+            <input type="range" id="clipRotRange" min="-180" max="180" step="1" value="${S.rotationOf(c)}" aria-label="회전 각도">
+            <input type="number" id="clipRotNum" min="-180" max="180" step="1" value="${S.rotationOf(c)}" aria-label="회전 각도 직접 입력">
+          </div>
+        </div>
+        <p class="hint">프리뷰 위 <b>회전 손잡이</b>로도 직접 돌릴 수 있습니다. 0°·±90°·180° 근처는 자동으로 붙고,
+          내보내기(브라우저·FFmpeg)도 프리뷰와 같은 각도로 나갑니다.</p>
+      </div>
+
       <div class="section">
         <p class="section-title">속도</p>
         <div class="chip-row">
@@ -3383,6 +3521,40 @@
       rng('layerY', 'y', 'layerYVal');
       rng('layerOpacity', 'opacity', 'layerOpacityVal');
     }
+    /* 화면 회전 — 90° 버튼·슬라이더·숫자·0° 초기화 (클립·레이어 공통) */
+    {
+      const setRot = (deg) => {
+        c.rotation = S.round(S.normalizeRotation(deg), 1);
+        if ($('clipRotRange')) $('clipRotRange').value = String(c.rotation);
+        if ($('clipRotNum')) $('clipRotNum').value = String(c.rotation);
+        if ($('clipRotVal')) $('clipRotVal').textContent = `${Math.round(c.rotation)}°`;
+      };
+      const applyRot = (deg) => {
+        SE.history.before('화면 회전');
+        setRot(deg);
+        commit();
+        renderClipSheet(c.id);
+        if (app.timeline) app.timeline.render();
+        pushRotToast(c.rotation);
+      };
+      if ($('btnRotCW')) $('btnRotCW').addEventListener('click', () => applyRot(S.rotationOf(c) + 90));
+      if ($('btnRotCCW')) $('btnRotCCW').addEventListener('click', () => applyRot(S.rotationOf(c) - 90));
+      if ($('btnRotReset')) $('btnRotReset').addEventListener('click', () => applyRot(0));
+      if ($('clipRotRange')) {
+        liveRange($('clipRotRange'), '화면 회전', (v) => {
+          c.rotation = S.round(S.normalizeRotation(v), 1);
+          $('clipRotNum').value = String(c.rotation);
+          $('clipRotVal').textContent = `${Math.round(c.rotation)}°`;
+          if (app.timeline) app.timeline.render();
+        });
+      }
+      if ($('clipRotNum')) {
+        $('clipRotNum').addEventListener('change', (e) => {
+          applyRot(S.num(e.target.value, S.rotationOf(c)));
+        });
+      }
+    }
+
     $('sheetBody').querySelectorAll('[data-speed]').forEach(btn => {
       btn.addEventListener('click', () => {
         SE.history.before('속도');
@@ -3981,6 +4153,22 @@
         </div>
         <p class="hint">프리뷰에서 직접 끌어 옮기고, 두 손가락(또는 휠)로 크기를 바꿉니다.</p>
       </div>
+      <div class="section" id="sec-pip-rotate">
+        <p class="section-title">화면 회전</p>
+        <div class="row wrap">
+          <button class="btn ghost small" id="pipRotCCW" type="button" aria-label="반시계 90도">↺ 90°</button>
+          <button class="btn ghost small" id="pipRotCW" type="button" aria-label="시계 90도">↻ 90°</button>
+          <span class="spacer"></span>
+          <button class="btn ghost small" id="pipRotReset" type="button">0° 초기화</button>
+        </div>
+        <div class="field" style="margin-top:8px">
+          <div class="field-head"><label for="pipRotRange">기울임 각도</label><output id="pipRotVal">${S.rotationOf(pip).toFixed(0)}°</output></div>
+          <div class="range-num">
+            <input type="range" id="pipRotRange" min="-180" max="180" step="1" value="${S.rotationOf(pip)}" aria-label="PIP 회전 각도">
+            <input type="number" id="pipRotNum" min="-180" max="180" step="1" value="${S.rotationOf(pip)}" aria-label="PIP 회전 각도 직접 입력">
+          </div>
+        </div>
+      </div>
       <div class="section">
         <p class="section-title">크로마키</p>
         <label class="switch"><input type="checkbox" id="pipChromaOn" ${pip.chroma.enabled ? 'checked' : ''}><span>크로마키 사용</span></label>
@@ -4015,6 +4203,36 @@
           <button class="btn danger small" id="btnPipDel" type="button">${SE.icons.icon('trash', '', 14)}<span>삭제</span></button>
         </div>
       </div>`;
+
+    /* PIP 화면 회전 — 90° 버튼·슬라이더·숫자·0° 초기화 */
+    {
+      const setPipRot = (deg) => {
+        pip.rotation = S.round(S.normalizeRotation(deg), 1);
+        if ($('pipRotRange')) $('pipRotRange').value = String(pip.rotation);
+        if ($('pipRotNum')) $('pipRotNum').value = String(pip.rotation);
+        if ($('pipRotVal')) $('pipRotVal').textContent = `${Math.round(pip.rotation)}°`;
+      };
+      const applyPipRot = (deg) => {
+        SE.history.before('PIP 회전');
+        setPipRot(deg);
+        commit();
+        renderPipSheet(pip.id);
+        pushRotToast(pip.rotation);
+      };
+      if ($('pipRotCW')) $('pipRotCW').addEventListener('click', () => applyPipRot(S.rotationOf(pip) + 90));
+      if ($('pipRotCCW')) $('pipRotCCW').addEventListener('click', () => applyPipRot(S.rotationOf(pip) - 90));
+      if ($('pipRotReset')) $('pipRotReset').addEventListener('click', () => applyPipRot(0));
+      if ($('pipRotRange')) {
+        liveRange($('pipRotRange'), 'PIP 화면 회전', (v) => {
+          pip.rotation = S.round(S.normalizeRotation(v), 1);
+          $('pipRotNum').value = String(pip.rotation);
+          $('pipRotVal').textContent = `${Math.round(pip.rotation)}°`;
+        });
+      }
+      if ($('pipRotNum')) {
+        $('pipRotNum').addEventListener('change', (e) => applyPipRot(S.num(e.target.value, S.rotationOf(pip))));
+      }
+    }
 
     liveRange($('pipScale'), 'PIP 크기', (v) => {
       pip.scale = S.round(S.clamp(v / 100, 0.05, 1.5), 3);
@@ -4632,6 +4850,17 @@
     bindPreview._bound = true;
     const canvas = $('preview');
     const wrap = $('previewWrap');
+
+    /* 프리뷰 회전 손잡이 — 캔버스 팬 제스처로 번지지 않게 여기서 따로 잡는다 */
+    const rotKnob = $('pvRot');
+    if (rotKnob) {
+      rotKnob.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (app.exporting) return;
+        startRotationDrag(e);
+      });
+    }
 
     canvas.addEventListener('pointerdown', (e) => {
       if (app.exporting) return;
@@ -5439,6 +5668,8 @@
         if (sub && (sub.start > app.player.currentTime() || sub.end < app.player.currentTime())) app.player.seek(sub.start + 0.01);
         refreshToolbar();
         requestDraw();
+        /* 열려 있는 오디오 클립 시트가 새 선택을 따라간다 (데스크톱에서는 시트를 연 채로 고른다) */
+        followSheetSelection();
         refreshSheet();
       },
       touch: () => { markDirty(); requestDraw(); updateTransport(); },

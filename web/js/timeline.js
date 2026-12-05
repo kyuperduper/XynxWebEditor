@@ -1227,16 +1227,19 @@
       this._endReorder(d);
       if (!d.moved) {
         SE.history.abort();
+        /* 어떤 종류를 클릭했든 선택 표시(.sel)를 새로 그린다 —
+           v59 까지는 clip·layer 만 다시 그려서 오디오·자막·효과음·BGM·PIP 을 클릭하면
+           app.selection 만 바뀌고 이전 블록의 .sel 이 그대로 남았다(오디오 B 를 눌러도 A 가
+           선택된 것처럼 보이던 데스크톱 제어 — v60). */
+        const repaint = () => { this.render(); this.updatePlayhead(); };
         if (d.kind === 'aitem' && d.mode === 'move' && d.wasSelected && this.opts.openAudioItem) {
+          repaint();
+          if (this.opts.onSelect) this.opts.onSelect();
           this.opts.openAudioItem(d.id);
           return;
         }
-        if ((d.kind === 'clip' || d.kind === 'layer') && d.mode === 'move') {
-          this.opts.select(d.kind, d.id);
-          this.render();
-          this.updatePlayhead();
-          if (this.opts.onSelect) this.opts.onSelect();
-        }
+        repaint();
+        if (this.opts.onSelect) this.opts.onSelect();
         return;
       }
       const p = this.opts.getProject();
@@ -1701,6 +1704,51 @@
       }
       if (this.opts.isPlaying && this.opts.isPlaying()) { this._setScroll(target); return; }
       this._smoothScroll(target);
+    }
+
+    /* ---------- 플레이헤드가 화면 밖이면 가로 스크롤을 따라가게 (v60) ----------
+       사용자 제보: "클립을 삭제하고 아무것도 없을 때 플레이헤드를 따라가줘야지",
+       "상하방향키로 클립사이를 오갈 때도 보이는 영역을 넘으면 따라가야지".
+       · 화면에 보이면 아무것도 하지 않는다(사용자가 맞춘 스크롤을 건드리지 않는다)
+       · opts.onlyWhenEmpty — 보이는 구간에 블록이 하나도 없을 때만 움직인다.
+         (오디오·자막 삭제처럼 플레이헤드가 그대로일 때 다른 자리를 보고 있었다면 뺏지 않는다)
+       · 모바일 중앙 고정 모드는 _centerScrollTo 가 같은 일을 한다 */
+    ensurePlayheadVisible(opts) {
+      const o = opts || {};
+      if (!this.scroll) return false;
+      if (this._drag || this._scrub) return false;    /* 손가락 제스처 중에는 끼어들지 않는다 */
+      const t = this.opts.getTime ? this.opts.getTime() : 0;
+      if (this._centerOn()) { this._centerScrollTo(t); return true; }
+      const sc = this.scroll;
+      const view = sc.clientWidth || 0;
+      if (view <= 0) return false;
+      const sr = sc.getBoundingClientRect();
+      const left = sc.scrollLeft;
+      const x = t * this.pps;
+      /* 지금 플레이헤드가 화면에서 어디에 있는가 — 왼쪽은 고정 트랙 헤더가 덮는다 */
+      const phX = sr.left + (x - left);
+      const headR = this.heads ? this.heads.getBoundingClientRect().right : sr.left;
+      const laneL = Math.max(sr.left, headR);
+      const laneR = sr.right - 14;
+      if (phX >= laneL && phX <= laneR) return false;   /* 이미 보인다 */
+      if (o.onlyWhenEmpty && this._hasVisibleBlocks(laneL, laneR)) return false;
+      const lane = Math.max(80, laneR - laneL);
+      const wantX = laneL + lane * 0.42;               /* 헤더 바로 오른쪽 ~ 가운데 사이에 놓는다 */
+      const target = clamp(x - (wantX - sr.left), 0, this._maxScroll());
+      if (Math.abs(target - left) < 1) return false;   /* 끝·처음에 붙어 더 못 움직인다 */
+      this._setScroll(target);
+      return true;
+    }
+
+    /* 지금 보이는 레인 구간(화면 좌표)에 블록(클립·오디오·자막…)이 하나라도 걸려 있는가 */
+    _hasVisibleBlocks(laneL, laneR) {
+      if (!this.lanes) return false;
+      const blocks = this.lanes.querySelectorAll('[data-block]');
+      for (const b of blocks) {
+        const br = b.getBoundingClientRect();
+        if (br.width > 0 && br.right > laneL && br.left < laneR) return true;
+      }
+      return false;
     }
 
     _setScroll(x) {

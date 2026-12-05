@@ -302,6 +302,32 @@ select{appearance:none;padding-right:26px;
   position:absolute;left:-1px;top:-19px;font-size:9.5px;font-weight:650;color:#061020;
   background:var(--accent);border-radius:4px 4px 4px 0;padding:1px 5px;white-space:nowrap;
 }
+/* v60 — 프리뷰 직접 회전 손잡이: 박스 위쪽 가운데의 동그란 손잡이 + 연결선.
+   손가락·마우스 모두 잡을 수 있게 pointer-events:auto (박스 자체는 통과) */
+.pv-sel .pv-rot-line{
+  position:absolute;left:50%;top:-30px;width:1px;height:26px;background:rgba(86,204,255,.8);
+  transform:translateX(-.5px);pointer-events:none;
+}
+.pv-sel .pv-rot{
+  position:absolute;left:50%;top:-42px;width:22px;height:22px;margin-left:-11px;
+  border-radius:50%;background:rgba(9,16,26,.92);border:1.5px solid rgba(86,204,255,.95);
+  box-shadow:0 2px 8px rgba(0,0,0,.55);pointer-events:auto;cursor:grab;touch-action:none;
+  display:flex;align-items:center;justify-content:center;
+}
+.pv-sel .pv-rot::before{
+  content:"";width:11px;height:11px;
+  background:
+    radial-gradient(circle at 50% 50%, rgba(86,204,255,.95) 0 1.4px, transparent 1.5px),
+    conic-gradient(from 200deg, rgba(86,204,255,.95), rgba(86,204,255,.15) 55%, rgba(86,204,255,.95));
+  border-radius:50%;
+  -webkit-mask:radial-gradient(circle, transparent 0 2.3px, #000 2.6px);
+  mask:radial-gradient(circle, transparent 0 2.3px, #000 2.6px);
+}
+.pv-sel .pv-rot:active{cursor:grabbing}
+.pv-sel[data-rotatable="0"] .pv-rot,.pv-sel[data-rotatable="0"] .pv-rot-line{display:none}
+/* 박스가 화면 위쪽에 붙어 손잡이가 밖으로 나갈 때 — 박스 안 오른쪽 위로 들인다 */
+.pv-sel.knob-in .pv-rot{top:6px;left:auto;right:6px;margin-left:0}
+.pv-sel.knob-in .pv-rot-line{display:none}
 .pv-guide{
   position:absolute;top:0;bottom:0;width:1px;background:var(--danger);
   box-shadow:0 0 6px rgba(255,107,129,.55);transform:translateX(-50%);
@@ -1068,6 +1094,11 @@ button.mi-card[hidden]{display:none}
   .sheet{width:392px;max-width:none;max-height:none;height:100%;border-radius:0;border-left:1px solid var(--line);animation:none}
   .sheet-grip{display:none}
   .sheet-head{padding-top:14px}
+  /* 인스펙터 시트(오디오 클립) — 시트를 연 채 타임라인·툴바를 그대로 만진다.
+     레이어와 백드롭이 포인터를 받지 않고(어둡게 덮지도 않고) 시트만 입력을 받는다. */
+  .sheet-layer.inspector{pointer-events:none}
+  .sheet-layer.inspector .sheet{pointer-events:auto}
+  .sheet-layer.inspector .sheet-backdrop{pointer-events:none;background:transparent;backdrop-filter:none}
 }
 
 /* 세로가 아주 낮은 화면(가로 모드 휴대폰): 타임라인·툴바를 줄여 한 화면 유지 */
