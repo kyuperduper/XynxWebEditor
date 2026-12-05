@@ -68,6 +68,8 @@
 | `notify.js` | PWA 완료 알림 — `notifyReady()`·`requestNotifyPermission()`·`notifyExportResult()`. 권한·설정·iOS 홈 화면 여부를 판단하고 SW 알림(폴백: 페이지 Notification)을 띄운다 | — (Notification·Service Worker) |
 | `ui.js` | 조립·이벤트·시트·복원·진행 모달 | 전부 |
 | `suno.js` | Suno MCP 음악 만들기 패널 — 백엔드 해석(엔진/Pages), OAuth 팝업, 생성 폴링, `SE.library.add` → A1/A2 삽입 | state, media, ui, exporters, icons |
+| `motion.js` | 모션 그래픽 카드 — `computeLayout`(줄바꿈·크기·블록 좌표)·`animState`(페이드업/슬라이드/줌인/타이핑)·`drawCard`·`exportMarkdown`/`parseMarkdown`/`docToTimeline`(Motion.md). **`local/motion.py` 와 기하 상수·이징 곡선이 같아야 한다** | state |
+| `ui-motion.js` | 「모션」 시트와 카드 인스팩터(문구·레이아웃·색·길이·Motion.md 적용) | state, motion, ui |
 
 `SE.library` 는 `media.js` 가 만드는 단일 인스턴스입니다. 타임라인·플레이어·렌더러가 모두 여기서
 `clip.mediaId` 로 요소를 찾습니다.
@@ -99,6 +101,10 @@
 - `subtitles.x/y` 는 0~1 정규화 좌표이며 **블록 중심**입니다. `position(top/middle/bottom)` 은
   v1 호환용으로만 읽고 y(0.16/0.5/0.82)로 변환합니다.
 - 사진 클립은 `start=0`, `end` 가 표시 길이(0.2~60초)입니다.
+- **모션 카드(v63)**: `kind:'motion'` + `motion:{layout,eyebrow,title,subtitle,bg,bgColor,bgColor2,angle,accent,textColor,subColor,align,anim,intro,pattern}`.
+  미디어가 없고(`mediaId:''`), 사진처럼 정지 클립 규칙(`start=0`, `speed` 무시)을 따르며 V1 시퀀스·전환 규칙에 그대로 참여합니다.
+  프리뷰·브라우저 내보내기는 `render-core.drawFrame → SE.motion.drawCard`, FFmpeg 는 `local/motion.py` 가
+  같은 식으로 PNG 프레임을 만들어 `image2` 입력으로 씁니다.
 - **오디오 분리(J·L 컷)**: `state.detachClipAudio(project, clipId)` 가 클립의 `start/end` 를
   `trimStart/trimEnd` 로 옮긴 자유 오디오 아이템(`aitem`)을 빈 A 레인(A1·A2…)에 만들고
   원본 클립을 `muted=true` 로 둡니다. `sourceDuration` 은 원본 영상 전체 길이라 블록을 영상보다

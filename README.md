@@ -120,6 +120,9 @@ GitHub Pages 라이브(14·15) · 엔진 동봉 앱(16) · **비주얼 이펙트
   UI 분할·레이저·AI `split_clip` 이 같은 규칙을 씁니다.
 - **전환**: 클립 사이 `⚡` → `없음 / 페이드 / 디졸브 / 와이프`, 길이 0.1~1.0초(클립 길이의 절반으로 자동 제한).
   **v62 — 전환은 클립 경계 양쪽에 반씩 걸치고 영상 길이는 그대로**입니다(클립이 겹쳐 줄어들지 않음).
+- **모션 카드(v63)**: `[모션]` → 배경·글자로만 만드는 장면(오프닝 타이틀·핵심 문구·CTA·하단 카드·단색 카드)을
+  V1 에 넣고 인스팩터에서 문구·색·등장 애니메이션을 고칩니다. `Motion.md` 로 타임라인을 내보내고,
+  붙여넣은 문서로 타임라인을 다시 만들 수 있습니다(샷 표 · 카드 문구 · 전환 · 자막).
   커팅한 경계(같은 원본·같은 구도)에 넣으면 같은 장면이 이어지므로 화면이 한 프레임도 튀지 않습니다.
 - **자막**: 프리뷰에서 탭하면 편집 시트, 끌면 자유 좌표(x·y) 이동(중앙 스냅), 시간축 블록 이동/트림, 크기·색·박스/외곽선·굵게.
 - **색감/필터**: `기본 / 선명 / 시네마 / 흑백 / 소프트 / 강렬` 프리셋 + 밝기·대비·채도 미세 조절.
@@ -280,6 +283,21 @@ tailscale serve --bg --https=9443 http://127.0.0.1:19443
 | **짧은 간격 2연속 조작** | 같은 포인터가 `pointerup` 없이 다시 눌리면 남은 스크럽을 정리하고 새로 시작하고, `play()` 의 `AbortError`(seek·pause 가 끊은 것)는 **자동재생 차단으로 기록하지 않습니다** — 재생/이동을 빠르게 반복해도 상태·아이콘·루프가 깨지지 않습니다 |
 | **오디오 분리 (J·L 컷)** | 클립 시트·오디오 시트의 **오디오 분리** 버튼: 클립의 소리만 A1·A2 블록으로 떼어 내고 원본 영상은 음소거합니다(Undo 1회). 블록은 원본 영상 전체 길이(`sourceDuration`)까지 양끝을 늘일 수 있고, 이후 영상을 더 자르거나 지워도 남아 재생·내보내기 됩니다. 비디오에서 떼어 낸 소리는 `<video>` 요소로 재생하고, FFmpeg 렌더도 `mediaId`=영상 경로로 그대로 믹싱합니다(원본 클립 음소거도 렌더에 반영) |
 | **코드** | `web/js/player.js` · `web/js/media.js` · `web/js/timeline.js` · `web/js/audio.js` · `web/js/state.js`(`detachClipAudio`) · `web/js/ui.js` · `local/render.py` |
+
+### 모션 그래픽 카드 · Motion.md 가져오기/내보내기 (v63)
+| 항목 | 내용 |
+|---|---|
+| **무엇** | **[모션]** 버튼(하단 툴바) → 카드 프리셋 5종(**오프닝 타이틀 · 핵심 문구 · CTA 엔드카드 · 하단 카드 · 단색 카드**). 카드는 `kind:'motion'` 클립으로 **V1 시퀀스에 그대로 들어가** 전환·길이 규칙(경계 중심·길이 불변)을 그대로 따릅니다. 미디어 파일이 필요 없습니다 |
+| **카드 구성** | 배경(그라데이션 2색·각도 / 단색) + 격자 패턴 + 키커(글자 사이 띄움) + 제목(자동 줄바꿈·크기 축소) + 포인트 바 + 부제(CTA 는 포인트 색 버튼 안 글자). 등장 애니메이션 **페이드 업 · 슬라이드 · 줌 인 · 타이핑(캐럿 포함)**, 등장 시간 0.1~2초, 길이 1~15초 |
+| **인스팩터** | 카드를 고르면 전용 시트: 문구(키커·제목·부제)·레이아웃·애니메이션·길이·등장 시간·정렬·격자·배경 5색(배경·배경2·포인트·제목·부제)·그라데이션 각도. 슬라이더는 끄는 동안 한 단계로 묶여 **Undo 1회**로 되돌아갑니다. 「이 색을 프로젝트 브랜드로」로 브랜드 색을 저장하면 새 카드가 그 색으로 시작합니다 |
+| **프리뷰 = FFmpeg** | 그리는 규칙은 `web/js/motion.js` 한 곳에 있고, FFmpeg 렌더는 `local/motion.py` 가 **같은 기하 상수(CARD_GEO)·같은 줄바꿈·같은 이징 곡선**으로 PNG 프레임을 만들어 V1 파이프라인(전환·페이드·길이)에 태웁니다. 실측: 같은 카드 한 장의 프리뷰 캔버스와 FFmpeg 프레임 픽셀 평균차 **2.0/255**(크게 다른 픽셀 0.7% — 글자 안티에일리어싱 차이) |
+| **폰트** | 카드 글자가 기기 시스템 폰트에 따라 달라지지 않도록 **Pretendard(OFL)를 앱이 직접 실었습니다**(`web/fonts`, `@font-face`, PWA 셸 캐시). 자막·타임코드도 같은 글꼴로 그려져 프리뷰와 렌더의 글자 폭이 같아집니다 |
+| **Motion.md** | 시트에서 **타임라인 → Motion.md**(복사·파일 저장)와 **Motion.md → 타임라인**(붙여넣어 적용). 포맷은 openmotion 의 Motion.md 문서 구조를 따릅니다: `# 제목` · `- Aspect/Duration` · `## Brand & assets`(포인트·배경·부제 색, 음악) · `## Story & timing` 표(`Time / Purpose / Picture & copy / Transition`) · `## Motion & composition` · `## Captions` · `## Media & sound` · `## Editable choices` · `## Review & evidence` |
+| **샷 표 문법** | 카드 `[card] 「제목」 『부제』 · layout=title · anim=fadeUp · eyebrow=「키커」` (+ 브랜드와 다른 색만 `accent=#…`) / 영상 `[clip] beach.mp4 · 1.5–6.5s · 1×` / 사진 `[photo] photo.png · 3s` / 전환 `fade 0.3s · dissolve 0.4s · wipeleft 0.5s · none`. 시계 표기(`00:02.5–00:06.0`)·한글 전환(`디졸브 0.5s`)도 읽습니다 |
+| **적용 규칙** | V1 샷과 S1 자막을 문서대로 **교체**(BGM·다른 트랙은 그대로). 파일 이름이 보관함의 미디어와 같아야 하며, 없으면 그 샷은 건너뛰고 토스트로 알립니다. 통째로 Undo 1회 |
+| **확인** | `npm test` **446 통과**(+`motion.test.js` 19: 명세 정규화·정지 클립 규칙·JSON 왕복·CARD_GEO JS=PY 23항목·레이아웃 겹침/화면 안·긴 제목 축소·cta 버튼·lower 정렬·4가지 애니메이션 곡선·캔버스 그리기 호출·타이핑 글자 증가·카드+디졸브 길이 불변·Motion.md 구조/왕복/미디어 누락/관용 파싱) · `tests/motion_render_check.py`(**FFmpeg 실측 32** — 카드만 5.50초·1080×1920, 0.1→1.0초 글자 픽셀 등장, 카드→영상 디졸브 5.00초·경계 휘도 중간값, CTA 포인트 픽셀, 타이핑 픽셀 증가, 줄바꿈 82% 안, 엔진 `/render` multipart 로 카드+영상+카드 5.5초·카드 글자 픽셀) · `tests/editor_v63_check.py`(**실제 Chromium 39** — 셸 v63·Pretendard 로드·[모션] 버튼→카드 추가→인스팩터, 문구/레이아웃/색/길이 편집+Undo, 프리뷰↔FFmpeg 픽셀 평균차 2.0, Motion.md 내보내기→적용 왕복(길이·자막·문구 동일), 카드→영상 페이드 5.5초·progress 0.5, 폰 390×844 넘침 없음) · `render_check.py` **90** · `test_mcp.py` **107** |
+| **캐시** | 서비스 워커 셸 `xynx-studio-shell-v63` |
+| **코드** | `web/js/motion.js`(카드 명세·레이아웃·그리기·Motion.md) · `web/js/ui-motion.js`(모션 시트·카드 인스팩터·적용) · `web/js/state.js`(`kind:'motion'`·`normalizeMotion`·`isStill`·`clipKindLabel`) · `web/js/render-core.js`(`drawMotionClip`·`drawTransitionFrame` 카드 대응) · `web/js/export.js`·`local/server.py`(모션 자리 표시) · `local/motion.py` · `local/render.py`(모션 입력·단계) · `web/css/style.css`(`@font-face`) · `web/fonts/` · `tests/motion.test.js` · `tests/motion_render_check.py` · `tests/editor_v63_check.py` |
 
 ### 경계 중심 전환(길이 불변) · 커팅 경계 무튐 · 비디오 클립 볼륨 300% 프리뷰 (v62)
 | 항목 | 내용 |
