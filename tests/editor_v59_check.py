@@ -198,7 +198,7 @@ STUB_FOLDER = r"""async () => {
   p.clips.push(S.createClip({ id: 'f1', kind: 'video', mediaId: 'missing-media-1', name: 'clip.mp4',
     sourceDuration: 6, start: 0, end: 2, speed: 1 }));
   const json = JSON.stringify(S.toJSON(p));
-  const res = await fetch('clip.mp4');
+  const res = await fetch('samples/sample-1.mp4');
   const blob = await res.blob();
   const projFile = new File([json], 'project.json', { type: 'application/json' });
   Object.defineProperty(projFile, 'webkitRelativePath', { value: 'myproj/project.json' });
@@ -271,6 +271,12 @@ def bar_ok(st) -> bool:
 def sec_sw(page, base):
     print("\n[1] 배포 버전 · 콘솔")
     names = page.evaluate("""async () => { try { return await caches.keys(); } catch (e) { return []; } }""")
+    if not any("v59" in n for n in names):
+        # 첫 방문이면 서비스 워커 설치가 아직 — 한 번 더 열어 캐시를 만든 뒤 확인한다
+        page.reload(wait_until="load")
+        wait_ready(page)
+        page.wait_for_timeout(1200)
+        names = page.evaluate("""async () => { try { return await caches.keys(); } catch (e) { return []; } }""")
     check("서비스 워커 캐시 xynx-studio-shell-v59", any("v59" in n for n in names), f"{names}")
     errors = page.evaluate("() => (window.__errors || []).slice(0, 3)")
     check("콘솔 오류 0", not errors, f"{errors}")
