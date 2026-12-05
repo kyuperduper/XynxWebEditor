@@ -405,6 +405,44 @@ def sec_trim(page, base):
           f"{before['items'][1]['s']:.2f} → {after['items'][1]['s']:.2f}")
     check("줄인 만큼 빈 공간", abs(after["gaps"][0]["duration"] - (before["items"][0]["e"] - after["items"][0]["e"])) < 0.06,
           str(after["gaps"]))
+
+    # 앞 핸들 — 끝이 고정된 채 시작이 움직인다 (오른쪽으로 당기면 앞이 비고, 왼쪽으로 늘려도 0초를 넘지 않는다)
+    page.evaluate("() => { window.__shorts.player.seek(2.6); SE.ui.requestDraw(); }")
+    page.wait_for_timeout(200)
+    mid = page.evaluate(STATE)
+    a0 = mid["items"][0]
+    handle = page.query_selector('.clip-block[data-id="a"] .h.l')
+    hb = handle.bounding_box()
+    hy = hb["y"] + hb["height"] * 0.84      # 위쪽 모서리의 페이드 버튼(◐)을 피해 아래쪽을 잡는다
+    page.mouse.move(hb["x"] + hb["width"] / 2, hy)
+    page.mouse.down()
+    for i in range(1, 7):
+        page.mouse.move(hb["x"] + hb["width"] / 2 + i * 8, hy)
+        page.wait_for_timeout(20)
+    page.mouse.up()
+    page.wait_for_timeout(300)
+    st = page.evaluate(STATE)
+    check("앞 핸들 — 뒤 클립 자리·클립 끝 불변",
+          abs(st["items"][1]["s"] - mid["items"][1]["s"]) < 1e-6 and abs(st["items"][0]["e"] - a0["e"]) < 0.02,
+          f"{a0} → {st['items'][0]}")
+    check("앞 핸들 — 시작이 뒤로 밀리며 앞에 빈 공간", st["items"][0]["s"] > a0["s"] + 0.3 and st["gaps"][0]["index"] == 0,
+          f"{a0['s']:.2f} → {st['items'][0]['s']:.2f} · gaps={st['gaps']}")
+
+    # 왼쪽으로 크게 늘려도 0초·앞 클립을 넘어 겹치지 않는다
+    handle = page.query_selector('.clip-block[data-id="a"] .h.l')
+    hb = handle.bounding_box()
+    hy = hb["y"] + hb["height"] * 0.84
+    page.mouse.move(hb["x"] + hb["width"] / 2, hy)
+    page.mouse.down()
+    for i in range(1, 15):
+        page.mouse.move(hb["x"] + hb["width"] / 2 - i * 10, hy)
+        page.wait_for_timeout(15)
+    page.mouse.up()
+    page.wait_for_timeout(300)
+    st = page.evaluate(STATE)
+    check("앞 핸들 — 0초 앞으로는 늘어나지 않는다", st["items"][0]["s"] >= -1e-6, str(st["items"][0]))
+    check("앞 핸들 — 늘려도 뒤 클립과 겹치지 않는다", st["items"][0]["e"] <= st["items"][1]["s"] + 1e-6,
+          f"{st['items'][0]['e']:.2f} vs {st['items'][1]['s']:.2f}")
     page.screenshot(path=os.path.join(SHOTS, "64-trim-gap.png"))
 
 

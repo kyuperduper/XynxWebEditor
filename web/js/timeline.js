@@ -1161,23 +1161,23 @@
         } else if (d.mode === 'trim-l') {
           /* 앞을 다듬을 때는 클립의 '끝'이 타임라인에 고정된다 — 뒤 클립은 움직이지 않는다 */
           const origEndTL = oTl + oDur;
+          /* 왼쪽으로 늘릴 수 있는 최대 = 앞 클립 끝까지의 여유 (끝은 고정이므로 겹치지 않는다) */
+          const maxDur = Math.max(S.CLIP_MIN, origEndTL - prevEnd);
           if (S.isStill(clip)) {
-            const rawDur = clamp(oDur - dt, S.CLIP_MIN, S.IMAGE_MAX_DURATION);
+            const rawDur = clamp(oDur - dt, S.CLIP_MIN, Math.min(S.IMAGE_MAX_DURATION, maxDur));
             const edge = this.snapTime(origEndTL - rawDur, d.id);
-            const dur = clamp(origEndTL - edge, S.CLIP_MIN, S.IMAGE_MAX_DURATION);
+            const dur = clamp(origEndTL - edge, S.CLIP_MIN, Math.min(S.IMAGE_MAX_DURATION, maxDur));
             clip.start = 0;
             clip.end = S.round(dur, 3);
             clip.tlStart = S.round(Math.max(prevEnd, origEndTL - dur), 3);
           } else {
             const maxSrc = d.orig.end - S.CLIP_MIN * speed;
             let newStart = clamp(d.orig.start + dt * speed, 0, maxSrc);
-            let dur = (d.orig.end - newStart) / speed;
+            let dur = clamp((d.orig.end - newStart) / speed, S.CLIP_MIN, maxDur);
             const edge = this.snapTime(origEndTL - dur, d.id);
             const snappedDur = origEndTL - edge;
-            if (snappedDur >= S.CLIP_MIN && origEndTL - snappedDur >= prevEnd - 0.001) {
-              dur = snappedDur;
-              newStart = d.orig.end - dur * speed;
-            }
+            if (snappedDur >= S.CLIP_MIN && snappedDur <= maxDur) dur = snappedDur;
+            newStart = d.orig.end - dur * speed;
             clip.start = S.round(newStart, 3);
             clip.tlStart = S.round(Math.max(prevEnd, origEndTL - dur), 3);
           }
