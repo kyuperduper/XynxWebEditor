@@ -164,8 +164,8 @@
         </div>
         <div class="section">
           <p class="section-title">기기 저장</p>
-          <button class="btn ghost small" id="btnClearSaved" type="button">저장된 작업 초기화</button>
-          <p class="hint">영상·편집 내용은 이 브라우저(IndexedDB)에 자동 저장됩니다. 위 버튼은 이 기기의 저장본만 지웁니다.</p>
+          <button class="btn ghost small" id="btnClearSaved" type="button">모든 프로젝트 및 원본 삭제</button>
+          <p class="hint">영상·편집 내용은 이 브라우저(IndexedDB)에 자동 저장됩니다. 삭제하면 이 브라우저에 저장된 모든 프로젝트와 미디어를 복구할 수 없습니다.</p>
         </div>`;
       $('btnDoLocal').addEventListener('click', () => ctx.runExport('local'));
       $('btnDoBrowser').addEventListener('click', () => ctx.runExport('browser'));
@@ -209,7 +209,9 @@
           toast('폴더를 열지 못했습니다: ' + ((err && err.message) || err), 'err', 5200);
         });
       });
-      $('btnClearSaved').addEventListener('click', () => ctx.clearSavedState());
+      $('btnClearSaved').addEventListener('click', () => {
+        if (global.confirm('이 브라우저의 모든 프로젝트와 저장된 원본을 삭제할까요? 되돌릴 수 없습니다.')) ctx.clearSavedState();
+      });
     }
 
     return { render, plan, notifyState, refreshNotifyRow, onNotifyToggle };

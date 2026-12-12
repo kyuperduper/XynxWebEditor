@@ -270,10 +270,7 @@
       if (opts.persist !== false) {
         emit('save', 88);
         /* 저장 실패(용량 초과 등)를 숨기지 않는다 — UI 가 미저장 파일명과 JSON 백업을 안내한다 */
-        let saved = false;
-        try { saved = await SE.storage.saveMedia(id, file, metaOf(item)); } catch (e) { saved = false; }
-        item.saved = saved === true;
-        item.saveError = item.saved ? '' : String((SE.storage && SE.storage.lastError && SE.storage.lastError()) || '저장 공간 부족');
+        await this.persistItem(item);
         emit('save', 100);
         if (!item.saved) {
           try {
@@ -288,6 +285,14 @@
       }
       this._emit();
       return item;
+    }
+
+    async persistItem(item) {
+      try {
+        item.saved = await SE.storage.saveMedia(item.id, item.file, metaOf(item)) === true;
+      } catch (e) { item.saved = false; }
+      item.saveError = item.saved ? '' : String(SE.storage.lastError() || '저장 공간 부족');
+      return item.saved;
     }
 
     async _prepareVideo(item, emit, cached) {

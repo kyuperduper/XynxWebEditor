@@ -35,7 +35,7 @@ MEDIA = os.path.join(ROOT, "tests", "media")
 OUT_DIR = os.path.join(ROOT, "tests", "out")
 GAP_VIDEO = os.path.join(MEDIA, "autocut_gaps.mp4")
 CLIP_L = os.path.join(MEDIA, "clip_landscape.mp4")
-CHROME = os.environ.get("XYNX_CHROME", "/workspace/.tools/chrome-linux64/chrome")
+CHROME = os.environ.get("XYNX_CHROME") or None
 CHROME_ARGS = [a for a in os.environ.get("XYNX_CHROME_ARGS", "").split() if a]
 
 PASS: list[str] = []
@@ -262,9 +262,7 @@ def main() -> int:
             print("\n· [5] 이름 바꾸기 · 복제 · 삭제(확인)")
             page.click("#btnProjects")
             page.wait_for_function("() => !document.getElementById('projectLibrary').hidden", timeout=10000)
-            page.evaluate("""(id) => {
-                document.querySelector(`[data-project-id="${id}"] [data-proj="rename"]`).click();
-            }""", a_id)
+            page.click(f'[data-project-id="{a_id}"] [data-proj="rename"]')
             page.wait_for_selector(f'[data-project-id="{a_id}"] .proj-name-input', timeout=5000)
             page.fill(f'[data-project-id="{a_id}"] .proj-name-input', "무음 컷 테스트")
             page.click(f'[data-project-id="{a_id}"] [data-proj="save"]')

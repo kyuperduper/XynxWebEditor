@@ -319,31 +319,26 @@
   }
   function flushSave() {
     if (!app.sessionReady || saveSuspended || app.restoring || !SE.storage) return;
-    SE.storage.flushProject(() => app.project);
+    return SE.storage.flushProject(() => app.project);
   }
 
   /* Ctrl / Cmd + S — 디바운스를 기다리지 않고 지금 편집을 기기에 바로 저장한다.
      브라우저의 '페이지 저장(HTML)' 창은 shortcuts.js 가 saveProject 액션으로 돌려주고
      키 핸들러가 preventDefault 하므로 뜨지 않는다(v60). 결과는 저장 상태 배지·토스트로 알린다. */
-  function saveNow() {
-    if (!SE.storage) return;
-    if (!app.sessionReady || saveSuspended || app.restoring) { toast('아직 저장할 편집이 없습니다.', '', 1600); return; }
-    flushSave();
-    Promise.resolve(SE.storage.saveProjectNow(app.project)).then(() => {
-      refreshSaveChip();
-      const info = SE.storage.saveStatus ? SE.storage.saveStatus() : {};
-      if (info.status === 'error') {
-        toast('저장하지 못했습니다 — ' + (info.error || '저장 오류'), 'err', 3600);
-        return;
-      }
-      if (info.status === 'conflict') {
-        toast('다른 탭이 먼저 저장해 이 탭의 편집을 사본으로 보관했습니다 — 프로젝트 보관함에서 열 수 있습니다.', '', 4200);
-        return;
-      }
-      const when = info.at ? new Date(info.at) : new Date();
-      const hhmm = String(when.getHours()).padStart(2, '0') + ':' + String(when.getMinutes()).padStart(2, '0');
-      toast(`저장했습니다. (${hhmm})`, 'ok', 1400);
-    }).catch(() => { toast('저장하지 못했습니다.', 'err', 3000); });
+  async function saveNow() {
+    if (!SE.storage || !app.sessionReady || saveSuspended || app.restoring) return;
+    for (const item of SE.library.unsaved()) await SE.library.persistItem(item);
+    const ok = await SE.storage.flushProject(() => app.project, { explicit: true });
+    if (projectsOpen()) await renderProjects();
+    if (ok && ok.conflict) {
+      toast('다른 탭에서 먼저 저장해 이 작업은 사본으로 저장했습니다.', '', 4000);
+    } else if (!ok) {
+      toast(SE.storage.lastError() || '프로젝트를 저장하지 못했습니다.', 'err', 4000);
+    } else if (SE.library.unsaved().length) {
+      toast('편집 내용은 저장했지만 저장되지 않은 원본이 있습니다.', 'err', 4000);
+    } else {
+      toast('이 브라우저에 프로젝트를 저장했습니다.', 'ok', 1800);
+    }
   }
 
   /* ---------- 저장 상태 배지 · 저장 경고 시트 ----------
@@ -373,7 +368,17 @@
     const brandDot = $('brandSaveDot');
     if (brandDot) brandDot.dataset.state = state;
     const text = $('saveChipText');
-    if (text) text.textContent = bad ? ('미저장 ' + failed) : saveStatusLabel(info);
+    const label = bad ? ('미저장 원본 ' + failed + '개') :
+      (!SE.storage.getActiveProjectId() && ['idle', 'saved'].includes(state) ? '새 작업' : saveStatusLabel(info));
+    if (text) text.textContent = label;
+    const menuState = $('projectMenuState');
+    menuState.dataset.state = state;
+    menuState.textContent = '이 브라우저 · ' + label;
+    if (state === 'saved') {
+      const result = SE.storage.lastSaveResult();
+      if (result && result.ok && result.id === SE.storage.getActiveProjectId()) setProjectName(result.name);
+    }
+    if (state === 'conflict') SE.storage.listProjects().then(syncProjectBadge);
     const when = info.at ? new Date(info.at) : null;
     const hhmm = when ? String(when.getHours()).padStart(2, '0') + ':' + String(when.getMinutes()).padStart(2, '0') : '';
     chip.title = '저장 상태: ' + (bad ? '기기에 저장 못한 파일 ' + failed + '개' : saveStatusLabel(info))
@@ -451,14 +456,9 @@
       X.saveProject(app.project);
       toast('project.json 을 저장했습니다 — 이 파일로 편집 내용을 되살릴 수 있습니다.', 'ok', 4200);
     });
-    if ($('btnRetrySave')) $('btnRetrySave').addEventListener('click', () => {
-      flushSave();
-      if (SE.storage) {
-        Promise.resolve(SE.storage.saveProjectNow(app.project)).then(() => {
-          refreshSaveChip();
-          renderStorageSheet();
-        }).catch(() => {});
-      }
+    if ($('btnRetrySave')) $('btnRetrySave').addEventListener('click', async () => {
+      await saveNow();
+      if (app.sheet && app.sheet.kind === 'storage') renderStorageSheet();
     });
     if ($('btnOpenLibrary')) $('btnOpenLibrary').addEventListener('click', () => { closeSheet(); openProjects(); });
     if ($('btnClearCache')) $('btnClearCache').addEventListener('click', () => {
@@ -626,23 +626,28 @@
     return !!(layer && !layer.hidden);
   }
 
-  async function openProjects() {
+  async function openProjects(focusName = false) {
     const layer = $('projectLibrary');
-    if (!layer) return;
-    /* 카드의 수정 시각·길이·클립 수가 지금 상태와 맞도록 한 번 저장하고 연다 */
-    flushSave();
-    if (app.sessionReady && !app.restoring && !saveSuspended && SE.storage) {
-      try { await SE.storage.saveProjectNow(app.project); } catch (e) { /* 저장 실패해도 목록은 연다 */ }
-    }
+    if (!app.sessionReady || app.restoring || app.exporting || saveSuspended || projectsOpen()) return;
+    app.player.pause();
     projectsView.renameId = '';
     projectsView.confirmId = '';
-    await renderProjects();          /* 목록을 먼저 채우고 보여 준다 (빈 카드 깜박임 방지) */
+    $('projectNewName').value = '';
+    $('btnProjects').setAttribute('aria-expanded', 'true');
     layer.hidden = false;
+    $('projectsList').textContent = '불러오는 중…';
+    (focusName ? $('projectNewName') : $('btnProjectsClose')).focus();
+    // 메뉴 열람만으로 수정 시각과 저장 세대를 바꾸지 않는다.
+    if (SE.storage.saveStatus().status === 'dirty') await flushSave();
+    await renderProjects();
+    refreshSaveChip();
   }
 
   function closeProjects() {
-    const layer = $('projectLibrary');
-    if (layer) layer.hidden = true;
+    if (saveSuspended) return;
+    $('projectLibrary').hidden = true;
+    $('btnProjects').setAttribute('aria-expanded', 'false');
+    $('btnProjects').focus();
     projectsView.renameId = '';
     projectsView.confirmId = '';
   }
@@ -659,33 +664,36 @@
       : '<p class="proj-empty">아직 저장된 프로젝트가 없습니다.<br><b>+ 새 프로젝트</b>로 시작하세요.</p>';
   }
 
-  /* 상단 브랜드 버튼 툴팁에 지금 연 프로젝트 이름을 보여 준다 */
+  function setProjectName(name) {
+    const title = name || '제목 없음';
+    $('currentProjectName').textContent = title;
+    $('projectMenuName').textContent = title;
+    $('btnProjects').title = title + ' · 새 프로젝트, 최근 프로젝트, 저장 및 백업';
+    $('btnProjects').setAttribute('aria-label', '프로젝트 메뉴 · ' + title);
+    document.title = title + ' · XynxWebEditor';
+  }
+
   function syncProjectBadge(items) {
-    const btn = $('btnProjects');
-    if (!btn) return;
-    const cur = (items || projectsView.items || []).find(p => p.active);
-    const name = cur ? cur.name : '';
-    btn.title = name
-      ? `프로젝트 보관함 — 지금: ${name}`
-      : '프로젝트 보관함 — 프로젝트 열기 · 새로 만들기';
-    btn.setAttribute('aria-label', '프로젝트 보관함' + (name ? ' — ' + name : ''));
+    const cur = items.find(p => p.active);
+    setProjectName(cur && cur.name);
   }
 
   /* 지금 작업을 프로젝트에 저장하고, 보관함의 프로젝트를 편집기에 올린다 */
-  async function loadActiveProjectFromStorage() {
+  async function loadActiveProjectFromStorage(reportMissing = true) {
     if (!SE.storage) return false;
     app.restoring = true;
     let fromStore = false;
     try {
-      const saved = await SE.storage.loadProject();
+      const saved = await SE.storage.loadProject({ includeEmpty: true });
       fromStore = !!(saved && saved.source === 'project');
+      if (!fromStore && SE.storage.getActiveProjectId()) throw new Error('저장된 프로젝트를 읽을 수 없습니다.');
       SE.library.disposeAll();
       if (app.bgm) app.bgm.clear();
       try { app.player.pause(); app.player.t = 0; } catch (e) { /* ignore */ }
       app.project = saved && saved.project ? saved.project : S.createProject();
       app.selection = { kind: null, id: null };
       /* 저장된 프로젝트는 그 비율을 그대로, 빈 새 프로젝트는 첫 미디어 비율을 따르게 */
-      app.aspectChosen = !!(saved && saved.project);
+      app.aspectChosen = !!(saved && saved.project && !saved.empty);
       app.sheet = null;
       if ($('sheetLayer')) $('sheetLayer').hidden = true;
       if ($('sheetBody')) $('sheetBody').innerHTML = '';
@@ -702,9 +710,10 @@
       app.bgm.apply(app.project);
       /* 프로젝트를 바꿔 열 때 — V1·V2·PIP·A2·BGM 전 트랙에서 빠진 원본을 정확히 알린다 */
       const missing = missingMedia();
-      if (missing.length) setTimeout(() => reportMissingMedia(missing), 60);
+      if (reportMissing && missing.length) setTimeout(() => reportMissingMedia(missing), 60);
     } catch (err) {
       toast('프로젝트를 열지 못했습니다: ' + (err && err.message ? err.message : err), 'err', 4600);
+      return false;
     } finally {
       app.restoring = false;
     }
@@ -717,49 +726,65 @@
     return true;
   }
 
-  async function switchProjectTo(id) {
-    if (!SE.storage || !id) return false;
+  async function changeProject(select, reportMissing = true) {
+    const db = SE.storage;
+    if (!db || !app.sessionReady || app.restoring || app.exporting || saveSuspended) return null;
     saveSuspended = true;
-    let ok = false;
     try {
-      flushSave();
-      try { await SE.storage.saveProjectNow(app.project); } catch (e) { /* 저장 실패해도 전환은 계속 */ }
-      const res = await SE.storage.switchProject(id);
-      if (!res || !res.ok) {
-        toast((res && res.error) || '프로젝트를 열지 못했습니다.', 'err');
-        return false;
-      }
-      ok = await loadActiveProjectFromStorage();
-    } finally {
-      saveSuspended = false;
-    }
-    refreshSaveChip();
-    return ok;
-  }
-
-  async function newProject() {
-    if (!SE.storage) return null;
-    saveSuspended = true;
-    let res = null;
-    try {
-      flushSave();
-      try { await SE.storage.saveProjectNow(app.project); } catch (e) { /* ignore */ }
-      res = await SE.storage.createProject('');
-      if (!res || !res.ok) {
-        toast((res && res.error) || '새 프로젝트를 만들지 못했습니다.', 'err');
+      const ok = await db.flushProject(() => app.project);
+      const result = db.lastSaveResult();
+      const used = new Set(db.collectMediaRefs(app.project).map(ref => ref.id));
+      const unsaved = SE.library.unsaved().some(item => used.has(item.id));
+      if ((!ok && !(result && result.empty)) || unsaved) {
+        toast('저장하지 못한 작업이 있어 전환을 멈췄습니다. 저장 상태를 확인하거나 JSON으로 백업하세요.', 'err', 5000);
         return null;
       }
-      await loadActiveProjectFromStorage();
+      if (ok && ok.conflict) {
+        await renderProjects();
+        toast('다른 탭과 충돌해 사본을 만들었습니다. 작업을 확인한 뒤 다시 열어 주세요.', '', 4500);
+        return null;
+      }
+      const previous = db.getActiveProjectId();
+      const res = await select(db);
+      if (!res || !res.ok) {
+        toast((res && res.error) || '프로젝트를 열지 못했습니다.', 'err');
+        return null;
+      }
+      if (!await loadActiveProjectFromStorage(reportMissing)) {
+        if (previous) await db.switchProject(previous);
+        return null;
+      }
+      return res;
     } finally {
       saveSuspended = false;
+      refreshSaveChip();
     }
-    markDirty();
-    closeProjects();
-    toast(`새 프로젝트 「${res.name}」 — 미디어를 추가해 시작하세요.`, 'ok', 3400);
+  }
+
+  async function switchProjectTo(id) {
+    return !!id && !!(await changeProject(db => db.switchProject(id)));
+  }
+
+  async function newProject(name = '') {
+    const res = await changeProject(db => db.createProject(name));
+    if (res) {
+      closeProjects();
+      toast('「' + res.name + '」 프로젝트를 만들었습니다.', 'ok', 2400);
+    }
     return res;
   }
 
+  // 파일을 열어도 기존 작업의 자동 저장 대상은 덮어쓰지 않는다.
+  async function importProject(project, file, reportMissing = true) {
+    const name = file.name.replace(/\.json$/i, '').slice(0, 80);
+    return changeProject(async db => {
+      const saved = await db.saveProjectAs('', project, { name });
+      return saved.ok ? db.switchProject(saved.id) : saved;
+    }, reportMissing);
+  }
+
   async function handleProjectAction(action, card) {
+    if (saveSuspended) return;
     const id = card && card.dataset ? card.dataset.projectId : '';
     const hit = projectsView.items.find(p => p.id === id);
     if (!id || !hit) return;
@@ -767,7 +792,7 @@
     if (action === 'open') {
       if (hit.active) { closeProjects(); return; }
       const ok = await switchProjectTo(id);
-      closeProjects();
+      if (ok) closeProjects();
       if (ok) toast(`「${hit.name}」 프로젝트를 열었습니다.`, 'ok', 3200);
       return;
     }
@@ -1339,7 +1364,7 @@
       updateTransport: () => updateTransport(),
       refreshToolbar: () => refreshToolbar(),
       timelineRender: () => { if (app.timeline) app.timeline.render(); },
-      applyProject: (project) => applyProject(project),
+      importProject: (project, file) => importProject(project, file, false),
       readProject: (file) => X.readProjectFile(file),
       afterRelink: () => {
         S.prepareSubtitles(app.project);
@@ -6119,14 +6144,10 @@
   async function openProjectFile(file) {
     try {
       const project = await X.readProjectFile(file);
-      SE.history.before('프로젝트 열기');
-      applyProject(project);
-      const missing = missingMedia();
-      if (missing.length) {
-        toast(`프로젝트를 열었습니다. 원본이 없는 미디어 ${missing.length}개를 다시 연결하세요.`, '', 5200);
-        reportMissingMedia(missing);
-      } else {
-        toast('프로젝트를 열었습니다.', 'ok', 3200);
+      const res = await importProject(project, file);
+      if (res) {
+        if (projectsOpen()) closeProjects();
+        toast('「' + res.name + '」을 새 프로젝트로 열었습니다.', 'ok', 2600);
       }
     } catch (err) {
       toast(err.message, 'err', 5000);
@@ -6141,8 +6162,11 @@
     app.restoring = true;
     try {
       if (opts.fresh) {
-        await SE.storage.clearWorkspace();
-        return out;
+        // 새 편집 링크로 열어도 이전 프로젝트와 원본은 유지한다.
+        await SE.storage.ensureActiveProject();
+        const created = await SE.storage.createProject('');
+        if (!created.ok) toast(created.error || '새 프로젝트를 만들지 못했습니다.', 'err', 4500);
+        out.created = created.ok;
       }
       try {
         const eng = await SE.storage.loadEngineUrl();
@@ -6155,9 +6179,10 @@
       } catch (e) { /* ignore */ }
 
       let saved = null;
-      try { saved = await SE.storage.loadProject(); } catch (e) { saved = null; }
+      try { saved = await SE.storage.loadProject({ includeEmpty: true }); } catch (e) { saved = null; }
       const restored = await restoreProjectMedia(saved ? saved.project : null);
-      out.project = restored.project;
+      out.project = restored.project && !saved.empty;
+      app.aspectChosen = !!out.project;
       out.media = restored.media;
       out.bgm = restored.bgm;
       out.source = saved ? (saved.source || '') : '';
@@ -6254,7 +6279,8 @@
       updateTransport();
       refreshToolbar();
       closeSheet();
-      closeProjects();
+      setProjectName('');
+      SE.storage.markClean();
       toast('저장된 영상과 편집 내용을 지웠습니다.', 'ok', 3600);
     } finally {
       saveSuspended = false;
@@ -6924,7 +6950,19 @@
         if (e.target === $('projectLibrary')) closeProjects();
       });
     }
-    if ($('btnProjectNew')) $('btnProjectNew').addEventListener('click', () => { newProject(); });
+    $('projectCreate').addEventListener('submit', e => {
+      e.preventDefault();
+      newProject($('projectNewName').value.trim());
+    });
+    $('btnQuickNew').addEventListener('click', () => openProjects(true));
+    $('btnProjectSave').addEventListener('click', saveNow);
+    $('btnMenuSave').addEventListener('click', saveNow);
+    $('btnProjectBackup').addEventListener('click', () => X.saveProject(app.project));
+    $('btnProjectFolder').addEventListener('click', () => {
+      closeProjects();
+      importUi.openFolder().catch(err => toast(err.message, 'err', 4000));
+    });
+    $('btnProjectFile').addEventListener('click', () => $('fileProject').click());
     if ($('projectsList')) {
       const onProj = (e) => {
         const btn = e.target.closest('[data-proj]');
@@ -6975,6 +7013,17 @@
 
     document.addEventListener('keydown', (e) => {
       if (!SE.shortcuts) return;
+      if (projectsOpen()) {
+        if (e.key === 'Escape' && !e.defaultPrevented) closeProjects();
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveNow(); }
+        if (e.key === 'Tab') {
+          const controls = $('projectLibrary').querySelectorAll('button:not(:disabled),input');
+          const first = controls[0], last = controls[controls.length - 1];
+          if (e.shiftKey && e.target === first) { e.preventDefault(); last.focus(); }
+          if (!e.shiftKey && e.target === last) { e.preventDefault(); first.focus(); }
+        }
+        return;
+      }
       const typing = SE.shortcuts.isTypingTarget(e.target);
       const sel = global.getSelection ? String(global.getSelection() || '') : '';
       const action = SE.shortcuts.resolveAction(e, { typing, hasTextSelection: sel.length > 0 });
@@ -6988,7 +7037,7 @@
        keydown 의 preventDefault 만으로는 브라우저에 따라 keyup 단계에서 click 이 만들어져
        체크박스가 꺼졌다 켜지거나 버튼이 다시 눌리는 경로가 남는다. 글자 입력칸은 건드리지 않는다. */
     document.addEventListener('keyup', (e) => {
-      if (!(e.code === 'Space' || e.key === ' ')) return;
+      if (projectsOpen() || !(e.code === 'Space' || e.key === ' ')) return;
       const t = e.target;
       if (!t || (SE.shortcuts && SE.shortcuts.isTypingTarget(t))) return;
       const tag = String(t.tagName || '').toLowerCase();
@@ -7074,10 +7123,11 @@
       refreshUndo();
       /* 저장소에서 연 프로젝트는 그 자체로 저장된 상태다 */
       if (res.source === 'project' && SE.storage && SE.storage.markClean) SE.storage.markClean(res.savedAt);
-      else markDirty();
+      else if (res.project) markDirty();
+      else refreshSaveChip();
       if (res.engine) toast('저장된 렌더 엔진 주소를 복원했습니다.', '', 3000);
       if (qEngine.changed) toast('?engine= 주소를 저장했습니다: ' + qEngine.url, 'ok', 4000);
-      if (fresh) toast('새 편집을 시작합니다.', '', 2400);
+      if (res.created) toast('새 편집을 시작합니다.', '', 2400);
       if (res.project) toast('이전 작업을 복원했습니다 · 클립·자막·BGM 이 그대로 이어집니다.', 'ok', 3600);
       if (SE.storage) {
         SE.storage.listProjects().then((items) => syncProjectBadge(items)).catch(() => {});

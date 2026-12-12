@@ -26,13 +26,21 @@
 <!-- ── 상단 슬림 바 ─────────────────────────────────────────────── -->
 <header class="topbar">
   <div class="brand">
-    <button id="btnProjects" class="brand-btn" type="button" title="프로젝트 보관함 — 프로젝트 열기 · 새로 만들기" aria-label="프로젝트 보관함" aria-haspopup="dialog">
+    <button id="btnProjects" aria-controls="projectLibrary" aria-expanded="false" class="brand-btn" type="button" title="프로젝트 보관함 — 프로젝트 열기 · 새로 만들기" aria-label="프로젝트 보관함" aria-haspopup="dialog">
       <span class="logo" aria-hidden="true">
         <svg class="ico" width="17" height="17" aria-hidden="true" focusable="false"><use href="#i-logo"/></svg>
       </span>
-      <strong class="brand-name">XynxWebEditor</strong>
-      <span class="brand-caret" aria-hidden="true">▾</span>
+      <span class="project-label">
+        <span>프로젝트 <span aria-hidden="true">▾</span></span>
+        <strong id="currentProjectName">제목 없음</strong>
+      </span>
       <span id="brandSaveDot" class="brand-save-dot" data-state="idle" aria-hidden="true"></span>
+    </button>
+    <button type="button" id="btnQuickNew" class="project-tool" title="새 프로젝트 만들기">
+      <svg class="ico" width="16" height="16" aria-hidden="true"><use href="#i-plus"/></svg>새 프로젝트
+    </button>
+    <button type="button" id="btnProjectSave" class="project-tool" title="이 기기에 저장 (Ctrl+S)" aria-label="프로젝트 저장">
+      <svg class="ico" width="16" height="16" aria-hidden="true"><use href="#i-save"/></svg><span>저장</span>
     </button>
   </div>
 
@@ -65,7 +73,7 @@
     <button id="btnEngineSettings" class="icon-btn gear" type="button" title="렌더 엔진 주소 설정" aria-label="렌더 엔진 설정">
       <svg class="ico" width="17" height="17" aria-hidden="true" focusable="false"><use href="#i-settings"/></svg>
     </button>
-    <button id="btnExport" class="btn primary export-btn" type="button" title="내보내기 (Ctrl+M)">
+    <button id="btnExport" aria-label="내보내기" class="btn primary export-btn" type="button" title="내보내기 (Ctrl+M)">
       <svg class="ico" width="14" height="14" aria-hidden="true" focusable="false"><use href="#i-download"/></svg><span>내보내기</span>
     </button>
   </div>
@@ -269,16 +277,30 @@
         <svg class="ico" width="14" height="14" aria-hidden="true" focusable="false"><use href="#i-close"/></svg>
       </button>
     </div>
-    <p class="popover-desc">편집은 <b>프로젝트마다 따로</b> 저장됩니다. 카드를 눌러 열거나, 새 프로젝트로 시작하세요.</p>
-    <div class="projects-actions">
-      <button id="btnProjectNew" class="btn primary small" type="button">
-        <svg class="ico" width="13" height="13" aria-hidden="true" focusable="false"><use href="#i-plus"/></svg><span>새 프로젝트</span>
-      </button>
-      <span class="spacer"></span>
-      <span class="projects-count" id="projectsCount">0개</span>
+    <div class="project-current">
+      <div><strong id="projectMenuName">제목 없음</strong><span id="projectMenuState" role="status"></span></div>
+      <button type="button" class="btn small" id="btnMenuSave">지금 저장</button>
     </div>
+    <form class="projects-actions" id="projectCreate">
+      <input id="projectNewName" aria-label="새 프로젝트 이름" placeholder="새 프로젝트 이름 (선택)" maxlength="80" autocomplete="off">
+      <button id="btnProjectNew" class="btn primary small" type="submit">
+        <svg class="ico" width="14" height="14" aria-hidden="true"><use href="#i-plus"/></svg>새 프로젝트
+      </button>
+    </form>
+    <div class="project-files">
+      <button id="btnProjectFile" type="button" class="project-tool">
+        <svg class="ico" width="16" height="16" aria-hidden="true"><use href="#i-folder"/></svg>JSON 파일 열기
+      </button>
+      <button id="btnProjectFolder" type="button" class="project-tool" title="프로젝트 JSON과 원본 미디어를 함께 열기">
+        <svg class="ico" width="16" height="16" aria-hidden="true"><use href="#i-folder"/></svg>폴더 열기
+      </button>
+      <button id="btnProjectBackup" type="button" class="project-tool">
+        <svg class="ico" width="16" height="16" aria-hidden="true"><use href="#i-download"/></svg>JSON 백업
+      </button>
+    </div>
+    <div class="recent-head"><h4>최근 프로젝트</h4><span class="projects-count" id="projectsCount">0개</span></div>
     <div class="projects-list" id="projectsList" role="list"></div>
-    <p class="hint projects-hint">프로젝트를 열면 그 프로젝트의 클립·자막·BGM 이 그대로 이어집니다. 미디어는 보관함 전체가 함께 쓰고, 다른 프로젝트의 미디어는 지워지지 않습니다.</p>
+    <p class="hint projects-hint">편집 내용은 이 브라우저에 자동 저장됩니다. JSON 백업에는 원본 영상과 사진, 오디오가 포함되지 않습니다.</p>
   </div>
 </div>
 

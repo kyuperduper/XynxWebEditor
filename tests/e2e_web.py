@@ -17,7 +17,7 @@
  10.  FFmpeg 멀티 클립 렌더: 병렬 청크 업로드 → 캐시 히트(재전송 스킵) → MP4 해상도/길이
  11.  새로고침 IndexedDB 복원 (클립·자막·BGM·색감)
  12.  v1(segments) 프로젝트 호환
- 13.  모바일 390×844 레이아웃 · 컨텍스트 툴바 11개
+ 13.  모바일 390×844 레이아웃 · 컨텍스트 툴바 12개
  14.  PWA(manifest·sw·아이콘) · ?engine= · 엔진 설정 팝오버
  15.  1차 확장 — SFX 12종·비주얼 이펙트·크로마키·PIP·키프레임·자막 애니메이션·
       속도 커브·프리즈 프레임·역재생·오디오 페이드·자석 스냅·Ctrl+휠 줌·확장 FFmpeg 렌더
@@ -196,6 +196,7 @@ def render_and_save(page, dest: str, timeout: int = 180000):
             page.click("#btnDoLocal")
         path = dl.value.path()
         shutil.copyfile(path, dest)
+        page.click("#btnExportClose")
         return dest
     except Exception as exc:  # noqa: BLE001
         print("    (렌더 다운로드 실패:", str(exc)[:120], ")")
@@ -308,8 +309,8 @@ def main() -> int:
             check("100dvh 사용", ov["dvh"] in ("900px", "900.0px") or abs(float(ov["dvh"].replace("px", "")) - 900) < 2, ov["dvh"])
             check("빈 편집기 안내 표시", page.locator("#dropHint").is_visible())
             # v38 — 분할 직후에만 나타나는 맥락 '삭제'(#btnSplitDelete)는 hidden 이라 세지 않는다
-            check("컨텍스트 툴바 11개 (+ 분할 직후 보이는 삭제 1개)",
-                  page.locator(".ctx-btn:visible").count() == 11,
+            check("컨텍스트 툴바 12개 (+ 분할 직후 보이는 삭제 1개)",
+                  page.locator(".ctx-btn:visible").count() == 12,
                   str(page.locator(".ctx-btn:visible").count()))
             shot(page, "01-에디터-초기화면.png")
 
@@ -571,7 +572,7 @@ def main() -> int:
               const p = window.__shorts.project;
               const tl = SE.state.timeline(p);
               const b = tl.items[1] ? tl.items[1].outStart : 5;
-              window.__shorts.player.seek(Math.max(0, b - 0.1));
+              window.__shorts.player.seek(Math.max(0, b - 0.25));
               window.__shorts.player.play();
             }""")
             page.wait_for_timeout(180)
@@ -580,8 +581,8 @@ def main() -> int:
             both = page.evaluate("""() => {
               const p = window.__shorts.project, t = window.__shorts.player.currentTime();
               const map = SE.state.mapOutputTime(p, t);
-              const elFor = (c) => (c && SE.media && SE.media.sourceFor ? SE.media.sourceFor(c, 'clip') : null);
-              const a = map.clip ? elFor(map.clip) : null;
+              const elFor = (c) => c && window.__shorts.player.getSource(c);
+              const a = elFor(map.transition && map.transition.from.clip);
               const nc = map.transition && map.transition.nextClip;
               const b = nc ? elFor(nc) : null;
               const gains = Array.from(window.__shorts.player.gains(map).values());
@@ -616,8 +617,8 @@ def main() -> int:
             both2 = page.evaluate("""() => {
               const p = window.__shorts.project, t = window.__shorts.player.currentTime();
               const map = SE.state.mapOutputTime(p, t);
-              const elFor = (c) => (c && SE.media && SE.media.sourceFor ? SE.media.sourceFor(c, 'clip') : null);
-              const a = map.clip ? elFor(map.clip) : null;
+              const elFor = (c) => c && window.__shorts.player.getSource(c);
+              const a = elFor(map.transition && map.transition.from.clip);
               const nb = map.transition && map.transition.nextClip;
               const b = nb ? elFor(nb) : null;
               const gains = Array.from(window.__shorts.player.gains(map).values());
@@ -632,8 +633,8 @@ def main() -> int:
                       crossfade: gains.filter((g) => g > 0.001 && g < 0.999).length,
                       gainCount: gains.length,
                       prog: map.transition && +map.transition.progress.toFixed(2),
-                      fromEl: map.transition && map.transition.fromEl,
-                      toEl: map.transition && map.transition.toEl};
+                      fromEl: map.transition && map.transition.fromElTime,
+                      toEl: map.transition && map.transition.toElTime};
             }""")
             page.evaluate("window.__shorts.player.pause()")
             # v62 — 커팅한 경계(같은 원본·같은 구도)의 디졸브는 '같은 그림'이라 한 <video> 를 이어 쓰고
@@ -798,7 +799,7 @@ def main() -> int:
               const r = (id) => document.getElementById(id).getBoundingClientRect().toJSON();
               return {top: r('stage'), dock: r('dock'), ctx: r('contextBar'), tbl: r('tlContent'), toolbar: document.querySelectorAll('.ctx-btn:not([hidden])').length};
             }""")
-            check("모바일 툴바 11개", geo["toolbar"] == 11)
+            check("모바일 툴바 12개", geo["toolbar"] == 12)
             check("모바일: 툴바가 화면 안", geo["ctx"]["bottom"] <= 844.5, str(geo["ctx"]["bottom"]))
             check("모바일: 타임라인 3트랙 표시", geo["tbl"]["height"] > 100, str(geo["tbl"]["height"]))
             check("모바일: 프리뷰 확보", geo["top"]["height"] > 300, str(geo["top"]["height"]))
@@ -1309,6 +1310,7 @@ def main() -> int:
                     bpath = dl3.value.path()
                     bcopy = os.path.join(OUT_DIR, "browser-export.mp4")
                     shutil.copyfile(bpath, bcopy)
+                    page.click("#btnExportClose")
                     pr = probe_video(bcopy)
                     check("브라우저 내보내기 파일", pr["video"] and pr["duration"] > 1, f"{pr['width']}x{pr['height']} {pr['duration']}s")
                 except Exception as exc:  # noqa: BLE001

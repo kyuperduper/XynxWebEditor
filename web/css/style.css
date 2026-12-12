@@ -1913,3 +1913,50 @@ button.mi-card[hidden]{display:none}
   .dock-head{gap:4px}
   .dock-head .zoom-wrap{flex:0 1 56px;min-width:40px}
 }
+
+/* 프로젝트 메뉴와 현재 작업 표시 */
+.topbar .brand{flex:0 1 auto;gap:5px}
+.brand-btn{border-color:var(--line);padding:3px 10px 3px 4px}
+.project-label,.project-current>div{display:grid;min-width:0;text-align:left;gap:2px}
+.project-label{width:clamp(80px,11vw,168px);font-size:10px;line-height:1.2;color:var(--muted)}
+.project-label strong,.project-current strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#eef2f9}
+.project-label strong{font-size:12px}
+.project-tool{display:inline-flex;flex:none;align-items:center;justify-content:center;gap:5px;
+  min-height:34px;border:1px solid var(--line);background:var(--panel);border-radius:8px;
+  font:inherit;font-size:12px;font-weight:600;color:#e2e9f6;padding:0 10px;cursor:pointer;white-space:nowrap}
+.project-tool:hover,.brand-btn[aria-expanded="true"]{background:rgba(76,141,255,.14);border-color:#4c8dff}
+.project-tool .ico{color:#98beff}
+.projects-layer{padding-top:max(12px,var(--sat));padding-bottom:max(12px,var(--sab));align-items:center}
+.projects-card{max-height:100%;width:min(94vw,520px);overflow-y:auto}
+.projects-card>*{flex-shrink:0}
+.projects-card .projects-list{flex:1 1 auto;min-height:100px}
+.project-current,.recent-head,.project-files{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.project-current{margin:8px 0 14px;background:#101722;border-radius:10px;padding:11px 12px}
+.project-current strong{font-size:14px}
+.project-current button,.projects-actions button{flex:none}
+#projectMenuState{font-size:11px;color:var(--muted)}
+#projectMenuState[data-state$="error"]{color:#ff9fb5}
+.projects-actions{margin-bottom:8px}
+#projectNewName{flex:1;min-width:0;height:36px;padding:0 10px;background:#0f131b;color:#eef2f9;
+  border:1px solid var(--line-strong);border-radius:8px;font:inherit;font-size:13px}
+#projectNewName:focus{outline:2px solid #528afa;outline-offset:1px}
+.projects-actions button{height:36px}
+.project-files .project-tool{flex:1;padding:0 4px}
+@media(max-width:450px){.project-files{gap:4px}.project-files .project-tool{font-size:11px;gap:3px}}
+@media(max-width:360px){.project-files .ico{display:none}}
+.recent-head{margin:17px 0 9px}
+.recent-head h4{margin:0;font-size:13px}
+@media(max-width:1060px){#btnQuickNew{display:none}}
+@media(max-width:940px){#btnProjectSave span{display:none}#btnProjectSave{padding:0 7px}}
+@media(max-width:720px){
+  .topbar .aspects{display:none}
+  .topbar .brand{flex:1 1 auto}
+  .brand-btn{flex:1 1 auto;padding-right:4px}
+  .project-label{width:auto;flex:1 1 auto;color:#becae0}.project-label>span{white-space:nowrap}
+  .project-label strong{font-size:11px}
+  #projectNewName{font-size:16px}
+  #projectNewName::placeholder{font-size:12px}
+  #btnProjectSave{min-height:36px}
+}
+@media(max-width:420px){.topbar .brand .logo{width:23px;height:23px}.brand-btn{gap:4px}.topbar .brand-btn{padding-left:6px}}
+@media(max-width:365px){.topbar .btn.export-btn span{display:none}.topbar .btn.export-btn{width:32px;justify-content:center}}

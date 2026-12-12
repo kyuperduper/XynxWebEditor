@@ -173,14 +173,21 @@
     }
 
     const base = JSON.parse(JSON.stringify(clip));
+    let cursor = outStart;
     const made = pieces.map((p, i) => {
       const raw = Object.assign({}, base, { id: null, start: p.s, end: p.e });
       raw.transition = { type: 'none', duration: (S.DEFAULT_TRANSITION || {}).duration || 0.4 };
+      raw.tlStart = round(cursor, 3);
       const c = S.normalizeClip(raw);
+      cursor += S.clipDuration(c);
       if (i === pieces.length - 1) c.transition = S.normalizeTransition(base.transition);
       return c;
     });
     const oldSelection = clip.id;
+    // 명시적 위치를 가진 후속 클립도 당기되 기존 빈 공간은 그대로 둔다.
+    for (const next of clips.slice(idx + 1)) {
+      if (Number.isFinite(next.tlStart)) next.tlStart = round(shiftTime(next.tlStart, removals), 3);
+    }
     clips.splice(idx, 1, ...made);
     const removed = applyRipple(project, removals, outStart);
     return {

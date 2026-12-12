@@ -1868,6 +1868,24 @@ def _v1_bounds(clip: dict) -> tuple[float, float, float, float]:
     return s0, s1, hold_in, hold_out
 
 
+def _v1_time_filters(clip: dict, fps: float) -> list[str]:
+    """영상과 마스크의 시간축을 맞춘 뒤 전환에 부족한 프레임을 복제한다."""
+    filters = [f"trim=start={_v1_src(clip, 'in'):.3f}:end={_v1_src(clip, 'out'):.3f}",
+               "setpts=PTS-STARTPTS"]
+    if clip.get("reverse"):
+        filters.append("reverse")
+    filters.append(f"setpts=(PTS-STARTPTS)/{clip['speed']:.4f}")
+    _, _, head, tail = _v1_bounds(clip)
+    if head > 0.001 or tail > 0.001:
+        # tpad는 입력 fps로 복제 수를 계산한다. setpts 뒤에 fps를 복구하지 않으면
+        # FFmpeg 7에서 전환 길이의 절반이 사라진다. hold는 출력 시간 기준이다.
+        # 끝의 여유 프레임은 뒤의 trim=duration에서 정확히 잘린다.
+        filters += [f"fps={fps:g}",
+                    f"tpad=start_mode=clone:start_duration={head:.6f}:"
+                    f"stop_mode=clone:stop_duration={tail + 0.3:.6f}"]
+    return filters
+
+
 def _v1_src(clip: dict, which: str) -> float:
     s0, s1, _h_in, _h_out = _v1_bounds(clip)
     return s0 if which == "in" else s1
@@ -2108,27 +2126,7 @@ def _clip_video_stage(clip: dict, ow: int, oh: int, fps: float, pfx: str,
         parts.append(f"trim=duration={ext_dur:.4f}")
         parts.append("setpts=PTS-STARTPTS")
     else:
-        parts.append(f"trim=start={_v1_src(clip, 'in'):.3f}:end={_v1_src(clip, 'out'):.3f}")
-        parts.append("setpts=PTS-STARTPTS")
-        if clip.get("reverse"):
-            # 역재생은 소스 구간을 넓히면 방향이 뒤집혀 엉뚱한 프레임이 앞뒤에 붙는다 —
-            # 첫/끝 프레임을 붙잡아 길이만 맞춘다 (프리 sideAt 의 hold 와 같은 결과)
-            if pad_in > 0.001:
-                parts.append(f"tpad=start_mode=clone:start_duration={pad_in:.3f}")
-            if pad_out > 0.001:
-                parts.append(f"tpad=stop_mode=clone:stop_duration={pad_out:.3f}")
-            parts.append("setpts=PTS-STARTPTS")
-            parts.append("reverse")
-        else:
-            # 여유 핸들이 소스 끝/처음에 닿으면 그 부분만 첫/끝 프레임을 붙잡는다
-            hold_in = _v1_hold(clip, "in")
-            hold_out = _v1_hold(clip, "out")
-            if hold_in > 0.001:
-                parts.append(f"tpad=start_mode=clone:start_duration={hold_in:.3f}")
-                parts.append("setpts=PTS-STARTPTS")
-            if hold_out > 0.001:
-                parts.append(f"tpad=stop_mode=clone:stop_duration={hold_out + 0.3:.3f}")
-        parts.append(f"setpts=(PTS-STARTPTS)/{clip['speed']:.4f}")
+        parts.extend(_v1_time_filters(clip, fps))
 
     parts.append(f"fps={fps:g}")
     geo, geo_overlay = _geometry_filters(clip, ow, oh, t0=t0)
@@ -2199,22 +2197,7 @@ def _clip_video_stage(clip: dict, ow: int, oh: int, fps: float, pfx: str,
                    f"trim=duration={ext_dur:.4f}", "setpts=PTS-STARTPTS"]
         else:
             # 영상과 같은 구간·같은 여유 핸들로 맞춘다 (시간축을 어긋내면 누끼 경계가 흘러간다)
-            mp += [f"trim=start={_v1_src(clip, 'in'):.3f}:end={_v1_src(clip, 'out'):.3f}", "setpts=PTS-STARTPTS"]
-            if clip.get("reverse"):
-                if pad_in > 0.001:
-                    mp.append(f"tpad=start_mode=clone:start_duration={pad_in:.3f}")
-                if pad_out > 0.001:
-                    mp.append(f"tpad=stop_mode=clone:stop_duration={pad_out:.3f}")
-                mp.append("setpts=PTS-STARTPTS")
-                mp.append("reverse")
-            else:
-                hold_in = _v1_hold(clip, "in")
-                hold_out = _v1_hold(clip, "out")
-                if hold_in > 0.001:
-                    mp += [f"tpad=start_mode=clone:start_duration={hold_in:.3f}", "setpts=PTS-STARTPTS"]
-                if hold_out > 0.001:
-                    mp.append(f"tpad=stop_mode=clone:stop_duration={hold_out + 0.3:.3f}")
-            mp.append(f"setpts=(PTS-STARTPTS)/{clip['speed']:.4f}")
+            mp.extend(_v1_time_filters(clip, fps))
         mp.append(f"fps={fps:g}")
         mover = None
         if clip.get("width") and clip.get("height"):
@@ -2683,7 +2666,8 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
     group_v: list[str] = []
     group_a: list[str] = []
     for gi, group in enumerate(groups if clips else []):
-        cur_v, cur_a = video_labels[group[0]], audio_labels[group[0]] or ""
+        cur_v = "" if v1_hidden else video_labels[group[0]]
+        cur_a = audio_labels[group[0]] or ""
         acc = clips[group[0]]["duration"]
         for k in range(1, len(group)):
             idx = group[k]
@@ -2693,7 +2677,8 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
             # v62 — 전환은 경계에 걸친다: 앞 클립은 td/2 더 길고, 겹침은 정확히 td → 결과 길이는 Σ dur
             offset = max(0.0, acc - td / 2.0)
             nv, na = f"vx{gi}_{k}", f"ax{gi}_{k}"
-            parts.append(f"[{cur_v}][{video_labels[idx]}]xfade=transition={xname}:duration={td:.3f}:offset={offset:.3f}[{nv}]")
+            if not v1_hidden:
+                parts.append(f"[{cur_v}][{video_labels[idx]}]xfade=transition={xname}:duration={td:.3f}:offset={offset:.3f}[{nv}]")
             parts.append(f"[{cur_a}][{audio_labels[idx]}]acrossfade=d={td:.3f}:{_across(idx)}[{na}]")
             cur_v, cur_a = nv, na
             acc += clips[idx]["duration"]
@@ -3078,7 +3063,7 @@ def render(media_paths: list[str], project: dict, out_path: str | None = None,
            font_dir: str | None = None, font_file: str | None = None,
            progress_cb=None, keep_workdir: bool = False,
            bgm: str | None = None, pip_paths: dict | None = None,
-           track_paths: dict | None = None) -> dict:
+           track_paths: dict | None = None, process_cb=None) -> dict:
     """클립 파일들(프로젝트 클립 순서) + 프로젝트 → MP4.
 
     media_paths: 클립 순서대로의 파일 경로. v1(segments) 프로젝트는 1개면 된다.
@@ -3170,15 +3155,20 @@ def render(media_paths: list[str], project: dict, out_path: str | None = None,
                             track_paths=track_paths or {},
                             sub_filter=sub_support["filter"] or "ass")
         started = time.time()
-        proc = subprocess.Popen(cmd, cwd=workdir, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True, bufsize=1)
-        assert proc.stdout is not None and proc.stderr is not None
-        for line in proc.stdout:
-            pct = parse_progress(line, total)
-            if pct is not None and progress_cb:
-                progress_cb(pct)
-        err = proc.stderr.read()
-        code = proc.wait()
+        # stderr가 가득 차서 진행률 읽기가 멈추지 않도록 분리한다.
+        with tempfile.TemporaryFile() as errors, subprocess.Popen(
+                cmd, cwd=workdir, stdout=subprocess.PIPE, stderr=errors, text=True, bufsize=1) as proc:
+            if process_cb:
+                process_cb(proc)
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                pct = parse_progress(line, total)
+                if pct is not None and progress_cb:
+                    progress_cb(pct)
+            code = proc.wait()
+            if code:
+                errors.seek(max(0, errors.tell() - 8192))
+                err = errors.read().decode("utf-8", errors="replace")
         if code != 0:
             raise RenderError("ffmpeg 렌더링 실패 (exit {code})\n{err}".format(
                 code=code, err=(err or "").strip()[-1800:]))

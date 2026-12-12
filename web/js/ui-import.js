@@ -480,8 +480,9 @@
         return { opened: 0, attached: 0, missing: 0 };
       }
       closeOpenLayers();
-      if (SE.history && SE.history.before) SE.history.before('프로젝트 열기');
-      if (ctx.applyProject) ctx.applyProject(project);
+      if (ctx.importProject) {
+        if (!await ctx.importProject(project, json)) return { opened: 0, attached: 0, missing: 0 };
+      } else if (ctx.applyProject) ctx.applyProject(project);
       const refs = missingRefs();
       let attached = 0;
       let unmatched = refs;

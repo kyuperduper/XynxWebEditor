@@ -66,7 +66,7 @@
 
   function setSaveStatus(status, info) {
     saveStatus = status;
-    if (status === 'saved') lastSaveAt = Date.now();
+    if (status === 'saved') { lastSaveAt = (info && info.at) || Date.now(); lastError = ''; }
     const payload = saveStatusInfo();
     for (const fn of Array.from(statusListeners)) {
       try { fn(payload, info || null); } catch (e) { /* ignore */ }
@@ -90,8 +90,7 @@
   /* 저장소에서 막 읽어 온 상태 — 저장은 하지 않고 배지만 '저장됨'으로 맞춘다.
      (탭을 열기만 해도 새 세대를 쓰면 다른 탭의 편집과 불필요하게 충돌한다) */
   function markClean(at) {
-    if (at) lastSaveAt = num(at, lastSaveAt);
-    setSaveStatus('saved');
+    setSaveStatus('saved', { at });
     return saveStatusInfo();
   }
 
@@ -956,6 +955,7 @@
               createdAt: Date.now(), updatedAt: Date.now(), rev: 1, writer: SESSION_WRITER, conflictOf: pid,
             });
             projects.put(copyRec, copyId);
+            states.put({ id: copyId, savedAt: copyRec.savedAt }, ACTIVE_PROJECT_KEY);
             out = { kind: 'conflict', pid, prevRev, baseRev, copyId, name: copyRec.name, record: copyRec };
           } catch (err) { fail(err); }
         };
@@ -966,7 +966,7 @@
       getReq.onsuccess = () => {
         try {
           const prev = getReq.result;
-          if (!prev && !hasContent) { out = { kind: 'empty' }; return; }
+          if (!prev && !hasContent && !opts.explicit) { out = { kind: 'empty' }; return; }
           const prevRev = prev ? num(prev.rev, 0) : 0;
           const baseRev = opts.baseRev != null ? num(opts.baseRev, 0)
             : (lastRev.has(pid) ? num(lastRev.get(pid), 0) : prevRev);
@@ -999,32 +999,38 @@
     }));
   }
 
-  /* 지금 열어 둔 프로젝트에 저장한다.
-     돌려주는 값은 성공/실패 boolean 이 아니라 결과 객체다:
-       { ok:true, id, rev, name, record } | { ok:false, error }
-       | { ok:false, conflict:true, id, copyId, remoteRev }  (다른 탭이 먼저 저장)
+  /* 성공하면 true, 실패하면 false, 다른 탭과 충돌하면 사본 정보 객체를 반환한다.
+     저장 세대·이름 등은 lastSaveResult()로 확인한다.
      opts.baseRev 를 주면 그 세대를 기준으로 쓴다 (없으면 이 탭이 마지막으로 읽은 세대). */
-  async function saveProjectNow(project, opts) {
-    opts = opts || {};
+  let saveTail = Promise.resolve();
+  function saveProjectNow(project, opts = {}) {
     const json = serializeProject(project);
+    // 첫 자동 저장과 즉시 저장이 겹쳐도 한 프로젝트만 생성한다.
+    if (json) lsSet(PROJECT_MIRROR_KEY, JSON.stringify(json));
+    const run = () => persistProject(project, json, opts);
+    saveTail = saveTail.then(run, run);
+    return saveTail;
+  }
+
+  async function persistProject(project, json, opts) {
     if (!json) {
       lastSaveResult = { ok: false, error: '저장할 프로젝트가 없습니다.' };
       setSaveStatus('error');
       return false;
     }
-    lsSet(PROJECT_MIRROR_KEY, JSON.stringify(json));
     const hasContent = jsonHasContent(json);
     setSaveStatus('saving');
     try {
       const id = await ensureActiveProject();
       /* 이 탭이 충돌로 사본에 넘어간 뒤에는 사본 id 로 계속 저장한다 (남의 최신 편집을 덮지 않는다) */
-      const pid = (id && diverted.get(id)) || id || (hasContent ? newProjectId() : '');
+      const pid = (id && diverted.get(id)) || id || (hasContent || opts.explicit ? newProjectId() : '');
       if (!pid) { lastSaveResult = { ok: false, empty: true }; setSaveStatus('saved'); return false; }  /* 빈 새 편집 */
       const out = await writeProjectRecord(pid, json, project, opts);
       if (out.kind === 'empty') { lastSaveResult = { ok: false, empty: true }; setSaveStatus('idle'); return false; }
       if (out.kind === 'conflict') {
         lastRev.set(out.copyId, 1);
         diverted.set(out.pid, out.copyId);
+        activeId = out.copyId;
         lastConflict = { projectId: out.pid, copyId: out.copyId, remoteRev: out.prevRev, baseRev: out.baseRev, at: Date.now() };
         lastSaveResult = { ok: false, conflict: true, id: out.pid, copyId: out.copyId, remoteRev: out.prevRev };
         setSaveStatus('conflict', lastConflict);
@@ -1059,20 +1065,16 @@
     }, SAVE_DELAY);
   }
 
-  function flushProject(getProject) {
+  function flushProject(getProject, opts) {
     if (saveTimer) { global.clearTimeout(saveTimer); saveTimer = null; }
     let project = null;
     try { project = (getProject || pendingGetter) ? (getProject || pendingGetter)() : null; } catch (e) { project = null; }
     pendingGetter = null;
     if (!project) return false;
-    const json = serializeProject(project);
-    if (!json) return false;
-    lsSet(PROJECT_MIRROR_KEY, JSON.stringify(json));
-    try { saveProjectNow(project); } catch (e) { /* ignore */ }
-    return true;
+    return saveProjectNow(project, opts);
   }
 
-  async function loadProject() {
+  async function loadProject({ includeEmpty = false } = {}) {
     const id = await ensureActiveProject();
     let raw = null;
     let source = '';
@@ -1104,9 +1106,9 @@
     }
     if (!raw) return null;
     /* 저장된 JSON 기준으로 판단한다 (fromJSON 은 옛 BGM 자리를 'bgm' 으로 채워 빈 프로젝트도 내용 있음으로 본다) */
-    if (!jsonHasContent(raw)) return null;
+    const empty = !jsonHasContent(raw);
+    if (empty && !(includeEmpty && source === 'project')) return null;
     const project = SE.state.fromJSON(raw);
-    if (!SE.state.hasContent(project) && !jsonHasContent(raw)) return null;
     if (id) {
       lastRev.set(id, rev);
       if (seenJson) lastSavedFingerprint.set(id, seenJson);
@@ -1114,7 +1116,7 @@
     /* 프로젝트를 다시 열면 그 프로젝트의 '사본으로 넘어가기'도 끝난다 —
        사용자가 보관함에서 원본을 골랐으면 앞으로의 저장은 원본으로 간다. */
     if (id) diverted.delete(id);
-    return { project, source, savedAt, id, rev, writer };
+    return { project, source, savedAt, id, rev, writer, empty };
   }
 
   function clearProject() {
@@ -1127,9 +1129,13 @@
   /* 예전(v1) 저장 키와의 호환 */
   async function loadLegacyVideo() { return loadMedia(LEGACY_VIDEO_ID); }
 
-  /* 작업 공간 비우기 — 모든 프로젝트·미디어·저장본을 지운다 (?new=1 · 처음부터) */
+  /* 작업 공간 비우기 — 모든 프로젝트·미디어·저장본을 지운다 */
   async function clearWorkspace() {
+    if (saveTimer) { global.clearTimeout(saveTimer); saveTimer = null; }
+    pendingGetter = null;
+    await saveTail;
     await clearProject();
+    lastSaveResult = null;
     try { await idbClear(STORE_PROJECTS); } catch (e) { /* ignore */ }
     activeId = '';
     ensurePromise = null;

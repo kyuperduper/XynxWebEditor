@@ -1911,7 +1911,8 @@
 
     const bgm = normalizeBgm(raw.bgm);
     /* 예전 v1 저장본은 BGM 파일만 있고 mediaId 가 없다 → 관례 키 'bgm' 으로 연결 */
-    if (!bgm.mediaId && (raw.bgm && (raw.bgm.name || raw.bgm.volume !== undefined))) bgm.mediaId = 'bgm';
+    const legacyBgm = (!raw.version || raw.version < 2) && raw.bgm && raw.bgm.volume !== undefined;
+    if (!bgm.mediaId && (bgm.name || legacyBgm)) bgm.mediaId = 'bgm';
     base.bgm = bgm;
 
     base.subtitles = (Array.isArray(raw.subtitles) ? raw.subtitles : [])

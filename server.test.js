@@ -107,6 +107,13 @@ test('createApp — /suno 와 하위 경로를 엔진으로 그대로 프록시�
     const base = `http://127.0.0.1:${port}`;
     assert.equal(enginePort(), stub.port, '테스트용 엔진 포트를 읽는다');
 
+    for (const route of ['/auto-cut', '/detect-silence', '/preview/heic', '/render?job=abc&cancel=1']) {
+      const reply = await fetch(base + route, { method: 'POST', headers: { Origin: base }, body: 'input' });
+      assert.equal(reply.status, 200);
+      const data = await reply.json();
+      assert.equal(data.url, route);
+      assert.equal(data.body, 'input');
+    }
     const statusRes = await fetch(`${base}/suno/status?origin=${encodeURIComponent('https://kyuperduper.github.io')}`);
     assert.equal(statusRes.status, 200);
     const status = await statusRes.json();

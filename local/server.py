@@ -12,6 +12,7 @@ fetch 로 호출할 수 있도록 CORS 를 허용한다.
   POST /upload/chunk                4MB 청크 업로드 (헤더 X-Upload-*)
        → 마지막 조각이 도착하면 서버가 조립하고 mediaId 를 돌려준다
   POST /render                      렌더링
+  POST /render?job=<id>&cancel=1    대기·실행 중인 렌더 취소
        - application/json: {project, media:{clip.mediaId: uploadMediaId}, bgm, name}
        - multipart/form-data: project + clip_0..clip_N [+ bgm] (업로드 API 없는 클라이언트)
        - ?async=1 : 즉시 {"job": "..."} 반환 후 진행률 조회
@@ -884,7 +885,8 @@ def parse_multipart_file(path: str, boundary: bytes, dest_dir: str) -> dict:
 def _cleanup_jobs() -> None:
     now = time.time()
     with JOBS_LOCK:
-        for job_id in [j for j, v in JOBS.items() if now - v.get("updated", now) > JOB_TTL_SECONDS]:
+        for job_id in [j for j, v in JOBS.items() if v["state"] not in ("running", "queued")
+                       and now - v.get("updated", now) > JOB_TTL_SECONDS]:
             info = JOBS.pop(job_id, None)
             if info:
                 workdir = info.get("workdir")
@@ -902,9 +904,22 @@ def _new_job() -> str:
 
 def _set_job(job_id: str, **kwargs) -> None:
     with JOBS_LOCK:
-        if job_id in JOBS:
+        if job_id in JOBS and JOBS[job_id]["state"] != "cancelled":
             JOBS[job_id].update(kwargs)
             JOBS[job_id]["updated"] = time.time()
+
+
+def _cancel_job(job_id: str) -> bool:
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        if not job:
+            return False
+        if job["state"] in ("queued", "running"):
+            job.update(state="cancelled", message="렌더링 취소", updated=time.time())
+            proc = job.get("process")
+            if proc and proc.poll() is None:
+                proc.kill()
+        return True
 
 
 def _run_job(job_id: str, media_paths: list[str], project: dict, out_path: str,
@@ -912,26 +927,45 @@ def _run_job(job_id: str, media_paths: list[str], project: dict, out_path: str,
              bgm_path: str | None = None, pip_paths: dict | None = None,
              track_paths: dict | None = None) -> None:
     with RENDER_SLOTS:
-        _set_job(job_id, state="running", message="렌더링 중", progress=0.01)
+        def on_process(proc):
+            with JOBS_LOCK:
+                job = JOBS.get(job_id)
+                if not job or job["state"] == "cancelled":
+                    proc.kill()
+                else:
+                    job["process"] = proc
 
         def on_progress(pct: float) -> None:
             _set_job(job_id, progress=round(min(0.99, max(0.01, pct)), 3))
 
         try:
+            with JOBS_LOCK:
+                job = JOBS.get(job_id)
+                if not job or job["state"] == "cancelled":
+                    return
+                job.update(state="running", message="렌더링 중", progress=0.01, updated=time.time())
             result = render(media_paths, project, out_path, ffmpeg=STATE["ffmpeg"],
                             font_family=font_family, font_dir=font_dir,
-                            font_file=font_file, progress_cb=on_progress,
+                            font_file=font_file, progress_cb=on_progress, process_cb=on_process,
                             bgm=bgm_path, pip_paths=pip_paths or {},
                             track_paths=track_paths or {})
             _set_job(job_id, state="done", progress=1.0, message="완료",
                      result=result, out=out_path)
             with JOBS_LOCK:
-                STATE["renders"] += 1
+                if JOBS.get(job_id, {}).get("state") == "done":
+                    STATE["renders"] += 1
         except RenderError as exc:
             _set_job(job_id, state="error", message=str(exc), error=str(exc))
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
             _set_job(job_id, state="error", message=f"렌더 실패: {exc}", error=str(exc))
+        finally:
+            with JOBS_LOCK:
+                job = JOBS.get(job_id, {})
+                job.pop("process", None)
+                discarded = job.pop("workdir", None) if job.get("state") == "cancelled" else None
+            if discarded:
+                shutil.rmtree(discarded, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1131,6 +1165,11 @@ class Handler(BaseHTTPRequestHandler):
                                        extra={"WWW-Authenticate": 'Bearer realm="xynx-editor"',
                                               "Connection": "close"})
         try:
+            if route == "/render" and query.get("cancel") == ["1"]:
+                job_id = (query.get("job") or [""])[0]
+                if not _cancel_job(job_id):
+                    return self._send_json({"ok": False, "error": "작업을 찾을 수 없습니다."}, status=404)
+                return self._job_status(job_id)
             if route == "/upload/chunk":
                 return self._upload_chunk()
             if route == "/mcp":

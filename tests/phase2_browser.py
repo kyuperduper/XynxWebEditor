@@ -159,6 +159,9 @@ def main():
 
         # ---------------------------------------------------------- 5) 두 탭 충돌
         print("\n[5] 두 탭 동시 편집 — 충돌 감지 · 사본 보존")
+        # 새 작업 링크는 기존 보관함을 유지한다. 각 충돌 시나리오는 독립 저장소에서 실행한다.
+        ctx.close()
+        ctx = browser.new_context(viewport={"width": 1280, "height": 900}, accept_downloads=True)
         p1 = ctx.new_page()
         p1.on("pageerror", lambda e: errors.append("p1 pageerror: " + str(e)))
         p1.goto(base + "?new=1")
@@ -208,6 +211,9 @@ def main():
 
         # ---------------------------------------------------------- 5b) 진짜 동시 저장
         print("\n[5b] 두 탭이 같은 순간에 저장 — 어느 쪽 편집도 잃지 않는다")
+        # 새 작업 링크는 기존 보관함을 유지한다. 각 충돌 시나리오는 독립 저장소에서 실행한다.
+        ctx.close()
+        ctx = browser.new_context(viewport={"width": 1280, "height": 900}, accept_downloads=True)
         p1 = ctx.new_page()
         p1.on("pageerror", lambda e: errors.append("p1 pageerror: " + str(e)))
         p1.goto(base + "?new=1")

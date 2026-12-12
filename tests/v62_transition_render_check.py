@@ -142,6 +142,7 @@ def render(name, proj, clips_args):
     cmd += ["--project", pj, "--out", out, "--json"]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
+        check(f"{name} 렌더 성공", False, f"exit {proc.returncode}")
         print(proc.stdout[-1500:], proc.stderr[-2500:])
         return None
     return out

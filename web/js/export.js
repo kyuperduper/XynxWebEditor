@@ -1008,29 +1008,52 @@
       emit('render', { pct: 1 });
       return { blob: await res.blob(), filename: `${baseName(project)}_${aspectTag(project)}.mp4`, warnings: aiWarnings };
     }
+    return finishRender(res, { base, project, signal, prog, emit, aiWarnings });
+  }
+
+  async function finishRender(res, { base, project, signal, prog, emit, aiWarnings = [] }) {
     const first = await res.json().catch(() => ({}));
-    const jobId = first.job;
+    const jobId = encodeURIComponent(first.job || '');
     if (!jobId) throw stageError('render-start', '렌더 작업을 시작하지 못했습니다 — 서버가 작업 번호를 주지 않았습니다.');
 
-    for (;;) {
-      if (signal && signal.aborted) throw new DOMException('canceled', 'AbortError');
-      await new Promise(r => setTimeout(r, 700));
-      const st = await fetchRetry(`${base}/render?job=${jobId}`, { cache: 'no-store', signal, headers: engineHeaders() },
-        { tries: 5, stage: 'render', label: '렌더 상태 확인', onRetry: (n) => emit('render', { pct: Number(prog.stagePct()) || 0, retry: n }) });
-      if (st.status === 404) {
-        throw stageError('render', '렌더 작업을 찾을 수 없습니다 — 엔진이 재시작되었거나 작업이 만료되었습니다. 다시 내보내 주세요.', { httpStatus: 404 });
+    // 취소 명령 자체는 아직 유효한 별도 요청으로 보낸다.
+    const cancelJob = async () => {
+      try {
+        const response = await fetch(base + '/render?job=' + jobId + '&cancel=1', {
+          method: 'POST', headers: engineHeaders({}, base), keepalive: true,
+        });
+        const status = await response.json();
+        if (!response.ok || !['cancelled', 'done', 'error'].includes(status.state)) throw new Error();
+      } catch (err) {
+        if (SE.ui && SE.ui.toast) SE.ui.toast('서버에서 렌더링이 중단됐는지 확인하지 못했습니다.', 'err', 4500);
       }
-      let data;
-      try { data = await st.json(); } catch (e) {
-        throw stageError('render', `렌더 상태 응답을 읽지 못했습니다 (HTTP ${st.status})`, { httpStatus: st.status });
+    };
+    if (signal && signal.aborted) { cancelJob(); throw abortError(); }
+    if (signal) signal.addEventListener('abort', cancelJob, { once: true });
+    try {
+      for (;;) {
+        if (signal && signal.aborted) throw abortError();
+        await new Promise(r => setTimeout(r, 700));
+        const st = await fetchRetry(`${base}/render?job=${jobId}`, { cache: 'no-store', signal, headers: engineHeaders() },
+          { tries: 5, stage: 'render', label: '렌더 상태 확인', onRetry: (n) => emit('render', { pct: Number(prog.stagePct()) || 0, retry: n }) });
+        if (st.status === 404) {
+          throw stageError('render', '렌더 작업을 찾을 수 없습니다 — 엔진이 재시작되었거나 작업이 만료되었습니다. 다시 내보내 주세요.', { httpStatus: 404 });
+        }
+        let data;
+        try { data = await st.json(); } catch (e) {
+          throw stageError('render', `렌더 상태 응답을 읽지 못했습니다 (HTTP ${st.status})`, { httpStatus: st.status });
+        }
+        if (data.state === 'cancelled') throw abortError();
+        if (data.state === 'error') {
+          throw stageError('render', data.message || data.error || '렌더링 실패', { detail: data.detail || '' });
+        }
+        const p = Math.max(0.02, Math.min(0.99, data.progress || 0));
+        prog.update('render', p);
+        emit('render', { pct: p });
+        if (data.state === 'done') break;
       }
-      if (data.state === 'error') {
-        throw stageError('render', data.message || data.error || '렌더링 실패', { detail: data.detail || '' });
-      }
-      const p = Math.max(0.02, Math.min(0.99, data.progress || 0));
-      prog.update('render', p);
-      emit('render', { pct: p });
-      if (data.state === 'done') break;
+    } finally {
+      if (signal) signal.removeEventListener('abort', cancelJob);
     }
     prog.update('render', 1);
     emit('render', { pct: 1 });
@@ -1085,32 +1108,7 @@
     }
     prog.update('upload', 1);
     emit('render', { pct: 0 });
-    const first = await res.json().catch(() => ({}));
-    const jobId = first.job;
-    if (!jobId) throw stageError('render-start', '렌더 작업을 시작하지 못했습니다 — 서버가 작업 번호를 주지 않았습니다.');
-    for (;;) {
-      if (signal && signal.aborted) throw new DOMException('canceled', 'AbortError');
-      await new Promise(r => setTimeout(r, 700));
-      const st = await fetchRetry(`${base}/render?job=${jobId}`, { cache: 'no-store', signal, headers: engineHeaders() },
-        { tries: 5, stage: 'render', label: '렌더 상태 확인' });
-      if (st.status === 404) {
-        throw stageError('render', '렌더 작업을 찾을 수 없습니다 — 엔진이 재시작되었거나 작업이 만료되었습니다. 다시 내보내 주세요.', { httpStatus: 404 });
-      }
-      let data;
-      try { data = await st.json(); } catch (e) {
-        throw stageError('render', `렌더 상태 응답을 읽지 못했습니다 (HTTP ${st.status})`, { httpStatus: st.status });
-      }
-      if (data.state === 'error') throw stageError('render', data.message || data.error || '렌더링 실패', { detail: data.detail || '' });
-      prog.update('render', Math.max(0.02, Math.min(0.99, data.progress || 0)));
-      emit('render', { pct: data.progress || 0 });
-      if (data.state === 'done') break;
-    }
-    prog.update('render', 1);
-    emit('render', { pct: 1 });
-    const dl = await fetchRetry(`${base}/render?job=${jobId}&download=1`, { signal, headers: engineHeaders() },
-      { tries: 4, stage: 'download', label: '결과 다운로드' });
-    if (!dl.ok) throw stageError('download', `결과 다운로드 실패 (HTTP ${dl.status})`, { httpStatus: dl.status });
-    return { blob: await dl.blob(), filename: `${baseName(project)}_${aspectTag(project)}.mp4` };
+    return finishRender(res, { base, project, signal, prog, emit });
   }
 
   /* ---------- 오디오 추출 (FFmpeg) ---------- */

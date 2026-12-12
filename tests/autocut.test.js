@@ -49,6 +49,17 @@ function videoProject(opts) {
   return p;
 }
 
+test('자동 컷은 V1 조각을 이어 붙이고 뒤 클립과 기존 갭을 함께 이동한다', () => {
+  const p = videoProject();
+  p.clips[0].tlStart = 1;
+  const next = videoProject().clips[0];
+  next.tlStart = 9;
+  p.clips.push(next);
+  AC.cutClip(p, p.clips[0].id, [{ start: 0, end: 2 }, { start: 3, end: 6 }]);
+  assert.deepEqual(Array.from(p.clips, c => c.tlStart), [1, 3, 8]);
+  assert.equal(S.timeline(p).items[2].gapBefore, 2);
+});
+
 /* ---------------------------------------------------------------- A. 타임라인 */
 test('planPieces — 클립 구간으로 자르고 좁은 틈은 붙여 둔다', () => {
   const clip = { start: 1, end: 5, speed: 1 };
