@@ -678,6 +678,68 @@ def guard_media_path(path: str, field: str = "path") -> str:
                       "다른 폴더를 쓰려면 XYNX_MEDIA_ROOT 로 지정하세요.")
 
 
+# ---------------------------------------------------------------------------
+# 렌더 요청의 fontDir · fontFile 제한
+#   fontDir 은 ffmpeg 필터 문자열(fontsdir=…)에 들어가고 fontFile 은 작업 폴더로 복사된다.
+#   요청이 아무 경로나 넣지 못하도록 폰트 폴더 안의 폰트만 받는다.
+#   추가 폴더는 XYNX_FONT_ROOT (쉼표/세미콜론 구분).
+# ---------------------------------------------------------------------------
+
+FONT_EXTENSIONS = (".ttf", ".otf", ".ttc")
+_FILTER_SPECIAL = re.compile(r"[:,;\[\]'\\=\r\n]")
+
+
+def font_roots() -> list[str]:
+    here = os.path.dirname(os.path.abspath(__file__))
+    cands = [os.path.join(here, "fonts"),
+             os.path.join(os.path.dirname(here), "web", "fonts"),
+             "/System/Library/Fonts", "/Library/Fonts", os.path.expanduser("~/Library/Fonts"),
+             "/usr/share/fonts", "/usr/local/share/fonts", os.path.expanduser("~/.fonts"),
+             os.path.expanduser("~/.local/share/fonts"), "C:\\Windows\\Fonts"]
+    if STATE.get("font_file"):
+        cands.append(os.path.dirname(str(STATE["font_file"])))
+    raw = (os.environ.get("XYNX_FONT_ROOT") or "").strip()
+    if raw:
+        cands.extend(item.strip() for item in re.split(r"[,;\n]+", raw) if item.strip())
+    roots: list[str] = []
+    for cand in cands:
+        try:
+            real = os.path.realpath(os.path.abspath(os.path.expanduser(cand)))
+        except OSError:
+            continue
+        if real not in roots:
+            roots.append(real)
+    return roots
+
+
+def _inside_font_roots(real: str) -> bool:
+    for root in font_roots():
+        if real == root or real.startswith(root.rstrip(os.sep) + os.sep):
+            return True
+    return False
+
+
+def guard_font_query(font_dir: str | None, font_file: str | None) -> tuple[str | None, str | None]:
+    """렌더 요청의 fontDir/fontFile 을 검사한다 (허용 밖이면 RenderError → 400)."""
+    out_dir = None
+    out_file = None
+    if font_dir:
+        real = os.path.realpath(os.path.abspath(os.path.expanduser(str(font_dir))))
+        if _FILTER_SPECIAL.search(re.sub(r"^[A-Za-z]:", "", real)):   # Windows 드라이브 문자(C:)는 허용
+            raise RenderError("fontDir 에 쓸 수 없는 문자가 있습니다 (: , ; [ ] ' = \\).")
+        if not os.path.isdir(real) or not _inside_font_roots(real):
+            raise RenderError("fontDir 는 폰트 폴더 안이어야 합니다 — 다른 폴더는 XYNX_FONT_ROOT 로 지정하세요.")
+        out_dir = real
+    if font_file:
+        real = os.path.realpath(os.path.abspath(os.path.expanduser(str(font_file))))
+        if os.path.splitext(real)[1].lower() not in FONT_EXTENSIONS:
+            raise RenderError("fontFile 은 .ttf · .otf · .ttc 폰트 파일이어야 합니다.")
+        if not os.path.isfile(real) or not _inside_font_roots(real):
+            raise RenderError("fontFile 은 폰트 폴더 안의 파일이어야 합니다 — 다른 폴더는 XYNX_FONT_ROOT 로 지정하세요.")
+        out_file = real
+    return out_dir, out_file
+
+
 def cache_lookup(key: str) -> dict | None:
     with CACHE_LOCK:
         entry = CACHE_INDEX.get(key)
@@ -2487,8 +2549,8 @@ class Handler(BaseHTTPRequestHandler):
         out_dir = workdir or tempfile.mkdtemp(prefix="xynx_out_")
         out_path = os.path.join(out_dir, f"{base}_shorts.mp4")
         font_family = (query.get("fontFamily") or [None])[0]
-        font_dir = (query.get("fontDir") or [None])[0]
-        font_file = (query.get("fontFile") or [None])[0]
+        font_dir, font_file = guard_font_query((query.get("fontDir") or [None])[0],
+                                               (query.get("fontFile") or [None])[0])
         async_req = str((query.get("async") or ["0"])[0]).lower() in ("1", "true", "yes")
 
         if async_req:
