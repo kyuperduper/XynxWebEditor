@@ -65,6 +65,7 @@ import threading
 import time
 import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from http import HTTPStatus
@@ -1082,6 +1083,30 @@ color:#dfe6f5;font-size:13px;cursor:pointer}}
                        nonce=_html_escape(nonce)).encode("utf-8")
 
 
+def content_disposition(filename: str) -> str:
+    """Content-Disposition — http.server 는 헤더를 latin-1 로만 보내므로 한글 이름은
+    ASCII 대체 이름(filename=)과 RFC 5987 UTF-8 이름(filename*=)을 함께 보낸다 (RFC 6266)."""
+    name = re.sub(r"[\x00-\x1f\x7f/\\]", "_", str(filename or "")).strip() or "download"
+    stem, ext = os.path.splitext(name)
+    ascii_ext = ext if re.fullmatch(r"\.[A-Za-z0-9]{1,8}", ext or "") else ""
+    ascii_stem = re.sub(r"[^A-Za-z0-9._ -]+", "_", stem).strip(" ._") or "download"
+    fallback = (ascii_stem + ascii_ext).replace('"', "_")
+    if fallback == name:
+        return f'attachment; filename="{fallback}"'
+    encoded = urllib.parse.quote(name, safe="")
+    return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}"
+
+
+def header_value(value) -> str:
+    """응답 헤더 값 — 줄바꿈을 없애고 latin-1 로 못 보내는 글자는 퍼센트 인코딩한다."""
+    text = re.sub(r"[\r\n]+", " ", str(value))
+    try:
+        text.encode("latin-1")
+        return text
+    except UnicodeEncodeError:
+        return urllib.parse.quote(text, safe=" !\"#$&'()*+,-./:;<=>?@[]^_`{|}~")
+
+
 def _html_escape(text: str) -> str:
     return (str(text or "").replace("&", "&amp;").replace("<", "&lt;")
             .replace(">", "&gt;").replace('"', "&quot;"))
@@ -1131,14 +1156,24 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _file_headers(self, content_type: str, length: int, filename: str | None,
+                      extra: dict | None) -> list[tuple[str, str]]:
+        """응답 헤더를 send_response 전에 모두 만든다 — 인코딩 문제가 있어도 상태 줄을
+        보내기 전에 드러나서, 빈 200 대신 정상적인 오류 응답을 보낼 수 있다."""
+        headers = [("Content-Type", content_type), ("Content-Length", str(length))]
+        if filename:
+            headers.append(("Content-Disposition", content_disposition(filename)))
+        for k, v in (extra or {}).items():
+            headers.append((k, header_value(v)))
+        for k, v in headers:
+            v.encode("latin-1")
+        return headers
+
     def _send_bytes(self, data: bytes, content_type: str, filename: str | None = None,
                     extra: dict | None = None) -> None:
+        headers = self._file_headers(content_type, len(data), filename, extra)
         self.send_response(200)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(data)))
-        if filename:
-            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
-        for k, v in (extra or {}).items():
+        for k, v in headers:
             self.send_header(k, v)
         self._cors()
         self.end_headers()
@@ -1147,11 +1182,9 @@ class Handler(BaseHTTPRequestHandler):
     def _send_file(self, path: str, filename: str, content_type: str = "video/mp4",
                    extra: dict | None = None) -> None:
         size = os.path.getsize(path)
+        headers = self._file_headers(content_type, size, filename, extra)
         self.send_response(200)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(size))
-        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
-        for k, v in (extra or {}).items():
+        for k, v in headers:
             self.send_header(k, v)
         self._cors()
         self.end_headers()
@@ -1614,7 +1647,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(size))
         self.send_header("Cache-Control", "private, max-age=86400")
         self.send_header("Accept-Ranges", "none")
-        self.send_header("X-Suno-Audio-Id", os.path.splitext(os.path.basename(target))[0])
+        self.send_header("X-Suno-Audio-Id", header_value(os.path.splitext(os.path.basename(target))[0]))
         self._cors()
         self.end_headers()
         with open(target, "rb") as fh:
@@ -2381,7 +2414,7 @@ class Handler(BaseHTTPRequestHandler):
                 STATE["renders"] += 1
         try:
             self._send_file(out_path, os.path.basename(out_path), extra={
-                "X-Render-Info": json.dumps(result, ensure_ascii=False)
+                "X-Render-Info": json.dumps(result)   # ASCII 로 — 헤더는 latin-1 만 된다
             })
         finally:
             shutil.rmtree(out_dir, ignore_errors=True)
