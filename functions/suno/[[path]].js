@@ -43,7 +43,9 @@ const DOWNLOAD_NAMES = ['audiodownload', 'downloadaudio', 'download'];
 
 /* 모듈(=아이솔레이트) 안에서만 쓰는 캐시 — 사라져도 다시 받으면 된다 */
 let discoveryCache = { at: 0, meta: null, as: null };
-let sessionCache = { at: 0, id: '', protocol: PROTOCOL_VERSION };
+/* MCP 세션 ID 는 모듈 전역에 두지 않는다 — 한 아이솔레이트가 여러 사용자의 요청을 받으므로
+   전역에 두면 다른 사람의 Suno 세션 ID 를 내 토큰으로 이어 쓰게 된다 (M3).
+   세션은 요청마다 만드는 Mcp 객체 안에만 둔다. */
 
 /* ------------------------------------------------------------------ 유틸 */
 const enc = new TextEncoder();
@@ -273,17 +275,18 @@ async function refreshTokens(env, tokens) {
 }
 
 /* ------------------------------------------------------------------ MCP */
-async function mcpFetch(token, payload) {
+async function mcpFetch(token, payload, session) {
+  const state = session || { id: '', protocol: PROTOCOL_VERSION };
   const headers = {
     'Content-Type': 'application/json',
     Accept: 'application/json, text/event-stream',
     Authorization: 'Bearer ' + token,
-    'MCP-Protocol-Version': sessionCache.protocol || PROTOCOL_VERSION,
+    'MCP-Protocol-Version': state.protocol || PROTOCOL_VERSION,
   };
-  if (sessionCache.id) headers['Mcp-Session-Id'] = sessionCache.id;
+  if (state.id) headers['Mcp-Session-Id'] = state.id;
   const res = await fetch(RESOURCE, { method: 'POST', headers, body: JSON.stringify(payload) });
   const sid = res.headers.get('Mcp-Session-Id') || res.headers.get('mcp-session-id');
-  if (sid) sessionCache = { at: Date.now(), id: sid, protocol: sessionCache.protocol };
+  if (sid) state.id = sid;
   if (res.status === 202) return { status: 202, message: null, session: sid };
   const ctype = (res.headers.get('Content-Type') || '').toLowerCase();
   const text = await res.text();
@@ -328,7 +331,12 @@ function parseSse(text, wantId) {
 }
 
 class Mcp {
-  constructor(token) { this.token = token; this.seq = 0; this.ready = false; }
+  constructor(token) {
+    this.token = token;
+    this.seq = 0;
+    this.ready = false;
+    this.session = { id: '', protocol: PROTOCOL_VERSION };   /* 이 요청(이 사용자)만의 세션 */
+  }
 
   async rpc(method, params, notify) {
     const payload = { jsonrpc: '2.0', method };
@@ -336,12 +344,14 @@ class Mcp {
     if (!notify) { this.seq += 1; payload.id = this.seq; }
     let res;
     try {
-      res = await mcpFetch(this.token, payload);
+      res = await mcpFetch(this.token, payload, this.session);
     } catch (e) {
-      if (e.status === 404 && sessionCache.id) {
-        sessionCache.id = '';
+      if (e.status === 404 && this.session.id && method !== 'initialize') {
+        /* 세션이 만료됨 — 새로 초기화한 뒤 한 번만 다시 보낸다 */
+        this.session.id = '';
         this.ready = false;
-        res = await mcpFetch(this.token, payload);
+        await this.init();
+        res = await mcpFetch(this.token, payload, this.session);
       } else {
         throw e;
       }
