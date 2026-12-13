@@ -430,33 +430,44 @@
     return out;
   }
 
+  /* 모든 프로젝트(와 예전 단일 저장본)가 참조하는 mediaId.
+     프로젝트 목록을 읽지 못하면 던진다 — 빈 목록으로 착각하면 다른 프로젝트의 원본을 지운다 (M4). */
   async function referencedMediaIds() {
     const out = new Set();
-    try {
-      const records = await listProjectRecords();
-      for (const rec of records) collectMediaIds(rec && rec.project, out);
-    } catch (e) { /* ignore */ }
-    try {
-      const legacy = await idbGet(STORE_STATE, PROJECT_ID);
-      if (legacy && legacy.project) collectMediaIds(legacy.project, out);
-    } catch (e) { /* ignore */ }
+    const records = await readProjectRecords();
+    for (const rec of records) collectMediaIds(rec && rec.project, out);
+    const legacy = await idbGet(STORE_STATE, PROJECT_ID);
+    if (legacy && legacy.project) collectMediaIds(legacy.project, out);
     return out;
   }
 
+  /* 어느 프로젝트도 쓰지 않는 미디어를 지운다.
+     돌려주는 값: { ok, removed: [mediaId] } — 참조 목록을 못 읽으면 하나도 지우지 않고 ok:false */
   async function pruneMedia(keepIds) {
     const keep = new Set(keepIds || []);
     keep.add(BGM_ID);
+    let referenced;
     try {
       /* 다른 프로젝트가 쓰는 미디어는 남긴다 — 프로젝트를 오갈 때 미디어가 사라지면 안 된다 */
-      const referenced = await referencedMediaIds();
-      for (const id of referenced) keep.add(id);
+      referenced = await referencedMediaIds();
+    } catch (e) {
+      reportError(e, '미디어 정리 (프로젝트 목록 읽기)');
+      return { ok: false, removed: [], error: '프로젝트 목록을 읽지 못해 미디어를 지우지 않았습니다.' };
+    }
+    for (const id of referenced) keep.add(id);
+    const removed = [];
+    try {
       const keys = await idbKeys(STORE_MEDIA);
       for (const key of keys) {
         if (!keep.has(key) && key !== LEGACY_VIDEO_ID && key !== LEGACY_BGM_ID) {
           await idbDelete(STORE_MEDIA, key);
+          removed.push(key);
         }
       }
-    } catch (e) { /* ignore */ }
+    } catch (e) {
+      return { ok: false, removed, error: '미디어를 지우는 중 오류가 났습니다.' };
+    }
+    return { ok: true, removed };
   }
 
   /* ---------------------------------------------------------------- 프로젝트 미디어 캐시
@@ -495,7 +506,7 @@
     /* 다른 프로젝트가 참조하는 미디어는 남긴다 */
     const keep = new Set();
     try {
-      const records = await listProjectRecords();
+      const records = await readProjectRecords();   /* 실패하면 던진다 — 아래 catch 로 */
       for (const rec of records) {
         if (!rec || current.has(String(rec.id))) continue;
         collectMediaIds(rec.project, keep);
@@ -677,16 +688,20 @@
     };
   }
 
+  /* 프로젝트 레코드 전부 — 읽기에 실패하면 던진다 (지우기 전 확인용) */
+  async function readProjectRecords() {
+    const keys = await idbKeys(STORE_PROJECTS);
+    const out = [];
+    for (const key of keys) {
+      const rec = await idbGet(STORE_PROJECTS, key);
+      if (rec && rec.id) out.push(rec);
+    }
+    return out;
+  }
+
+  /* 화면용 — 읽지 못하면 빈 목록 */
   async function listProjectRecords() {
-    try {
-      const keys = await idbKeys(STORE_PROJECTS);
-      const out = [];
-      for (const key of keys) {
-        const rec = await idbGet(STORE_PROJECTS, key);
-        if (rec && rec.id) out.push(rec);
-      }
-      return out;
-    } catch (e) { return []; }
+    try { return await readProjectRecords(); } catch (e) { return []; }
   }
 
   async function setActiveProject(id) {
