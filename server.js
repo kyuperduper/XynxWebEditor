@@ -206,6 +206,22 @@ function renderGuard(req, res, next) {
   return next();
 }
 
+/* 엔진에 넘길 요청 헤더.
+   엔진(local/server.py)은 루프백·배포 편집기·허용 목록 밖의 Origin 을 403 으로 막는다.
+   이 서버를 LAN 주소(XYNX_BIND_HOST=0.0.0.0)로 연 편집기처럼 이 서버와 같은 오리진에서 온
+   요청은 여기서 Host·Origin 을 확인한 뒤 Origin 을 떼고 넘긴다. 다른 사이트의 Origin 은
+   그대로 넘겨 엔진이 거부하게 한다. */
+function engineProxyHeaders(req) {
+  const headers = { ...req.headers, host: `${ENGINE_HOST}:${enginePort()}` };
+  if (headers.origin) {
+    const host = splitHost(req.headers && req.headers.host);
+    if (hostAllowedForSocket(host, req.socket || {}) && originAllowedForRequest(headers.origin, host)) {
+      delete headers.origin;
+    }
+  }
+  return headers;
+}
+
 function proxyToEngine(req, res) {
   ensurePythonEngine();
   const options = {
@@ -213,10 +229,7 @@ function proxyToEngine(req, res) {
     port: enginePort(),
     path: req.originalUrl,
     method: req.method,
-    headers: {
-      ...req.headers,
-      host: `${ENGINE_HOST}:${enginePort()}`,
-    },
+    headers: engineProxyHeaders(req),
   };
 
   const proxyReq = http.request(options, (proxyRes) => {
@@ -361,5 +374,5 @@ if (require.main === module) {
 module.exports = {
   createApp, WEB_DIR, DEFAULT_ENGINE_PORT, ENGINE_HOST, enginePort, ensurePythonEngine, stopPythonEngine,
   pythonCommand,
-  mcpGuard, isLoopback, renderGuard, splitHost, hostAllowedForSocket, originAllowedForRequest,
+  mcpGuard, isLoopback, renderGuard, splitHost, hostAllowedForSocket, originAllowedForRequest, engineProxyHeaders,
 };

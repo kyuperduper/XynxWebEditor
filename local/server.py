@@ -268,6 +268,54 @@ def origin_is_allowed(origin: str) -> bool:
     return name in _env_list("XYNX_ALLOWED_HOSTS")
 
 
+# ---------------------------------------------------------------------------
+# 일반 엔드포인트의 Origin 가드 (교차 사이트 렌더·다운로드 차단)
+#   토큰이 없는 엔진(맥 서비스 기본값)은 127.0.0.1 에 떠 있기만 하면 사용자가 연
+#   아무 웹페이지가 fetch 로 /render · /upload · /suno · /auto-captions 를 부를 수 있었다.
+#   Origin 헤더를 보내는 브라우저 요청은 아래 오리진만 통과시킨다.
+#     · 루프백 오리진 (엔진의 /app/, node server.js 개발 서버, wrangler pages dev)
+#     · 배포된 편집기 오리진 (EDITOR_ORIGINS — GitHub Pages)
+#     · XYNX_ALLOWED_ORIGINS · XYNX_ALLOWED_HOSTS 로 지정한 오리진
+#   Origin 이 없는 요청(curl·스크립트)은 그대로 통과하고, 토큰이 켜져 있으면 토큰이 관문이다.
+# ---------------------------------------------------------------------------
+
+# 이 저장소의 편집기가 배포되는 오리진 (https://kyuperduper.github.io/XynxWebEditor/web/)
+EDITOR_ORIGINS = frozenset({"https://kyuperduper.github.io"})
+
+
+def editor_origin_allowed(origin) -> bool:
+    """일반 엔드포인트·CORS 용 Origin 검사 — 없으면 통과, 'null'·외부 사이트는 거부."""
+    raw = str(origin or "").strip().lower().rstrip("/")
+    if not raw:
+        return True
+    if raw == "null":
+        return False
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    if raw in EDITOR_ORIGINS:
+        return True
+    return origin_is_allowed(raw)
+
+
+def cors_origin_allowed(origin) -> bool:
+    """CORS 응답에 Origin 을 돌려줘도 되는지.
+    토큰이 켜진 엔진은 토큰이 관문이라(외부 사이트는 토큰을 모른다) 기존처럼 어떤 오리진이든 허용한다."""
+    if auth_required():
+        return str(origin or "").strip().lower() != "null"
+    return editor_origin_allowed(origin)
+
+
+def origin_error(headers) -> tuple[int, str] | None:
+    """일반 엔드포인트의 Origin 검사 — 거부면 (status, message), 통과면 None."""
+    if auth_required() and request_authorized(headers):
+        return None          # 맞는 토큰을 가진 요청 (터널 편집기 등)
+    if editor_origin_allowed(headers.get("Origin")):
+        return None
+    return (403, "허용되지 않은 Origin 입니다 — 다른 사이트에서는 이 엔진을 부를 수 없습니다. "
+                 "편집기 주소를 XYNX_ALLOWED_ORIGINS 로 허용하거나 --auth-token 을 쓰세요.")
+
+
 def mcp_auth_error(headers, remote_addr: str) -> tuple[int, str] | None:
     """MCP 요청을 거부해야 하면 (status, message), 통과면 None."""
     # 토큰(터널용 액세스 토큰 또는 XYNX_MCP_TOKEN)이 설정돼 있으면 토큰이 1차 관문이다.
@@ -1029,9 +1077,12 @@ class Handler(BaseHTTPRequestHandler):
         sys.stderr.write("[%s] %s\n" % (time.strftime("%H:%M:%S"), fmt % args))
 
     def _cors(self) -> None:
-        origin = self.headers.get("Origin") or "*"
-        self.send_header("Access-Control-Allow-Origin", origin)
+        origin = self.headers.get("Origin")
         self.send_header("Vary", "Origin")
+        if origin and not cors_origin_allowed(origin):
+            # 허용 밖 사이트에는 CORS 헤더를 주지 않는다 — 브라우저가 응답을 읽지 못한다
+            return
+        self.send_header("Access-Control-Allow-Origin", origin or "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header(
             "Access-Control-Allow-Headers",
@@ -1087,6 +1138,13 @@ class Handler(BaseHTTPRequestHandler):
 
     # --- 라우팅 -----------------------------------------------------------
     def do_OPTIONS(self):  # noqa: N802
+        if not cors_origin_allowed(self.headers.get("Origin")):
+            # 외부 사이트의 사전 요청(preflight)은 거부 — 실제 요청이 나가지 않는다
+            self.send_response(HTTPStatus.FORBIDDEN)
+            self.send_header("Content-Length", "0")
+            self.send_header("Vary", "Origin")
+            self.end_headers()
+            return
         self.send_response(HTTPStatus.NO_CONTENT)
         self.send_header("Content-Length", "0")
         self._cors()
@@ -1103,6 +1161,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json({"ok": False, "error": denied[1], "code": "unauthorized"},
                                        status=denied[0],
                                        extra={"WWW-Authenticate": 'Bearer realm="xynx-editor"'})
+            # 다른 사이트에서 온 요청은 거부한다 (렌더 결과 다운로드·업로드 상태·Suno 등)
+            denied = origin_error(self.headers)
+            if denied:
+                return self._send_json({"ok": False, "error": denied[1], "code": "origin_not_allowed"},
+                                       status=denied[0])
 
         if parsed.path in ("/health", "/api/health"):
             return self._health()
@@ -1164,6 +1227,13 @@ class Handler(BaseHTTPRequestHandler):
                                        status=denied[0],
                                        extra={"WWW-Authenticate": 'Bearer realm="xynx-editor"',
                                               "Connection": "close"})
+        # 다른 사이트에서 온 요청은 거부한다 — /render · /upload/chunk · /auto-captions · /suno/* …
+        #   (CORS 단순 요청은 사전 요청 없이 바로 도착하므로 응답 헤더만으로는 막을 수 없다)
+        denied = origin_error(self.headers)
+        if denied:
+            self.close_connection = True
+            return self._send_json({"ok": False, "error": denied[1], "code": "origin_not_allowed"},
+                                   status=denied[0], extra={"Connection": "close"})
         try:
             if route == "/render" and query.get("cancel") == ["1"]:
                 job_id = (query.get("job") or [""])[0]
