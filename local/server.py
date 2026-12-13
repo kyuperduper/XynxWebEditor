@@ -694,29 +694,45 @@ def cache_by_media_id(media_id: str) -> dict | None:
     with CACHE_LOCK:
         for entry in CACHE_INDEX.values():
             if entry.get("mediaId") == media_id and os.path.isfile(entry.get("path") or ""):
+                entry["used"] = time.time()   # 오래 안 쓴 것부터 지우는 기준 (저장은 다음 색인 갱신 때)
                 return dict(entry)
     return None
 
 
-def _write_part(key: str, index: int, data_path: str, size: int) -> bool:
+# 업로드 캐시 상한 (M1)
+#   · 조각 폴더는 (키, 조각 수, 파일 크기)로 나눈다 — 조각 크기가 달라진 업로드가
+#     예전 조각과 섞여 엉뚱한 파일로 조립되지 않게 한다.
+#   · 조립에 실패하면(크기·내용 해시가 다르면) 조각을 지워 다음 업로드가 처음부터 다시 받게 한다.
+#   · 오래 방치된 미완성 조각은 지우고, 완성본은 전체 크기 상한을 넘으면 오래 안 쓴 것부터 지운다.
+PART_MAX_AGE_SEC = float(os.environ.get("XYNX_PART_MAX_AGE_SEC") or 24 * 3600)
+CACHE_MAX_BYTES = int(float(os.environ.get("XYNX_CACHE_MAX_BYTES") or 20 * 1024 ** 3))
+CACHE_EVICT_GRACE_SEC = 15 * 60    # 막 쓰인 미디어는 렌더 중일 수 있어 지우지 않는다
+_LAST_PART_SWEEP = [0.0]
+
+
+def _part_id(key: str, total: int, size: int) -> str:
+    return _key_id(f"{key}|{int(total)}|{int(size)}")
+
+
+def _part_dir(key: str, total: int, size: int) -> str:
+    return os.path.join(STATE["cacheDir"], "parts", _part_id(key, total, size))
+
+
+def _write_part(key: str, total: int, size: int, index: int, data_path: str) -> bool:
     """청크 하나를 저장한다. 조립은 바깥에서 (락을 잡고) 한다."""
-    part_dir = os.path.join(STATE["cacheDir"], "parts", _key_id(key))
+    part_dir = _part_dir(key, total, size)
     os.makedirs(part_dir, exist_ok=True)
     part_path = os.path.join(part_dir, f"{index:05d}.part")
     tmp = part_path + ".tmp"
     shutil.move(data_path, tmp)
     os.replace(tmp, part_path)
     with CACHE_LOCK:
-        PARTS.setdefault(_key_id(key), set()).add(index)
+        PARTS.setdefault(_part_id(key, total, size), set()).add(index)
     return True
 
 
-def _part_dir(key: str) -> str:
-    return os.path.join(STATE["cacheDir"], "parts", _key_id(key))
-
-
-def _existing_parts(key: str, total: int) -> set[int]:
-    d = _part_dir(key)
+def _existing_parts(key: str, total: int, size: int) -> set[int]:
+    d = _part_dir(key, total, size)
     found: set[int] = set()
     if not os.path.isdir(d):
         return found
@@ -731,16 +747,87 @@ def _existing_parts(key: str, total: int) -> set[int]:
     return found
 
 
+def _drop_parts(key: str, total: int, size: int) -> None:
+    shutil.rmtree(_part_dir(key, total, size), ignore_errors=True)
+    PARTS.pop(_part_id(key, total, size), None)
+
+
+def _file_sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def sweep_stale_parts(now: float | None = None, force: bool = False) -> int:
+    """PART_MAX_AGE_SEC 동안 새 조각이 오지 않은 미완성 업로드 폴더를 지운다."""
+    now = time.time() if now is None else now
+    if not force and now - _LAST_PART_SWEEP[0] < 600:
+        return 0
+    _LAST_PART_SWEEP[0] = now
+    root = os.path.join(STATE["cacheDir"], "parts")
+    removed = 0
+    if not os.path.isdir(root):
+        return 0
+    with CACHE_LOCK:
+        for name in os.listdir(root):
+            d = os.path.join(root, name)
+            if not os.path.isdir(d):
+                continue
+            try:
+                newest = max([os.path.getmtime(d)] +
+                             [os.path.getmtime(os.path.join(d, f)) for f in os.listdir(d)])
+            except OSError:
+                continue
+            if now - newest > PART_MAX_AGE_SEC:
+                shutil.rmtree(d, ignore_errors=True)
+                PARTS.pop(name, None)
+                removed += 1
+    return removed
+
+
+def enforce_cache_limit(keep_key: str = "", now: float | None = None) -> int:
+    """완성된 미디어 합계가 CACHE_MAX_BYTES 를 넘으면 오래 안 쓴 것부터 지운다."""
+    now = time.time() if now is None else now
+    removed = 0
+    with CACHE_LOCK:
+        total = sum(int(e.get("size") or 0) for e in CACHE_INDEX.values())
+        if total <= CACHE_MAX_BYTES:
+            return 0
+        order = sorted(CACHE_INDEX.items(),
+                       key=lambda kv: float(kv[1].get("used") or kv[1].get("created") or 0))
+        for key, entry in order:
+            if total <= CACHE_MAX_BYTES:
+                break
+            if key == keep_key:
+                continue
+            if now - float(entry.get("used") or entry.get("created") or 0) < CACHE_EVICT_GRACE_SEC:
+                continue
+            try:
+                if entry.get("path") and os.path.isfile(entry["path"]):
+                    os.remove(entry["path"])
+            except OSError:
+                continue
+            CACHE_INDEX.pop(key, None)
+            total -= int(entry.get("size") or 0)
+            removed += 1
+        if removed:
+            _save_index()
+    return removed
+
+
 def assemble_if_ready(key: str, total: int, expected_size: int, name: str) -> dict | None:
-    """모든 조각이 모였으면 하나의 파일로 조립하고 색인에 등록한다."""
+    """모든 조각이 모였으면 하나의 파일로 조립하고 색인에 등록한다.
+    크기나 (sha256: 키라면) 내용 해시가 맞지 않으면 조각을 지우고 RenderError."""
     with CACHE_LOCK:
         existing = cache_lookup(key)
         if existing:
             return existing
-        have = _existing_parts(key, total)
+        have = _existing_parts(key, total, expected_size)
         if len(have) < total:
             return None
-        d = _part_dir(key)
+        d = _part_dir(key, total, expected_size)
         media_id = _media_id(key)
         target = os.path.join(STATE["cacheDir"], "media", f"{media_id}_{_safe_name(name)}")
         tmp = target + ".assembling"
@@ -755,7 +842,14 @@ def assemble_if_ready(key: str, total: int, expected_size: int, name: str) -> di
                         shutil.copyfileobj(fh, out, length=1024 * 1024)
                     written += os.path.getsize(part)
             if expected_size and written != expected_size:
-                raise RenderError(f"조립된 크기가 다릅니다 ({written} != {expected_size}).")
+                raise RenderError(f"조립된 크기가 다릅니다 ({written} != {expected_size}). "
+                                  "받은 조각을 지웠으니 다시 올려 주세요.")
+            if key.startswith("sha256:"):
+                want = key[len("sha256:"):].strip().lower()
+                got = _file_sha256(tmp)
+                if want and got != want:
+                    raise RenderError("조립된 파일의 내용 해시가 업로드 키와 다릅니다. "
+                                      "받은 조각을 지웠으니 다시 올려 주세요.")
             os.replace(tmp, target)
         except Exception:
             try:
@@ -763,20 +857,24 @@ def assemble_if_ready(key: str, total: int, expected_size: int, name: str) -> di
                     os.remove(tmp)
             except OSError:
                 pass
+            # 잘못 섞인 조각을 남겨 두면 이어올리기가 같은 실패를 되풀이한다
+            _drop_parts(key, total, expected_size)
             raise
+        now = time.time()
         entry = {
             "mediaId": media_id,
             "path": target,
             "name": _safe_name(name),
             "size": written,
             "total": total,
-            "created": time.time(),
+            "created": now,
+            "used": now,
         }
         CACHE_INDEX[key] = entry
         _save_index()
-        shutil.rmtree(d, ignore_errors=True)
-        PARTS.pop(_key_id(key), None)
-        return entry
+        _drop_parts(key, total, expected_size)
+    enforce_cache_limit(keep_key=key)
+    return entry
 
 
 def resolve_uploads(project: dict, media_map: dict) -> tuple[list[str], str | None, dict, dict]:
@@ -1792,7 +1890,7 @@ class Handler(BaseHTTPRequestHandler):
         if size > 0:
             total = max(1, (size + chunk_size - 1) // chunk_size)
         with CACHE_LOCK:
-            have = sorted(_existing_parts(key, total)) if total else []
+            have = sorted(_existing_parts(key, total, size)) if total else []
         return self._send_json({"ok": True, "cached": False, "haveParts": have,
                                 "mediaId": "", "name": name, "size": size,
                                 "chunkSize": chunk_size, "total": total})
@@ -1828,14 +1926,15 @@ class Handler(BaseHTTPRequestHandler):
                     remaining -= len(chunk)
             if remaining > 0:
                 raise RenderError("청크 본문이 중간에 끊겼습니다.")
-            _write_part(key, index, body_path, length)
+            sweep_stale_parts()
+            _write_part(key, total, file_size, index, body_path)
             STATE["uploads"] += 1
             STATE["uploadBytes"] += length
             STATE["lastUpload"] = {"key": key[:80], "name": _safe_name(name), "index": index,
                                    "total": total, "bytes": length, "at": time.time()}
             entry = assemble_if_ready(key, total, file_size, name)
             with CACHE_LOCK:
-                received = len(_existing_parts(key, total)) if not entry else total
+                received = len(_existing_parts(key, total, file_size)) if not entry else total
             return self._send_json({
                 "ok": True,
                 "done": bool(entry),
