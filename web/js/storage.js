@@ -122,6 +122,8 @@
     }
   }
   function lsGet(k) { try { return global.localStorage.getItem(k); } catch (e) { return null; } }
+  /* 미러처럼 '있으면 좋은' 사본은 저장 공간이 모자라도 경고하지 않는다 */
+  function lsSetQuiet(k, v) { try { global.localStorage.setItem(k, v); return true; } catch (e) { return false; } }
   function lsSet(k, v) { try { global.localStorage.setItem(k, v); return true; } catch (e) { reportError(e, 'localStorage 저장'); return false; } }
   function lsDel(k) { try { global.localStorage.removeItem(k); } catch (e) { /* ignore */ } }
 
@@ -713,6 +715,43 @@
 
   function getActiveProjectId() { return activeId; }
 
+  /* ---------------------------------------------------------------- localStorage 미러 (M5)
+     IndexedDB 가 안 될 때를 위한 작은 예비 사본이다.
+     · 어느 프로젝트의 사본인지 id 를 함께 적는다 — 다른 프로젝트를 열 때 엉뚱한 편집을 불러오지 않게.
+     · IndexedDB 가 되면 MIRROR_MAX_CHARS 이하일 때만 쓴다 (큰 JSON 을 저장할 때마다 동기로 쓰지 않는다).
+     · 저장 공간이 모자라면 조용히 건너뛰고, 더 오래된 사본이 남지 않게 지운다. */
+  const MIRROR_MAX_CHARS = 256 * 1024;
+
+  function writeMirror(json) {
+    if (!json) return false;
+    let text = '';
+    try { text = JSON.stringify(json); } catch (e) { return false; }
+    let idbUsable = !dbFailed;
+    if (idbUsable) { try { idbUsable = !!global.indexedDB; } catch (e) { idbUsable = false; } }
+    if (idbUsable && text.length > MIRROR_MAX_CHARS) { lsDel(PROJECT_MIRROR_KEY); return false; }
+    const id = String((activeId && diverted.get(activeId)) || activeId || '');
+    const envelope = '{"v":2,"id":' + JSON.stringify(id) + ',"savedAt":' + Date.now() + ',"project":' + text + '}';
+    if (lsSetQuiet(PROJECT_MIRROR_KEY, envelope)) return true;
+    lsDel(PROJECT_MIRROR_KEY);
+    return false;
+  }
+
+  /* 미러를 읽는다. wantId 를 주면 그 프로젝트의 사본일 때만 돌려준다.
+     예전 형식(프로젝트 JSON 그대로)은 id 가 없어 wantId 가 없을 때만 쓴다. */
+  function readMirror(wantId) {
+    const raw = lsGet(PROJECT_MIRROR_KEY);
+    if (!raw) return null;
+    let data = null;
+    try { data = JSON.parse(raw); } catch (e) { return null; }
+    if (!data || typeof data !== 'object') return null;
+    const enveloped = data.v === 2 && data.project && typeof data.project === 'object';
+    const id = enveloped ? String(data.id || '') : '';
+    const project = enveloped ? data.project : data;
+    const want = String(wantId || '');
+    if (want && id !== want) return null;
+    return { id, project, savedAt: enveloped ? num(data.savedAt, 0) : 0 };
+  }
+
   /* 예전 단일 저장본(state.project 또는 localStorage 미러) */
   async function legacySavedProject() {
     let raw = null;
@@ -722,8 +761,8 @@
       if (rec && rec.project) { raw = rec.project; savedAt = num(rec.savedAt, 0); }
     } catch (e) { /* ignore */ }
     if (!raw) {
-      const mirror = lsGet(PROJECT_MIRROR_KEY);
-      if (mirror) { try { raw = JSON.parse(mirror); } catch (e) { raw = null; } }
+      const mirror = readMirror('');
+      if (mirror) { raw = mirror.project; savedAt = savedAt || mirror.savedAt; }
     }
     if (!raw) return null;
     /* 저장된 JSON 자체로 판단한다 — fromJSON 은 옛 BGM 트랙 때문에 bgm.mediaId 를 'bgm' 으로
@@ -1021,7 +1060,7 @@
   function saveProjectNow(project, opts = {}) {
     const json = serializeProject(project);
     // 첫 자동 저장과 즉시 저장이 겹쳐도 한 프로젝트만 생성한다.
-    if (json) lsSet(PROJECT_MIRROR_KEY, JSON.stringify(json));
+    writeMirror(json);
     const run = () => persistProject(project, json, opts);
     saveTail = saveTail.then(run, run);
     return saveTail;
@@ -1114,10 +1153,9 @@
       } catch (e) { /* IDB 없음 → 미러 */ }
     }
     if (!raw) {
-      const mirror = lsGet(PROJECT_MIRROR_KEY);
-      if (mirror) {
-        try { raw = JSON.parse(mirror); source = 'localStorage'; } catch (e) { raw = null; }
-      }
+      /* 지금 프로젝트의 사본만 — 다른 프로젝트의 미러를 이 프로젝트로 불러오지 않는다 */
+      const mirror = readMirror(id || '');
+      if (mirror) { raw = mirror.project; source = 'localStorage'; savedAt = savedAt || mirror.savedAt; }
     }
     if (!raw) return null;
     /* 저장된 JSON 기준으로 판단한다 (fromJSON 은 옛 BGM 자리를 'bgm' 으로 채워 빈 프로젝트도 내용 있음으로 본다) */
@@ -1173,7 +1211,7 @@
   SE.storage = {
     DB_NAME, DB_VERSION, STORE_STATE, STORE_MEDIA, STORE_PROJECTS,
     ENGINE_KEY, REMOTE_ENGINE_KEY, ENGINE_MODE_KEY, ENGINE_FALLBACK_KEY,
-    PROJECT_MIRROR_KEY, PROJECT_ID, ACTIVE_PROJECT_KEY, DEFAULT_PROJECT_NAME,
+    PROJECT_MIRROR_KEY, MIRROR_MAX_CHARS, PROJECT_ID, ACTIVE_PROJECT_KEY, DEFAULT_PROJECT_NAME,
     BGM_ID, LEGACY_VIDEO_ID, LEGACY_BGM_ID, SAVE_DELAY,
     ready, isAvailable: () => !dbFailed,
     saveEngineUrl, loadEngineUrl, clearEngineUrl,
