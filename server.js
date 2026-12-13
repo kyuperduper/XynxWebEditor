@@ -3,6 +3,7 @@
 const path = require('path');
 const http = require('http');
 const { spawn } = require('child_process');
+const crypto = require('crypto');
 const express = require('express');
 const { resolvePython } = require('./python-cmd');
 
@@ -77,6 +78,13 @@ function isLoopback(addr) {
 /* /mcp 는 편집 권한(프로젝트 읽기·쓰기·렌더)을 그대로 넘긴다.
    · XYNX_MCP_TOKEN 이 있으면 Authorization: Bearer <토큰> 필수
    · 없으면 루프백 요청만 허용 — 0.0.0.0 등으로 열어도 원격에서 MCP 가 열리지 않는다 */
+/* 토큰 비교 — 길이·내용에 따라 걸리는 시간이 달라지지 않게 고정 길이 해시를 timingSafeEqual 로 비교 */
+function tokenEquals(given, expected) {
+  const a = crypto.createHash('sha256').update(String(given || ''), 'utf8').digest();
+  const b = crypto.createHash('sha256').update(String(expected || ''), 'utf8').digest();
+  return crypto.timingSafeEqual(a, b) && String(expected || '').length > 0;
+}
+
 function mcpGuard(req, res, next) {
   /* CORS 프리플라이트에는 자격 증명이 실리지 않는다 → 그대로 통과시킨다 */
   if (req.method === 'OPTIONS') return next();
@@ -84,7 +92,7 @@ function mcpGuard(req, res, next) {
   if (token) {
     const auth = String(req.headers.authorization || '');
     const given = auth.toLowerCase().startsWith('bearer ') ? auth.slice(7).trim() : '';
-    if (!given || given !== token) {
+    if (!given || !tokenEquals(given, token)) {
       res.setHeader('WWW-Authenticate', 'Bearer realm="xynx-mcp"');
       return res.status(401).json({
         ok: false,
@@ -98,6 +106,14 @@ function mcpGuard(req, res, next) {
     return res.status(403).json({
       ok: false,
       error: '원격 MCP 접근은 XYNX_MCP_TOKEN 을 설정해야 합니다 (미설정 시 루프백만 허용).',
+    });
+  }
+  /* 루프백이라도 브라우저의 다른 사이트(교차 오리진·DNS 리바인딩)가 부르는 것은 막는다 */
+  const headers = req.headers || {};
+  if (!originAllowedForRequest(headers.origin, splitHost(headers.host))) {
+    return res.status(403).json({
+      ok: false,
+      error: '허용되지 않은 Origin 입니다 — 다른 사이트에서는 MCP 를 부를 수 없습니다 (XYNX_ALLOWED_ORIGINS 로 허용).',
     });
   }
   return next();
@@ -183,7 +199,7 @@ function renderGuard(req, res, next) {
     const auth = String((req.headers && req.headers.authorization) || '');
     const given = auth.toLowerCase().startsWith('bearer ') ? auth.slice(7).trim() : '';
     if (given) {
-      if (given === token) return next();
+      if (tokenEquals(given, token)) return next();
       res.setHeader('WWW-Authenticate', 'Bearer realm="xynx-render"');
       return res.status(401).json({
         ok: false,
@@ -374,5 +390,5 @@ if (require.main === module) {
 module.exports = {
   createApp, WEB_DIR, DEFAULT_ENGINE_PORT, ENGINE_HOST, enginePort, ensurePythonEngine, stopPythonEngine,
   pythonCommand,
-  mcpGuard, isLoopback, renderGuard, splitHost, hostAllowedForSocket, originAllowedForRequest, engineProxyHeaders,
+  mcpGuard, isLoopback, renderGuard, tokenEquals, splitHost, hostAllowedForSocket, originAllowedForRequest, engineProxyHeaders,
 };
