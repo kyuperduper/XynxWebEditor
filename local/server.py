@@ -1020,11 +1020,32 @@ def _run_job(job_id: str, media_paths: list[str], project: dict, out_path: str,
 # Suno OAuth 콜백 페이지
 # ---------------------------------------------------------------------------
 
-def _suno_callback_html(ok: bool, message: str, app_origin: str) -> bytes:
-    """Suno 로그인 팝업이 되는 페이지 — 결과를 opener(편집기)에 postMessage 하고 닫힌다."""
-    target = app_origin if re.match(r"^https?://[^/\s]+", app_origin or "") else "*"
-    payload = json.dumps({"type": "xynx-suno-auth", "ok": bool(ok), "message": message,
-                          "targetOrigin": target}, ensure_ascii=False)
+SUNO_CALLBACK_MESSAGE_MAX = 300
+
+
+def script_json(value) -> str:
+    """<script> 안에 넣어도 안전한 JSON — '</script>'·'<!--'·U+2028/2029 로 빠져나가지 못하게 한다."""
+    text = json.dumps(value, ensure_ascii=False)
+    return (text.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+            .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029"))
+
+
+def suno_callback_csp(nonce: str) -> str:
+    """콜백 페이지 CSP — 이 페이지의 인라인 스크립트(nonce) 하나만 실행된다."""
+    return (f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; "
+            "img-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+
+
+def _suno_callback_html(ok: bool, message: str, app_origin: str, nonce: str = "") -> bytes:
+    """Suno 로그인 팝업이 되는 페이지 — 결과를 opener(편집기)에 postMessage 하고 닫힌다.
+    message 는 URL 의 error_description 처럼 외부 입력일 수 있어 길이를 자르고,
+    스크립트 안에는 script_json 으로, 본문에는 HTML 이스케이프로 넣는다."""
+    message = str(message or "")
+    if len(message) > SUNO_CALLBACK_MESSAGE_MAX:
+        message = message[:SUNO_CALLBACK_MESSAGE_MAX] + "…"
+    target = app_origin if re.fullmatch(r"https?://[^/\s\"'<>]+", app_origin or "") else "*"
+    payload = script_json({"type": "xynx-suno-auth", "ok": bool(ok), "message": message,
+                           "targetOrigin": target})
     title = "Suno 연결 완료" if ok else "Suno 연결 실패"
     color = "#63e6a8" if ok else "#ff8fa3"
     html = """<!doctype html><html lang="ko"><head><meta charset="utf-8">
@@ -1045,7 +1066,7 @@ color:#dfe6f5;font-size:13px;cursor:pointer}}
 </style></head><body>
 <div class="card"><div class="mark">{mark}</div><h1>{title}</h1><p>{message}</p>
 <button id="close" type="button">창 닫기</button></div>
-<script>
+<script nonce="{nonce}">
 (function(){{
   var payload = {payload};
   try {{
@@ -1057,7 +1078,8 @@ color:#dfe6f5;font-size:13px;cursor:pointer}}
 }})();
 </script></body></html>"""
     return html.format(title=title, color=color, mark="✓" if ok else "!",
-                       message=_html_escape(message), payload=payload).encode("utf-8")
+                       message=_html_escape(message), payload=payload,
+                       nonce=_html_escape(nonce)).encode("utf-8")
 
 
 def _html_escape(text: str) -> str:
@@ -1620,8 +1642,12 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:  # noqa: BLE001
                 traceback.print_exc()
                 message = f"연결 중 오류가 발생했습니다: {exc}"
-        self._send_bytes(_suno_callback_html(ok, message, app_origin),
-                         "text/html; charset=utf-8", extra={"Cache-Control": "no-store"})
+        nonce = uuid.uuid4().hex
+        self._send_bytes(_suno_callback_html(ok, message, app_origin, nonce),
+                         "text/html; charset=utf-8",
+                         extra={"Cache-Control": "no-store",
+                                "Content-Security-Policy": suno_callback_csp(nonce),
+                                "X-Content-Type-Options": "nosniff"})
 
     # --- MCP (Streamable HTTP) --------------------------------------------
     def _mcp_http(self) -> None:

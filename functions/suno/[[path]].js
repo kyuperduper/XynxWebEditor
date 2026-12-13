@@ -672,9 +672,27 @@ async function handleAuthStart(env, request, url) {
   }), { status: 200, headers });
 }
 
-function callbackPage(ok, message, appOrigin) {
-  const target = /^https?:\/\/[^/\s]+$/.test(appOrigin || '') ? appOrigin : '*';
-  const payload = JSON.stringify({ type: 'xynx-suno-auth', ok: !!ok, message, targetOrigin: target });
+const CALLBACK_MESSAGE_MAX = 300;
+
+/* <script> 안에 넣어도 안전한 JSON — '</script>'·'<!--'·U+2028/2029 로 빠져나가지 못하게 한다 */
+function scriptJson(value) {
+  return JSON.stringify(value)
+    .replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+}
+
+/* 콜백 페이지 CSP — 이 페이지의 인라인 스크립트(nonce) 하나만 실행된다 */
+function callbackCsp(nonce) {
+  return "default-src 'none'; script-src 'nonce-" + nonce + "'; style-src 'unsafe-inline'; "
+    + "img-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+}
+
+function callbackPage(ok, message, appOrigin, nonce = '') {
+  let text = String(message || '');
+  if (text.length > CALLBACK_MESSAGE_MAX) text = text.slice(0, CALLBACK_MESSAGE_MAX) + '…';
+  message = text;
+  const target = /^https?:\/\/[^/\s"'<>]+$/.test(appOrigin || '') ? appOrigin : '*';
+  const payload = scriptJson({ type: 'xynx-suno-auth', ok: !!ok, message, targetOrigin: target });
   const color = ok ? '#63e6a8' : '#ff8fa3';
   const title = ok ? 'Suno 연결 완료' : 'Suno 연결 실패';
   const safe = String(message || '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -690,7 +708,7 @@ function callbackPage(ok, message, appOrigin) {
     + 'button{margin-top:18px;padding:9px 18px;border-radius:10px;border:1px solid #2d3750;background:#1b2233;'
     + 'color:#dfe6f5;font-size:13px;cursor:pointer}</style></head><body>'
     + '<div class="card"><div class="mark">' + (ok ? '✓' : '!') + '</div><h1>' + title + '</h1><p>' + safe + '</p>'
-    + '<button id="close" type="button">창 닫기</button></div><script>(function(){var payload=' + payload + ';'
+    + '<button id="close" type="button">창 닫기</button></div><script nonce="' + String(nonce).replace(/[^A-Za-z0-9]/g, '') + '">(function(){var payload=' + payload + ';'
     + 'try{if(window.opener&&!window.opener.closed)window.opener.postMessage(payload,payload.targetOrigin);'
     + 'else if(window.parent&&window.parent!==window)window.parent.postMessage(payload,payload.targetOrigin);}catch(e){}'
     + 'document.getElementById("close").addEventListener("click",function(){window.close();});'
@@ -753,9 +771,12 @@ async function handleCallback(env, request, url) {
       message = e.message || String(e);
     }
   }
+  const nonce = crypto.randomUUID().replace(/-/g, '');
   headers.set('Content-Type', 'text/html; charset=utf-8');
   headers.set('Cache-Control', 'no-store');
-  return new Response(callbackPage(ok, message, (pending && pending.appOrigin) || ''), { status: 200, headers });
+  headers.set('Content-Security-Policy', callbackCsp(nonce));
+  headers.set('X-Content-Type-Options', 'nosniff');
+  return new Response(callbackPage(ok, message, (pending && pending.appOrigin) || '', nonce), { status: 200, headers });
 }
 
 async function handleLogout(env, request) {
