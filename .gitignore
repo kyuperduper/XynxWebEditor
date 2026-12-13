@@ -34,3 +34,6 @@ local/.media_cache/
 
 # ── 로컬 작업 메모 / 임시 스크립트 ──
 .tmp/
+
+# 엔진 실행 중 생기는 PID 파일 (setup-tx2.sh)
+local/xynx-render.pid
