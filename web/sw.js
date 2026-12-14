@@ -463,6 +463,7 @@ const SHELL = [
   './js/audio.js',
   './js/ducking.js',
   './js/voiceover.js',
+  './js/beats.js',
   './js/media.js',
   './js/segment.js',
   './js/ai.js',

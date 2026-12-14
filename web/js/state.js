@@ -2052,6 +2052,9 @@
 
     base.audio = normalizeAudio(raw.audio);
     base.ducking = normalizeDucking(raw.ducking);
+    /* v69 — BGM 비트 (beats.js 가 나중에 실리므로 부를 때 찾는다) */
+    const beats = SE.beats && SE.beats.normalize ? SE.beats.normalize(raw.beats) : null;
+    if (beats) base.beats = beats;
 
     const bgm = normalizeBgm(raw.bgm);
     /* 예전 v1 저장본은 BGM 파일만 있고 mediaId 가 없다 → 관례 키 'bgm' 으로 연결 */
@@ -2335,6 +2338,8 @@
         }
         return normalizeDucking(project.ducking);
       })(),
+      ...(project.beats && SE.beats && SE.beats.normalize && SE.beats.normalize(project.beats)
+        ? { beats: SE.beats.normalize(project.beats) } : {}),
       clips: (project.clips || []).map(clipJSON),
       tracks: project.tracks.map(t => serializeTrack(project, t)),
       pips: (project.pips || []).map(p => ({

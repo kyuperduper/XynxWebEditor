@@ -477,6 +477,7 @@ select{appearance:none;padding-right:26px;
   font-size:8.5px;color:#5c6675;font-variant-numeric:tabular-nums;font-feature-settings:"tnum" 1;
   white-space:nowrap;line-height:var(--ruler-h);
 }
+.tl-beat{position:absolute;bottom:0;width:2px;height:5px;margin-left:-1px;border-radius:1px;background:#ffb84d;opacity:.75;pointer-events:none}
 .tl-lane{position:absolute;left:0;right:0;border-radius:6px;background:rgba(255,255,255,.026);box-shadow:inset 0 0 0 1px rgba(255,255,255,.03)}
 .lane-video{top:calc(var(--ruler-h) + var(--video-gap));height:var(--lane-video-h)}
 .lane-pip{top:calc(var(--ruler-h) + var(--video-gap) + var(--lane-video-h) + var(--lane-gap));height:var(--lane-pip-h)}

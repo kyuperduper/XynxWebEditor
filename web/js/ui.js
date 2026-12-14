@@ -4182,6 +4182,8 @@
   }
 
   /* ---------- 오디오 시트 ---------- */
+  let beatBusy = false;
+  let beatEvery = 1;
   function renderAudioSheet() {
     const p = app.project;
     const bgm = p.bgm || S.DEFAULT_BGM;
@@ -4261,6 +4263,23 @@
         </div>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="loudnormOn" ${p.output.loudnorm ? 'checked' : ''}><span>내보낼 때 음량 맞추기 (-14 LUFS, FFmpeg 렌더)</span></label>
         <p class="hint">유튜브 쇼츠·릴스·틱톡이 맞추는 크기로 전체 음량을 고릅니다. 브라우저 내보내기에는 적용되지 않습니다.</p>
+      </div>
+
+      <div class="section" id="sec-beats">
+        <p class="section-title">비트에 맞춰 컷</p>
+        ${(() => {
+          const ok = !!(p.beats && p.bgm && p.beats.mediaId === p.bgm.mediaId);
+          return `
+        <div class="row wrap">
+          <button class="btn small" id="btnBeatAnalyze" type="button" ${p.bgm && p.bgm.mediaId ? '' : 'disabled'}>${SE.icons.icon('music', '', 14)}<span>${ok ? '비트 다시 찾기' : 'BGM 비트 찾기'}</span></button>
+          <select id="beatEvery" aria-label="몇 비트마다">
+            ${[1, 2, 4, 8].map(n => `<option value="${n}" ${n === beatEvery ? 'selected' : ''}>${n}비트마다</option>`).join('')}
+          </select>
+          <button class="btn small" id="btnBeatSnap" type="button" ${ok && p.clips.length ? '' : 'disabled'}><span>V1 컷 맞추기</span></button>
+        </div>
+        <label class="switch" style="margin-top:8px"><input type="checkbox" id="beatShow" ${ok && p.beats.show !== false ? 'checked' : ''} ${ok ? '' : 'disabled'}><span>타임라인에 비트 표시</span></label>
+        <p class="hint" id="beatInfo">${ok ? `${p.beats.bpm} BPM · 비트 ${p.beats.source.length}개. ` : ''}V1 클립 끝을 0.6초 안에서 가장 가까운 비트로 옮기고 뒤 클립을 붙여 따라오게 합니다. 원본이 모자란 클립은 그대로 둡니다. 자막·레이어는 따라 움직이지 않습니다.</p>`;
+        })()}
       </div>
 
       <div class="section">
@@ -4361,6 +4380,40 @@
       if ($('duckInfo')) $('duckInfo').textContent = `말소리 구간 ${(p.ducking.intervals || []).length}개 — V1 영상 소리의 파형으로 찾습니다.`;
     };
     if ($('btnVoiceover')) $('btnVoiceover').addEventListener('click', () => { if (voiceoverUi) voiceoverUi.open(); });
+    /* v69 — 비트에 맞춰 컷 */
+    if ($('btnBeatAnalyze')) $('btnBeatAnalyze').addEventListener('click', async () => {
+      if (beatBusy || !SE.beats) return;
+      beatBusy = true;
+      const btn = $('btnBeatAnalyze');
+      btn.disabled = true; btn.querySelector('span').textContent = '비트 찾는 중…';
+      try {
+        const r = await SE.beats.analyzeBgm(p);
+        if (!r.source.length) { toast('이 음악에서 박자를 찾지 못했습니다.', '', 4200); return; }
+        SE.history.before('BGM 비트 찾기');
+        p.beats = SE.beats.normalize({ mediaId: r.mediaId, bpm: r.bpm, source: r.source, show: true });
+        commit();
+        toast(`${r.bpm} BPM · 비트 ${r.source.length}개를 찾았습니다.`, 'ok', 3200);
+      } catch (err) {
+        toast('비트 찾기 실패: ' + ((err && err.message) || err), 'err', 5200);
+      } finally {
+        beatBusy = false;
+        if (app.sheet && app.sheet.kind === 'audio') renderAudioSheet();
+      }
+    });
+    if ($('beatEvery')) $('beatEvery').addEventListener('change', (e) => { beatEvery = Number(e.target.value) || 1; });
+    if ($('btnBeatSnap')) $('btnBeatSnap').addEventListener('click', () => {
+      const plan = SE.beats.snapPlan(p, SE.beats.timelineBeats(p), { every: beatEvery });
+      const moved = plan.filter(x => x.snapped && Math.abs(x.shift) > 0.001).length;
+      if (!moved) { toast('이미 비트에 맞거나, 0.6초 안에 맞출 비트가 없습니다.', '', 3600); return; }
+      SE.history.before('비트에 맞춰 컷');
+      SE.beats.applySnap(p, plan);
+      commit();
+      toast(`클립 ${moved}개의 컷을 비트에 맞췄습니다.`, 'ok', 3200);
+    });
+    if ($('beatShow')) $('beatShow').addEventListener('change', (e) => {
+      if (!p.beats) return;
+      SE.history.before('비트 표시'); p.beats.show = e.target.checked; commit();
+    });
     $('duckOn').addEventListener('change', (e) => {
       SE.history.before('배경음 자동 줄이기');
       p.ducking = S.normalizeDucking(Object.assign({}, p.ducking, { enabled: e.target.checked }));

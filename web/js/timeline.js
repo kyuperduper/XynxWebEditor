@@ -2063,6 +2063,18 @@
         const label = step < 1 ? S.fmtTime(t, true) : S.fmtTime(t);
         ruler += `<div class="tl-tick" style="left:${(t * this.pps).toFixed(1)}px">${label}</div>`;
       }
+      /* v69 — BGM 비트 표시 (분석해 두었고 BGM 이 같을 때). 촘촘하면 건너뛴다. */
+      if (SE.beats && p.beats && p.beats.show !== false) {
+        const bt = SE.beats.timelineBeats(p);
+        const minGap = 5 / Math.max(1e-6, this.pps);
+        let last = -Infinity, drawn = 0;
+        for (const t of bt) {
+          if (t - last < minGap) continue;
+          last = t;
+          ruler += `<i class="tl-beat" style="left:${(t * this.pps).toFixed(1)}px"></i>`;
+          if (++drawn >= 2000) break;
+        }
+      }
       /* 스크롤해도 눈금자 위에 남는 플레이헤드 ▼ (v59) — 위치는 updatePlayhead 가 시간으로 쓴다 */
       ruler += '<div class="tl-ph-mark" id="tlPhMark" aria-hidden="true"></div>';
       this.ruler.innerHTML = ruler;
