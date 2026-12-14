@@ -472,6 +472,8 @@ const SHELL = [
   './js/render-core.js',
   './js/player.js',
   './js/export.js',
+  './js/mp4mux.js',
+  './js/export-webcodecs.js',
   './js/shortcuts.js',
   './js/timeline.js',
   './js/context-menu.js',

@@ -5846,7 +5846,10 @@
 
     /* v61 — 저장 목적지를 제스처 안에서 확정한다.
        출력 폴더의 권한 요청과 '다른 이름으로 저장' 대화상자는 클릭 직후에만 열 수 있다. */
-    const ext = kind === 'local' ? 'mp4' : (((X.pickMime && X.pickMime()) || '').includes('mp4') ? 'mp4' : 'webm');
+    /* v69 — 브라우저 내보내기는 되면 WebCodecs 빠른 경로(MP4), 안 되면 실시간 녹화 */
+    const fastOk = kind !== 'local' && !!SE.fastExport && SE.fastExport.enabled()
+      && SE.fastExport.support().ok && SE.fastExport.check(app.project).ok;
+    const ext = (kind === 'local' || fastOk) ? 'mp4' : (((X.pickMime && X.pickMime()) || '').includes('mp4') ? 'mp4' : 'webm');
     const guessName = `${X.baseName(app.project)}_${X.aspectTag(app.project)}.${ext}`;
     let target = { mode: 'download' };
     try {
@@ -5868,7 +5871,7 @@
     openModal(kind === 'local' ? 'FFmpeg 고화질 렌더' : '브라우저 내보내기',
       kind === 'local'
         ? '1단계 · 미디어를 확인하고 엔진으로 보냅니다 · ' + exportRouteLine()
-        : '이 기기 브라우저에서 실시간 녹화합니다 (길이만큼 걸립니다) · 기기 밖으로 보내지 않음');
+        : (fastOk ? '이 기기 브라우저에서 프레임을 하나씩 그려 MP4 로 만듭니다 · 기기 밖으로 보내지 않음' : '이 기기 브라우저에서 실시간 녹화합니다 (길이만큼 걸립니다) · 기기 밖으로 보내지 않음'));
     expReset(kind);
 
     try {
@@ -5887,7 +5890,22 @@
         });
       } else {
         app.player.pause();
-        result = await X.exportBrowser({ project: app.project, player: app.player, onProgress, signal: app.abortCtrl.signal });
+        if (fastOk) {
+          try {
+            result = await SE.fastExport.run({ project: app.project, player: app.player, onProgress, signal: app.abortCtrl.signal });
+          } catch (err) {
+            if (err && err.name === 'AbortError') throw err;
+            /* 빠른 경로가 중간에 실패하면 실시간 녹화로 한 번 더 — 결과 화면에 이유를 남긴다 */
+            toast('빠른 내보내기를 못 해 실시간 녹화로 바꿉니다: ' + ((err && err.message) || err), '', 5200);
+            result = await X.exportBrowser({ project: app.project, player: app.player, onProgress, signal: app.abortCtrl.signal });
+            result.warnings = (result.warnings || []).concat(['빠른 내보내기 실패 → 실시간 녹화: ' + ((err && err.message) || err)]);
+            if (!/\.mp4$/.test(result.filename) && target && target.mode !== 'download') {
+              result.warnings.push('저장 위치는 .mp4 이름으로 정해졌지만 실제 파일은 WebM 입니다.');
+            }
+          }
+        } else {
+          result = await X.exportBrowser({ project: app.project, player: app.player, onProgress, signal: app.abortCtrl.signal });
+        }
         app.player.seek(0);
       }
 

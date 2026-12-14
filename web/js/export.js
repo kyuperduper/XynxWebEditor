@@ -1149,6 +1149,66 @@
     return '';
   }
 
+  /* v69 — 한 시각 t 의 믹스 볼륨들. 실시간 녹화(exportBrowser)와 WebCodecs 오프라인 믹스
+     (export-webcodecs.js)가 같은 값을 쓰도록 한곳에 모았다.
+     반환: { clips: Map(clipKey→gain), audios: Map(itemId→gain), bgm: gain } */
+  function mixGainsAt(project, player, t, keyOf) {
+    const clips = new Map();
+    const audios = new Map();
+    const master = project.audio.muted ? 0 : (project.audio.volume === undefined ? 1 : project.audio.volume);
+    const gains = player.gains(player.map(t));
+    for (const clip of project.clips || []) clips.set(keyOf(clip), gains.get(keyOf(clip)) || 0);
+    /* 자유 비디오 트랙의 소리 */
+    for (const track of S.tracksOf ? S.tracksOf(project, 'video') : []) {
+      if (track.legacy === 'clips') continue;
+      const tg = S.videoTrackGain ? S.videoTrackGain(project, track) : 1;
+      for (const item of S.trackItems(project, track)) {
+        const start = S.num(item.tlStart, 0);
+        const dur = S.clipDuration(item);
+        const on = t >= start && t <= start + dur;
+        const fade = on ? Math.min(1, Math.max(0, (t - start) / Math.max(0.01, item.fadeIn || 0.01)))
+          * Math.min(1, Math.max(0, (start + dur - t) / Math.max(0.01, item.fadeOut || 0.01))) : 0;
+        clips.set(keyOf(item), on ? master * tg * (item.muted ? 0 : 1) * fade * (item.volume === undefined ? 1 : item.volume) : 0);
+      }
+    }
+    /* 자유 오디오 트랙 — v66 오디오 간 디졸브도 프리뷰와 같은 cos/sin 곡선으로 섞는다 */
+    for (const track of S.tracksOf ? S.tracksOf(project, 'audio') : []) {
+      if (track.legacy) continue;
+      const audible = S.trackAudible ? S.trackAudible(project, track) : true;
+      const list = (S.sortedAudioItems ? S.sortedAudioItems(project, track)
+        : S.trackItems(project, track)).slice();
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i];
+        const start = S.num(item.start, 0);
+        const dur = S.audioItemDuration(item);
+        const next = (i + 1 < list.length && S.audioDissolvePair) ? S.audioDissolvePair(item, list[i + 1]) : null;
+        const prev = (i > 0 && S.audioDissolvePair) ? S.audioDissolvePair(list[i - 1], item) : null;
+        const extL = prev ? S.num(prev.left, 0) : 0;
+        const extR = next ? S.num(next.right, 0) : 0;
+        const local = t - start;
+        const on = local >= -extL - 1e-6 && local <= dur + extR + 1e-6;
+        const localForFade = Math.min(dur, Math.max(0, local));
+        const fade = on ? Math.min(1, Math.max(0, localForFade / Math.max(0.01, item.fadeIn || 0.01)))
+          * Math.min(1, Math.max(0, (dur - localForFade) / Math.max(0.01, item.fadeOut || 0.01))) : 0;
+        let dg = 1;
+        if (prev && S.audioDissolveGain) dg *= S.audioDissolveGain(prev, 'in', t);
+        if (next && S.audioDissolveGain) dg *= S.audioDissolveGain(next, 'out', t);
+        /* v69 — 배경음 자동 줄이기 대상 블록 */
+        const duckG = (item.duck && SE.ducking) ? SE.ducking.gainAt(project.ducking, t) : 1;
+        const g = on && audible && !item.muted
+          ? master * (item.volume === undefined ? 0.8 : item.volume) * fade * dg * duckG : 0;
+        audios.set(item.id, g);
+      }
+    }
+    const bgm = project.bgm || {};
+    /* v61 — BGM 페이드 인/아웃 (프리뷰와 같은 곡선: 블록 안 흐른 시간 기준) */
+    const bStart = Math.max(0, S.num(bgm.trackStart, 0));
+    const bLen = S.bgmLength ? S.bgmLength(bgm) : 0;
+    const bFade = S.fadeFactor ? S.fadeFactor(bgm.fadeIn, bgm.fadeOut, t - bStart, bLen) : 1;
+    const bDuck = SE.ducking ? SE.ducking.gainAt(project.ducking, t) : 1;
+    return { clips, audios, bgm: (bgm.muted ? 0 : (bgm.volume || 0)) * bFade * bDuck };
+  }
+
   /* player 로 실시간 재생하면서 캔버스 프레임을 녹화한다 (클립·전환·자막·색감·BGM 그대로) */
   async function exportBrowser({ project, player, onProgress, signal }) {
     const mime = pickMime();
@@ -1242,58 +1302,10 @@
       const t = player.currentTime();
       SE.render.drawFrame(ctx, project, t, { getSource, getPipSource });
       if (mix) {
-        const master = project.audio.muted ? 0 : (project.audio.volume === undefined ? 1 : project.audio.volume);
-        const gains = player.gains(player.map(t));
-        for (const clip of project.clips || []) mix.setClipGain(keyOf(clip), gains.get(keyOf(clip)) || 0);
-        /* 자유 비디오 트랙의 소리 */
-        for (const track of S.tracksOf ? S.tracksOf(project, 'video') : []) {
-          if (track.legacy === 'clips') continue;
-          const tg = S.videoTrackGain ? S.videoTrackGain(project, track) : 1;
-          for (const item of S.trackItems(project, track)) {
-            const start = S.num(item.tlStart, 0);
-            const dur = S.clipDuration(item);
-            const on = t >= start && t <= start + dur;
-            const fade = on ? Math.min(1, Math.max(0, (t - start) / Math.max(0.01, item.fadeIn || 0.01)))
-              * Math.min(1, Math.max(0, (start + dur - t) / Math.max(0.01, item.fadeOut || 0.01))) : 0;
-            mix.setClipGain(keyOf(item), on ? master * tg * (item.muted ? 0 : 1) * fade * (item.volume === undefined ? 1 : item.volume) : 0);
-          }
-        }
-        /* 자유 오디오 트랙 — v66 오디오 간 디졸브도 프리뷰와 같은 cos/sin 곡선으로 섞는다 */
-        for (const track of S.tracksOf ? S.tracksOf(project, 'audio') : []) {
-          if (track.legacy) continue;
-          const audible = S.trackAudible ? S.trackAudible(project, track) : true;
-          const list = (S.sortedAudioItems ? S.sortedAudioItems(project, track)
-            : S.trackItems(project, track)).slice();
-          for (let i = 0; i < list.length; i++) {
-            const item = list[i];
-            const start = S.num(item.start, 0);
-            const dur = S.audioItemDuration(item);
-            const next = (i + 1 < list.length && S.audioDissolvePair) ? S.audioDissolvePair(item, list[i + 1]) : null;
-            const prev = (i > 0 && S.audioDissolvePair) ? S.audioDissolvePair(list[i - 1], item) : null;
-            const extL = prev ? S.num(prev.left, 0) : 0;
-            const extR = next ? S.num(next.right, 0) : 0;
-            const local = t - start;
-            const on = local >= -extL - 1e-6 && local <= dur + extR + 1e-6;
-            const localForFade = Math.min(dur, Math.max(0, local));
-            const fade = on ? Math.min(1, Math.max(0, localForFade / Math.max(0.01, item.fadeIn || 0.01)))
-              * Math.min(1, Math.max(0, (dur - localForFade) / Math.max(0.01, item.fadeOut || 0.01))) : 0;
-            let dg = 1;
-            if (prev && S.audioDissolveGain) dg *= S.audioDissolveGain(prev, 'in', t);
-            if (next && S.audioDissolveGain) dg *= S.audioDissolveGain(next, 'out', t);
-            /* v69 — 배경음 자동 줄이기 대상 블록 */
-            const duckG = (item.duck && SE.ducking) ? SE.ducking.gainAt(project.ducking, t) : 1;
-            const g = on && audible && !item.muted
-              ? master * (item.volume === undefined ? 0.8 : item.volume) * fade * dg * duckG : 0;
-            mix.setAudioGain(item.id, g);
-          }
-        }
-        const bgm = project.bgm || {};
-        /* v61 — BGM 페이드 인/아웃 (프리뷰와 같은 곡선: 블록 안 흐른 시간 기준) */
-        const bStart = Math.max(0, S.num(bgm.trackStart, 0));
-        const bLen = S.bgmLength ? S.bgmLength(bgm) : 0;
-        const bFade = S.fadeFactor ? S.fadeFactor(bgm.fadeIn, bgm.fadeOut, t - bStart, bLen) : 1;
-        const bDuck = SE.ducking ? SE.ducking.gainAt(project.ducking, t) : 1;
-        mix.setBgmGain((bgm.muted ? 0 : (bgm.volume || 0)) * bFade * bDuck);
+        const mg = mixGainsAt(project, player, t, keyOf);
+        for (const [k, g] of mg.clips) mix.setClipGain(k, g);
+        for (const [k, g] of mg.audios) mix.setAudioGain(k, g);
+        mix.setBgmGain(mg.bgm);
       }
       prog.update('record', t / Math.max(0.01, total));
       emit('record', { pct: t / Math.max(0.01, total) });
@@ -1402,7 +1414,7 @@
     engineToken, setEngineToken, hasEngineToken, engineHeaders, authHint, tokenOrigins, originOf,
     engineConfig, resolveEngineBase, checkEngine, checkBestEngine, processingPlan,
     activeEngine: () => ({ url: engineBase(), source: activeSource || 'none' }),
-    renderLocal, renderLocalMultipart, extractAudioLocal, exportBrowser, pickMime,
+    renderLocal, renderLocalMultipart, extractAudioLocal, exportBrowser, pickMime, mixGainsAt,
     uploadConfig, uploadFile, fileKey, fetchRetry, stageError, RETRY_STATUS,
     lastUpload: () => lastUpload,
     /* v61 — 단계별 진행 · 저장 위치(출력 폴더·다른 이름으로 저장) */

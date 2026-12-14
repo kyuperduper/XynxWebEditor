@@ -764,7 +764,9 @@
       /* 재생 중에는 0.45초까지 기다렸다가 한 번만 맞춘다 — 잦은 시크가 소리를 되감는 에코 루프의 원인(v54).
          역재생·역방향 셔틀은 매 프레임 뒤로 가므로 더 자주 맞춰 준다. */
       const smooth = playing && !scrubbing && !clip.reverse && !revShuttle && (this.shuttleRate || 1) > 0;
-      const limit = (clip.reverse || revShuttle) ? (playing ? 0.05 : 0.04) : (playing ? (scrubbing ? 0.06 : DRIFT_PLAY) : 0.04);
+      /* v69 — 프레임 정확 내보내기(export-webcodecs.js)는 멈춘 상태에서 프레임마다 정확히 맞춘다 */
+      const limit = (!playing && this.exactSeek) ? 0.001
+        : (clip.reverse || revShuttle) ? (playing ? 0.05 : 0.04) : (playing ? (scrubbing ? 0.06 : DRIFT_PLAY) : 0.04);
       /* 클립이 막 시작된 첫 프레임은 더 촘촘하게(0.05초) 맞춤다 — 프리롤 워밍이 조금 늦었어도
          컷 직후에 앞 프레임이 비치지 않는다. 이 보정은 클립당 한 번만 하고,
          V1·V2 동시 디코딩 중에는 건너뛴다(그 시크가 두 디코더를 함께 흔든다). */

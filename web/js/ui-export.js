@@ -50,6 +50,21 @@
       refreshNotifyRow();
     }
 
+    /* v69 — 빠른 내보내기(WebCodecs) 상태: 지원 · 켜짐 · 이 프로젝트에 쓸 수 있는지 */
+    function fastState() {
+      const F = SE.fastExport;
+      if (!F) return { sup: false, pref: false, on: false, hint: '빠른 내보내기 모듈을 불러오지 못했습니다.' };
+      const sup = F.support();
+      const pref = F.enabled();
+      const chk = F.check(app.project);
+      let hint;
+      if (!sup.ok) hint = '이 브라우저는 WebCodecs 인코더가 없어 실시간 녹화로 내보냅니다 (Chrome·Edge·최신 Safari 에서 지원).';
+      else if (!pref) hint = '꺼져 있습니다 — 영상 길이만큼 실시간으로 녹화합니다.';
+      else if (!chk.ok) hint = '이 프로젝트에는 ' + chk.reasons.join(', ') + ' 이(가) 있어 실시간 녹화로 내보냅니다.';
+      else hint = '프레임을 하나씩 그려 MP4(H.264·AAC)로 만듭니다. 기기가 빠르면 실제 길이보다 빨리 끝납니다.';
+      return { sup: sup.ok, pref, on: sup.ok && pref && chk.ok, hint };
+    }
+
     /* 지금 실제로 어디서 처리되는지 — 두 버튼 아래에 나란히 보여 준다 */
     function plan() {
       const active = X.activeEngine ? X.activeEngine() : { source: 'none' };
@@ -114,6 +129,7 @@
         : '';
       const p = plan();
       const nf = notifyState();
+      const fast = fastState();
       $('sheetTitle').textContent = '내보내기';
       $('sheetBody').innerHTML = `
         <div class="sheet-note">
@@ -124,7 +140,9 @@
         ${subWarn}
         <div class="section">
           <button class="btn primary block" id="btnDoLocal" type="button" style="margin-bottom:8px">${SE.icons.icon('bolt', '', 15)}<span>FFmpeg 고화질 MP4</span></button>
-          <button class="btn block" id="btnDoBrowser" type="button" style="margin-bottom:8px">${SE.icons.icon('globe', '', 15)}<span>브라우저에서 내보내기 (실시간)</span></button>
+          <button class="btn block" id="btnDoBrowser" type="button" style="margin-bottom:8px">${SE.icons.icon('globe', '', 15)}<span>${fast.on ? '브라우저에서 내보내기 (빠른 MP4)' : '브라우저에서 내보내기 (실시간)'}</span></button>
+          <label class="switch"><input type="checkbox" id="chkFastExport" ${fast.pref ? 'checked' : ''} ${fast.sup ? '' : 'disabled'}><span>빠른 내보내기 (WebCodecs · 프레임이 빠지지 않음)</span></label>
+          <p class="hint" id="fastExportHint">${esc(fast.hint)}</p>
           <p class="hint">원격 엔진에는 <b>바뀐 미디어만</b> 4MB 청크로 병렬 업로드합니다. 큰 파일도 <b>내용 해시(SHA-256)</b>로 확인해 이미 올린 파일은 건너뜁니다.</p>
         </div>
         <div class="section" id="sec-routes">
@@ -169,6 +187,11 @@
         </div>`;
       $('btnDoLocal').addEventListener('click', () => ctx.runExport('local'));
       $('btnDoBrowser').addEventListener('click', () => ctx.runExport('browser'));
+      const chkFast = $('chkFastExport');
+      if (chkFast) chkFast.addEventListener('change', () => {
+        if (SE.fastExport) SE.fastExport.setEnabled(!!chkFast.checked);
+        render();
+      });
       /* v61 — 저장 위치 */
       document.querySelectorAll('#sec-output [data-outmode]').forEach((b) => {
         b.addEventListener('click', async () => {
@@ -214,7 +237,7 @@
       });
     }
 
-    return { render, plan, notifyState, refreshNotifyRow, onNotifyToggle };
+    return { render, plan, notifyState, refreshNotifyRow, onNotifyToggle, fastState };
   }
 
   SE.uiExport = { create };
