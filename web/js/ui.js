@@ -3944,8 +3944,37 @@
         </div>
         <p class="hint">자막이 나타나고 사라지는 시간입니다 — 애니메이션과 함께 적용되고, 프리뷰·브라우저 내보내기·FFmpeg(ASS \fad) 렌더가 같은 값을 씁니다.</p>
       </div>
+      <div class="section" id="sec-sub-presets">
+        <p class="section-title">스타일 프리셋</p>
+        <div class="chip-row">
+          ${(SE.subStyle ? SE.subStyle.allPresets() : []).map(pr => `<button class="chip-btn" data-subpreset="${esc(pr.id)}" type="button">${esc(pr.label)}${pr.user ? ' ★' : ''}</button>`).join('')}
+        </div>
+        <div class="row wrap" style="margin-top:10px">
+          <label class="switch"><input type="checkbox" id="subPresetAll"><span>모든 자막에 적용</span></label>
+          <span class="spacer"></span>
+          <button class="btn ghost tiny" id="btnSubPresetSave" type="button">지금 모양 저장</button>
+        </div>
+        <p class="hint">프리셋은 글꼴·색·배경·애니메이션·단어 강조만 바꿉니다. ★ 는 이 기기에 저장한 내 프리셋(길게 누르면 삭제)입니다.</p>
+      </div>
+      <div class="section" id="sec-sub-highlight">
+        <p class="section-title">말하는 단어 강조</p>
+        <div class="chip-row">
+          ${S.SUB_HIGHLIGHTS.map(h => `<button class="chip-btn${(sub.hl || 'none') === h.id ? ' sel' : ''}" data-subhl="${h.id}" type="button">${h.label}</button>`).join('')}
+        </div>
+        <div class="grid2" id="subHlRow" ${(sub.hl || 'none') === 'none' ? 'hidden' : ''}>
+          <label class="field"><span>강조색</span><input type="color" id="subHlColor" value="${(sub.hlColor || '#FFE14D').toLowerCase()}"></label>
+          <p class="hint" style="align-self:center">${(sub.words || []).length ? `단어 시간 ${(sub.words || []).length}개` : '단어 시간이 없어 글자 수로 나눕니다'}</p>
+        </div>
+        <p class="hint">AI 자동 자막은 단어마다 시간을 받아 와 정확히 맞습니다. 문구를 고쳐 낱말 수가 달라지면 글자 수 비율로 나눕니다.</p>
+      </div>
       <div class="section">
         <p class="section-title">모양</p>
+        <label class="field"><span>글꼴</span>
+          <select id="subFont">
+            ${S.SUB_FONTS.map(f => `<option value="${f.id}"${(sub.fontFamily || 'pretendard') === f.id ? ' selected' : ''}>${esc(f.label)}</option>`).join('')}
+          </select>
+        </label>
+        <p class="hint" style="margin-top:-6px">Pretendard 만 앱에 들어 있습니다. 다른 글꼴은 이 기기와 렌더 엔진 컴퓨터에 깔려 있어야 같은 모양이 나옵니다.</p>
         <div class="field">
           <div class="field-head"><label for="subSize">글자 크기</label><output id="subSizeVal">${sub.fontSize}px</output></div>
           <input type="range" id="subSize" min="20" max="140" step="1" value="${sub.fontSize}">
@@ -4053,6 +4082,57 @@
     liveRange($('subBgOpacity'), '자막 배경', (v) => { sub.bgOpacity = S.clamp(v / 100, 0, 1); });
     $('subBold').addEventListener('change', (e) => {
       SE.history.before('자막 굵기'); sub.bold = e.target.checked; commit();
+    });
+    /* v69 — 글꼴·단어 강조·스타일 프리셋 */
+    $('subFont').addEventListener('change', (e) => {
+      SE.history.before('자막 글꼴'); sub.fontFamily = e.target.value; commit(); requestDraw();
+    });
+    $('sheetBody').querySelectorAll('[data-subhl]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        SE.history.before('단어 강조');
+        sub.hl = btn.dataset.subhl;
+        commit();
+        renderSubSheet(sub.id);
+      });
+    });
+    if ($('subHlColor')) {
+      $('subHlColor').addEventListener('input', (e) => { SE.history.begin('강조색'); sub.hlColor = e.target.value; touch(); });
+      $('subHlColor').addEventListener('change', () => { SE.history.end(); commit(); });
+    }
+    $('sheetBody').querySelectorAll('[data-subpreset]').forEach(btn => {
+      const id = btn.dataset.subpreset;
+      let pressTimer = null;
+      if (id.startsWith('user-')) {
+        const cancel = () => { if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; } };
+        btn.addEventListener('pointerdown', () => {
+          pressTimer = setTimeout(() => {
+            pressTimer = null;
+            btn.dataset.longpress = '1';
+            if (global.confirm && !global.confirm('이 내 프리셋을 지울까요?')) return;
+            SE.subStyle.removeUserPreset(id);
+            renderSubSheet(sub.id);
+          }, 650);
+        });
+        btn.addEventListener('pointerup', cancel);
+        btn.addEventListener('pointerleave', cancel);
+      }
+      btn.addEventListener('click', () => {
+        if (btn.dataset.longpress) { delete btn.dataset.longpress; return; }
+        SE.history.before('자막 스타일 프리셋');
+        const all = $('subPresetAll') && $('subPresetAll').checked;
+        const n = all ? SE.subStyle.applyPresetAll(app.project, id) : (SE.subStyle.applyPreset(sub, id) ? 1 : 0);
+        commit();
+        renderSubSheet(sub.id);
+        const pr = SE.subStyle.findPreset(id);
+        toast(`${pr ? pr.label : '프리셋'} — 자막 ${n}개에 적용`, '', 1700);
+      });
+    });
+    $('btnSubPresetSave').addEventListener('click', () => {
+      const name = global.prompt ? global.prompt('프리셋 이름', '내 스타일') : '내 스타일';
+      if (name === null) return;
+      const saved = SE.subStyle.saveUserPreset(name, sub);
+      toast(saved ? `"${saved.label}" 저장됨` : '이 기기에 저장하지 못했습니다', saved ? '' : 'err', 1800);
+      renderSubSheet(sub.id);
     });
     $('btnSubDup').addEventListener('click', () => {
       SE.history.before('자막 복제');

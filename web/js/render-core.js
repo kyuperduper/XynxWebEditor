@@ -863,8 +863,45 @@
     return `rgba(${r},${g},${b},${alpha})`;
   }
 
+  const FONT_FALLBACK = '"Pretendard","Apple SD Gothic Neo","Malgun Gothic","Noto Sans KR",sans-serif';
   function fontFor(sub, size) {
-    return `${sub.bold ? '800' : '500'} ${size}px "Pretendard","Apple SD Gothic Neo","Malgun Gothic","Noto Sans KR",sans-serif`;
+    const fam = (SE.state && SE.state.subFont) ? SE.state.subFont(sub.fontFamily).css : FONT_FALLBACK;
+    return `${sub.bold ? '800' : '500'} ${size}px ${fam}`;
+  }
+
+  /* v69 — 줄마다 원문에서 몇 번째 글자부터인지 (wrapLines 는 글자를 빼거나 더하지 않는다) */
+  function lineOffsets(text, lines) {
+    const out = [];
+    const paras = String(text || '').split('\n');
+    let li = 0;
+    let base = 0;
+    for (const para of paras) {
+      let off = 0;
+      if (!para) { if (li < lines.length) { out.push(base); li += 1; } base += 1; continue; }
+      while (off < para.length && li < lines.length) {
+        out.push(base + off);
+        off += lines[li].length || 1;
+        li += 1;
+      }
+      base += para.length + 1;
+    }
+    while (out.length < lines.length) out.push(base);
+    return out;
+  }
+
+  /* 강조할 낱말이 걸친 줄 조각들 [{line, from, to}] (from/to 는 줄 안 글자 위치) */
+  function highlightSpans(text, lines, word) {
+    if (!word) return [];
+    const offs = lineOffsets(text, lines);
+    const spans = [];
+    lines.forEach((line, i) => {
+      const a = offs[i];
+      const b = a + line.length;
+      const from = Math.max(word.a, a);
+      const to = Math.min(word.b, b);
+      if (to > from) spans.push({ line: i, from: from - a, to: to - a });
+    });
+    return spans;
   }
 
   function layoutSubtitle(ctx, sub, W, H) {
@@ -957,9 +994,30 @@
       roundRect(ctx, L.box.x, L.box.y, L.box.w, L.box.h, L.size * 0.18);
       ctx.fill();
     }
-    const lines = (st.scale !== 1 || st.dy) ? L.lines : (layout ? L.lines : L.lines);
+    const lines = L.lines;
+    /* v69 — 말하는 단어 강조 (타자기 효과 중에는 하지 않는다: 글이 아직 다 나오지 않았다) */
+    let spans = [];
+    if (shown === sub && sub.anim !== 'typewriter' && sub.hl && sub.hl !== 'none' && SE.state && SE.state.activeWordIndex) {
+      const now = t === undefined ? (sub.start || 0) : t;
+      const wi = SE.state.activeWordIndex(sub, now);
+      if (wi >= 0) spans = highlightSpans(sub.text, lines, SE.state.wordTimings(sub)[wi]);
+    }
+    const spanAt = (i) => spans.filter(sp => sp.line === i);
     lines.forEach((line, i) => {
       const y = L.top + L.lineHeight * i + L.lineHeight / 2;
+      const mine = spanAt(i);
+      if (mine.length && sub.hl === 'box') {
+        const full = ctx.measureText(line).width;
+        const left = L.cx - full / 2;
+        ctx.fillStyle = sub.hlColor || '#FFE14D';
+        for (const sp of mine) {
+          const x0 = left + ctx.measureText(line.slice(0, sp.from)).width;
+          const w = ctx.measureText(line.slice(sp.from, sp.to)).width;
+          const pad = L.size * 0.12;
+          roundRect(ctx, x0 - pad, y - L.lineHeight / 2 + L.size * 0.06, w + pad * 2, L.lineHeight - L.size * 0.12, L.size * 0.14);
+          ctx.fill();
+        }
+      }
       if (shown.background === 'outline') {
         ctx.lineWidth = Math.max(2, L.size * 0.12);
         ctx.strokeStyle = hexToRgba(shown.bgColor, 0.9);
@@ -969,6 +1027,18 @@
       }
       ctx.fillStyle = shown.color;
       ctx.fillText(line, L.cx, y);
+      if (mine.length && sub.hl === 'color') {
+        const full = ctx.measureText(line).width;
+        const left = L.cx - full / 2;
+        ctx.save();
+        ctx.textAlign = 'left';
+        ctx.fillStyle = sub.hlColor || '#FFE14D';
+        for (const sp of mine) {
+          const x0 = left + ctx.measureText(line.slice(0, sp.from)).width;
+          ctx.fillText(line.slice(sp.from, sp.to), x0, y);
+        }
+        ctx.restore();
+      }
     });
     ctx.restore();
   }
@@ -1098,7 +1168,7 @@
     computeCrop, sourceRect, clipRect, fadeAlpha, frameSize,
     drawFrame, drawClipFrame, drawClipLayer, drawTransitionFrame, drawSubtitle, drawSafeZone,
     drawMotionClip, drawSideClip, isMotionClip,
-    layoutSubtitle, wrapLines, hexToRgba, fillBackground, drawPlaceholder,
+    layoutSubtitle, wrapLines, hexToRgba, fontFor, lineOffsets, highlightSpans, fillBackground, drawPlaceholder,
     applyChromaKey, drawPips, pipRect, pipMotion, subtitleAnim, clipMotion, filterCss,
     rotationOf: (item) => ((SE.state && SE.state.rotationOf) ? SE.state.rotationOf(item) : 0),
     drawLayerItem, layerRect, layerRectOf,

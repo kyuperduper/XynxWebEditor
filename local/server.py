@@ -2047,7 +2047,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json({"ok": False, "status": "engine-missing",
                                         "error": status["hint"], **status})
             try:
-                result = AI.transcribe(src, language, model=str(model) if model else None)
+                # v69 — 단어 시간(말하는 단어 강조·대본 편집용). words=false 로 끌 수 있다.
+                want_words = str(fields.get("words", "true")).lower() not in ("0", "false", "no")
+                result = AI.transcribe(src, language, model=str(model) if model else None,
+                                       word_timestamps=want_words)
             except AI.AIUnavailable as exc:
                 return self._send_json({"ok": False, "status": "engine-missing",
                                         "error": str(exc), **(exc.status or {})})

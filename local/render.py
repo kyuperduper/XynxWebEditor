@@ -818,6 +818,17 @@ def _normalize_filter(raw) -> dict:
 VISUAL_EFFECTS = ("none", "vignette", "blur", "glitch", "grain", "shake", "retro", "mirror")
 VOICE_PRESETS = ("none", "speech", "high", "low", "robot")
 SUB_ANIMS = ("none", "fade", "pop", "slideUp", "typewriter")
+# v69 — 자막 글꼴 id → libass 가 찾을 글꼴 이름 (web/js/state.js SUB_FONTS 와 같다).
+# pretendard 는 앱에 든 글꼴(_prepare_fonts 가 찾은 이름)을 쓴다. 나머지는 엔진 컴퓨터에 깔려 있어야 한다.
+SUB_FONT_NAMES = {
+    "pretendard": None,
+    "serif": "Noto Serif KR",
+    "round": "NanumSquareRound",
+    "hand": "Nanum Pen Script",
+    "mono": "D2Coding",
+}
+SUB_HIGHLIGHTS = ("none", "color", "box")
+SUB_WORDS_MAX = 120
 SFX_KINDS = ("whoosh", "pop", "click", "dingdong", "boing", "dun",
              "glitch", "sparkle", "ring", "thud", "swish", "notify")
 CHROMA_DEFAULT = {"enabled": False, "color": "#00FF00", "similarity": 0.32, "blend": 0.12}
@@ -1205,6 +1216,11 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
             "anim": str(raw.get("anim") or "none").lower() if str(raw.get("anim") or "none").lower() in SUB_ANIMS else "none",
             "fade_in": round(fi, 3),
             "fade_out": round(fo, 3),
+            # v69 — 글꼴·단어 강조. words 는 자막 시작에서 잰 초(상대 시각)다.
+            "fontFamily": str(raw.get("fontFamily") or "pretendard") if str(raw.get("fontFamily") or "pretendard") in SUB_FONT_NAMES else "pretendard",
+            "hl": str(raw.get("hl") or "none") if str(raw.get("hl") or "none") in SUB_HIGHLIGHTS else "none",
+            "hlColor": _hex_color(raw.get("hlColor"), "#FFE14D"),
+            "words": _norm_words(raw.get("words"), span),
         })
 
     # S1(project.subtitles) — 숨김 트랙이면 렌더에서 제외한다
@@ -1728,6 +1744,78 @@ def _ass_escape(text: str) -> str:
     return text.replace("\n", "\\N")
 
 
+def _norm_words(raw, span: float) -> list[dict]:
+    """단어 시간 목록 — web state.normalizeWords 와 같은 규칙 (자막 시작 기준 상대 초)."""
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    last = 0.0
+    for w in raw:
+        if not isinstance(w, dict):
+            continue
+        text = str(w.get("w", w.get("word", "")) or "").strip()[:40]
+        if not text:
+            continue
+        s = min(span, max(0.0, _num(w.get("s", w.get("start")), last)))
+        e = min(span, max(0.0, _num(w.get("e", w.get("end")), s + 0.2)))
+        s = max(s, last)
+        if e < s + 0.02:
+            e = min(span, s + 0.02)
+        out.append({"w": text, "s": round(s, 3), "e": round(e, 3)})
+        last = s
+        if len(out) >= SUB_WORDS_MAX:
+            break
+    return out
+
+
+def subtitle_tokens(text: str) -> list[dict]:
+    return [{"w": m.group(0), "a": m.start(), "b": m.end()} for m in re.finditer(r"\S+", str(text or ""))]
+
+
+def word_timings(sub: dict) -> list[dict]:
+    """낱말마다 강조 시간 — web state.wordTimings 와 같은 규칙.
+
+    받아쓰기 단어 수와 공백 낱말 수가 같으면 단어 시간을, 아니면 글자 수 비율로 나눈다."""
+    toks = subtitle_tokens(sub.get("text"))
+    if not toks:
+        return []
+    st = float(sub.get("start") or 0.0)
+    en = max(st + 0.05, float(sub.get("end") or st + 1.0))
+    words = sub.get("words") or []
+    out: list[dict] = []
+    if len(words) == len(toks):
+        for i, t in enumerate(toks):
+            s = min(en, max(st, st + float(words[i].get("s") or 0.0)))
+            nxt = min(en, max(st, st + float(words[i + 1].get("s") or 0.0))) if i + 1 < len(toks) else en
+            out.append(dict(t, s=round(s, 3), e=round(max(s, nxt), 3)))
+        return out
+    total = sum(len(t["w"]) for t in toks) or 1
+    at = st
+    for i, t in enumerate(toks):
+        length = (en - st) * (len(t["w"]) / total)
+        s = at
+        e = en if i == len(toks) - 1 else at + length
+        at = e
+        out.append(dict(t, s=round(s, 3), e=round(e, 3)))
+    return out
+
+
+def _kf_tags(keys: list[tuple[int, str]], offset_ms: int, interp) -> str:
+    """시작 오프셋(ms)부터 이어지는 \\t 애니메이션 — 자막을 단어마다 나눠도 곡선이 끊기지 않게."""
+    tags = interp(offset_ms)
+    prev = 0
+    for k in range(1, len(keys)):
+        t0, t1 = keys[k - 1][0], keys[k][0]
+        if t1 <= offset_ms:
+            continue
+        a = max(0, t0 - offset_ms)
+        b = t1 - offset_ms
+        tags += f"\\t({a},{b},{keys[k][1]})"
+        prev = b
+    del prev
+    return tags
+
+
 def build_ass(subtitles: list[dict], ow: int, oh: int, font_family: str) -> str:
     """자유 좌표 자막을 ASS 로. PlayRes = 출력 해상도, \\an5\\pos(x,y) 로 중심을 맞춘다.
 
@@ -1764,8 +1852,9 @@ def build_ass(subtitles: list[dict], ow: int, oh: int, font_family: str) -> str:
         outline_colour = _ass_color(sub["bgColor"], sub["bgOpacity"]) if boxed else "&H00000000"
         shadow = 0 if boxed else round(size * 0.03)
         style = f"S{idx}"
+        fam = SUB_FONT_NAMES.get(sub.get("fontFamily") or "pretendard") or font_family
         head.append(
-            f"Style: {style},{font_family},{size},{_ass_color(sub['color'])},"
+            f"Style: {style},{fam},{size},{_ass_color(sub['color'])},"
             f"&H000000FF,{outline_colour},&H00000000,{-1 if sub['bold'] else 0},0,0,0,"
             f"100,100,0,0,{border_style},{outline:.1f},{shadow},5,0,0,0,1"
         )
@@ -1790,6 +1879,10 @@ def build_ass(subtitles: list[dict], ow: int, oh: int, font_family: str) -> str:
             return f"\\fad({i},{o})" if (i or o) else ""
 
         base = f"\\an5\\pos({px},{py})"
+        hl = sub.get("hl") or "none"
+        if hl != "none" and anim != "typewriter":
+            events.extend(_highlight_events(sub, ev, px, py, oh, size, boxed, fi_ms, fo_ms))
+            continue
         if anim == "fade":
             events.append(ev(st, en, text, base + fade_tags(300, 240)))
         elif anim == "pop":
@@ -1822,6 +1915,76 @@ def build_ass(subtitles: list[dict], ow: int, oh: int, font_family: str) -> str:
     tail = ["", "[Events]",
             "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
     return "\n".join(head + tail + events) + "\n"
+
+
+def _highlight_events(sub: dict, ev, px: int, py: int, oh: int, size: int, boxed: bool,
+                      fi_ms: int, fo_ms: int) -> list[str]:
+    """v69 — 말하는 단어 강조. 낱말 시간 경계마다 Dialogue 를 나누고, 그 구간의 낱말만 색을 바꾼다.
+
+    color: 낱말 글자색(\\1c)을 hlColor 로.
+    box:   상자 자막이면 낱말 상자색(\\3c)을, 아니면 두꺼운 테두리(\\bord+\\3c)로 상자처럼.
+    애니메이션(pop/slideUp)은 첫 조각의 시작부터 이어지도록 오프셋을 둔 \\t·\\move 로 잇고,
+    페이드 인은 첫 조각, 페이드 아웃은 마지막 조각에만 건다."""
+    st, en = float(sub["start"]), float(sub["end"])
+    timings = word_timings(sub)
+    text = sub["text"]
+    cuts = sorted({round(st, 3), round(en, 3)} | {w["s"] for w in timings} | {w["e"] for w in timings})
+    cuts = [c for c in cuts if st - 1e-6 <= c <= en + 1e-6]
+    hl_col = _ass_color(sub.get("hlColor") or "#FFE14D")
+    base_col = _ass_color(sub["color"])
+    anim = sub.get("anim") or "none"
+    out: list[str] = []
+    pieces = [(cuts[i], cuts[i + 1]) for i in range(len(cuts) - 1) if cuts[i + 1] - cuts[i] > 0.005]
+    for n, (a, b) in enumerate(pieces):
+        word = None
+        for w in timings:
+            if w["s"] - 1e-6 <= a < w["e"] - 1e-6:
+                word = w
+                break
+        if word is None:
+            body = _ass_escape(text)
+        else:
+            before = _ass_escape(text[:word["a"]])
+            mid = _ass_escape(text[word["a"]:word["b"]])
+            after = _ass_escape(text[word["b"]:])
+            if sub.get("hl") == "box":
+                if boxed:
+                    restore = _ass_color(sub["bgColor"], sub["bgOpacity"])
+                    on, off = f"{{\\3c&H{hl_col[4:]}&\\3a&H00&}}", f"{{\\3c&H{restore[4:]}&\\3a&H{restore[2:4]}&}}"
+                else:
+                    bord = max(4.0, size * 0.16)
+                    restore_b = max(2.0, size * 0.06)
+                    on = f"{{\\3c&H{hl_col[4:]}&\\bord{bord:.1f}\\shad0}}"
+                    off = f"{{\\3c&H000000&\\bord{restore_b:.1f}\\shad{round(size * 0.03)}}}"
+                body = before + on + mid + off + after
+            else:
+                body = before + f"{{\\1c&H{hl_col[4:]}&}}" + mid + f"{{\\1c&H{base_col[4:]}&}}" + after
+        off_ms = int(round((a - st) * 1000))
+        tags = f"\\an5"
+        if anim == "slideUp" and off_ms < 300:
+            dy = round(oh * 0.055)
+            cur = py + dy * (1 - off_ms / 300.0)
+            tags += f"\\move({px},{round(cur)},{px},{py},0,{300 - off_ms})"
+        else:
+            tags += f"\\pos({px},{py})"
+        if anim == "pop" and off_ms < 320:
+            keys = [(0, "\\fscx66\\fscy66"), (180, "\\fscx108\\fscy108"), (320, "\\fscx100\\fscy100")]
+
+            def pop_at(ms: int) -> str:
+                if ms <= 180:
+                    v = 66 + (108 - 66) * ms / 180.0
+                else:
+                    v = 108 + (100 - 108) * (ms - 180) / 140.0
+                return f"\\fscx{v:.0f}\\fscy{v:.0f}"
+            tags += _kf_tags(keys, off_ms, pop_at)
+        anim_in = {"fade": 300, "pop": 100, "slideUp": 240}.get(anim, 0)
+        anim_out = {"fade": 240, "slideUp": 200}.get(anim, 0)
+        fin = max(anim_in, fi_ms) if n == 0 else 0
+        fout = max(anim_out, fo_ms) if n == len(pieces) - 1 else 0
+        if fin or fout:
+            tags += f"\\fad({fin},{fout})"
+        out.append(ev(a, b, body, tags))
+    return out
 
 
 def _ass_time(seconds: float) -> str:

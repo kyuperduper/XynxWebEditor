@@ -165,6 +165,124 @@
   ];
   const SUB_ANIM_IDS = SUB_ANIMS.map(s => s.id);
 
+  /* v69 — 자막 글꼴. css 는 캔버스 프리뷰, ass 는 FFmpeg(libass) 가 찾을 글꼴 이름.
+     Pretendard 만 앱에 들어 있고, 나머지는 기기·엔진 컴퓨터에 깔린 글꼴을 쓴다(없으면 기본 글꼴). */
+  const SUB_FONTS = [
+    { id: 'pretendard', label: 'Pretendard', css: '"Pretendard","Apple SD Gothic Neo","Malgun Gothic","Noto Sans KR",sans-serif', ass: 'Pretendard' },
+    { id: 'serif', label: '명조', css: '"Noto Serif KR","Nanum Myeongjo","AppleMyungjo","Batang",serif', ass: 'Noto Serif KR' },
+    { id: 'round', label: '둥근 고딕', css: '"NanumSquareRound","Jua","Apple SD Gothic Neo",sans-serif', ass: 'NanumSquareRound' },
+    { id: 'hand', label: '손글씨', css: '"Nanum Pen Script","Gaegu","Apple SD Gothic Neo",cursive', ass: 'Nanum Pen Script' },
+    { id: 'mono', label: '고정폭', css: '"D2Coding","Menlo","Consolas",monospace', ass: 'D2Coding' },
+  ];
+  const SUB_FONT_IDS = SUB_FONTS.map(f => f.id);
+  function subFont(id) { return SUB_FONTS.find(f => f.id === id) || SUB_FONTS[0]; }
+
+  /* v69 — 말하는 단어 강조. none: 끔, color: 지금 단어 글자색, box: 지금 단어 뒤에 색 상자 */
+  const SUB_HIGHLIGHTS = [
+    { id: 'none', label: '끔' },
+    { id: 'color', label: '글자색' },
+    { id: 'box', label: '상자' },
+  ];
+  const SUB_HL_IDS = SUB_HIGHLIGHTS.map(h => h.id);
+  const SUB_WORDS_MAX = 120;
+
+  /* v69 — 자막 스타일 프리셋 (모양만 바꾸고 글·시간은 그대로 둔다) */
+  const SUB_PRESETS = [
+    { id: 'classic', label: '기본 상자', style: { fontFamily: 'pretendard', fontSize: 64, color: '#FFFFFF', bold: true, background: 'box', bgColor: '#000000', bgOpacity: 0.55, anim: 'none', hl: 'none' } },
+    { id: 'shorts', label: '쇼츠 강조', style: { fontFamily: 'pretendard', fontSize: 78, color: '#FFFFFF', bold: true, background: 'outline', bgColor: '#000000', bgOpacity: 0.9, anim: 'pop', hl: 'color', hlColor: '#FFE14D' } },
+    { id: 'karaoke', label: '노래방', style: { fontFamily: 'round', fontSize: 70, color: '#FFFFFF', bold: true, background: 'outline', bgColor: '#1B1B1B', bgOpacity: 0.9, anim: 'fade', hl: 'color', hlColor: '#4DD2FF' } },
+    { id: 'boxword', label: '단어 상자', style: { fontFamily: 'pretendard', fontSize: 72, color: '#FFFFFF', bold: true, background: 'none', bgColor: '#000000', bgOpacity: 0, anim: 'none', hl: 'box', hlColor: '#7C4DFF' } },
+    { id: 'news', label: '뉴스 하단', style: { fontFamily: 'pretendard', fontSize: 54, color: '#FFFFFF', bold: false, background: 'box', bgColor: '#0B2A5B', bgOpacity: 0.85, anim: 'slideUp', hl: 'none' } },
+    { id: 'movie', label: '영화 자막', style: { fontFamily: 'serif', fontSize: 56, color: '#FFF7E0', bold: false, background: 'outline', bgColor: '#000000', bgOpacity: 0.9, anim: 'fade', hl: 'none' } },
+    { id: 'diary', label: '손글씨 일기', style: { fontFamily: 'hand', fontSize: 84, color: '#2B2B2B', bold: false, background: 'box', bgColor: '#FFFFFF', bgOpacity: 0.8, anim: 'typewriter', hl: 'none' } },
+  ];
+  const SUB_STYLE_KEYS = ['fontFamily', 'fontSize', 'color', 'bold', 'background', 'bgColor', 'bgOpacity', 'anim', 'hl', 'hlColor'];
+
+  /* 단어 시간 목록 정리 — 자막 시작에서 잰 초(상대 시각). 자막을 옮겨도 단어가 따라간다.
+     s<e, 시간순, 자막 길이 안. */
+  function normalizeWords(list, start, end) {
+    if (!Array.isArray(list) || !list.length) return [];
+    const out = [];
+    let last = start;
+    for (const w of list) {
+      if (!w) continue;
+      const text = String(w.w !== undefined ? w.w : (w.word !== undefined ? w.word : '')).trim().slice(0, 40);
+      if (!text) continue;
+      let s = clamp(num(w.s !== undefined ? w.s : w.start, last), start, end);
+      let e = clamp(num(w.e !== undefined ? w.e : w.end, s + 0.2), start, end);
+      if (s < last) s = last;
+      if (e < s + 0.02) e = Math.min(end, s + 0.02);
+      out.push({ w: text, s: round(s, 3), e: round(e, 3) });
+      last = s;
+      if (out.length >= SUB_WORDS_MAX) break;
+    }
+    return out;
+  }
+
+  /* 자막 글을 공백 단위 낱말로 나눈다. 각 낱말의 글자 위치 [a, b) 도 준다. */
+  function subtitleTokens(text) {
+    const str = String(text || '');
+    const out = [];
+    const re = /\S+/g;
+    let m;
+    while ((m = re.exec(str))) out.push({ w: m[0], a: m.index, b: m.index + m[0].length });
+    return out;
+  }
+
+  /* 낱말마다 언제 강조할지 [{w, a, b, s, e}]. 받아쓰기 단어 수와 낱말 수가 같으면 그 시간을 쓰고,
+     아니면(글을 고쳤거나 단어 정보가 없으면) 자막 길이를 글자 수 비율로 나눈다.
+     웹 프리뷰와 FFmpeg(render.py word_timings)이 같은 규칙을 쓴다. */
+  function wordTimings(sub) {
+    const toks = subtitleTokens(sub && sub.text);
+    if (!toks.length) return [];
+    const start = num(sub.start, 0);
+    const end = Math.max(start + 0.05, num(sub.end, start + 1));
+    const words = Array.isArray(sub.words) ? sub.words : [];
+    if (words.length === toks.length) {
+      return toks.map((t, i) => {
+        const s = clamp(start + num(words[i].s, 0), start, end);
+        const next = i + 1 < toks.length ? clamp(start + num(words[i + 1].s, end - start), start, end) : end;
+        return Object.assign({}, t, { s: round(s, 3), e: round(Math.max(s, next), 3) });
+      });
+    }
+    const total = toks.reduce((n, t) => n + t.w.length, 0) || 1;
+    let at = start;
+    return toks.map((t, i) => {
+      const len = (end - start) * (t.w.length / total);
+      const s = at;
+      const e = i === toks.length - 1 ? end : at + len;
+      at = e;
+      return Object.assign({}, t, { s: round(s, 3), e: round(e, 3) });
+    });
+  }
+
+  /* t 시각에 강조할 낱말 순번(없으면 -1) */
+  function activeWordIndex(sub, t) {
+    if (!sub || !SUB_HL_IDS.includes(sub.hl) || sub.hl === 'none') return -1;
+    const list = wordTimings(sub);
+    for (let i = 0; i < list.length; i += 1) {
+      if (t >= list[i].s - 1e-6 && t < list[i].e - 1e-6) return i;
+    }
+    return -1;
+  }
+
+  /* 프리셋의 모양만 자막에 입힌다 (글·시간·위치·단어 정보는 그대로) */
+  function applySubPreset(sub, presetId) {
+    const preset = SUB_PRESETS.find(p => p.id === presetId);
+    if (!sub || !preset) return sub;
+    for (const k of SUB_STYLE_KEYS) {
+      if (preset.style[k] !== undefined) sub[k] = preset.style[k];
+    }
+    return sub;
+  }
+
+  /* 사용자가 만든 프리셋 — 지금 자막의 모양만 뽑는다 */
+  function subStyleOf(sub) {
+    const out = {};
+    for (const k of SUB_STYLE_KEYS) if (sub && sub[k] !== undefined) out[k] = sub[k];
+    return out;
+  }
+
   /* ---------- 속도 커브 ----------
      커브는 같은 원본 구간을 여러 조각(클립)으로 나눠 각기 다른 배속을 주는 방식이다.
      웹 재생·브라우저 내보내기·FFmpeg 렌더가 모두 '상수 배속 클립'만 다루므로 결과가 같다. */
@@ -1684,6 +1802,10 @@
       anim: SUB_ANIM_IDS.includes(raw && raw.anim) ? raw.anim : 'none',
       fadeIn: round(clamp(num(raw && raw.fadeIn, 0), 0, SUB_FADE_MAX), 2),
       fadeOut: round(clamp(num(raw && raw.fadeOut, 0), 0, SUB_FADE_MAX), 2),
+      fontFamily: SUB_FONT_IDS.includes(raw && raw.fontFamily) ? raw.fontFamily : 'pretendard',
+      hl: SUB_HL_IDS.includes(raw && raw.hl) ? raw.hl : 'none',
+      hlColor: hex(raw && raw.hlColor, '#FFE14D'),
+      words: normalizeWords(raw && raw.words, 0, Math.max(0.05, round(end, 2) - round(start, 2))),
     };
   }
 
@@ -2005,6 +2127,9 @@
       background: s.background, bgColor: s.bgColor, bgOpacity: s.bgOpacity,
       anim: s.anim || 'none',
       fadeIn: num(s.fadeIn, 0), fadeOut: num(s.fadeOut, 0),
+      fontFamily: s.fontFamily || 'pretendard',
+      hl: s.hl || 'none', hlColor: s.hlColor || '#FFE14D',
+      words: Array.isArray(s.words) ? s.words.map(w => ({ w: w.w, s: w.s, e: w.e })) : [],
     };
   }
 
@@ -2246,6 +2371,9 @@
     POSITION_Y, DEFAULT_SUBTITLE, DEFAULT_BGM, DEFAULT_AUDIO,
     VISUAL_EFFECTS, VISUAL_IDS, DEFAULT_VISUAL,
     VOICE_PRESETS, VOICE_IDS, VOLUME_MAX, SUB_ANIMS, SUB_ANIM_IDS,
+    /* v69 — 자막 글꼴·단어 강조·프리셋 */
+    SUB_FONTS, SUB_FONT_IDS, subFont, SUB_HIGHLIGHTS, SUB_HL_IDS, SUB_PRESETS, SUB_STYLE_KEYS,
+    normalizeWords, subtitleTokens, wordTimings, activeWordIndex, applySubPreset, subStyleOf,
     SPEED_CURVES, SPEED_CURVE_IDS,
     MOTION_LAYOUTS, MOTION_LAYOUT_IDS, MOTION_ANIMS, MOTION_ANIM_IDS, MOTION_BGS,
     MOTION_PATTERNS, DEFAULT_MOTION, MOTION_MIN, MOTION_MAX, MOTION_TEXT_MAX,

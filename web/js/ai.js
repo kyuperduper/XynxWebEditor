@@ -129,7 +129,7 @@
   }
 
   /* 세그먼트(원본 시간) → 결과 타임라인 자막 */
-  function segmentsToSubtitles(project, clip, segments) {
+  function segmentsToSubtitles(project, clip, segments, opts) {
     const S = SE.state;
     const start = S.clipStart(project, clip.id);
     const cs = clip.start || 0;
@@ -146,11 +146,23 @@
       if (outEnd - outStart < 0.1) continue;
       const text = String(seg.text || '').trim();
       if (!text) continue;
-      out.push(S.normalizeSubtitle({
-        start: outStart, end: outEnd, text,
+      /* v69 — 단어 시간(소스 초) → 자막 시작에서 잰 초. 클립 밖 단어는 버린다. */
+      const words = [];
+      for (const w of seg.words || []) {
+        const ws = Number(w.start), we = Number(w.end);
+        const word = String(w.word !== undefined ? w.word : (w.w || '')).trim();
+        if (!word || !Number.isFinite(ws) || ws < cs - 0.05 || ws > ce) continue;
+        const rel = start + (Math.max(ws, cs) - cs) / speed - outStart;
+        const relEnd = start + (Math.min(Number.isFinite(we) ? we : ws + 0.2, ce) - cs) / speed - outStart;
+        words.push({ w: word, s: Math.max(0, rel), e: Math.max(0, relEnd) });
+      }
+      const style = Object.assign({
         x: 0.5, y: 0.82, fontSize: 64, color: '#FFFFFF', bold: true,
         background: 'box', bgColor: '#000000', bgOpacity: 0.55, anim: 'pop',
-      }, project));
+      }, (opts && opts.style) || {});
+      out.push(S.normalizeSubtitle(Object.assign({}, style, {
+        start: outStart, end: outEnd, text, words,
+      }), project));
     }
     return out;
   }

@@ -186,6 +186,29 @@ def _split_sentences(text: str) -> list[str]:
     return [p.strip() for p in parts if p.strip()]
 
 
+def _spread_words(text: str, start: float, end: float) -> list[dict]:
+    """단어 시간을 모를 때(목업·openai-whisper) 글자 수 비율로 나눈 단어 목록 (절대 초)."""
+    toks = str(text or "").split()
+    total = sum(len(t) for t in toks) or 1
+    out, at = [], float(start)
+    for i, t in enumerate(toks):
+        e = float(end) if i == len(toks) - 1 else at + (float(end) - float(start)) * len(t) / total
+        out.append({"word": t, "start": round(at, 3), "end": round(e, 3)})
+        at = e
+    return out
+
+
+def _seg_words(seg) -> list[dict]:
+    """faster-whisper 세그먼트의 단어 시간 (절대 초). 빈 단어는 뺀다."""
+    out = []
+    for w in getattr(seg, "words", None) or []:
+        word = str(getattr(w, "word", "") or "").strip()
+        if not word:
+            continue
+        out.append({"word": word, "start": round(float(w.start), 3), "end": round(float(w.end), 3)})
+    return out
+
+
 def _mock_transcribe(path: str, language: str) -> dict:
     dur = float(_probe(path).get("duration") or 0.0)
     if dur <= 0.2:
@@ -196,11 +219,11 @@ def _mock_transcribe(path: str, language: str) -> dict:
     step = dur / n
     segments = []
     for i in range(n):
-        segments.append({
-            "start": round(i * step, 2),
-            "end": round(min(dur, (i + 1) * step - 0.06), 2),
-            "text": script[i % len(script)],
-        })
+        st = round(i * step, 2)
+        en = round(min(dur, (i + 1) * step - 0.06), 2)
+        text = script[i % len(script)]
+        segments.append({"start": st, "end": en, "text": text,
+                         "words": _spread_words(text, st, en)})
     return {"ok": True, "engine": "mock", "mocked": True, "model": "mock",
             "language": lang, "languageProbability": 1.0, "duration": round(dur, 2),
             "segments": segments, "text": " ".join(s["text"] for s in segments)}
@@ -241,19 +264,30 @@ def transcribe(path: str, language: str = "auto", model: str | None = None,
         for seg in iterator:
             text = str(getattr(seg, "text", "") or "").strip()
             if text:
-                segments.append({"start": round(float(seg.start), 2),
-                                 "end": round(float(seg.end), 2), "text": text})
+                item = {"start": round(float(seg.start), 2),
+                        "end": round(float(seg.end), 2), "text": text}
+                if word_timestamps:
+                    item["words"] = _seg_words(seg)
+                segments.append(item)
     else:
         import whisper as openai_whisper  # type: ignore
         whisper = openai_whisper.load_model(name)
-        result = whisper.transcribe(full, language=whisper_lang, fp16=False)
+        result = whisper.transcribe(full, language=whisper_lang, fp16=False,
+                                    word_timestamps=word_timestamps)
         if not whisper_lang:
             whisper_lang = result.get("language") or "auto"
         for seg in result.get("segments") or []:
             text = str(seg.get("text") or "").strip()
             if text:
-                segments.append({"start": round(float(seg.get("start", 0)), 2),
-                                 "end": round(float(seg.get("end", 0)), 2), "text": text})
+                item = {"start": round(float(seg.get("start", 0)), 2),
+                        "end": round(float(seg.get("end", 0)), 2), "text": text}
+                if word_timestamps:
+                    words = [{"word": str(w.get("word") or "").strip(),
+                              "start": round(float(w.get("start", 0)), 3),
+                              "end": round(float(w.get("end", 0)), 3)}
+                             for w in (seg.get("words") or []) if str(w.get("word") or "").strip()]
+                    item["words"] = words or _spread_words(text, item["start"], item["end"])
+                segments.append(item)
 
     return {
         "ok": True, "engine": engine, "mocked": False, "model": name,
