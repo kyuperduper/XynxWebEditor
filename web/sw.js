@@ -466,6 +466,7 @@ const SHELL = [
   './js/segment.js',
   './js/ai.js',
   './js/autocut.js',
+  './js/reframe.js',
   './js/transcript.js',
   './js/ai-editor.js',
   './js/suno.js',

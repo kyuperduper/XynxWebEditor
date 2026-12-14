@@ -3463,6 +3463,30 @@
     return res;
   }
 
+  /* v69 — 자동 리프레임: 피사체를 따라가는 위치 키프레임을 만든다 (reframe.js) */
+  let reframing = false;
+  async function runReframe(clip) {
+    if (reframing || !SE.reframe || !clip) return;
+    reframing = true;
+    const btn = $('btnReframe');
+    if (btn) { btn.disabled = true; btn.querySelector('span').textContent = '분석 중… 0%'; }
+    try {
+      const res = await SE.reframe.reframeClip(app.project, clip, {
+        onProgress: (p) => { const b = $('btnReframe'); if (b) b.querySelector('span').textContent = `분석 중… ${Math.round(p * 100)}%`; },
+      });
+      if (!res.keyframes) { toast(res.reason || '리프레임할 것이 없습니다.', '', 4200); return; }
+      SE.history.before('자동 리프레임');
+      clip.keyframes = res.keyframes;
+      commit();
+      toast(`자동 리프레임 — 키프레임 ${res.keyframes.length}개 (${res.by === 'face' ? '얼굴 기준' : '움직임·윤곽 기준'})`, 'ok', 3600);
+    } catch (err) {
+      toast('자동 리프레임 실패: ' + ((err && err.message) || err), 'err', 5200);
+    } finally {
+      reframing = false;
+      if (app.sheet && app.sheet.kind === 'clip') renderClipSheet(clip.id);
+    }
+  }
+
   function renderClipSheet(id) {
     const p = app.project;
     const idx = p.clips.findIndex(c => c.id === id);
@@ -3579,7 +3603,9 @@
         <div class="row wrap">
           <button class="btn small" id="btnKfAdd" type="button">${SE.icons.icon('keyframe', '', 13)}<span>현재 위치에 키프레임</span></button>
           ${(c.keyframes || []).length ? `<button class="btn ghost small" id="btnKfClear" type="button">모두 지우기</button>` : ''}
+          ${c.kind === 'video' && SE.reframe ? `<button class="btn small" id="btnReframe" type="button">${SE.icons.icon('fit', '', 13)}<span>자동 리프레임</span></button>` : ''}
         </div>
+        ${c.kind === 'video' && SE.reframe ? '<p class="hint">자동 리프레임: 얼굴(없으면 움직임이 몰린 곳)을 찾아 화면이 피사체를 따라가도록 위치 키프레임을 만듭니다. 이 클립의 키프레임을 바꿉니다 (되돌리기 가능).</p>' : ''}
         ${(c.keyframes || []).length ? `<div class="kf-list">${c.keyframes.map((k, i) => `<span class="kf-chip">${k.t.toFixed(2)}s <b>×${k.scale.toFixed(2)}</b> <em>${Math.round(k.opacity * 100)}%</em><button type="button" data-kf-del="${i}" aria-label="키프레임 삭제">×</button></span>`).join('')}</div>` : '<p class="hint">키프레임이 없으면 화면 맞춤(줌·위치) 값이 그대로 쓰입니다.</p>'}
         <p class="hint">키프레임이 있으면 프리뷰 드래그·휠 줌이 플레이헤드와 가장 가까운 키프레임에 기록됩니다.</p>
       </div>
@@ -3823,6 +3849,7 @@
     if ($('btnKfAdd')) $('btnKfAdd').addEventListener('click', () => { addKeyframe(c); renderClipSheet(c.id); });
     if ($('btnOpenAutoCut')) $('btnOpenAutoCut').addEventListener('click', () => openAutoCutSheet('clip'));
     if ($('btnOpenAutoCutAll')) $('btnOpenAutoCutAll').addEventListener('click', () => openAutoCutSheet('all'));
+    if ($('btnReframe')) $('btnReframe').addEventListener('click', () => runReframe(c));
     if ($('btnKfClear')) $('btnKfClear').addEventListener('click', () => {
       SE.history.before('키프레임');
       c.keyframes = [];
