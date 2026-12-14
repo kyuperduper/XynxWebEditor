@@ -95,11 +95,47 @@
       return { start: ns, end: Math.max(ns, ne) };
     };
 
-    for (const sub of project.subtitles || []) {
-      const m = mapSpan(sub.start, sub.end);
-      sub.start = round(m.start, 2);
-      sub.end = round(Math.max(m.start + 0.1, m.end), 2);
-    }
+    /* v69 — 자막은 단어 시간(자막 시작 기준 상대 초)까지 함께 옮긴다.
+       잘린 구간에 절반 넘게 걸친 단어는 빼고, 단어 수와 낱말 수가 맞으면 글에서도 그 낱말을 뺀다.
+       글이 모두 잘려 나간 자막은 목록에서 지운다. */
+    const rippleSubs = (list) => {
+      if (!Array.isArray(list)) return;
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        const sub = list[i];
+        if (!sub) continue;
+        const oldStart = num(sub.start, 0);
+        const m = mapSpan(sub.start, sub.end);
+        const words = Array.isArray(sub.words) ? sub.words : [];
+        if (words.length && num(sub.end, 0) > from) {
+          const S2 = SE.state;
+          const toks = S2 && S2.subtitleTokens ? S2.subtitleTokens(sub.text) : [];
+          const aligned = toks.length === words.length;
+          const keptWords = [];
+          const keptToks = [];
+          words.forEach((w, k) => {
+            const ws = oldStart + num(w.s, 0);
+            const we = Math.max(ws, oldStart + num(w.e, num(w.s, 0)));
+            const len = Math.max(1e-6, we - ws);
+            let cut = 0;
+            for (const r of removals) cut += Math.max(0, Math.min(we, r.end) - Math.max(ws, r.start));
+            if (ws >= from && cut / len > 0.5) return;
+            const ns = ws >= from ? shiftTime(ws, removals) : ws;
+            const ne = Math.max(ns, shiftTime(we, removals));
+            keptWords.push({ w: w.w, s: ns, e: ne });
+            if (aligned) keptToks.push(toks[k].w);
+          });
+          if (aligned && keptToks.length < toks.length) {
+            if (!keptToks.length) { list.splice(i, 1); continue; }
+            sub.text = keptToks.join(' ');
+          }
+          const newStart = round(m.start, 2);
+          sub.words = keptWords.map(w => ({ w: w.w, s: round(Math.max(0, w.s - newStart), 3), e: round(Math.max(0, w.e - newStart), 3) }));
+        }
+        sub.start = round(m.start, 2);
+        sub.end = round(Math.max(m.start + 0.1, m.end), 2);
+      }
+    };
+    rippleSubs(project.subtitles);
     for (const pip of project.pips || []) {
       const m = mapSpan(pip.start, num(pip.start, 0) + num(pip.duration, 0));
       pip.start = round(m.start, 2);
@@ -114,7 +150,10 @@
         if (!track || !Array.isArray(track.items)) continue;
         /* legacy 트랙(clips·subtitles·bgm·sfx)의 items 는 위 배열과 같은 객체다 — 두 번 당기지 않게 건너뛴다 */
         if (track.legacy) continue;
-        if (track.type === 'video') {
+        if (track.type === 'subtitle') {
+          /* v69 — S2·S3… 자막 트랙(번역 등)도 같이 당긴다 */
+          rippleSubs(track.items);
+        } else if (track.type === 'video') {
           for (const item of track.items) item.tlStart = round(mapStart(item.tlStart), 2);
         } else if (track.type === 'audio') {
           for (const item of track.items) {

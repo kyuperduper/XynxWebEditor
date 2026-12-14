@@ -1960,3 +1960,11 @@ button.mi-card[hidden]{display:none}
 }
 @media(max-width:420px){.topbar .brand .logo{width:23px;height:23px}.brand-btn{gap:4px}.topbar .brand-btn{padding-left:6px}}
 @media(max-width:365px){.topbar .btn.export-btn span{display:none}.topbar .btn.export-btn{width:32px;justify-content:center}}
+
+/* v69 — 대본 편집 */
+.tr-script{max-height:46vh;overflow:auto;padding:8px;border:1px solid var(--line);border-radius:10px;line-height:1.9}
+.tr-line{margin:0 0 6px}
+.tr-time{display:inline-block;min-width:38px;margin-right:6px;font-size:11px;opacity:.55;font-variant-numeric:tabular-nums}
+.tr-word{appearance:none;border:0;background:none;color:inherit;font:inherit;padding:1px 3px;margin:0 1px;border-radius:5px;cursor:pointer}
+.tr-word.filler{text-decoration:underline dotted rgba(255,200,90,.8)}
+.tr-word.cut{background:rgba(255,90,120,.22);color:#ff9db5;text-decoration:line-through}

@@ -2889,7 +2889,7 @@
      (내보내기·저장소·원본 연결·Suno·무음 자동 컷처럼 작업을 막는 대화상자만 모달로 남긴다.) */
   const INSPECTOR_SHEETS = {
     clip: true, sub: true, audio: true, pip: true, sfx: true, aitem: true,
-    transition: true, aspect: true, captions: true, adissolve: true,
+    transition: true, aspect: true, captions: true, adissolve: true, transcript: true,
   };
   /* 선택을 따라가는 시트 — 한 대상(클립·자막·오디오…)을 편집하는 시트만 */
   const FOLLOW_SHEETS = { clip: true, sub: true, pip: true, sfx: true, aitem: true, transition: true };
@@ -2959,6 +2959,7 @@
     else if (s.kind === 'aitem') renderAudioItemSheet(s.id);
     else if (s.kind === 'autocut') renderAutoCutSheet();
     else if (s.kind === 'captions') { if (captionUi) captionUi.render(); }
+    else if (s.kind === 'transcript') { if (transcriptUi) transcriptUi.render(); }
     else if (s.kind === 'storage') renderStorageSheet();
     else if (s.kind === 'relink') { if (importUi) importUi.renderRelink(); }
     else if (s.kind === 'suno') { if (SE.suno) SE.suno.renderSheet(); }
@@ -3906,6 +3907,7 @@
       </div>
       <div class="section" id="sec-caption-list">
         <button class="btn block small" id="btnCaptionList" type="button">자막 목록 교정 · SRT</button>
+        <button class="btn block small" id="btnTranscript" type="button" style="margin-top:8px">대본으로 영상 편집 · 군말 삭제</button>
         <p class="hint">전체 자막을 한눈에 보고 한 줄씩 고칩니다 (S1 + S2…). 이전/다음 자막으로 옮기며 SRT 로 내보낼 수 있습니다.</p>
       </div>
       <div class="section" id="sec-ai-captions">
@@ -4066,6 +4068,7 @@
       const at = list.findIndex(x => x.id === sub.id);
       openCaptionList(at >= 0 ? at : 0);
     });
+    if ($('btnTranscript')) $('btnTranscript').addEventListener('click', () => { if (transcriptUi) transcriptUi.open(); });
     if ($('btnAiCaptions')) $('btnAiCaptions').addEventListener('click', () => runAutoCaptions('clip'));
     if ($('btnAiCaptionsAll')) $('btnAiCaptionsAll').addEventListener('click', () => runAutoCaptions('all'));
     $('sheetBody').querySelectorAll('[data-anim]').forEach(btn => {
@@ -5005,6 +5008,11 @@
   function openCaptionList(index) {
     if (captionUi) captionUi.open(index);
   }
+
+  /* ---------- v69 대본 편집 시트 (ui-transcript.js) ---------- */
+  const transcriptUi = (SE.uiTranscript && typeof SE.uiTranscript.create === 'function')
+    ? SE.uiTranscript.create({ $, esc, app, toast, commit, openSheet: (kind, id, focus) => openSheet(kind, id, focus) })
+    : null;
 
   function renderExportSheet() {
     if (exportUi) exportUi.render();
