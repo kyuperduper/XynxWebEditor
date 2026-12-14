@@ -100,10 +100,72 @@ def check_word_highlight(tmp: str) -> None:
     check("상자 강조 — 낱말 뒤 상자가 강조색", m > 200, f"{m}px")
 
 
+def pcm(path: str, start: float, dur: float) -> list[float]:
+    import struct
+    out = subprocess.run([ffmpeg(), "-v", "error", "-ss", f"{start:.3f}", "-t", f"{dur:.3f}", "-i", path,
+                          "-ac", "1", "-ar", "8000", "-f", "f32le", "-"], capture_output=True, check=True).stdout
+    return list(struct.unpack(f"<{len(out) // 4}f", out))
+
+
+def rms(xs: list[float]) -> float:
+    return (sum(x * x for x in xs) / max(1, len(xs))) ** 0.5
+
+
+def make_clip(tmp: str, secs: float = 4.0) -> str:
+    path = os.path.join(tmp, "clip.mp4")
+    subprocess.run([ffmpeg(), "-y", "-v", "error", "-f", "lavfi", "-i", f"color=gray:s=320x568:d={secs}:r=30",
+                    "-f", "lavfi", "-i", f"anullsrc=r=48000:cl=stereo:d={secs}", "-shortest",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", path], check=True)
+    return path
+
+
+def check_ducking(tmp: str) -> None:
+    print("▶ 배경음 자동 줄이기 · 음량 맞추기 (FFmpeg)")
+    d = render.normalize_ducking({"enabled": True, "amount": 0.6, "attack": 0.2, "release": 0.5,
+                                  "intervals": [{"start": 1.0, "end": 2.0}]})
+    check("곡선 — 웹 gainAt 과 같은 값", abs(render.duck_gain_at(d, 0.9) - 0.7) < 1e-6
+          and abs(render.duck_gain_at(d, 1.5) - 0.4) < 1e-6 and abs(render.duck_gain_at(d, 2.25) - 0.7) < 1e-6)
+    check("꺼져 있으면 식이 없다", render.duck_expr(dict(d, enabled=False)) is None)
+    if not ffmpeg():
+        return
+    clip = make_clip(tmp)
+    bgm = os.path.join(tmp, "bgm.wav")
+    subprocess.run([ffmpeg(), "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=6",
+                    "-ac", "2", bgm], check=True)
+    project = {
+        "output": {"width": 320, "height": 568, "fps": 30, "crf": 28, "preset": "ultrafast"},
+        "clips": [{"id": "c1", "kind": "video", "mediaId": "m1", "name": "clip.mp4", "start": 0, "end": 4,
+                   "sourceDuration": 4, "speed": 1, "transition": {"type": "none", "duration": 0.4}}],
+        "bgm": {"name": "bgm.wav", "mediaId": "bgm", "volume": 0.5, "trimStart": 0, "trimEnd": 4, "duration": 6},
+        "ducking": {"enabled": True, "amount": 0.6, "attack": 0.2, "release": 0.5, "intervals": [{"start": 1.0, "end": 2.0}]},
+    }
+    out = os.path.join(tmp, "duck.mp4")
+    res = render.render([clip], project, out, ffmpeg=ffmpeg(), bgm=bgm)
+    check("더킹 렌더 성공", bool(res.get("ok")))
+    base = rms(pcm(out, 0.2, 0.5))
+    low = rms(pcm(out, 1.3, 0.5))
+    back = rms(pcm(out, 3.0, 0.5))
+    ratio = low / max(1e-9, base)
+    check("말소리 구간에서 BGM 이 약 40% 로 줄어든다", 0.33 < ratio < 0.47, f"{ratio:.2f}")
+    check("구간 뒤 release 가 끝나면 원래 크기", abs(back / max(1e-9, base) - 1) < 0.08, f"{back / max(1e-9, base):.2f}")
+
+    project2 = dict(project, ducking={"enabled": False}, output=dict(project["output"], loudnorm=True))
+    out2 = os.path.join(tmp, "loud.mp4")
+    res2 = render.render([clip], project2, out2, ffmpeg=ffmpeg(), bgm=bgm)
+    check("음량 맞추기 렌더 성공", bool(res2.get("ok")))
+    meas = subprocess.run([ffmpeg(), "-v", "info", "-i", out2, "-af", "ebur128", "-f", "null", "-"],
+                          capture_output=True, text=True).stderr
+    import re as _re
+    m = _re.findall(r"I:\s+(-?[0-9.]+) LUFS", meas)
+    lufs = float(m[-1]) if m else 0.0
+    check("결과 음량이 -14 LUFS 근처", -16.5 < lufs < -12.0, f"{lufs} LUFS")
+
+
 def main() -> int:
     tmp = tempfile.mkdtemp(prefix="xynx_v69_")
     try:
         check_word_highlight(tmp)
+        check_ducking(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print(f"\n통과 {len(PASS)} / 실패 {len(FAIL)}")

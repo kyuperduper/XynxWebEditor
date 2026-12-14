@@ -4155,6 +4155,8 @@
     const item = bgm.mediaId ? SE.library.get(bgm.mediaId) : null;
     const clip = selectedClip() || activeClip();
     const detachInfo = clip ? detachInfoFor(clip) : { ok: false, note: '분리할 클립을 고르세요.' };
+    if (!p.ducking) p.ducking = S.normalizeDucking(null);
+    const duck = p.ducking;
     $('sheetTitle').textContent = '오디오 · BGM';
     $('sheetBody').innerHTML = `
       ${clip ? `<div class="section">
@@ -4208,6 +4210,24 @@
         </div>
         <p class="hint">타임라인 오디오 트랙에서 BGM 블록을 끌어 위치를 옮기고, 양끝을 끌어 쓸 구간을 정합니다.
           페이드는 블록 시작·끝에서 그대로 줄어듭니다 — 프리뷰와 내보내기(MP4)에 같은 값이 적용됩니다.</p>
+      </div>
+
+      <div class="section" id="sec-ducking">
+        <p class="section-title">배경음 자동 줄이기 · 음량 맞추기</p>
+        <label class="switch"><input type="checkbox" id="duckOn" ${duck.enabled ? 'checked' : ''}><span>말소리가 나오면 BGM 줄이기</span></label>
+        <div ${duck.enabled ? '' : 'hidden'} id="duckRows">
+          <div class="field" style="margin-top:8px">
+            <div class="field-head"><label for="duckAmount">줄이는 양</label><output id="duckAmountVal">${Math.round(duck.amount * 100)}%</output></div>
+            <input type="range" id="duckAmount" min="10" max="95" step="5" value="${Math.round(duck.amount * 100)}">
+          </div>
+          <div class="field">
+            <div class="field-head"><label for="duckSens">말소리 감도</label><output id="duckSensVal">${Math.round((1 - duck.sensitivity) * 100)}</output></div>
+            <input type="range" id="duckSens" min="20" max="98" step="2" value="${Math.round((1 - duck.sensitivity) * 100)}">
+          </div>
+          <p class="hint" id="duckInfo">말소리 구간 ${(duck.intervals || []).length}개 — V1 영상 소리의 파형으로 찾습니다. A2 블록은 블록 시트에서 「말소리 나올 때 자동으로 줄이기」를 켜면 함께 줄어듭니다.</p>
+        </div>
+        <label class="switch" style="margin-top:8px"><input type="checkbox" id="loudnormOn" ${p.output.loudnorm ? 'checked' : ''}><span>내보낼 때 음량 맞추기 (-14 LUFS, FFmpeg 렌더)</span></label>
+        <p class="hint">유튜브 쇼츠·릴스·틱톡이 맞추는 크기로 전체 음량을 고릅니다. 브라우저 내보내기에는 적용되지 않습니다.</p>
       </div>
 
       <div class="section">
@@ -4295,6 +4315,31 @@
     $('btnExtractLocal').addEventListener('click', () => runExtractAudio('local'));
     if ($('btnSfxOpen')) $('btnSfxOpen').addEventListener('click', () => openSfxSheet(null));
     if ($('btnSunoOpen')) $('btnSunoOpen').addEventListener('click', () => openSunoSheet('A1'));
+    /* v69 — 배경음 자동 줄이기 · 음량 맞추기 */
+    const reDuck = () => {
+      p.ducking.sig = '';
+      if (SE.ducking) SE.ducking.ensure(p);
+      if ($('duckInfo')) $('duckInfo').textContent = `말소리 구간 ${(p.ducking.intervals || []).length}개 — V1 영상 소리의 파형으로 찾습니다.`;
+    };
+    $('duckOn').addEventListener('change', (e) => {
+      SE.history.before('배경음 자동 줄이기');
+      p.ducking = S.normalizeDucking(Object.assign({}, p.ducking, { enabled: e.target.checked }));
+      reDuck();
+      commit();
+      renderAudioSheet();
+    });
+    liveRange($('duckAmount'), '줄이는 양', (v) => {
+      p.ducking.amount = S.clamp(v / 100, 0.1, 0.95);
+      $('duckAmountVal').textContent = Math.round(v) + '%';
+    });
+    liveRange($('duckSens'), '말소리 감도', (v) => {
+      p.ducking.sensitivity = S.clamp(1 - v / 100, 0.02, 0.8);
+      $('duckSensVal').textContent = String(Math.round(v));
+      reDuck();
+    });
+    $('loudnormOn').addEventListener('change', (e) => {
+      SE.history.before('음량 맞추기'); p.output.loudnorm = e.target.checked; commit();
+    });
   }
 
   /* ---------- 자유 오디오 클립 시트 ---------- */
@@ -4384,6 +4429,7 @@
       <div class="sheet-card">
         <label class="switch"><input type="checkbox" id="aitemLoop" ${item.loop ? 'checked' : ''}><span>블록 길이만큼 반복</span></label>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="aitemMute" ${item.muted ? 'checked' : ''}><span>이 오디오 클립 음소거</span></label>
+        <label class="switch" style="margin-top:8px"><input type="checkbox" id="aitemDuck" ${item.duck ? 'checked' : ''}><span>말소리 나올 때 자동으로 줄이기</span></label>
       </div>
       <div class="row between wrap" style="margin-top:10px">
         <button class="btn ghost small" id="btnAitemGlobalAudio" type="button">전체 오디오·BGM</button>
@@ -4455,6 +4501,10 @@
     });
     $('aitemLoop').addEventListener('change', (e) => { SE.history.before('오디오 반복'); item.loop = e.target.checked; commit(); });
     $('aitemMute').addEventListener('change', (e) => { SE.history.before('오디오 음소거'); item.muted = e.target.checked; commit(); });
+    $('aitemDuck').addEventListener('change', (e) => {
+      SE.history.before('오디오 자동 줄이기'); item.duck = e.target.checked; commit();
+      if (item.duck && !(app.project.ducking && app.project.ducking.enabled)) toast('오디오 시트에서 「배경음 자동 줄이기」를 켜야 적용됩니다', '', 2400);
+    });
     /* v66 — 다음 블록과의 오디오 디졸브 */
     const nbNext = audioNeighborsOf(item.id);
     const nextItem = nbNext && nbNext.b;

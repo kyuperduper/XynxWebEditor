@@ -311,7 +311,9 @@
       const fade = (SE.state && SE.state.fadeFactor)
         ? SE.state.fadeFactor(bgm.fadeIn, bgm.fadeOut, local, len)
         : 1;
-      const shown = clamp(gain * fade, 0, 1);
+      /* v69 — 배경음 자동 줄이기 (말소리 구간에서 BGM 을 줄인다) */
+      const duck = SE.ducking ? SE.ducking.gainAt(SE.ducking.ensure(this.project), t || 0) : 1;
+      const shown = clamp(gain * fade * duck, 0, 1);
 
       /* 요소 경로 하나 — 볼륨은 el.volume 으로 (iOS 는 1.0 으로 고정될 수 있다).
          매 프레임 불리므로 같은 값은 다시 쓰지 않는다. */
@@ -806,6 +808,10 @@
       let g = 1;
       if (num(item.fadeIn, 0) > 0) g = Math.min(g, clamp(local / num(item.fadeIn, 0), 0, 1));
       if (num(item.fadeOut, 0) > 0) g = Math.min(g, clamp((dur - local) / num(item.fadeOut, 0), 0, 1));
+      /* v69 — '더킹' 을 켠 오디오 블록은 말소리 구간에서 줄인다 */
+      if (item && item.duck && SE.ducking && this.project) {
+        g *= SE.ducking.gainAt(SE.ducking.ensure(this.project), num(item.start, 0) + num(local, 0));
+      }
       return clamp(g, 0, 1);
     }
 

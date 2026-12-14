@@ -944,6 +944,61 @@ def _piecewise_expr(points: list[tuple[float, float]], var: str = "t") -> str:
     return expr
 
 
+DUCK_MAX_INTERVALS = 300
+
+
+def normalize_ducking(raw) -> dict:
+    """web/js/ducking.js normalize 와 같은 규칙. 구간은 웹이 파형으로 찾아 저장한 값을 쓴다."""
+    r = raw if isinstance(raw, dict) else {}
+    intervals = []
+    for x in r.get("intervals") or []:
+        if not isinstance(x, dict):
+            continue
+        a = max(0.0, _num(x.get("start"), 0.0))
+        b = max(0.0, _num(x.get("end"), 0.0))
+        if b - a > 0.01:
+            intervals.append((round(a, 3), round(b, 3)))
+    intervals.sort()
+    return {
+        "enabled": bool(r.get("enabled")),
+        "amount": _num(r.get("amount"), 0.6, 0.0, 0.95),
+        "attack": _num(r.get("attack"), 0.12, 0.02, 2.0),
+        "release": _num(r.get("release"), 0.45, 0.02, 3.0),
+        "intervals": intervals[:DUCK_MAX_INTERVALS],
+    }
+
+
+def duck_gain_at(d: dict, t: float) -> float:
+    """ducking.js gainAt 과 같은 곡선 (테스트용)."""
+    if not d.get("enabled") or d.get("amount", 0) <= 0:
+        return 1.0
+    low = 1.0 - d["amount"]
+    g = 1.0
+    for a, b in d["intervals"]:
+        if t < a - d["attack"]:
+            break
+        if t < a:
+            r = (t - (a - d["attack"])) / d["attack"]
+        elif t <= b:
+            r = 1.0
+        else:
+            r = 1.0 - (t - b) / d["release"]
+        r = max(0.0, min(1.0, r))
+        g = min(g, 1.0 - (1.0 - low) * r)
+    return g
+
+
+def duck_expr(d: dict, var: str = "t") -> str | None:
+    """더킹 곡선 → ffmpeg volume 식. 구간은 웹에서 이미 겹치지 않게 합쳐져 있으므로 각 구간 사다리꼴의 합으로 쓴다.
+    1 - amount * Σ min(clip((t-(a-at))/at,0,1), clip((b+rel-t)/rel,0,1))"""
+    if not d.get("enabled") or d.get("amount", 0) <= 0 or not d.get("intervals"):
+        return None
+    at, rel = d["attack"], d["release"]
+    terms = [f"min(clip(({var}-{a - at:.3f})/{at:.3f},0,1),clip(({b + rel:.3f}-{var})/{rel:.3f},0,1))"
+             for a, b in d["intervals"]]
+    return f"max(0,1-{d['amount']:.3f}*({'+'.join(terms)}))"
+
+
 def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dict:
     """project.json + 미디어 메타 → 렌더에 필요한 정규화 구조."""
     if not isinstance(project, dict):
@@ -1345,7 +1400,10 @@ def normalize_project(project: dict, metas: list[dict], paths: list[str]) -> dic
 
     return {
         "aspect": aspect,
-        "output": {"width": ow, "height": oh, "fps": fps, "crf": crf, "preset": preset},
+        "output": {"width": ow, "height": oh, "fps": fps, "crf": crf, "preset": preset,
+                   # v69 — 음량 맞추기(EBU R128 -14 LUFS, 쇼츠 플랫폼 기준)
+                   "loudnorm": bool(out.get("loudnorm"))},
+        "ducking": normalize_ducking(project.get("ducking")),
         "clips": clips,
         "v1_hidden": v1_hidden,
         "track_count": len(project.get("tracks") or []),
@@ -1544,6 +1602,8 @@ def _norm_audio_item(raw: dict, meta: dict, path: str) -> dict | None:
         "fade_out": _num(raw.get("fadeOut"), 0.0, 0.0, 5.0),
         "track": str(raw.get("trackId") or ""),
         "src_dur": round(src_dur, 3),
+        # v69 — 배경음 자동 줄이기 대상
+        "duck": bool(raw.get("duck")),
         # v66 — 다음 블록과의 오디오 디졸브
         "transition": _normalize_audio_transition(raw.get("transition") or raw.get("transitionOut")),
     }
@@ -3016,6 +3076,8 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
     mix_parts = []
 
     bgm = project["bgm"]
+    # v69 — 배경음 자동 줄이기 (BGM + duck 을 켠 A2 블록에 같은 곡선)
+    duck = duck_expr(project.get("ducking") or {})
     if bgm_path and not bgm["muted"] and bgm["volume"] > 0:
         if bgm["loop"]:
             inputs += ["-stream_loop", "-1", "-i", bgm_path]
@@ -3041,7 +3103,9 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
             f"volume={bgm['volume']:.4f},"
             + bgm_fade
             + (_audio_delay(delay_ms / 1000.0) + "," if delay_ms > 0 else "")
-            + f"apad,atrim=duration={total:.4f}[bgm]"
+            + f"apad,atrim=duration={total:.4f}"
+            + (f",volume=volume='{duck}':eval=frame" if duck else "")
+            + "[bgm]"
         )
         mix_inputs.append("bgm")
 
@@ -3120,6 +3184,8 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
             chain.append(_audio_delay(delay / 1000.0))
         chain.append("apad")
         chain.append(f"atrim=duration={total:.4f}")
+        if duck and item.get("duck"):
+            chain.append(f"volume=volume='{duck}':eval=frame")
         parts.append(f"[{idx}:a]{','.join(chain)}[{label}]")
         extra_audio.append(label)
 
@@ -3140,12 +3206,14 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
 
     mix_inputs.extend(extra_audio)
 
+    # v69 — 음량 맞추기: 리미터 앞에서 -14 LUFS(유튜브·틱톡·인스타 기준)로 한 번에 맞춘다
+    loud = "loudnorm=I=-14:TP=-1.5:LRA=11," if (project.get("output") or {}).get("loudnorm") else ""
     if len(mix_inputs) == 1:
-        parts.append("[amain]alimiter=limit=0.98,aresample=48000[aout]")
+        parts.append(f"[amain]{loud}alimiter=limit=0.98,aresample=48000[aout]")
     else:
         pairs = "".join(f"[{m}]" for m in mix_inputs)
         parts.append(f"{pairs}amix=inputs={len(mix_inputs)}:duration=longest:dropout_transition=0:normalize=0[amixed]")
-        parts.append("[amixed]alimiter=limit=0.98,aresample=48000[aout]")
+        parts.append(f"[amixed]{loud}alimiter=limit=0.98,aresample=48000[aout]")
 
     fps_sync = _fps_sync_args(ffmpeg)
     cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", *inputs,

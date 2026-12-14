@@ -1156,6 +1156,8 @@
     const total = S.duration(project);
     if (total <= 0) throw new Error('내보낼 클립이 없습니다.');
     S.syncTracks(project);
+    /* v69 — 배경음 자동 줄이기 구간을 최신으로 (녹화 중에는 다시 계산하지 않는다) */
+    if (SE.ducking) { try { SE.ducking.ensure(project); } catch (e) { /* 파형 없음 */ } }
 
     const canvas = document.createElement('canvas');
     canvas.width = project.output.width || 1080;
@@ -1278,8 +1280,10 @@
             let dg = 1;
             if (prev && S.audioDissolveGain) dg *= S.audioDissolveGain(prev, 'in', t);
             if (next && S.audioDissolveGain) dg *= S.audioDissolveGain(next, 'out', t);
+            /* v69 — 배경음 자동 줄이기 대상 블록 */
+            const duckG = (item.duck && SE.ducking) ? SE.ducking.gainAt(project.ducking, t) : 1;
             const g = on && audible && !item.muted
-              ? master * (item.volume === undefined ? 0.8 : item.volume) * fade * dg : 0;
+              ? master * (item.volume === undefined ? 0.8 : item.volume) * fade * dg * duckG : 0;
             mix.setAudioGain(item.id, g);
           }
         }
@@ -1288,7 +1292,8 @@
         const bStart = Math.max(0, S.num(bgm.trackStart, 0));
         const bLen = S.bgmLength ? S.bgmLength(bgm) : 0;
         const bFade = S.fadeFactor ? S.fadeFactor(bgm.fadeIn, bgm.fadeOut, t - bStart, bLen) : 1;
-        mix.setBgmGain((bgm.muted ? 0 : (bgm.volume || 0)) * bFade);
+        const bDuck = SE.ducking ? SE.ducking.gainAt(project.ducking, t) : 1;
+        mix.setBgmGain((bgm.muted ? 0 : (bgm.volume || 0)) * bFade * bDuck);
       }
       prog.update('record', t / Math.max(0.01, total));
       emit('record', { pct: t / Math.max(0.01, total) });

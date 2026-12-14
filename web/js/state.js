@@ -383,6 +383,7 @@
       /* v64 — 자석 붙이기(자동 붙임). OFF = 자유 배치(빈 공간 허용), ON = 캡컷식으로 빈틈 없이 이어 붙임 */
       magnet: false,
       createdAt: new Date().toISOString(),
+      ducking: normalizeDucking(null),
     };
     syncTracks(p);
     return p;
@@ -1259,6 +1260,8 @@
       /* v66 — 다음 블록과의 오디오 디졸브 (저장·불러오기·복제·undo 모두 이 값을 그대로 쓴다) */
       transition: normalizeAudioTransition(a.transition || a.transitionOut),
       trackId: String(a.trackId || ''),
+      /* v69 — 말소리가 나올 때 자동으로 줄일지 (배경음 자동 줄이기 대상) */
+      duck: !!a.duck,
     };
   }
 
@@ -1895,6 +1898,20 @@
     return clamp(g, 0, 1);
   }
 
+  /* v69 — 배경음 자동 줄이기 설정. 계산은 ducking.js (나중에 실리므로 부를 때 찾는다). */
+  function normalizeDucking(raw) {
+    if (SE.ducking && SE.ducking.normalize) return SE.ducking.normalize(raw);
+    const r = raw && typeof raw === 'object' ? raw : {};
+    return {
+      enabled: !!r.enabled, amount: clamp(num(r.amount, 0.6), 0, 0.95),
+      attack: clamp(num(r.attack, 0.12), 0.02, 2), release: clamp(num(r.release, 0.45), 0.02, 3),
+      sensitivity: clamp(num(r.sensitivity, 0.18), 0.02, 0.8), hold: clamp(num(r.hold, 0.25), 0, 2),
+      intervals: (Array.isArray(r.intervals) ? r.intervals : []).filter(x => x && num(x.end, 0) > num(x.start, 0))
+        .map(x => ({ start: round(num(x.start, 0), 3), end: round(num(x.end, 0), 3) })),
+      sig: String(r.sig || ''),
+    };
+  }
+
   function normalizeAudio(raw) {
     const a = raw && typeof raw === 'object' ? raw : {};
     return { volume: clamp(num(a.volume, 1), 0, 1), muted: !!a.muted };
@@ -1999,6 +2016,8 @@
       fps: clamp(num(out.fps, 30), 1, 120),
       crf: Math.round(clamp(num(out.crf, 18), 0, 51)),
       preset: String(out.preset || 'medium'),
+      /* v69 — 내보낼 때 음량 맞추기(EBU R128, -14 LUFS) — FFmpeg 렌더 전용 */
+      loudnorm: !!out.loudnorm,
     };
 
     const rawClips = Array.isArray(raw.clips) ? raw.clips : null;
@@ -2030,6 +2049,7 @@
     }
 
     base.audio = normalizeAudio(raw.audio);
+    base.ducking = normalizeDucking(raw.ducking);
 
     const bgm = normalizeBgm(raw.bgm);
     /* 예전 v1 저장본은 BGM 파일만 있고 mediaId 가 없다 → 관례 키 'bgm' 으로 연결 */
@@ -2145,6 +2165,7 @@
       fadeIn: num(a.fadeIn, 0), fadeOut: num(a.fadeOut, 0),
       transition: normalizeAudioTransition(a.transition),
       trackId: a.trackId || '',
+      duck: !!a.duck,
     };
   }
 
@@ -2304,6 +2325,13 @@
       magnet: !!project.magnet,
       audio: normalizeAudio(project.audio),
       bgm: normalizeBgm(project.bgm),
+      /* v69 — 배경음 자동 줄이기 (켜져 있으면 저장 직전에 말소리 구간을 최신으로) */
+      ducking: (() => {
+        if (project.ducking && project.ducking.enabled && SE.ducking && SE.ducking.ensure) {
+          try { SE.ducking.ensure(project); } catch (e) { /* 파형 없음 — 저장된 구간 유지 */ }
+        }
+        return normalizeDucking(project.ducking);
+      })(),
       clips: (project.clips || []).map(clipJSON),
       tracks: project.tracks.map(t => serializeTrack(project, t)),
       pips: (project.pips || []).map(p => ({
@@ -2396,7 +2424,7 @@
     normalizeSubtitle, fitSubtitles, prepareSubtitles, activeSubtitles, hasContent,
     normalizePip, preparePips, activePips, pipEnd,
     normalizeSfx, prepareSfx, activeSfx,
-    normalizeBgm, bgmLength, normalizeAudio, fadeFactor, SUB_FADE_MAX,
+    normalizeBgm, bgmLength, normalizeAudio, normalizeDucking, fadeFactor, SUB_FADE_MAX,
     /* v3 트랙 */
     TRACK_TYPES, TRACK_PREFIX, TRACK_NAMES, MAX_TRACKS, trackLabel,
     createTrack, syncTracks, trackById, trackItems, tracksOf, addTrack, removeTrack,

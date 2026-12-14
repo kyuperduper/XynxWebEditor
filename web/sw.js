@@ -461,6 +461,7 @@ const SHELL = [
   './js/storage.js',
   './js/history.js',
   './js/audio.js',
+  './js/ducking.js',
   './js/media.js',
   './js/segment.js',
   './js/ai.js',
