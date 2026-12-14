@@ -110,7 +110,36 @@
         raw.push({ start: Math.max(it.outStart, a), end: Math.min(it.outEnd, b) });
       }
     }
+    /* v69 — 내레이션(말소리로 표시한 오디오 블록)도 말소리 구간으로 센다 */
+    for (const it of speechItems(project)) {
+      const info = peaksFor(it.mediaId);
+      if (!info || !info.peaks) continue;
+      const a0 = num(it.trimStart, 0);
+      const b0 = num(it.trimEnd, a0 + num(it.duration, 0));
+      const srcDur = num(info.duration, num(it.sourceDuration, b0));
+      const start = num(it.start, 0);
+      const dur = S.audioItemDuration ? S.audioItemDuration(it) : num(it.duration, b0 - a0);
+      for (const sp of speechInSource(info.peaks, srcDur, a0, b0, d.sensitivity)) {
+        const a = start + (sp.start - a0);
+        const b = start + (sp.end - a0);
+        raw.push({ start: Math.max(start, a), end: Math.min(start + dur, b) });
+      }
+    }
     return mergeIntervals(raw.filter(x => x.end - x.start > 0.01), d.attack, d.release, d.hold);
+  }
+
+  /* 말소리로 표시한(speech) 오디오 블록 — 음소거·0 볼륨·숨긴 트랙은 뺀다 */
+  function speechItems(project) {
+    const S = SE.state;
+    const out = [];
+    for (const track of (S.tracksOf ? S.tracksOf(project, 'audio') : [])) {
+      if (track.legacy) continue;
+      if (S.trackAudible && !S.trackAudible(project, track)) continue;
+      for (const it of S.trackItems(project, track)) {
+        if (it && it.speech && it.mediaId && !it.muted && num(it.volume, 0.8) > 0.001) out.push(it);
+      }
+    }
+    return out;
   }
 
   /* 구간이 바뀌었는지 볼 서명 — V1 배치·볼륨·설정이 같으면 다시 계산하지 않는다 */
@@ -122,6 +151,9 @@
     for (const it of tl.items) {
       const c = it.clip;
       parts.push([c.mediaId, round(c.start, 3), round(c.end, 3), round(it.outStart, 3), num(c.speed, 1), c.reverse ? 1 : 0, c.muted ? 1 : 0, num(c.volume, 1) > 0.001 ? 1 : 0].join(','));
+    }
+    for (const it of speechItems(project)) {
+      parts.push(['s', it.mediaId, round(num(it.start, 0), 3), round(num(it.trimStart, 0), 3), round(num(it.trimEnd, 0), 3)].join(','));
     }
     return parts.join('|');
   }
@@ -139,7 +171,8 @@
     if (project.ducking.sig === sig && Array.isArray(project.ducking.intervals)) return project.ducking;
     const getter = peaksFor || libraryPeaks;
     const S = SE.state;
-    const missing = S.timeline(project).items.some(it => it.clip.mediaId && it.clip.kind === 'video' && !getter(it.clip.mediaId));
+    const missing = S.timeline(project).items.some(it => it.clip.mediaId && it.clip.kind === 'video' && !getter(it.clip.mediaId))
+      || speechItems(project).some(it => !getter(it.mediaId));
     if (missing && (project.ducking.intervals || []).length) return project.ducking;
     project.ducking.intervals = detect(project, getter);
     if (!missing) project.ducking.sig = sig;
@@ -174,5 +207,5 @@
     return gainAt(project.ducking, t);
   }
 
-  SE.ducking = { DEFAULT, MAX_INTERVALS, normalize, mergeIntervals, speechInSource, detect, signature, ensure, gainAt, ducks, gainForItem, libraryPeaks };
+  SE.ducking = { DEFAULT, MAX_INTERVALS, normalize, mergeIntervals, speechInSource, detect, speechItems, signature, ensure, gainAt, ducks, gainForItem, libraryPeaks };
 })(window);

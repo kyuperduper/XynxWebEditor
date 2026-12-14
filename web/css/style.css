@@ -1968,3 +1968,9 @@ button.mi-card[hidden]{display:none}
 .tr-word{appearance:none;border:0;background:none;color:inherit;font:inherit;padding:1px 3px;margin:0 1px;border-radius:5px;cursor:pointer}
 .tr-word.filler{text-decoration:underline dotted rgba(255,200,90,.8)}
 .tr-word.cut{background:rgba(255,90,120,.22);color:#ff9db5;text-decoration:line-through}
+
+/* v69 — 내레이션 녹음 */
+.vo-meter { height: 10px; border-radius: 6px; background: rgba(255,255,255,.08); overflow: hidden; margin: 4px 0 8px; }
+.vo-level { height: 100%; width: 0; background: #4ade80; transition: width .06s linear; }
+.vo-level.hot { background: #f87171; }
+.vo-status { font-variant-numeric: tabular-nums; margin: 0 0 8px; color: var(--muted, #aab); }

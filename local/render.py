@@ -1604,6 +1604,7 @@ def _norm_audio_item(raw: dict, meta: dict, path: str) -> dict | None:
         "src_dur": round(src_dur, 3),
         # v69 — 배경음 자동 줄이기 대상
         "duck": bool(raw.get("duck")),
+        "speech": bool(raw.get("speech")),
         # v66 — 다음 블록과의 오디오 디졸브
         "transition": _normalize_audio_transition(raw.get("transition") or raw.get("transitionOut")),
     }

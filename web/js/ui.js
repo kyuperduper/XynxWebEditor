@@ -2889,7 +2889,7 @@
      (내보내기·저장소·원본 연결·Suno·무음 자동 컷처럼 작업을 막는 대화상자만 모달로 남긴다.) */
   const INSPECTOR_SHEETS = {
     clip: true, sub: true, audio: true, pip: true, sfx: true, aitem: true,
-    transition: true, aspect: true, captions: true, adissolve: true, transcript: true,
+    transition: true, aspect: true, captions: true, adissolve: true, transcript: true, voiceover: true,
   };
   /* 선택을 따라가는 시트 — 한 대상(클립·자막·오디오…)을 편집하는 시트만 */
   const FOLLOW_SHEETS = { clip: true, sub: true, pip: true, sfx: true, aitem: true, transition: true };
@@ -2907,6 +2907,8 @@
   }
   function closeSheet() {
     try { stopSilencePreview(); } catch (e) { /* 아직 정의 전이면 무시 */ }
+    /* v69 — 녹음 중에 시트를 닫으면 정지하고 넣는다 (녹음을 잃지 않게) */
+    try { if (voiceoverUi && voiceoverUi.busy()) voiceoverUi.finish(); } catch (e) { /* 아직 정의 전이면 무시 */ }
     app.sheet = null;
     const layer = $('sheetLayer');
     layer.hidden = true;
@@ -2960,6 +2962,7 @@
     else if (s.kind === 'autocut') renderAutoCutSheet();
     else if (s.kind === 'captions') { if (captionUi) captionUi.render(); }
     else if (s.kind === 'transcript') { if (transcriptUi) transcriptUi.render(); }
+    else if (s.kind === 'voiceover') { if (voiceoverUi) voiceoverUi.render(); }
     else if (s.kind === 'storage') renderStorageSheet();
     else if (s.kind === 'relink') { if (importUi) importUi.renderRelink(); }
     else if (s.kind === 'suno') { if (SE.suno) SE.suno.renderSheet(); }
@@ -4258,6 +4261,12 @@
       </div>
 
       <div class="section">
+        <p class="section-title">내레이션</p>
+        <button class="btn small" id="btnVoiceover" type="button">${SE.icons.icon('music', '', 14)}<span>내레이션 녹음</span></button>
+        <p class="hint">플레이헤드부터 영상을 보며 마이크로 녹음하고, 끝나면 내레이션 트랙에 바로 놓습니다.</p>
+      </div>
+
+      <div class="section">
         <p class="section-title">AI 음악 (Suno)</p>
         <div class="suno-inline">
           <div class="suno-inline-text"><b>Suno로 음악 만들기</b>
@@ -4348,6 +4357,7 @@
       if (SE.ducking) SE.ducking.ensure(p);
       if ($('duckInfo')) $('duckInfo').textContent = `말소리 구간 ${(p.ducking.intervals || []).length}개 — V1 영상 소리의 파형으로 찾습니다.`;
     };
+    if ($('btnVoiceover')) $('btnVoiceover').addEventListener('click', () => { if (voiceoverUi) voiceoverUi.open(); });
     $('duckOn').addEventListener('change', (e) => {
       SE.history.before('배경음 자동 줄이기');
       p.ducking = S.normalizeDucking(Object.assign({}, p.ducking, { enabled: e.target.checked }));
@@ -5089,6 +5099,11 @@
   /* ---------- v69 대본 편집 시트 (ui-transcript.js) ---------- */
   const transcriptUi = (SE.uiTranscript && typeof SE.uiTranscript.create === 'function')
     ? SE.uiTranscript.create({ $, esc, app, toast, commit, openSheet: (kind, id, focus) => openSheet(kind, id, focus) })
+    : null;
+
+  /* ---------- v69 내레이션 녹음 시트 (ui-voiceover.js) ---------- */
+  const voiceoverUi = (SE.uiVoiceover && typeof SE.uiVoiceover.create === 'function' && SE.voiceover)
+    ? SE.uiVoiceover.create({ $, app, toast, commit, openSheet: (kind, id, focus) => openSheet(kind, id, focus) })
     : null;
 
   function renderExportSheet() {

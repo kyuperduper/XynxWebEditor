@@ -1262,6 +1262,8 @@
       trackId: String(a.trackId || ''),
       /* v69 — 말소리가 나올 때 자동으로 줄일지 (배경음 자동 줄이기 대상) */
       duck: !!a.duck,
+      /* v69 — 말소리(내레이션) 블록: 배경음 자동 줄이기가 이 구간도 말소리로 본다 */
+      speech: !!a.speech,
     };
   }
 
@@ -2166,6 +2168,7 @@
       transition: normalizeAudioTransition(a.transition),
       trackId: a.trackId || '',
       duck: !!a.duck,
+      speech: !!a.speech,
     };
   }
 
