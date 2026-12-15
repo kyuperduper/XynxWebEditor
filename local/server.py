@@ -67,6 +67,7 @@ import threading
 import time
 import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from http import HTTPStatus
@@ -270,6 +271,54 @@ def origin_is_allowed(origin: str) -> bool:
     if raw in allowed or (name and name in allowed):
         return True
     return name in _env_list("XYNX_ALLOWED_HOSTS")
+
+
+# ---------------------------------------------------------------------------
+# 일반 엔드포인트의 Origin 가드 (교차 사이트 렌더·다운로드 차단)
+#   토큰이 없는 엔진(맥 서비스 기본값)은 127.0.0.1 에 떠 있기만 하면 사용자가 연
+#   아무 웹페이지가 fetch 로 /render · /upload · /suno · /auto-captions 를 부를 수 있었다.
+#   Origin 헤더를 보내는 브라우저 요청은 아래 오리진만 통과시킨다.
+#     · 루프백 오리진 (엔진의 /app/, node server.js 개발 서버, wrangler pages dev)
+#     · 배포된 편집기 오리진 (EDITOR_ORIGINS — GitHub Pages)
+#     · XYNX_ALLOWED_ORIGINS · XYNX_ALLOWED_HOSTS 로 지정한 오리진
+#   Origin 이 없는 요청(curl·스크립트)은 그대로 통과하고, 토큰이 켜져 있으면 토큰이 관문이다.
+# ---------------------------------------------------------------------------
+
+# 이 저장소의 편집기가 배포되는 오리진 (https://kyuperduper.github.io/XynxWebEditor/web/)
+EDITOR_ORIGINS = frozenset({"https://kyuperduper.github.io"})
+
+
+def editor_origin_allowed(origin) -> bool:
+    """일반 엔드포인트·CORS 용 Origin 검사 — 없으면 통과, 'null'·외부 사이트는 거부."""
+    raw = str(origin or "").strip().lower().rstrip("/")
+    if not raw:
+        return True
+    if raw == "null":
+        return False
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    if raw in EDITOR_ORIGINS:
+        return True
+    return origin_is_allowed(raw)
+
+
+def cors_origin_allowed(origin) -> bool:
+    """CORS 응답에 Origin 을 돌려줘도 되는지.
+    토큰이 켜진 엔진은 토큰이 관문이라(외부 사이트는 토큰을 모른다) 기존처럼 어떤 오리진이든 허용한다."""
+    if auth_required():
+        return str(origin or "").strip().lower() != "null"
+    return editor_origin_allowed(origin)
+
+
+def origin_error(headers) -> tuple[int, str] | None:
+    """일반 엔드포인트의 Origin 검사 — 거부면 (status, message), 통과면 None."""
+    if auth_required() and request_authorized(headers):
+        return None          # 맞는 토큰을 가진 요청 (터널 편집기 등)
+    if editor_origin_allowed(headers.get("Origin")):
+        return None
+    return (403, "허용되지 않은 Origin 입니다 — 다른 사이트에서는 이 엔진을 부를 수 없습니다. "
+                 "편집기 주소를 XYNX_ALLOWED_ORIGINS 로 허용하거나 --auth-token 을 쓰세요.")
 
 
 def mcp_auth_error(headers, remote_addr: str) -> tuple[int, str] | None:
@@ -633,6 +682,68 @@ def guard_media_path(path: str, field: str = "path") -> str:
                       "다른 폴더를 쓰려면 XYNX_MEDIA_ROOT 로 지정하세요.")
 
 
+# ---------------------------------------------------------------------------
+# 렌더 요청의 fontDir · fontFile 제한
+#   fontDir 은 ffmpeg 필터 문자열(fontsdir=…)에 들어가고 fontFile 은 작업 폴더로 복사된다.
+#   요청이 아무 경로나 넣지 못하도록 폰트 폴더 안의 폰트만 받는다.
+#   추가 폴더는 XYNX_FONT_ROOT (쉼표/세미콜론 구분).
+# ---------------------------------------------------------------------------
+
+FONT_EXTENSIONS = (".ttf", ".otf", ".ttc")
+_FILTER_SPECIAL = re.compile(r"[:,;\[\]'\\=\r\n]")
+
+
+def font_roots() -> list[str]:
+    here = os.path.dirname(os.path.abspath(__file__))
+    cands = [os.path.join(here, "fonts"),
+             os.path.join(os.path.dirname(here), "web", "fonts"),
+             "/System/Library/Fonts", "/Library/Fonts", os.path.expanduser("~/Library/Fonts"),
+             "/usr/share/fonts", "/usr/local/share/fonts", os.path.expanduser("~/.fonts"),
+             os.path.expanduser("~/.local/share/fonts"), "C:\\Windows\\Fonts"]
+    if STATE.get("font_file"):
+        cands.append(os.path.dirname(str(STATE["font_file"])))
+    raw = (os.environ.get("XYNX_FONT_ROOT") or "").strip()
+    if raw:
+        cands.extend(item.strip() for item in re.split(r"[,;\n]+", raw) if item.strip())
+    roots: list[str] = []
+    for cand in cands:
+        try:
+            real = os.path.realpath(os.path.abspath(os.path.expanduser(cand)))
+        except OSError:
+            continue
+        if real not in roots:
+            roots.append(real)
+    return roots
+
+
+def _inside_font_roots(real: str) -> bool:
+    for root in font_roots():
+        if real == root or real.startswith(root.rstrip(os.sep) + os.sep):
+            return True
+    return False
+
+
+def guard_font_query(font_dir: str | None, font_file: str | None) -> tuple[str | None, str | None]:
+    """렌더 요청의 fontDir/fontFile 을 검사한다 (허용 밖이면 RenderError → 400)."""
+    out_dir = None
+    out_file = None
+    if font_dir:
+        real = os.path.realpath(os.path.abspath(os.path.expanduser(str(font_dir))))
+        if _FILTER_SPECIAL.search(re.sub(r"^[A-Za-z]:", "", real)):   # Windows 드라이브 문자(C:)는 허용
+            raise RenderError("fontDir 에 쓸 수 없는 문자가 있습니다 (: , ; [ ] ' = \\).")
+        if not os.path.isdir(real) or not _inside_font_roots(real):
+            raise RenderError("fontDir 는 폰트 폴더 안이어야 합니다 — 다른 폴더는 XYNX_FONT_ROOT 로 지정하세요.")
+        out_dir = real
+    if font_file:
+        real = os.path.realpath(os.path.abspath(os.path.expanduser(str(font_file))))
+        if os.path.splitext(real)[1].lower() not in FONT_EXTENSIONS:
+            raise RenderError("fontFile 은 .ttf · .otf · .ttc 폰트 파일이어야 합니다.")
+        if not os.path.isfile(real) or not _inside_font_roots(real):
+            raise RenderError("fontFile 은 폰트 폴더 안의 파일이어야 합니다 — 다른 폴더는 XYNX_FONT_ROOT 로 지정하세요.")
+        out_file = real
+    return out_dir, out_file
+
+
 def cache_lookup(key: str) -> dict | None:
     with CACHE_LOCK:
         entry = CACHE_INDEX.get(key)
@@ -649,29 +760,45 @@ def cache_by_media_id(media_id: str) -> dict | None:
     with CACHE_LOCK:
         for entry in CACHE_INDEX.values():
             if entry.get("mediaId") == media_id and os.path.isfile(entry.get("path") or ""):
+                entry["used"] = time.time()   # 오래 안 쓴 것부터 지우는 기준 (저장은 다음 색인 갱신 때)
                 return dict(entry)
     return None
 
 
-def _write_part(key: str, index: int, data_path: str, size: int) -> bool:
+# 업로드 캐시 상한 (M1)
+#   · 조각 폴더는 (키, 조각 수, 파일 크기)로 나눈다 — 조각 크기가 달라진 업로드가
+#     예전 조각과 섞여 엉뚱한 파일로 조립되지 않게 한다.
+#   · 조립에 실패하면(크기·내용 해시가 다르면) 조각을 지워 다음 업로드가 처음부터 다시 받게 한다.
+#   · 오래 방치된 미완성 조각은 지우고, 완성본은 전체 크기 상한을 넘으면 오래 안 쓴 것부터 지운다.
+PART_MAX_AGE_SEC = float(os.environ.get("XYNX_PART_MAX_AGE_SEC") or 24 * 3600)
+CACHE_MAX_BYTES = int(float(os.environ.get("XYNX_CACHE_MAX_BYTES") or 20 * 1024 ** 3))
+CACHE_EVICT_GRACE_SEC = 15 * 60    # 막 쓰인 미디어는 렌더 중일 수 있어 지우지 않는다
+_LAST_PART_SWEEP = [0.0]
+
+
+def _part_id(key: str, total: int, size: int) -> str:
+    return _key_id(f"{key}|{int(total)}|{int(size)}")
+
+
+def _part_dir(key: str, total: int, size: int) -> str:
+    return os.path.join(STATE["cacheDir"], "parts", _part_id(key, total, size))
+
+
+def _write_part(key: str, total: int, size: int, index: int, data_path: str) -> bool:
     """청크 하나를 저장한다. 조립은 바깥에서 (락을 잡고) 한다."""
-    part_dir = os.path.join(STATE["cacheDir"], "parts", _key_id(key))
+    part_dir = _part_dir(key, total, size)
     os.makedirs(part_dir, exist_ok=True)
     part_path = os.path.join(part_dir, f"{index:05d}.part")
     tmp = part_path + ".tmp"
     shutil.move(data_path, tmp)
     os.replace(tmp, part_path)
     with CACHE_LOCK:
-        PARTS.setdefault(_key_id(key), set()).add(index)
+        PARTS.setdefault(_part_id(key, total, size), set()).add(index)
     return True
 
 
-def _part_dir(key: str) -> str:
-    return os.path.join(STATE["cacheDir"], "parts", _key_id(key))
-
-
-def _existing_parts(key: str, total: int) -> set[int]:
-    d = _part_dir(key)
+def _existing_parts(key: str, total: int, size: int) -> set[int]:
+    d = _part_dir(key, total, size)
     found: set[int] = set()
     if not os.path.isdir(d):
         return found
@@ -686,16 +813,87 @@ def _existing_parts(key: str, total: int) -> set[int]:
     return found
 
 
+def _drop_parts(key: str, total: int, size: int) -> None:
+    shutil.rmtree(_part_dir(key, total, size), ignore_errors=True)
+    PARTS.pop(_part_id(key, total, size), None)
+
+
+def _file_sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def sweep_stale_parts(now: float | None = None, force: bool = False) -> int:
+    """PART_MAX_AGE_SEC 동안 새 조각이 오지 않은 미완성 업로드 폴더를 지운다."""
+    now = time.time() if now is None else now
+    if not force and now - _LAST_PART_SWEEP[0] < 600:
+        return 0
+    _LAST_PART_SWEEP[0] = now
+    root = os.path.join(STATE["cacheDir"], "parts")
+    removed = 0
+    if not os.path.isdir(root):
+        return 0
+    with CACHE_LOCK:
+        for name in os.listdir(root):
+            d = os.path.join(root, name)
+            if not os.path.isdir(d):
+                continue
+            try:
+                newest = max([os.path.getmtime(d)] +
+                             [os.path.getmtime(os.path.join(d, f)) for f in os.listdir(d)])
+            except OSError:
+                continue
+            if now - newest > PART_MAX_AGE_SEC:
+                shutil.rmtree(d, ignore_errors=True)
+                PARTS.pop(name, None)
+                removed += 1
+    return removed
+
+
+def enforce_cache_limit(keep_key: str = "", now: float | None = None) -> int:
+    """완성된 미디어 합계가 CACHE_MAX_BYTES 를 넘으면 오래 안 쓴 것부터 지운다."""
+    now = time.time() if now is None else now
+    removed = 0
+    with CACHE_LOCK:
+        total = sum(int(e.get("size") or 0) for e in CACHE_INDEX.values())
+        if total <= CACHE_MAX_BYTES:
+            return 0
+        order = sorted(CACHE_INDEX.items(),
+                       key=lambda kv: float(kv[1].get("used") or kv[1].get("created") or 0))
+        for key, entry in order:
+            if total <= CACHE_MAX_BYTES:
+                break
+            if key == keep_key:
+                continue
+            if now - float(entry.get("used") or entry.get("created") or 0) < CACHE_EVICT_GRACE_SEC:
+                continue
+            try:
+                if entry.get("path") and os.path.isfile(entry["path"]):
+                    os.remove(entry["path"])
+            except OSError:
+                continue
+            CACHE_INDEX.pop(key, None)
+            total -= int(entry.get("size") or 0)
+            removed += 1
+        if removed:
+            _save_index()
+    return removed
+
+
 def assemble_if_ready(key: str, total: int, expected_size: int, name: str) -> dict | None:
-    """모든 조각이 모였으면 하나의 파일로 조립하고 색인에 등록한다."""
+    """모든 조각이 모였으면 하나의 파일로 조립하고 색인에 등록한다.
+    크기나 (sha256: 키라면) 내용 해시가 맞지 않으면 조각을 지우고 RenderError."""
     with CACHE_LOCK:
         existing = cache_lookup(key)
         if existing:
             return existing
-        have = _existing_parts(key, total)
+        have = _existing_parts(key, total, expected_size)
         if len(have) < total:
             return None
-        d = _part_dir(key)
+        d = _part_dir(key, total, expected_size)
         media_id = _media_id(key)
         target = os.path.join(STATE["cacheDir"], "media", f"{media_id}_{_safe_name(name)}")
         tmp = target + ".assembling"
@@ -710,7 +908,14 @@ def assemble_if_ready(key: str, total: int, expected_size: int, name: str) -> di
                         shutil.copyfileobj(fh, out, length=1024 * 1024)
                     written += os.path.getsize(part)
             if expected_size and written != expected_size:
-                raise RenderError(f"조립된 크기가 다릅니다 ({written} != {expected_size}).")
+                raise RenderError(f"조립된 크기가 다릅니다 ({written} != {expected_size}). "
+                                  "받은 조각을 지웠으니 다시 올려 주세요.")
+            if key.startswith("sha256:"):
+                want = key[len("sha256:"):].strip().lower()
+                got = _file_sha256(tmp)
+                if want and got != want:
+                    raise RenderError("조립된 파일의 내용 해시가 업로드 키와 다릅니다. "
+                                      "받은 조각을 지웠으니 다시 올려 주세요.")
             os.replace(tmp, target)
         except Exception:
             try:
@@ -718,20 +923,24 @@ def assemble_if_ready(key: str, total: int, expected_size: int, name: str) -> di
                     os.remove(tmp)
             except OSError:
                 pass
+            # 잘못 섞인 조각을 남겨 두면 이어올리기가 같은 실패를 되풀이한다
+            _drop_parts(key, total, expected_size)
             raise
+        now = time.time()
         entry = {
             "mediaId": media_id,
             "path": target,
             "name": _safe_name(name),
             "size": written,
             "total": total,
-            "created": time.time(),
+            "created": now,
+            "used": now,
         }
         CACHE_INDEX[key] = entry
         _save_index()
-        shutil.rmtree(d, ignore_errors=True)
-        PARTS.pop(_key_id(key), None)
-        return entry
+        _drop_parts(key, total, expected_size)
+    enforce_cache_limit(keep_key=key)
+    return entry
 
 
 def resolve_uploads(project: dict, media_map: dict) -> tuple[list[str], str | None, dict, dict]:
@@ -976,11 +1185,32 @@ def _run_job(job_id: str, media_paths: list[str], project: dict, out_path: str,
 # Suno OAuth 콜백 페이지
 # ---------------------------------------------------------------------------
 
-def _suno_callback_html(ok: bool, message: str, app_origin: str) -> bytes:
-    """Suno 로그인 팝업이 되는 페이지 — 결과를 opener(편집기)에 postMessage 하고 닫힌다."""
-    target = app_origin if re.match(r"^https?://[^/\s]+", app_origin or "") else "*"
-    payload = json.dumps({"type": "xynx-suno-auth", "ok": bool(ok), "message": message,
-                          "targetOrigin": target}, ensure_ascii=False)
+SUNO_CALLBACK_MESSAGE_MAX = 300
+
+
+def script_json(value) -> str:
+    """<script> 안에 넣어도 안전한 JSON — '</script>'·'<!--'·U+2028/2029 로 빠져나가지 못하게 한다."""
+    text = json.dumps(value, ensure_ascii=False)
+    return (text.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+            .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029"))
+
+
+def suno_callback_csp(nonce: str) -> str:
+    """콜백 페이지 CSP — 이 페이지의 인라인 스크립트(nonce) 하나만 실행된다."""
+    return (f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; "
+            "img-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+
+
+def _suno_callback_html(ok: bool, message: str, app_origin: str, nonce: str = "") -> bytes:
+    """Suno 로그인 팝업이 되는 페이지 — 결과를 opener(편집기)에 postMessage 하고 닫힌다.
+    message 는 URL 의 error_description 처럼 외부 입력일 수 있어 길이를 자르고,
+    스크립트 안에는 script_json 으로, 본문에는 HTML 이스케이프로 넣는다."""
+    message = str(message or "")
+    if len(message) > SUNO_CALLBACK_MESSAGE_MAX:
+        message = message[:SUNO_CALLBACK_MESSAGE_MAX] + "…"
+    target = app_origin if re.fullmatch(r"https?://[^/\s\"'<>]+", app_origin or "") else "*"
+    payload = script_json({"type": "xynx-suno-auth", "ok": bool(ok), "message": message,
+                           "targetOrigin": target})
     title = "Suno 연결 완료" if ok else "Suno 연결 실패"
     color = "#63e6a8" if ok else "#ff8fa3"
     html = """<!doctype html><html lang="ko"><head><meta charset="utf-8">
@@ -1001,7 +1231,7 @@ color:#dfe6f5;font-size:13px;cursor:pointer}}
 </style></head><body>
 <div class="card"><div class="mark">{mark}</div><h1>{title}</h1><p>{message}</p>
 <button id="close" type="button">창 닫기</button></div>
-<script>
+<script nonce="{nonce}">
 (function(){{
   var payload = {payload};
   try {{
@@ -1013,7 +1243,32 @@ color:#dfe6f5;font-size:13px;cursor:pointer}}
 }})();
 </script></body></html>"""
     return html.format(title=title, color=color, mark="✓" if ok else "!",
-                       message=_html_escape(message), payload=payload).encode("utf-8")
+                       message=_html_escape(message), payload=payload,
+                       nonce=_html_escape(nonce)).encode("utf-8")
+
+
+def content_disposition(filename: str) -> str:
+    """Content-Disposition — http.server 는 헤더를 latin-1 로만 보내므로 한글 이름은
+    ASCII 대체 이름(filename=)과 RFC 5987 UTF-8 이름(filename*=)을 함께 보낸다 (RFC 6266)."""
+    name = re.sub(r"[\x00-\x1f\x7f/\\]", "_", str(filename or "")).strip() or "download"
+    stem, ext = os.path.splitext(name)
+    ascii_ext = ext if re.fullmatch(r"\.[A-Za-z0-9]{1,8}", ext or "") else ""
+    ascii_stem = re.sub(r"[^A-Za-z0-9._ -]+", "_", stem).strip(" ._") or "download"
+    fallback = (ascii_stem + ascii_ext).replace('"', "_")
+    if fallback == name:
+        return f'attachment; filename="{fallback}"'
+    encoded = urllib.parse.quote(name, safe="")
+    return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}"
+
+
+def header_value(value) -> str:
+    """응답 헤더 값 — 줄바꿈을 없애고 latin-1 로 못 보내는 글자는 퍼센트 인코딩한다."""
+    text = re.sub(r"[\r\n]+", " ", str(value))
+    try:
+        text.encode("latin-1")
+        return text
+    except UnicodeEncodeError:
+        return urllib.parse.quote(text, safe=" !\"#$&'()*+,-./:;<=>?@[]^_`{|}~")
 
 
 def _html_escape(text: str) -> str:
@@ -1033,9 +1288,12 @@ class Handler(BaseHTTPRequestHandler):
         sys.stderr.write("[%s] %s\n" % (time.strftime("%H:%M:%S"), fmt % args))
 
     def _cors(self) -> None:
-        origin = self.headers.get("Origin") or "*"
-        self.send_header("Access-Control-Allow-Origin", origin)
+        origin = self.headers.get("Origin")
         self.send_header("Vary", "Origin")
+        if origin and not cors_origin_allowed(origin):
+            # 허용 밖 사이트에는 CORS 헤더를 주지 않는다 — 브라우저가 응답을 읽지 못한다
+            return
+        self.send_header("Access-Control-Allow-Origin", origin or "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header(
             "Access-Control-Allow-Headers",
@@ -1062,14 +1320,24 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _file_headers(self, content_type: str, length: int, filename: str | None,
+                      extra: dict | None) -> list[tuple[str, str]]:
+        """응답 헤더를 send_response 전에 모두 만든다 — 인코딩 문제가 있어도 상태 줄을
+        보내기 전에 드러나서, 빈 200 대신 정상적인 오류 응답을 보낼 수 있다."""
+        headers = [("Content-Type", content_type), ("Content-Length", str(length))]
+        if filename:
+            headers.append(("Content-Disposition", content_disposition(filename)))
+        for k, v in (extra or {}).items():
+            headers.append((k, header_value(v)))
+        for k, v in headers:
+            v.encode("latin-1")
+        return headers
+
     def _send_bytes(self, data: bytes, content_type: str, filename: str | None = None,
                     extra: dict | None = None) -> None:
+        headers = self._file_headers(content_type, len(data), filename, extra)
         self.send_response(200)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(data)))
-        if filename:
-            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
-        for k, v in (extra or {}).items():
+        for k, v in headers:
             self.send_header(k, v)
         self._cors()
         self.end_headers()
@@ -1078,11 +1346,9 @@ class Handler(BaseHTTPRequestHandler):
     def _send_file(self, path: str, filename: str, content_type: str = "video/mp4",
                    extra: dict | None = None) -> None:
         size = os.path.getsize(path)
+        headers = self._file_headers(content_type, size, filename, extra)
         self.send_response(200)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(size))
-        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
-        for k, v in (extra or {}).items():
+        for k, v in headers:
             self.send_header(k, v)
         self._cors()
         self.end_headers()
@@ -1091,6 +1357,13 @@ class Handler(BaseHTTPRequestHandler):
 
     # --- 라우팅 -----------------------------------------------------------
     def do_OPTIONS(self):  # noqa: N802
+        if not cors_origin_allowed(self.headers.get("Origin")):
+            # 외부 사이트의 사전 요청(preflight)은 거부 — 실제 요청이 나가지 않는다
+            self.send_response(HTTPStatus.FORBIDDEN)
+            self.send_header("Content-Length", "0")
+            self.send_header("Vary", "Origin")
+            self.end_headers()
+            return
         self.send_response(HTTPStatus.NO_CONTENT)
         self.send_header("Content-Length", "0")
         self._cors()
@@ -1107,6 +1380,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json({"ok": False, "error": denied[1], "code": "unauthorized"},
                                        status=denied[0],
                                        extra={"WWW-Authenticate": 'Bearer realm="xynx-editor"'})
+            # 다른 사이트에서 온 요청은 거부한다 (렌더 결과 다운로드·업로드 상태·Suno 등)
+            denied = origin_error(self.headers)
+            if denied:
+                return self._send_json({"ok": False, "error": denied[1], "code": "origin_not_allowed"},
+                                       status=denied[0])
 
         if parsed.path in ("/health", "/api/health"):
             return self._health()
@@ -1168,6 +1446,13 @@ class Handler(BaseHTTPRequestHandler):
                                        status=denied[0],
                                        extra={"WWW-Authenticate": 'Bearer realm="xynx-editor"',
                                               "Connection": "close"})
+        # 다른 사이트에서 온 요청은 거부한다 — /render · /upload/chunk · /auto-captions · /suno/* …
+        #   (CORS 단순 요청은 사전 요청 없이 바로 도착하므로 응답 헤더만으로는 막을 수 없다)
+        denied = origin_error(self.headers)
+        if denied:
+            self.close_connection = True
+            return self._send_json({"ok": False, "error": denied[1], "code": "origin_not_allowed"},
+                                   status=denied[0], extra={"Connection": "close"})
         try:
             if route == "/render" and query.get("cancel") == ["1"]:
                 job_id = (query.get("job") or [""])[0]
@@ -1530,7 +1815,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(size))
         self.send_header("Cache-Control", "private, max-age=86400")
         self.send_header("Accept-Ranges", "none")
-        self.send_header("X-Suno-Audio-Id", os.path.splitext(os.path.basename(target))[0])
+        self.send_header("X-Suno-Audio-Id", header_value(os.path.splitext(os.path.basename(target))[0]))
         self._cors()
         self.end_headers()
         with open(target, "rb") as fh:
@@ -1558,8 +1843,12 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:  # noqa: BLE001
                 traceback.print_exc()
                 message = f"연결 중 오류가 발생했습니다: {exc}"
-        self._send_bytes(_suno_callback_html(ok, message, app_origin),
-                         "text/html; charset=utf-8", extra={"Cache-Control": "no-store"})
+        nonce = uuid.uuid4().hex
+        self._send_bytes(_suno_callback_html(ok, message, app_origin, nonce),
+                         "text/html; charset=utf-8",
+                         extra={"Cache-Control": "no-store",
+                                "Content-Security-Policy": suno_callback_csp(nonce),
+                                "X-Content-Type-Options": "nosniff"})
 
     # --- MCP (Streamable HTTP) --------------------------------------------
     def _mcp_http(self) -> None:
@@ -1671,7 +1960,7 @@ class Handler(BaseHTTPRequestHandler):
         if size > 0:
             total = max(1, (size + chunk_size - 1) // chunk_size)
         with CACHE_LOCK:
-            have = sorted(_existing_parts(key, total)) if total else []
+            have = sorted(_existing_parts(key, total, size)) if total else []
         return self._send_json({"ok": True, "cached": False, "haveParts": have,
                                 "mediaId": "", "name": name, "size": size,
                                 "chunkSize": chunk_size, "total": total})
@@ -1707,14 +1996,15 @@ class Handler(BaseHTTPRequestHandler):
                     remaining -= len(chunk)
             if remaining > 0:
                 raise RenderError("청크 본문이 중간에 끊겼습니다.")
-            _write_part(key, index, body_path, length)
+            sweep_stale_parts()
+            _write_part(key, total, file_size, index, body_path)
             STATE["uploads"] += 1
             STATE["uploadBytes"] += length
             STATE["lastUpload"] = {"key": key[:80], "name": _safe_name(name), "index": index,
                                    "total": total, "bytes": length, "at": time.time()}
             entry = assemble_if_ready(key, total, file_size, name)
             with CACHE_LOCK:
-                received = len(_existing_parts(key, total)) if not entry else total
+                received = len(_existing_parts(key, total, file_size)) if not entry else total
             return self._send_json({
                 "ok": True,
                 "done": bool(entry),
@@ -2312,8 +2602,8 @@ class Handler(BaseHTTPRequestHandler):
         out_dir = workdir or tempfile.mkdtemp(prefix="xynx_out_")
         out_path = os.path.join(out_dir, f"{base}_shorts.mp4")
         font_family = (query.get("fontFamily") or [None])[0]
-        font_dir = (query.get("fontDir") or [None])[0]
-        font_file = (query.get("fontFile") or [None])[0]
+        font_dir, font_file = guard_font_query((query.get("fontDir") or [None])[0],
+                                               (query.get("fontFile") or [None])[0])
         async_req = str((query.get("async") or ["0"])[0]).lower() in ("1", "true", "yes")
 
         if async_req:
@@ -2338,7 +2628,7 @@ class Handler(BaseHTTPRequestHandler):
                 STATE["renders"] += 1
         try:
             self._send_file(out_path, os.path.basename(out_path), extra={
-                "X-Render-Info": json.dumps(result, ensure_ascii=False)
+                "X-Render-Info": json.dumps(result)   # ASCII 로 — 헤더는 latin-1 만 된다
             })
         finally:
             shutil.rmtree(out_dir, ignore_errors=True)

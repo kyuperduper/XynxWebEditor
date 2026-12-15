@@ -10,7 +10,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { createApp, mcpGuard, isLoopback, stopPythonEngine } = require('../server');
+const { createApp, mcpGuard, isLoopback, stopPythonEngine, tokenEquals } = require('../server');
 
 function fakeRes() {
   const res = {
@@ -75,6 +75,31 @@ test('토큰 설정 — Bearer 토큰이 맞아야 통과', () => {
     const right = runGuard({ remote: '203.0.113.9', headers: { authorization: 'Bearer s3cret-token' } });
     assert.equal(right.passed, true, '원격이라도 토큰이 맞으면 통과');
   });
+});
+
+test('토큰 미설정 — 루프백이라도 다른 사이트 Origin 은 /mcp 403', () => {
+  withToken(undefined, () => {
+    const cross = runGuard({ remote: '127.0.0.1',
+      headers: { host: '127.0.0.1:3000', origin: 'https://evil.example' } });
+    assert.equal(cross.passed, false);
+    assert.equal(cross.res.statusCode, 403);
+    assert.match(cross.res.body.error, /Origin/);
+    const nul = runGuard({ remote: '127.0.0.1', headers: { host: '127.0.0.1:3000', origin: 'null' } });
+    assert.equal(nul.passed, false, 'file:// · 샌드박스 iframe 도 막는다');
+    const same = runGuard({ remote: '127.0.0.1',
+      headers: { host: '127.0.0.1:3000', origin: 'http://127.0.0.1:3000' } });
+    assert.equal(same.passed, true, '같은 오리진 편집기는 통과');
+    const cli = runGuard({ remote: '127.0.0.1', headers: { host: '127.0.0.1:3000' } });
+    assert.equal(cli.passed, true, 'Origin 없는 MCP 클라이언트는 통과');
+  });
+});
+
+test('tokenEquals — 같은 토큰만 참, 빈 토큰은 언제나 거짓', () => {
+  assert.equal(tokenEquals('s3cret', 's3cret'), true);
+  assert.equal(tokenEquals('s3cret', 's3cret2'), false);
+  assert.equal(tokenEquals('s3cre', 's3cret'), false);
+  assert.equal(tokenEquals('', ''), false);
+  assert.equal(tokenEquals(undefined, ''), false);
 });
 
 test('createApp — /mcp · /api/mcp 에 토큰 없이 접근하면 401', async () => {

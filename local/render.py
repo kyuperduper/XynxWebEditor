@@ -3064,7 +3064,7 @@ def build_command(ffmpeg: str, project: dict, out_path: str, ass_name: str | Non
     if ass_name:
         chain = f"{sub_filter_name}={ass_name}"
         if font_dir:
-            chain += f":fontsdir={font_dir}"
+            chain += f":fontsdir={_escape_filter_path(font_dir)}"
         vf += f"{chain},"
     vf += "format=yuv420p[vout]"
     parts.append(vf)

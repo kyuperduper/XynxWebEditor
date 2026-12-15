@@ -9,6 +9,7 @@
        앞 트랜잭션이 커밋한 값을 읽는다. (storage.js 동시 저장 레이스 회귀 테스트의 전제)
 
    faults.store / faults.error 를 지정하면 그 스토어의 put 이 그 오류로 실패한다.
+   faults.readStore 를 지정하면 그 스토어의 getAllKeys 가 실패한다 (목록 읽기 실패 흉내).
 */
 
 function makeRequest() {
@@ -17,7 +18,7 @@ function makeRequest() {
 
 function makeIndexedDB() {
   const dbs = new Map();
-  const faults = { store: '', error: null };
+  const faults = { store: '', error: null, readStore: '' };
 
   function makeDb(rec) {
     if (!rec.lock) rec.lock = Promise.resolve();
@@ -103,7 +104,13 @@ function makeIndexedDB() {
             },
             delete(key) { const r = makeRequest(); return add(r, () => { map.delete(key); r.result = undefined; }); },
             clear() { const r = makeRequest(); return add(r, () => { map.clear(); r.result = undefined; }); },
-            getAllKeys() { const r = makeRequest(); return add(r, () => { r.result = Array.from(map.keys()); }); },
+            getAllKeys() {
+              const r = makeRequest();
+              return add(r, () => {
+                if (faults.readStore && faults.readStore === name) throw new Error('읽기 실패 (테스트)');
+                r.result = Array.from(map.keys());
+              });
+            },
           };
         };
         tx.abort = () => finish('abort');

@@ -166,6 +166,9 @@ http://127.0.0.1:4789/app/
 | `--ffmpeg /경로/ffmpeg` | ffmpeg 직접 지정 |
 | `--font-family`, `--font-file`, `--font-dir` | 자막 폰트 지정 |
 | `--cache-dir /경로` | 업로드 미디어 캐시 폴더 (기본 `local/.media_cache`, 환경변수 `XYNX_CACHE_DIR`) |
+| `XYNX_CACHE_MAX_BYTES` | 업로드 미디어 캐시 전체 상한 (기본 20GB). 넘으면 오래 안 쓴 것부터 지움 (15분 안에 쓴 것은 남김) |
+| `XYNX_FONT_ROOT` | 렌더 요청의 `fontDir`·`fontFile` 로 쓸 수 있는 폰트 폴더 추가 (기본: 동봉 폰트·시스템 폰트 폴더만) |
+| `XYNX_PART_MAX_AGE_SEC` | 조립되지 않은 업로드 조각을 남겨 두는 시간 (기본 86400초 = 하루) |
 
 ## 3. CLI 렌더 (브라우저 없이)
 

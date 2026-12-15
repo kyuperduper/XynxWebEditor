@@ -43,7 +43,9 @@ const DOWNLOAD_NAMES = ['audiodownload', 'downloadaudio', 'download'];
 
 /* 모듈(=아이솔레이트) 안에서만 쓰는 캐시 — 사라져도 다시 받으면 된다 */
 let discoveryCache = { at: 0, meta: null, as: null };
-let sessionCache = { at: 0, id: '', protocol: PROTOCOL_VERSION };
+/* MCP 세션 ID 는 모듈 전역에 두지 않는다 — 한 아이솔레이트가 여러 사용자의 요청을 받으므로
+   전역에 두면 다른 사람의 Suno 세션 ID 를 내 토큰으로 이어 쓰게 된다 (M3).
+   세션은 요청마다 만드는 Mcp 객체 안에만 둔다. */
 
 /* ------------------------------------------------------------------ 유틸 */
 const enc = new TextEncoder();
@@ -273,17 +275,18 @@ async function refreshTokens(env, tokens) {
 }
 
 /* ------------------------------------------------------------------ MCP */
-async function mcpFetch(token, payload) {
+async function mcpFetch(token, payload, session) {
+  const state = session || { id: '', protocol: PROTOCOL_VERSION };
   const headers = {
     'Content-Type': 'application/json',
     Accept: 'application/json, text/event-stream',
     Authorization: 'Bearer ' + token,
-    'MCP-Protocol-Version': sessionCache.protocol || PROTOCOL_VERSION,
+    'MCP-Protocol-Version': state.protocol || PROTOCOL_VERSION,
   };
-  if (sessionCache.id) headers['Mcp-Session-Id'] = sessionCache.id;
+  if (state.id) headers['Mcp-Session-Id'] = state.id;
   const res = await fetch(RESOURCE, { method: 'POST', headers, body: JSON.stringify(payload) });
   const sid = res.headers.get('Mcp-Session-Id') || res.headers.get('mcp-session-id');
-  if (sid) sessionCache = { at: Date.now(), id: sid, protocol: sessionCache.protocol };
+  if (sid) state.id = sid;
   if (res.status === 202) return { status: 202, message: null, session: sid };
   const ctype = (res.headers.get('Content-Type') || '').toLowerCase();
   const text = await res.text();
@@ -328,7 +331,12 @@ function parseSse(text, wantId) {
 }
 
 class Mcp {
-  constructor(token) { this.token = token; this.seq = 0; this.ready = false; }
+  constructor(token) {
+    this.token = token;
+    this.seq = 0;
+    this.ready = false;
+    this.session = { id: '', protocol: PROTOCOL_VERSION };   /* 이 요청(이 사용자)만의 세션 */
+  }
 
   async rpc(method, params, notify) {
     const payload = { jsonrpc: '2.0', method };
@@ -336,12 +344,14 @@ class Mcp {
     if (!notify) { this.seq += 1; payload.id = this.seq; }
     let res;
     try {
-      res = await mcpFetch(this.token, payload);
+      res = await mcpFetch(this.token, payload, this.session);
     } catch (e) {
-      if (e.status === 404 && sessionCache.id) {
-        sessionCache.id = '';
+      if (e.status === 404 && this.session.id && method !== 'initialize') {
+        /* 세션이 만료됨 — 새로 초기화한 뒤 한 번만 다시 보낸다 */
+        this.session.id = '';
         this.ready = false;
-        res = await mcpFetch(this.token, payload);
+        await this.init();
+        res = await mcpFetch(this.token, payload, this.session);
       } else {
         throw e;
       }
@@ -672,9 +682,27 @@ async function handleAuthStart(env, request, url) {
   }), { status: 200, headers });
 }
 
-function callbackPage(ok, message, appOrigin) {
-  const target = /^https?:\/\/[^/\s]+$/.test(appOrigin || '') ? appOrigin : '*';
-  const payload = JSON.stringify({ type: 'xynx-suno-auth', ok: !!ok, message, targetOrigin: target });
+const CALLBACK_MESSAGE_MAX = 300;
+
+/* <script> 안에 넣어도 안전한 JSON — '</script>'·'<!--'·U+2028/2029 로 빠져나가지 못하게 한다 */
+function scriptJson(value) {
+  return JSON.stringify(value)
+    .replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+}
+
+/* 콜백 페이지 CSP — 이 페이지의 인라인 스크립트(nonce) 하나만 실행된다 */
+function callbackCsp(nonce) {
+  return "default-src 'none'; script-src 'nonce-" + nonce + "'; style-src 'unsafe-inline'; "
+    + "img-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+}
+
+function callbackPage(ok, message, appOrigin, nonce = '') {
+  let text = String(message || '');
+  if (text.length > CALLBACK_MESSAGE_MAX) text = text.slice(0, CALLBACK_MESSAGE_MAX) + '…';
+  message = text;
+  const target = /^https?:\/\/[^/\s"'<>]+$/.test(appOrigin || '') ? appOrigin : '*';
+  const payload = scriptJson({ type: 'xynx-suno-auth', ok: !!ok, message, targetOrigin: target });
   const color = ok ? '#63e6a8' : '#ff8fa3';
   const title = ok ? 'Suno 연결 완료' : 'Suno 연결 실패';
   const safe = String(message || '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -690,7 +718,7 @@ function callbackPage(ok, message, appOrigin) {
     + 'button{margin-top:18px;padding:9px 18px;border-radius:10px;border:1px solid #2d3750;background:#1b2233;'
     + 'color:#dfe6f5;font-size:13px;cursor:pointer}</style></head><body>'
     + '<div class="card"><div class="mark">' + (ok ? '✓' : '!') + '</div><h1>' + title + '</h1><p>' + safe + '</p>'
-    + '<button id="close" type="button">창 닫기</button></div><script>(function(){var payload=' + payload + ';'
+    + '<button id="close" type="button">창 닫기</button></div><script nonce="' + String(nonce).replace(/[^A-Za-z0-9]/g, '') + '">(function(){var payload=' + payload + ';'
     + 'try{if(window.opener&&!window.opener.closed)window.opener.postMessage(payload,payload.targetOrigin);'
     + 'else if(window.parent&&window.parent!==window)window.parent.postMessage(payload,payload.targetOrigin);}catch(e){}'
     + 'document.getElementById("close").addEventListener("click",function(){window.close();});'
@@ -753,9 +781,12 @@ async function handleCallback(env, request, url) {
       message = e.message || String(e);
     }
   }
+  const nonce = crypto.randomUUID().replace(/-/g, '');
   headers.set('Content-Type', 'text/html; charset=utf-8');
   headers.set('Cache-Control', 'no-store');
-  return new Response(callbackPage(ok, message, (pending && pending.appOrigin) || ''), { status: 200, headers });
+  headers.set('Content-Security-Policy', callbackCsp(nonce));
+  headers.set('X-Content-Type-Options', 'nosniff');
+  return new Response(callbackPage(ok, message, (pending && pending.appOrigin) || '', nonce), { status: 200, headers });
 }
 
 async function handleLogout(env, request) {

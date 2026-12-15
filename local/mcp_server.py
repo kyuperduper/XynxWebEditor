@@ -159,6 +159,71 @@ def guard_project_path(path: str, env=None) -> str:
                     + " …  다른 폴더를 쓰려면 XYNX_PROJECT_ROOT 로 지정하세요.")
 
 
+# ---------------------------------------------------------------------------
+# 출력·입력 미디어 경로 제한 (M2)
+#   render_video·extract_audio 가 받는 출력 경로도 프로젝트와 같은 허용 폴더 안,
+#   정해진 확장자만 쓴다. 이미 있는 파일은 overwrite=true 일 때만 덮어쓴다.
+#   extract_audio 의 원본도 허용 폴더 안의 미디어 확장자만 연다.
+# ---------------------------------------------------------------------------
+
+VIDEO_OUTPUT_EXTENSIONS = (".mp4", ".mov", ".m4v")
+MEDIA_INPUT_EXTENSIONS = (
+    ".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi", ".mts", ".m2ts", ".ts",
+    ".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg", ".oga", ".opus",
+)
+
+
+def _inside_roots(real: str, env=None) -> bool:
+    for root in project_roots(env):
+        if real == root or real.startswith(root.rstrip(os.sep) + os.sep):
+            return True
+    return False
+
+
+def _denied_segment(real: str) -> bool:
+    return any(part.lower() in DENIED_SEGMENTS for part in real.split(os.sep))
+
+
+def guard_output_path(path: str, extensions, field: str, overwrite: bool = False, env=None) -> str:
+    """출력 파일 경로를 검사해 절대 경로를 돌려준다 (허용 밖·확장자 불일치·덮어쓰기면 ToolError)."""
+    raw = str(path or "").strip()
+    if not raw:
+        raise ToolError(f"{field} 가 비었습니다.")
+    full = _abs(raw)
+    ext = os.path.splitext(full)[1].lower()
+    if ext not in tuple(extensions):
+        raise ToolError(f"{field} 는 {', '.join(extensions)} 파일이어야 합니다 (받은 경로: {full}).")
+    real = os.path.realpath(full)
+    if _denied_segment(real):
+        raise ToolError(f"{field} 를 자격 증명·설정 폴더 안에 쓸 수 없습니다: {real}")
+    if not _inside_roots(real, env):
+        roots = ", ".join(project_roots(env)[:4])
+        raise ToolError(f"{field} 가 허용된 작업 폴더 밖입니다: {real} — 허용: {roots} … "
+                        "다른 폴더를 쓰려면 XYNX_PROJECT_ROOT 로 지정하세요.")
+    if os.path.isdir(real):
+        raise ToolError(f"{field} 가 폴더입니다: {real}")
+    if os.path.lexists(full) and not overwrite:
+        raise ToolError(f"{field} 에 이미 파일이 있습니다: {full} — 덮어쓰려면 overwrite=true 를 함께 주세요.",
+                        {"code": "exists"})
+    return full
+
+
+def guard_media_input(path: str, field: str = "media_path", env=None) -> str:
+    """원본 미디어 경로를 검사해 절대 경로를 돌려준다."""
+    full = _abs(str(path or ""))
+    ext = os.path.splitext(full)[1].lower()
+    if ext not in MEDIA_INPUT_EXTENSIONS:
+        raise ToolError(f"{field} 는 영상·오디오 파일이어야 합니다 (받은 경로: {full}).")
+    real = os.path.realpath(full)
+    if _denied_segment(real):
+        raise ToolError(f"{field} 는 자격 증명·설정 폴더 안의 파일을 열 수 없습니다: {real}")
+    if not _inside_roots(real, env):
+        roots = ", ".join(project_roots(env)[:4])
+        raise ToolError(f"{field} 가 허용된 작업 폴더 밖입니다: {real} — 허용: {roots} … "
+                        "다른 폴더를 쓰려면 XYNX_PROJECT_ROOT 로 지정하세요.")
+    return full
+
+
 def _num(value, default: float, lo: float | None = None, hi: float | None = None) -> float:
     if value is None or isinstance(value, bool):
         return default
@@ -856,9 +921,8 @@ def tool_render_video(args: dict, emit=None, progress_token=None) -> dict:
             paths.append(p)
     if missing:
         raise ToolError("다음 클립 파일을 찾지 못했습니다: " + ", ".join(missing))
-    out = _abs(_arg(args, "output_mp4"))
-    if not out.lower().endswith((".mp4", ".mov", ".m4v")):
-        raise ToolError("output_mp4 는 .mp4 경로여야 합니다.")
+    out = guard_output_path(_arg(args, "output_mp4"), VIDEO_OUTPUT_EXTENSIONS, "output_mp4",
+                            overwrite=_bool(args.get("overwrite")))
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
 
     bgm_path = None
@@ -1294,13 +1358,16 @@ def tool_add_local_media_clip(args: dict) -> dict:
 # ---------------------------------------------------------------------------
 
 def tool_extract_audio(args: dict) -> dict:
-    media = _abs(_arg(args, "media_path"))
+    media = guard_media_input(_arg(args, "media_path"))
     if not os.path.isfile(media):
         raise ToolError(f"미디어 파일을 찾을 수 없습니다: {media}")
-    out = _abs(_arg(args, "output_path"))
     fmt = str(args.get("format") or "m4a").strip().lower().lstrip(".")
     if fmt not in R.AUDIO_FORMATS:
         raise ToolError(f"format 은 {', '.join(R.AUDIO_FORMATS)} 중 하나여야 합니다 (받은 값: {fmt!r}).")
+    out = guard_output_path(_arg(args, "output_path"), tuple("." + f for f in R.AUDIO_FORMATS),
+                            "output_path", overwrite=_bool(args.get("overwrite")))
+    if os.path.realpath(out) == os.path.realpath(media):
+        raise ToolError("output_path 가 원본과 같은 파일입니다.")
     start = args.get("start")
     start = 0.0 if start is None else _num(start, 0.0, 0.0)
     end = args.get("end")
@@ -1768,7 +1835,10 @@ TOOLS: list[dict] = [
             "type": "object",
             "properties": {
                 "project_path": {"type": "string", "description": "project.json 경로"},
-                "output_mp4": {"type": "string", "description": "저장할 MP4 경로"},
+                "output_mp4": {"type": "string",
+                               "description": "저장할 MP4 경로 (.mp4·.mov·.m4v, 허용 작업 폴더 안)"},
+                "overwrite": {"type": "boolean", "default": False,
+                              "description": "이미 있는 파일을 덮어쓸지 (기본 false)"},
             },
             "required": ["project_path", "output_mp4"],
             "additionalProperties": False,
@@ -1784,7 +1854,10 @@ TOOLS: list[dict] = [
             "type": "object",
             "properties": {
                 "media_path": {"type": "string", "description": "원본 영상/오디오 경로"},
-                "output_path": {"type": "string", "description": "저장할 오디오 파일 경로"},
+                "output_path": {"type": "string",
+                                "description": "저장할 오디오 파일 경로 (.m4a·.mp3·.wav, 허용 작업 폴더 안)"},
+                "overwrite": {"type": "boolean", "default": False,
+                              "description": "이미 있는 파일을 덮어쓸지 (기본 false)"},
                 "format": {"type": "string", "enum": list(R.AUDIO_FORMATS), "default": "m4a",
                            "description": "출력 형식"},
                 "start": {"type": ["number", "null"], "default": None,
