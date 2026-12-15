@@ -514,6 +514,10 @@
       this.items.delete(id);
       try { if (item.url) URL.revokeObjectURL(item.url); } catch (e) { /* ignore */ }
       try { if (item.sourceUrl && item.sourceUrl !== item.url) URL.revokeObjectURL(item.sourceUrl); } catch (e) { /* ignore */ }
+      /* v69 — 프리뷰 사본(프록시)을 쓰던 항목은 원본 URL 과 사본 URL 을 둘 다 놓아 준다 */
+      for (const u of [item.originalUrl, item.proxyUrl]) {
+        try { if (u && u !== item.url && u !== item.sourceUrl) URL.revokeObjectURL(u); } catch (e) { /* ignore */ }
+      }
       if (item.video) {
         try { item.video.pause(); } catch (e) { /* ignore */ }
         item.video.removeAttribute('src');

@@ -20,6 +20,8 @@ fetch 로 호출할 수 있도록 CORS 를 허용한다.
   POST /preview/heic                HEIC/HEIF 사진 → 고화질 JPEG (브라우저 미리보기용)
        - multipart(file) 또는 application/json {mediaId|path}
        - pillow-heif → macOS sips → ffmpeg 순서로 변환해 image/jpeg 로 돌려준다
+  POST /preview/proxy               프리뷰용 저해상 사본(프록시) — application/json {mediaId, height}
+       - 짧은 변 360/540/720px H.264 · 0.5초 키프레임 · 캐시 재사용. 렌더는 언제나 원본을 쓴다.
   POST /ai/chat                     내장 AI 편집 채팅용 LLM 프록시
        - { provider, baseUrl, apiKey, model, messages, system }
        - apiKey 는 로그·디스크에 남기지 않는다
@@ -79,6 +81,7 @@ import suno_mcp  # noqa: E402  — Suno MCP(OAuth PKCE + Streamable HTTP) 클라
 import media_dir as MediaDir  # noqa: E402  — --media-dir 허용 폴더 조회
 from mcp_server import TOOLS as MCP_TOOLS, VERSION as MCP_VERSION  # noqa: E402
 import ai as AI  # noqa: E402  (배경 제거 · 자동 자막)
+import proxy as Proxy  # noqa: E402  (v69 — 프리뷰용 저해상 사본)
 from render import (  # noqa: E402
     ASPECTS,
     AUDIO_FORMATS,
@@ -100,6 +103,7 @@ from render import (  # noqa: E402
     is_heic_path,
     probe_media as R_probe,
     render,
+    sdr_chain,
     silencedetect_support,
     detect_silence,
     subtitle_filter_support,
@@ -1041,7 +1045,7 @@ class Handler(BaseHTTPRequestHandler):
         )
         self.send_header("Access-Control-Expose-Headers",
                          "Content-Disposition, Content-Length, Content-Type, X-Render-Info, "
-                         "Mcp-Session-Id")
+                         "Mcp-Session-Id, X-Proxy-Width, X-Proxy-Height, X-Proxy-Cached")
         self.send_header("Access-Control-Max-Age", "86400")
         if (self.headers.get("Access-Control-Request-Private-Network") or "").lower() == "true":
             self.send_header("Access-Control-Allow-Private-Network", "true")
@@ -1180,6 +1184,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._auto_captions(query)
             if route in ("/auto-cut", "/detect-silence"):
                 return self._auto_cut(query)
+            if route == "/preview/proxy":
+                return self._preview_proxy(query)
             if route == "/preview/heic":
                 return self._preview_heic(query)
             if route == "/ai/chat":
@@ -1304,6 +1310,8 @@ class Handler(BaseHTTPRequestHandler):
                                       ("installed", "engine", "mocked", "model", "modes",
                                        "installCommand")},
                 "autoCut": self._auto_cut_feature(),
+                "proxy": {"installed": bool(STATE.get("ffmpeg")), "endpoint": "/preview/proxy",
+                          "heights": list(Proxy.PROXY_HEIGHTS)},
                 "aiEditor": {"installed": True, "proxy": True, "endpoint": "/ai/chat",
                              "providers": sorted(AI_CHAT_PROVIDERS.keys()),
                              "note": "내장 AI 편집 채팅용 LLM 프록시 — 키는 저장하지 않습니다."},
@@ -2204,6 +2212,48 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(upstream.get("usage"), dict):
             out["usage"] = upstream["usage"]
         return self._send_json(out)
+
+    def _preview_proxy(self, query: dict) -> None:
+        """POST /preview/proxy — 업로드해 둔 영상(mediaId)의 프리뷰용 저해상 사본.
+
+        JSON {mediaId, height(360|540|720), format?} — 사본은 video/mp4 로 돌려주고,
+        원본이 이미 작으면 {"ok": true, "skipped": true} 를 JSON 으로 준다.
+        ?format=json 이면 사본 정보만 준다(파일은 엔진 캐시에 남는다)."""
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        if not ctype.startswith("application/json"):
+            return self._send_json({"ok": False, "error": "application/json {mediaId} 로 보내 주세요 (먼저 /upload/chunk)."}, status=415)
+        try:
+            src, name, fields, cleanup = self._ai_media(query)
+        except RenderError as exc:
+            return self._send_json({"ok": False, "error": str(exc)}, status=400)
+        try:
+            try:
+                target = int(fields.get("height") or Proxy.DEFAULT_HEIGHT)
+            except (TypeError, ValueError):
+                target = Proxy.DEFAULT_HEIGHT
+            if target not in Proxy.PROXY_HEIGHTS:
+                target = Proxy.DEFAULT_HEIGHT
+            meta = R_probe(src, STATE["ffmpeg"], "video")
+            if meta.get("kind") != "video" or not meta.get("width"):
+                return self._send_json({"ok": False, "error": "영상 파일이 아닙니다."}, status=415)
+            sdr = sdr_chain(STATE["ffmpeg"]) if (meta.get("color") or {}).get("convert") else ""
+            cache_dir = os.path.join(STATE["cacheDir"] or tempfile.gettempdir(), "proxies")
+            with RENDER_SLOTS:
+                res = Proxy.make_proxy(src, cache_dir, STATE["ffmpeg"], meta, target, sdr)
+            if res.get("skipped"):
+                return self._send_json({"ok": True, "skipped": True, "width": res["width"], "height": res["height"]})
+            as_json = str(fields.get("format") or (query.get("format") or ["mp4"])[0]).lower() in ("json", "info")
+            info = {"X-Proxy-Width": str(res["width"]), "X-Proxy-Height": str(res["height"]),
+                    "X-Proxy-Cached": "1" if res.get("cached") else "0"}
+            if as_json:
+                return self._send_json({"ok": True, "width": res["width"], "height": res["height"],
+                                        "cached": bool(res.get("cached")), "bytes": os.path.getsize(res["path"])})
+            stem = os.path.splitext(os.path.basename(name or "video"))[0] or "video"
+            return self._send_file(res["path"], f"{stem}_proxy{target}.mp4", extra=info)
+        except (RenderError, RuntimeError) as exc:
+            return self._send_json({"ok": False, "error": str(exc)}, status=422)
+        finally:
+            cleanup()
 
     def _preview_heic(self, query: dict) -> None:
         """POST /preview/heic — HEIC/HEIF 사진 → 고화질 JPEG (편집기 미리보기·썸네일용).

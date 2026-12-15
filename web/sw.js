@@ -465,6 +465,7 @@ const SHELL = [
   './js/voiceover.js',
   './js/beats.js',
   './js/media.js',
+  './js/proxy.js',
   './js/segment.js',
   './js/ai.js',
   './js/autocut.js',

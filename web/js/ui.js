@@ -3469,6 +3469,58 @@
 
   /* v69 — 자동 리프레임: 피사체를 따라가는 위치 키프레임을 만든다 (reframe.js) */
   let reframing = false;
+  /* ---------- v69 — 프리뷰 사본(프록시) ---------- */
+  function proxySectionHtml(c) {
+    const item = SE.library.get(c.mediaId);
+    const st = SE.proxy.status(item);
+    const pr = SE.proxy.prefs();
+    const dims = item ? `${item.width || '?'}×${item.height || '?'}` : '?';
+    let line = '';
+    if (st.state === 'ready') line = `${st.active === false ? '원본으로 보는 중' : `사본(${st.width}×${st.pxHeight})으로 보는 중`} · 원본 ${dims}`;
+    else if (st.state === 'making') line = `${st.height}p 사본을 만드는 중… (엔진)`;
+    else if (st.state === 'skipped') line = `원본(${dims})이 이미 작아 사본이 필요 없습니다.`;
+    else if (st.state === 'error') line = '사본을 못 만들었습니다: ' + st.error;
+    else line = `원본 ${dims} · ${SE.proxy.shouldProxy(item) ? '무거운 영상이라 사본을 권합니다.' : '사본 없이 원본으로 봅니다.'}`;
+    return `
+      <div class="section" id="sec-proxy">
+        <p class="section-title">프리뷰 사본 (프록시)</p>
+        <p class="hint" id="proxyLine">${esc(line)}</p>
+        <div class="row wrap">
+          ${st.state === 'ready'
+            ? `<button class="btn ghost small" id="btnProxyToggle" type="button">${st.active === false ? '사본으로 보기' : '원본으로 보기'}</button>
+               <button class="btn ghost small" id="btnProxyDrop" type="button">사본 지우기</button>`
+            : `<button class="btn small" id="btnProxyMake" type="button" ${st.state === 'making' || !item || !item.file ? 'disabled' : ''}><span>${st.state === 'error' ? '다시 만들기' : '사본 만들기'}</span></button>`}
+          <select id="proxyHeight" aria-label="사본 해상도">
+            ${SE.proxy.HEIGHTS.map(h => `<option value="${h}" ${h === pr.height ? 'selected' : ''}>${h}p</option>`).join('')}
+          </select>
+        </div>
+        <label class="switch" style="margin-top:8px"><input type="checkbox" id="proxyAuto" ${pr.auto ? 'checked' : ''}><span>큰 영상(QHD·4K·고비트레이트)은 자동으로 사본 만들기</span></label>
+        <p class="hint">프리뷰만 가벼운 사본을 쓰고, 렌더와 내보내기는 언제나 원본입니다. 렌더 엔진이 있어야 만들 수 있습니다.</p>
+      </div>`;
+  }
+
+  function bindProxySection(c) {
+    const item = SE.library.get(c.mediaId);
+    const rerender = () => { if (app.sheet && app.sheet.kind === 'clip' && app.sheet.id === c.id) renderClipSheet(c.id); };
+    if ($('btnProxyMake')) $('btnProxyMake').addEventListener('click', async () => {
+      const p = rerender;
+      try {
+        const st = await SE.proxy.make(item, { height: SE.proxy.prefs().height });
+        toast(st.state === 'skipped' ? '원본이 이미 작아 사본을 만들지 않았습니다.' : '프리뷰를 사본으로 바꿨습니다. 내보내기는 원본으로 합니다.', 'ok', 3200);
+      } catch (err) {
+        toast('프리뷰 사본 실패: ' + ((err && err.message) || err), 'err', 5200);
+      }
+      p();
+    });
+    if ($('btnProxyToggle')) $('btnProxyToggle').addEventListener('click', async () => {
+      await SE.proxy.setActive(item, SE.proxy.status(item).active === false);
+      rerender();
+    });
+    if ($('btnProxyDrop')) $('btnProxyDrop').addEventListener('click', async () => { await SE.proxy.drop(item); rerender(); });
+    if ($('proxyHeight')) $('proxyHeight').addEventListener('change', (e) => { SE.proxy.setPrefs({ height: Number(e.target.value) }); });
+    if ($('proxyAuto')) $('proxyAuto').addEventListener('change', (e) => { SE.proxy.setPrefs({ auto: e.target.checked }); });
+  }
+
   async function runReframe(clip) {
     if (reframing || !SE.reframe || !clip) return;
     reframing = true;
@@ -3613,6 +3665,8 @@
         ${(c.keyframes || []).length ? `<div class="kf-list">${c.keyframes.map((k, i) => `<span class="kf-chip">${k.t.toFixed(2)}s <b>×${k.scale.toFixed(2)}</b> <em>${Math.round(k.opacity * 100)}%</em><button type="button" data-kf-del="${i}" aria-label="키프레임 삭제">×</button></span>`).join('')}</div>` : '<p class="hint">키프레임이 없으면 화면 맞춤(줌·위치) 값이 그대로 쓰입니다.</p>'}
         <p class="hint">키프레임이 있으면 프리뷰 드래그·휠 줌이 플레이헤드와 가장 가까운 키프레임에 기록됩니다.</p>
       </div>
+
+      ${c.kind === 'video' && SE.proxy ? proxySectionHtml(c) : ''}
 
       <div class="section" id="sec-visual">
         <p class="section-title">비주얼 이펙트</p>
@@ -3854,6 +3908,7 @@
     if ($('btnOpenAutoCut')) $('btnOpenAutoCut').addEventListener('click', () => openAutoCutSheet('clip'));
     if ($('btnOpenAutoCutAll')) $('btnOpenAutoCutAll').addEventListener('click', () => openAutoCutSheet('all'));
     if ($('btnReframe')) $('btnReframe').addEventListener('click', () => runReframe(c));
+    if (c.kind === 'video' && SE.proxy) bindProxySection(c);
     if ($('btnKfClear')) $('btnKfClear').addEventListener('click', () => {
       SE.history.before('키프레임');
       c.keyframes = [];
@@ -5993,6 +6048,9 @@
         });
       } else {
         app.player.pause();
+        /* v69 — 프리뷰 사본을 쓰던 영상은 내보내는 동안 원본으로 (끝나면 사본으로 돌린다) */
+        const restoreProxies = SE.proxy ? await SE.proxy.useOriginals() : null;
+        try {
         if (fastOk) {
           try {
             result = await SE.fastExport.run({ project: app.project, player: app.player, onProgress, signal: app.abortCtrl.signal });
@@ -6008,6 +6066,9 @@
           }
         } else {
           result = await X.exportBrowser({ project: app.project, player: app.player, onProgress, signal: app.abortCtrl.signal });
+        }
+        } finally {
+          if (restoreProxies) { try { await restoreProxies(); } catch (e) { /* 원본으로 남아도 프리뷰만 무거워진다 */ } }
         }
         app.player.seek(0);
       }
@@ -7043,6 +7104,13 @@
     }
 
     /* 썸네일·필름스트립·파형이 준비되면 타임라인과 프리뷰를 갱신한다 */
+    /* v69 — 프리뷰 사본 상태가 바뀌면 (자동으로 만들어진 경우 포함) 열린 클립 시트를 새로 그린다 */
+    if (SE.proxy) SE.proxy.onChange(() => {
+      if (!app.sheet || app.sheet.kind !== 'clip' || !$('sec-proxy')) return;
+      const focus = global.document && global.document.activeElement;
+      if (focus && $('sheetBody') && $('sheetBody').contains(focus) && /INPUT|TEXTAREA|SELECT/.test(focus.tagName)) return;
+      renderClipSheet(app.sheet.id);
+    });
     SE.library.onChange(() => {
       requestDraw();
       if (app.timeline) app.timeline._schedule();
