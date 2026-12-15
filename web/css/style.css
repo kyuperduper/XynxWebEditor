@@ -1975,3 +1975,15 @@ button.mi-card[hidden]{display:none}
 .vo-level { height: 100%; width: 0; background: #4ade80; transition: width .06s linear; }
 .vo-level.hot { background: #f87171; }
 .vo-status { font-variant-numeric: tabular-nums; margin: 0 0 8px; color: var(--muted, #aab); }
+
+/* v69 — 텍스트 템플릿 · 스티커 */
+.tpl-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:8px}
+.tpl-card{position:relative;aspect-ratio:9/12;border:1px solid rgba(255,255,255,.12);border-radius:10px;padding:8px;display:flex;flex-direction:column;justify-content:center;align-items:center;gap:4px;text-align:center;overflow:hidden;cursor:pointer}
+.tpl-card i{width:22px;height:3px;border-radius:2px}
+.tpl-card b{font-size:12px;line-height:1.2;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tpl-card span{position:absolute;left:0;right:0;bottom:0;padding:3px 4px;font-size:10px;background:rgba(0,0,0,.55);color:#e9eef6}
+.stk-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(64px,1fr));gap:8px;margin-top:10px}
+.stk-btn{aspect-ratio:1;border-radius:10px;border:1px solid rgba(255,255,255,.1);background:repeating-conic-gradient(#2a3140 0 25%,#222834 0 50%) 0 0/16px 16px;padding:6px;cursor:pointer}
+.stk-btn img{width:100%;height:100%;object-fit:contain;display:block}
+.swatch{width:26px;height:26px;border-radius:50%;border:2px solid rgba(255,255,255,.25);cursor:pointer}
+.swatch.sel{border-color:#fff;box-shadow:0 0 0 2px rgba(255,255,255,.35)}

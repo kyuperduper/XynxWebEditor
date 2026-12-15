@@ -13,7 +13,10 @@
   const SE = (global.SE = global.SE || {});
   const S = SE.state;
 
-  let mdDraft = '';       /* 시트를 다시 그려도 붙여넣은 문서가 사라지지 않게 */
+  let mdDraft = '';
+  let stickerColor = '#FFD34E';  /* v69 — 스티커 색·글자 (시트를 다시 그려도 유지) */
+  let stickerText = '';
+  let stickerBusy = false;       /* 시트를 다시 그려도 붙여넣은 문서가 사라지지 않게 */
 
   function $(id) { return global.document ? global.document.getElementById(id) : null; }
   function esc(s) {
@@ -109,6 +112,13 @@
           <input type="text" id="mvSub" value="${esc(m.subtitle)}" maxlength="240" placeholder="3일간의 기록"></label>
         <p class="hint">줄바꿈은 그대로 나옵니다. 화면 폭의 82%를 넘으면 자동으로 줄바꿈됩니다(프리뷰·FFmpeg 동일).</p>
       </div>
+
+      ${SE.templates ? `<div class="section" id="sec-motion-tpl">
+        <p class="section-title">템플릿 적용 — 문구는 그대로</p>
+        <div class="chip-row">
+          ${SE.templates.TEXT_TEMPLATES.map(t => `<button class="chip-btn" data-mvtpl="${t.id}" type="button">${esc(t.label)}</button>`).join('')}
+        </div>
+      </div>` : ''}
 
       <div class="section" id="sec-motion-style">
         <p class="section-title">레이아웃</p>
@@ -220,6 +230,12 @@
         /* 하단 카드로 바꾸면 왼쪽 정렬이 자연스럽고, 벗어나면 다시 가운데로 */
         if (mo.layout === 'lower') mo.align = 'left';
         else if (was === 'lower' && mo.align === 'left') mo.align = 'center';
+      }, true);
+    }));
+    body.querySelectorAll('[data-mvtpl]').forEach(btn => btn.addEventListener('click', () => {
+      apply('텍스트 템플릿', () => {
+        const mo = S.motionOf(c);
+        Object.assign(mo, SE.templates.applyTemplate(mo, btn.dataset.mvtpl, { keepText: true }));
       }, true);
     }));
     body.querySelectorAll('[data-mvanim]').forEach(btn => btn.addEventListener('click', () => {
@@ -426,6 +442,31 @@
           <button class="btn ghost tiny" id="btnMvEditSel" type="button">선택한 카드 편집</button></div>` : ''}
       </div>
 
+      ${SE.templates ? `<div class="section" id="sec-mv-tpl">
+        <p class="section-title">텍스트 템플릿 — 지금 플레이헤드 자리</p>
+        <div class="tpl-grid">
+          ${SE.templates.TEXT_TEMPLATES.map(t => {
+            const m = t.motion;
+            const bg = m.bg === 'gradient' ? `linear-gradient(${m.angle || 160}deg, ${m.bgColor}, ${m.bgColor2})` : m.bgColor;
+            return `<button class="tpl-card" data-mvtplnew="${t.id}" type="button" style="background:${esc(bg)};color:${esc(m.textColor)}">
+              <i style="background:${esc(m.accent)}"></i><b>${esc(String(m.title).split('\n')[0])}</b><span>${esc(t.label)}</span></button>`;
+          }).join('')}
+        </div>
+        <p class="hint">색·글꼴 배치·등장 애니메이션이 짜인 카드입니다. 넣은 뒤 문구를 고치고, 다른 템플릿의 모양만 바꿔 입힐 수도 있습니다.</p>
+      </div>
+
+      <div class="section" id="sec-mv-sticker">
+        <p class="section-title">스티커 — 영상 위에 얹기</p>
+        <div class="row wrap">
+          ${SE.templates.STICKER_COLORS.map(col => `<button class="swatch${col === stickerColor ? ' sel' : ''}" data-stkcolor="${col}" type="button" aria-label="색 ${col}" style="background:${col}"></button>`).join('')}
+          <input type="text" id="stkText" value="${esc(stickerText)}" maxlength="8" placeholder="글자 (말풍선·배지·라벨)" style="flex:1;min-width:120px">
+        </div>
+        <div class="stk-grid">
+          ${SE.templates.STICKERS.map(st => `<button class="stk-btn" data-sticker="${st.id}" type="button" title="${esc(st.label)}"><img alt="${esc(st.label)}" src="${SE.templates.previewUrl(st.id, { color: stickerColor, text: stickerText })}"></button>`).join('')}
+        </div>
+        <p class="hint">투명 배경 PNG 로 보관함에 넣고 플레이헤드에서 3초짜리 오버레이로 얹습니다. 위치·크기·키프레임은 오버레이 시트에서 바꿉니다.</p>
+      </div>` : ''}
+
       <div class="section" id="sec-mv-md">
         <p class="section-title">Motion.md</p>
         <div class="row wrap">
@@ -455,6 +496,33 @@
     const mdEl = $('mvMd');
     if (mdEl) mdEl.addEventListener('input', () => { mdDraft = mdEl.value; });
 
+    body.querySelectorAll('[data-mvtplnew]').forEach(btn => btn.addEventListener('click', () => {
+      const t = SE.templates.textTemplate(btn.dataset.mvtplnew);
+      if (!t) return;
+      const presetFor = { title: 'title', center: 'hook', cta: 'cta', lower: 'quote', color: 'color' };
+      const clip = insert(presetFor[t.motion.layout] || 'title', { motion: SE.templates.templateMotion(t.id) });
+      if (clip && ui().openClipSheet) ui().openClipSheet(clip.id);
+    }));
+    body.querySelectorAll('[data-stkcolor]').forEach(btn => btn.addEventListener('click', () => {
+      stickerColor = btn.dataset.stkcolor;
+      renderSheet();
+    }));
+    const stkText = $('stkText');
+    if (stkText) stkText.addEventListener('change', () => { stickerText = stkText.value.slice(0, 8); renderSheet(); });
+    body.querySelectorAll('[data-sticker]').forEach(btn => btn.addEventListener('click', async () => {
+      if (stickerBusy || !ui().addPipFiles) return;
+      if (stkText) stickerText = stkText.value.slice(0, 8);
+      stickerBusy = true;
+      try {
+        const file = await SE.templates.rasterize(btn.dataset.sticker, { color: stickerColor, text: stickerText }, 512);
+        const n = await ui().addPipFiles([file]);
+        if (n && ui().openPipSheet) ui().openPipSheet(app().selection.id);
+      } catch (err) {
+        toast('스티커를 얹지 못했습니다: ' + ((err && err.message) || err), 'err', 4200);
+      } finally {
+        stickerBusy = false;
+      }
+    }));
     body.querySelectorAll('[data-mvpreset]').forEach(btn => btn.addEventListener('click', () => {
       const clip = insert(btn.dataset.mvpreset, { motion: brandPatch(brand) });
       if (clip && ui().openClipSheet) ui().openClipSheet(clip.id);

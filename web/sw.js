@@ -488,6 +488,7 @@ const SHELL = [
   './js/ui-voiceover.js',
   './js/ui-translate.js',
   './js/motion.js',
+  './js/templates.js',
   './js/ui-motion.js',
   './js/ui.js',
   './js/main.js',
